@@ -1291,23 +1291,24 @@ fn the_update_badge_asks_steam_every_ten_minutes_not_every_minute() {
 
 #[test]
 fn a_build_answer_is_shared_for_a_minute() {
+    // A fresh Windows runner may have less uptime than the cache lifetime.
+    let at = Instant::now();
     let answer = Some("123".to_string());
-    assert_eq!(super::known_build(None), None);
-    assert_eq!(super::known_build(Some(&(Instant::now(), answer.clone()))), Some(answer.clone()));
-    let old = Instant::now().checked_sub(super::BUILD_FRESH).unwrap();
-    assert_eq!(super::known_build(Some(&(old, answer.clone()))), None);
-    // A badge with nothing new to say keeps its result past 61 seconds.
-    let old = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
-    assert_eq!(super::nothing_new(Some(&(old, answer.clone())), Some("123"), ""), answer);
+    let cached = (at, answer.clone());
+    assert_eq!(known_build(None, at), None);
+    assert_eq!(known_build(Some(&cached), at), Some(answer.clone()));
+    assert_eq!(known_build(Some(&cached), at + BUILD_FRESH), None);
+    // Only an unchanged badge can use the older answer.
+    let later = at + Duration::from_secs(61);
+    assert_eq!(nothing_new(Some(&cached), Some("123"), "", later), answer);
     assert_eq!(
-        super::nothing_new(Some(&(old, answer.clone())), Some("122"), ""),
+        nothing_new(Some(&cached), Some("122"), "", later),
         None,
         "an update is never announced on an old answer"
     );
-    assert_eq!(super::nothing_new(Some(&(old, answer.clone())), Some("123"), "rolled-back"), None);
-    assert_eq!(super::nothing_new(Some(&(old, None)), Some("123"), ""), None, "no answer isn't one");
-    let old = Instant::now().checked_sub(super::BUILD_CHECK).unwrap();
-    assert_eq!(super::nothing_new(Some(&(old, answer)), Some("123"), ""), None);
+    assert_eq!(nothing_new(Some(&cached), Some("123"), "rolled-back", later), None);
+    assert_eq!(nothing_new(Some(&(at, None)), Some("123"), "", later), None, "no answer isn't one");
+    assert_eq!(nothing_new(Some(&cached), Some("123"), "", at + BUILD_CHECK), None);
 }
 
 #[test]
@@ -2995,7 +2996,7 @@ fn a_server_sharing_its_install_still_restarts_for_an_update_found_in_its_run() 
     );
 }
 
-fn mod_server(one_at_a_time: bool) -> (Arc<Engine>, Server) {
+fn mod_server(one_at_a_time: bool) -> (Arc<Engine>, Server, Instant) {
     let engine = two_servers(one_at_a_time);
     {
         let mut config = engine.config();
@@ -3005,9 +3006,10 @@ fn mod_server(one_at_a_time: bool) -> (Arc<Engine>, Server) {
     let server = engine.server(0).unwrap();
     let mut live = engine.live();
     live[0].state = State::Running;
-    live[0].started = Instant::now().checked_sub(Duration::from_secs(600));
+    let started = Instant::now();
+    live[0].started = Some(started);
     drop(live);
-    (engine, server)
+    (engine, server, started + MOD_CHECK_SETTLE)
 }
 
 fn kind_of(engine: &Engine) -> Option<(u64, StepKind)> {
@@ -3187,29 +3189,29 @@ fn reg_a_lobby_round_that_already_ran_isnt_started_again() {
 
 #[test]
 fn a_mod_restart_waits_for_its_turn_when_restarts_go_one_at_a_time() {
-    let (engine, server) = mod_server(true);
+    let (engine, server, checked_at) = mod_server(true);
     hold_for(&engine, 1, None);
-    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[]);
+    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[], checked_at);
     assert_eq!(engine.live()[0].state, State::Running, "another server has the turn");
     assert_eq!(kind_of(&engine), Some((200, StepKind::Waited)));
     assert!(engine.live()[0]
         .next_mod_check
         .is_some_and(|at| at <= Instant::now() + MOD_TURN_RETRY));
-    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[]);
+    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[], checked_at);
     assert_eq!(said(&engine, "waiting for another server's restart"), 1, "said once");
     *lock(&engine.restart_hold) = None;
-    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[]);
+    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[], checked_at);
     assert_eq!(engine.live()[0].state, State::Stopping, "its turn came");
     assert_eq!(kind_of(&engine), Some((200, StepKind::Restarted)));
 }
 
 #[test]
 fn a_mod_restart_refused_for_a_held_server_gives_back_its_turn_and_isnt_said_again() {
-    let (engine, _) = mod_server(true);
+    let (engine, _, checked_at) = mod_server(true);
     engine.config().servers[0].missing_secrets.push("The join password".into());
     let server = engine.server(0).unwrap();
     for _ in 0..3 {
-        engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[]);
+        engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[], checked_at);
         assert!(lock(&engine.restart_hold).is_none(), "another server's restart isn't kept waiting");
     }
     assert_eq!(engine.live()[0].state, State::Running);
@@ -3249,9 +3251,9 @@ fn a_held_server_over_its_memory_limit_isnt_asked_to_restart_again_and_again() {
 
 #[test]
 fn a_waiting_restart_all_keeps_its_update_and_loads_the_mod() {
-    let (engine, server) = mod_server(true);
+    let (engine, server, checked_at) = mod_server(true);
     engine.live()[0].bulk_restart = Some(crate::engine::BulkRestart::new(true));
-    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[]);
+    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[], checked_at);
     assert_eq!(engine.live()[0].state, State::Running);
     assert!(engine.live()[0].bulk_restart.is_some());
     assert_eq!(said(&engine, "Mod update waiting"), 1);
@@ -3259,7 +3261,7 @@ fn a_waiting_restart_all_keeps_its_update_and_loads_the_mod() {
 
 #[test]
 fn a_failed_read_forgets_nothing() {
-    let (engine, server) = mod_server(false);
+    let (engine, server, checked_at) = mod_server(false);
     let run = engine.live()[0].started;
     engine.live()[0].mod_updates.insert(
         7,
@@ -3269,7 +3271,7 @@ fn a_failed_read_forgets_nothing() {
             &club_ark(100, 200),
         ),
     );
-    engine.act_on_mod_updates(0, &server, Err("the game's mod library couldn't be read".into()), &[]);
+    engine.act_on_mod_updates(0, &server, Err("the game's mod library couldn't be read".into()), &[], checked_at);
     assert_eq!(kind_of(&engine), Some((200, StepKind::Restarted)));
     assert_eq!(engine.live()[0].state, State::Running);
 }
@@ -3288,10 +3290,10 @@ fn a_file_curseforge_withdrew_is_no_longer_waited_for() {
         !still_pending(7, 200, &waited, &scan_offering(Vec::new(), &[], &[]), run),
         "no released file offered"
     );
-    let (engine, server) = mod_server(false);
+    let (engine, server, checked_at) = mod_server(false);
     let run = engine.live()[0].started;
     engine.live()[0].mod_updates.insert(7, step(StepKind::Waited, run, &update));
-    engine.act_on_mod_updates(0, &server, Ok(scan_offering(Vec::new(), &[], &[(7, 100)])), &[]);
+    engine.act_on_mod_updates(0, &server, Ok(scan_offering(Vec::new(), &[], &[(7, 100)])), &[], checked_at);
     assert_eq!(engine.live()[0].state, State::Running, "nothing replayed");
     assert_eq!(kind_of(&engine), None);
 }
@@ -3311,22 +3313,22 @@ fn a_mod_restart_is_only_reserved_for_the_run_looked_at_with_no_restart_all_wait
     entry.bulk_restart = None;
     entry.state = State::Stopping;
     assert!(!mod_restart_allowed(&entry, run));
-    let (engine, _) = mod_server(false);
+    let (engine, _, _) = mod_server(false);
     assert!(!engine.stop_if(0, 5, MOD_REASON, After::Restart, |_| false));
     assert_eq!(engine.live()[0].state, State::Running, "a refused reservation stops nothing");
 }
 
 #[test]
 fn a_server_sharing_the_install_is_told_of_the_update_a_restart_loads() {
-    let (engine, server) = mod_server(false);
+    let (engine, server, checked_at) = mod_server(false);
     engine.config().servers[1].folder.clone_from(&server.folder);
-    let twin_run = Instant::now().checked_sub(Duration::from_secs(900));
+    let twin_run = Some(Instant::now());
     {
         let mut live = engine.live();
         live[1].state = State::Running;
         live[1].started = twin_run;
     }
-    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[]);
+    engine.act_on_mod_updates(0, &server, Ok(scan(vec![club_ark(100, 200)], &[])), &[], checked_at);
     assert_eq!(kind_of(&engine), Some((200, StepKind::Restarted)));
     let live = engine.live();
     let (latest, told) = live[1].mod_updates.get(&7).expect("the twin is told");
@@ -3345,15 +3347,16 @@ fn a_planned_restart_close_by_loads_the_mod_instead() {
 
 #[test]
 fn mods_are_only_looked_at_on_a_settled_running_server() {
-    let settled = Instant::now().checked_sub(MOD_CHECK_SETTLE + Duration::from_secs(1));
-    assert!(mod_check_ready(State::Running, false, settled));
-    assert!(!mod_check_ready(State::Stopping, false, settled));
-    assert!(!mod_check_ready(State::Running, true, settled), "backing up");
+    let start = Instant::now();
+    let settled = start + MOD_CHECK_SETTLE;
+    assert!(mod_check_ready(State::Running, false, Some(start), settled));
+    assert!(!mod_check_ready(State::Stopping, false, Some(start), settled));
+    assert!(!mod_check_ready(State::Running, true, Some(start), settled), "backing up");
     assert!(
-        !mod_check_ready(State::Running, false, Some(Instant::now())),
-        "just started, so the library may be half written"
+        !mod_check_ready(State::Running, false, Some(start), settled - Duration::from_nanos(1)),
+        "the library may still be half written"
     );
-    assert!(!mod_check_ready(State::Running, false, None));
+    assert!(!mod_check_ready(State::Running, false, None, settled));
 }
 
 #[test]

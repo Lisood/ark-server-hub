@@ -711,8 +711,8 @@ const WIPE_WAITS: &str =
     "A backup or a settings change is under way, and the wild dinos are only cleared after a backup. Try again once it finishes";
 
 /// Only a running server that has settled, with nothing else going on, is looked at.
-fn mod_check_ready(state: State, backing_up: bool, started: Option<Instant>) -> bool {
-    state == State::Running && !backing_up && started.is_some_and(|at| at.elapsed() >= MOD_CHECK_SETTLE)
+fn mod_check_ready(state: State, backing_up: bool, started: Option<Instant>, now: Instant) -> bool {
+    state == State::Running && !backing_up && started.is_some_and(|at| now.duration_since(at) >= MOD_CHECK_SETTLE)
 }
 
 /// Whether what was done about a mod is still remembered after a look. Only proof that the file
@@ -2723,7 +2723,12 @@ impl Engine {
             let shared = if !steam::branch_is_public(&branch) || update_check_wait(&server) > BUILD_CHECK {
                 None
             } else {
-                nothing_new(lock(&engine.latest_build).as_ref(), installed.as_deref(), &server.rollback_manifest)
+                nothing_new(
+                    lock(&engine.latest_build).as_ref(),
+                    installed.as_deref(),
+                    &server.rollback_manifest,
+                    Instant::now(),
+                )
             };
             let latest = shared.or_else(|| engine.latest_build_for(&steamcmd, &branch));
             drop(busy);
@@ -2840,7 +2845,9 @@ impl Engine {
             let mut live = self.live();
             let Some(entry) = live.get_mut(index) else { return };
             let now = Instant::now();
-            if waiting || !mod_check_ready(entry.state, entry.backing_up, entry.started) || entry.next_mod_check.is_some_and(|at| now < at)
+            if waiting
+                || !mod_check_ready(entry.state, entry.backing_up, entry.started, now)
+                || entry.next_mod_check.is_some_and(|at| now < at)
             {
                 return;
             }
@@ -2875,7 +2882,7 @@ impl Engine {
             if let Ok(scan) = &found {
                 engine.mod_checks_due_now(index, &scan.asked);
             }
-            engine.act_on_mod_updates(index, &server, found, &dev);
+            engine.act_on_mod_updates(index, &server, found, &dev, Instant::now());
         });
     }
 
@@ -2903,7 +2910,14 @@ impl Engine {
         began
     }
 
-    fn act_on_mod_updates(self: &Arc<Self>, index: usize, server: &Server, found: Result<crate::mods::ModScan, String>, dev: &[u64]) {
+    fn act_on_mod_updates(
+        self: &Arc<Self>,
+        index: usize,
+        server: &Server,
+        found: Result<crate::mods::ModScan, String>,
+        dev: &[u64],
+        checked_at: Instant,
+    ) {
         if !self.same_server(index, server) {
             return;
         }
@@ -2941,7 +2955,7 @@ impl Engine {
                     }
                 }
             }
-            let ready = mod_check_ready(entry.state, entry.backing_up, entry.started);
+            let ready = mod_check_ready(entry.state, entry.backing_up, entry.started, checked_at);
             // Compare the points at which either countdown would begin.
             let scheduled = entry
                 .next_restart
@@ -3166,7 +3180,7 @@ impl Engine {
     /// One SteamCMD run answers for every server that asks within the minute.
     pub(crate) fn latest_build_for(&self, steamcmd: &Path, branch: &str) -> Option<String> {
         if steam::branch_is_public(branch) {
-            if let Some(known) = known_build(lock(&self.latest_build).as_ref()) {
+            if let Some(known) = known_build(lock(&self.latest_build).as_ref(), Instant::now()) {
                 return known;
             }
         } else if let Some((_, text)) = lock(&self.steam_app_info).as_ref().filter(|(at, _)| at.elapsed() < BUILD_FRESH) {
@@ -3178,7 +3192,7 @@ impl Engine {
 
     pub(crate) fn cached_build_for(&self, branch: &str) -> Option<String> {
         if steam::branch_is_public(branch) {
-            return known_build(lock(&self.latest_build).as_ref()).flatten();
+            return known_build(lock(&self.latest_build).as_ref(), Instant::now()).flatten();
         }
         let info = lock(&self.steam_app_info);
         steam::app_info_build(&info.as_ref().filter(|(at, _)| at.elapsed() < BUILD_FRESH)?.1, branch)
@@ -4807,15 +4821,20 @@ pub(crate) fn restart_forecast(
 }
 
 /// A remembered answer from Steam, while it's still recent enough to use.
-fn known_build(cached: Option<&(Instant, Option<String>)>) -> Option<Option<String>> {
+fn known_build(cached: Option<&(Instant, Option<String>)>, now: Instant) -> Option<Option<String>> {
     cached
-        .filter(|(at, _)| at.elapsed() < BUILD_FRESH)
+        .filter(|(at, _)| now.duration_since(*at) < BUILD_FRESH)
         .map(|(_, latest)| latest.clone())
 }
 
 /// Steam's last answer for a badge, when this install is on that build.
-fn nothing_new(cached: Option<&(Instant, Option<String>)>, installed: Option<&str>, rollback_manifest: &str) -> Option<String> {
-    let latest = cached.filter(|(at, _)| at.elapsed() < BUILD_CHECK)?.1.as_deref()?;
+fn nothing_new(
+    cached: Option<&(Instant, Option<String>)>,
+    installed: Option<&str>,
+    rollback_manifest: &str,
+    now: Instant,
+) -> Option<String> {
+    let latest = cached.filter(|(at, _)| now.duration_since(*at) < BUILD_CHECK)?.1.as_deref()?;
     (!update_available(installed, Some(latest), rollback_manifest)).then(|| latest.to_string())
 }
 
