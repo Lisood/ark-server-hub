@@ -63,7 +63,7 @@ eframe = { version = "0.37", optional = true, default-features = false, features
 # DirectX 12 only, for when OpenGL 2.0 isn't there (a Windows server with no graphics card or over
 # Remote Desktop): Windows' own software renderer then draws the window.
 wgpu = { version = "30", optional = true, default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
-tungstenite = { version = "0.28", features = ["native-tls"] }
+tungstenite = { version = "0.30", features = ["native-tls"] }
 # Windows' own certificate trust for outgoing HTTPS (REL-19).
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 
