@@ -1,0 +1,120 @@
+# Performance budgets for the Linux port (LINUX_RELEASE_PLAN.md, "Performance and sustained operation").
+# These are the plan's proposed numbers, recorded before any candidate is measured. They are UNSIGNED until
+# the performance owner confirms or changes them with evidence and the release owner signs (owner decision D4).
+# A budget is never loosened after a candidate is measured without the release owner. Measured run-to-run noise
+# and the Windows baseline values are added beside each budget when recorded. tools/check_ledger.py reads this file.
+
+[signoff]
+status = "unsigned (D4)"
+performance_owner = "unassigned (D4)"
+release_owner = "unassigned (D4)"
+
+[budget.daemon_idle_cpu]
+measure = "mean CPU of the daemon with 11 stand-in profiles and no client, over 30 minutes"
+max = 0.10
+unit = "cores"
+pr = "4"
+status = "unsigned (D4)"
+measured_linux = "0.0089 cores: hubd (2ab8031 package), 11 stand-in profiles running, no client, 30 min"
+measured_windows = "0.0230 cores: embedded host 9c27a9a --background, 11 stand-ins, 30 min. Baseline (0175ecf): 0.0044 cores (25 min), so the final build uses 5x the baseline but stays under budget"
+noise = "5-minute windows: Linux 0.0084-0.0093, Windows 0.0214-0.0271, baseline 0.0039-0.0048"
+evidence = "wt/linux/evidence/20261201-2140-perf: linux/idle-linux.json, windows/idle-final.json, windows/idle-base.json"
+
+[budget.daemon_resident_memory]
+measure = "resident memory of the daemon with 11 stand-in profiles and no client"
+max = 256
+unit = "MiB"
+pr = "4"
+status = "unsigned (D4)"
+measured_linux = "16.7 MiB at start, 21.3 MiB max over 30 min idle; 27.9-34.3 MiB under 20 clients, flat after the first minute"
+measured_windows = "Windows ark-server-hubd (headless, 11 stand-ins, 15 min): 10.3-11.2 MiB private, pass. Embedded host in the desktop app: FAIL. It starts at 171-177 MiB private (working set 259 MiB; baseline 0175ecf 145 MiB private, 192 MiB working set) and on the default OpenGL renderer grows in steady phases of 11-13 MiB/min even with 0 servers, hidden or visible (8-min runs: 113 to 189 MiB, 111 to 180 MiB), and in a 25-min 11-server run 177 to 572 MiB; the baseline grows 1.6 MiB/min. Under 20 clients it held at about 240 MiB for 5 min. With --directx (wgpu) it starts higher (352-364 MiB) and stayed flat over 6-8 min (0 servers: 364 to 361; 11 servers: 352 to 355). Ruled out: server supervision (0 servers still grows; hubd flat), timed backups and saves (11 manual saves +2 MiB, 11 full backups +1 MiB), frames (about 2 a minute), the hidden window (visible grows too), Mesa (not fetched). The growth is zeroed pages committed into one 1 GiB process-heap reservation; its owner is not found yet"
+noise = "Linux RSS within 1 MiB once settled. Windows working set includes the desktop's GUI and graphics libraries even with --background"
+evidence = "wt/linux/evidence/20261201-2140-perf: linux/idle-linux.json, linux/clients-linux.json, windows/idle-*.json, windows/clients-*.json"
+
+[budget.soak_growth]
+measure = "growth in threads, descriptors and memory over the last 12 hours of the 7-day soak"
+max = 0
+unit = "beyond measured noise"
+pr = "4"
+status = "unsigned (D4)"
+measured_linux = "not measured: the 7-day soak is calendar time"
+measured_windows = "not measured: the 7-day soak is calendar time"
+noise = "n/a"
+evidence = "n/a"
+
+[budget.supervisor_gap]
+measure = "gap between supervisor passes over one profile"
+max = 5
+unit = "seconds"
+pr = "1 (Windows), 4 (daemon)"
+status = "unsigned (D4)"
+measured_linux = "max 1.04 s, median 0.66 s: 22 random-phase samples, a stand-in's join or leave log line until the API's playerCount changes, 11 profiles"
+measured_windows = "max 1.06 s, median 0.56 s (22 samples). Baseline 0175ecf: max 0.73 s, median 0.48 s (11 samples)"
+noise = "includes the harness's 50 ms poll of the API; the supervisor sleeps 1 s between passes"
+evidence = "wt/linux/evidence/20261201-2140-perf: linux/gap-linux.json, windows/detect-final-gap.json, windows/detect-base.json"
+
+[budget.crash_detection]
+measure = "time from a game process exit to the host noticing it"
+max = 5
+unit = "seconds"
+pr = "1 (Windows), 4 (daemon)"
+status = "unsigned (D4)"
+measured_linux = "max 1.11 s, median 0.70 s: 20 samples, stand-in aborts until the API no longer says Running, 0 missed"
+measured_windows = "max 1.24 s, median 0.88 s (20 samples, 0 missed). Baseline 0175ecf: max 1.19 s, median 0.81 s (11 samples, 0 missed)"
+noise = "includes the harness's 50 ms poll of the API"
+evidence = "wt/linux/evidence/20261201-2140-perf: linux/detect-linux-run1-gap-harness-bug.json (crash part), windows/detect-final-run1-harness-bug.json (crash part), windows/detect-base.json"
+
+[budget.lan_api_server_list_p95]
+measure = "LAN API p95 latency of the server list with 11 profiles, at least 1,000 requests per run"
+max = 300
+unit = "ms"
+pr = "1 (Windows), 4 (daemon)"
+status = "unsigned (D4)"
+measured_linux = "p95 100.42 ms (p50 100.20, p99 100.57): GET /api/v1/servers over TLS, 11 profiles, 3 runs x 1,000 requests, 0 errors"
+measured_windows = "p95 100.71 ms (p50 100.37, p99 100.89): plain HTTP on localhost, 3 x 1,000, 0 errors. Baseline 0175ecf: p95 100.66 ms (2 x 1,000)"
+noise = "p95 spread across runs: Linux 0.01 ms, Windows 0.06 ms. Both are set by the listener's 100 ms sleep between non-blocking accepts (web.rs, serve loop), not by the request"
+evidence = "wt/linux/evidence/20261201-2140-perf: linux/latency-linux.json, windows/latency-final.json, windows/latency-base.json"
+
+[budget.idle_remote_desktop_requests]
+measure = "requests an idle remote desktop makes"
+max = 1
+unit = "per 20 seconds"
+pr = "6"
+status = "unsigned (D4)"
+measured_linux = "PASS after 5cdfa5a: Windows desktop (WARP) idle on Linux hubd, 6 min: after the first 40 s exactly 2 client TLS records per 20 s in all 16 slots (one new connection's Finished + one request) = 1 request per 20 s; 33 connections in 6 min. Before (9c27a9a): 127-128 connections in 6 min, 10-14 records per 20 s = about 6.5 requests per 20 s (a read every 3 s). Linux desktop under Xvfb not measured"
+measured_windows = "n/a: the idle remote desktop is the PR 6 client; the Windows embedded host has no remote desktop"
+noise = "after the fix every idle slot read 2 records; before, 10-14"
+evidence = "wt/linux/evidence/20261201-2140-perf/windows: desk-fix/desk-relay.json (after), desk-relay.json and desk-relay-run1-during-mesa-download.json (before), red-desktop-idle-poll.log"
+
+[budget.idle_remote_desktop_cpu]
+measure = "CPU of an idle remote desktop with software rendering"
+max = 5
+unit = "percent of one core"
+pr = "6"
+status = "unsigned (D4)"
+measured_linux = "PASS after 5cdfa5a: 0.038 cores (3.8 percent of one core) over 5 min, Windows desktop with WARP idle on Linux hubd. Before (9c27a9a): 0.363 cores, and 0.371 in a first run that also downloaded Mesa. Cause: a frame after every 3-s read (62 frames in 80 s, 26 asked by the read's wake), about 0.46 s CPU each with WARP. Linux desktop under Xvfb/llvmpipe not measured"
+measured_windows = "n/a (see measured_linux; the desktop measured runs on Windows)"
+noise = "one 5-minute run each before (two) and after"
+evidence = "wt/linux/evidence/20261201-2140-perf/windows: desk-fix/desk-cpu.json (after), desk-cpu.json, desk-cpu-run1-during-mesa-download.json (before), red-desktop-wake.log"
+
+[budget.backup_save_slowdown]
+measure = "how much a backup of the fixture save lengthens the concurrent game save"
+max = 25
+unit = "percent"
+pr = "1 (Windows), 5 (Linux)"
+status = "unsigned (D4)"
+measured_linux = "0 percent: real ASA (app 2430930, TheIsland_WP, 66 MB world) under GE-Proton11-5/umu 1.4.4/SLR 4.0 via hubd; SaveWorld over RCON alone median 0.531 s, with a Hub full backup started 1.5 s earlier median 0.530 s (5 interleaved pairs, -2.5 to +2.5 percent). With the save 0.3 s after the backup request: 0.53 s alone vs 0.27 s (the backup's own SaveWorld ran first)"
+measured_windows = "not measured on Windows in this run"
+noise = "save alone 0.518-0.565 s over 10 samples"
+evidence = "wt/linux/evidence/20261201-2140-perf/asa/asa-save-backup.log (and asa-run3-delay0.3.*), with dmesg and 10 s stats"
+
+[budget.twenty_clients]
+measure = "20 clients, each with a stream and two requests a second, for 10 minutes"
+max = 0
+unit = "server errors; memory bounded and the web page still answers"
+pr = "3a"
+status = "unsigned (D4)"
+measured_linux = "0 server errors in 35,760 requests over 10 min (20 clients from 20 addresses, each an event-stream poll a second and 2 requests a second); RSS 27.9-34.3 MiB flat; web page 60/60 (max 81 ms). 3,369 answered 429: 20 clients hold 40 kept host connections against the 32-slot host-route pool"
+measured_windows = "0 server errors and the web page answered 36/36 (max 90 ms) in a 6-min run of 21,500 requests against the final embedded host; private bytes held at about 240 MiB. Every host-route request got 421 by design (the plain listener answers /api/host/1 only over HTTPS or the local socket), so only /api/v1 and the page were loaded; the stream part on Windows needs the HTTPS listener and was not measured. An earlier 10-min run (127.0.0.1) also had 0 server errors. Baseline 0175ecf: 0 server errors in 21,368 requests (host routes 404), page 34/36, 100 transport errors, private bytes 364 to 430 MiB in 6 min"
+noise = "single 10-minute run per host"
+evidence = "wt/linux/evidence/20261201-2140-perf: linux/clients-linux.json, windows/clients-final-localhost.json, windows/clients-final.json, windows/clients-base-localhost.json"

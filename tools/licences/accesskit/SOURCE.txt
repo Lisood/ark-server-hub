@@ -1,0 +1,14 @@
+The licence files in this folder are copied unchanged from https://github.com/AccessKit/accesskit.
+The licence files are identical at both commits listed below. The crates are published
+without them, and tools/package.py uses them for these exact versions only. accesskit_winit is under Apache-2.0 alone.
+LICENSE.chromium is the licence of code that accesskit, accesskit_atspi_common, accesskit_consumer and accesskit_windows
+took from Chromium, which their source headers name ("found in the LICENSE.chromium file"). accesskit_unix's do not.
+Commit f3026222559c7f5f46d8f25cb7404de68eb149f0
+crate accesskit 0.25.2
+crate accesskit_windows 0.35.2
+crate accesskit_winit 0.34.2
+
+Commit 6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8
+crate accesskit_atspi_common 0.21.2
+crate accesskit_consumer 0.39.3
+crate accesskit_unix 0.24.2

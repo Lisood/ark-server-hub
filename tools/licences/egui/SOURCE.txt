@@ -1,0 +1,10 @@
+The licence files in this folder are copied unchanged from https://github.com/emilk/egui at the tag 0.37.0.
+The crates below are published without them, and tools/package.py uses them for these exact versions only.
+crate ecolor 0.37.0
+crate eframe 0.37.0
+crate egui 0.37.0
+crate egui-wgpu 0.37.0
+crate egui-winit 0.37.0
+crate egui_glow 0.37.0
+crate emath 0.37.0
+crate epaint 0.37.0

@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.96.1"
+      - run: python3 -I packaging/linux/test_units.py
+      - name: Run the Linux server suite
+        # The install guard must refuse unreadable same-user processes. Give the
+        # suite its own /proc so unrelated runner services cannot block it.
+        # Drop privileges before running Cargo or any code from the checkout.
+        run: |
+          sudo -n /usr/bin/unshare --pid --fork --mount-proc --kill-child \
+            /usr/bin/setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            /usr/bin/env HOME="$HOME" PATH="$PATH" USER="$USER" \
+            cargo test --locked --config .github/ci.toml --no-default-features --features headless
+
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.96.1"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target/current"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # A cold runner previously spent most of the job optimizing GUI dependencies.
+      - run: cargo test --locked --config .github/ci.toml
+      - run: node --test tools/test_web.mjs
+      - run: python -I tools/test_package.py
+      - name: Check Windows release signing with temporary keys and simulated uploads
+        run: |
+          python -P -m pip install --only-binary=:all: cryptography==51.0.1 pywin32==312
+          python -P tools/test_sign_release.py
+      - name: Exercise the Windows updater and CLI with disposable data
+        run: |
+          cargo build --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I tools/test_mcp.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --config .github/ci.toml --lib selfupdate::smoke::github_windows_upgrade -- --ignored
+      - run: cargo install cargo-deny --version 0.20.2 --locked --debug
+      - run: cargo deny --locked check
+      - name: Check Linux server dependencies
+        run: cargo deny --locked --target x86_64-unknown-linux-gnu --no-default-features --features headless check
+      - name: Check Linux desktop dependencies
+        run: cargo deny --locked --target x86_64-unknown-linux-gnu check
+      - name: Check Linux contract dependencies
+        run: cargo deny --locked --manifest-path tools/linux-contract/Cargo.toml --target x86_64-unknown-linux-gnu check
+      - name: Check ASA compatibility test dependencies
+        run: cargo deny --locked --manifest-path tools/asa-compat/Cargo.toml check

@@ -1,0 +1,921 @@
+use super::*;
+use crate::{
+    config::{Config, Server},
+    engine::State,
+    host::{TestClock, TestRandom},
+    paths::own_dir,
+};
+use serde_json::json;
+
+const AUTH: &str = "Bearer synthetic-test-one";
+const OTHER: &str = "Bearer synthetic-test-two";
+const HOST_ID: &str = "fixture-host";
+const BASE: &str = "/api/host/1";
+
+fn engine() -> Arc<Engine> {
+    Engine::new(
+        Config {
+            servers: vec![Server {
+                name: "Island".into(),
+                endpoint: "test-id".into(),
+                ..Server::default()
+            }],
+            no_save: true,
+            ..Config::default()
+        },
+        false,
+    )
+}
+
+pub(super) fn fixture(test: impl FnOnce(&HostApi<'_>, &Arc<Engine>, &TestClock)) {
+    let dir = own_dir("host-api-contract");
+    let clock = Arc::new(TestClock::new(1_000));
+    let random = TestRandom::new(23);
+    let api = HostApi::open_with_key(&dir, HOST_ID.to_string(), b"fixture", &clock, &random, 2).unwrap();
+    test(&api, &engine(), &clock);
+}
+
+fn call(api: &HostApi<'_>, engine: &Arc<Engine>, path: &str, body: Value) -> Reply {
+    request(api, engine, path, body, AUTH)
+}
+
+fn request(api: &HostApi<'_>, engine: &Arc<Engine>, path: &str, body: Value, auth: &str) -> Reply {
+    if body.is_null() {
+        api.dispatch(engine, "GET", &format!("{BASE}{path}"), "", auth, None)
+    } else {
+        api.dispatch(engine, "POST", &format!("{BASE}{path}"), &body.to_string(), auth, None)
+    }
+}
+
+fn expect(reply: Reply, status: &str) -> Value {
+    assert_eq!(reply.0, status, "{}", reply.1);
+    reply.1
+}
+
+fn error(reply: Reply, status: &str, code: &str) -> Value {
+    let body = expect(reply, status);
+    assert_eq!(body["error"], code, "{body}");
+    assert!(body["message"].is_string());
+    assert!(body["fields"].is_array());
+    body
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn settings_history_restore_requires_host_configure_and_credentials_in_both_phases() {
+    use operators::Set::{Configure, Credentials, Host};
+
+    fixture(|api, engine, clock| {
+        let dir = lock(&api.state).dir.clone();
+        let now = chrono::Utc.timestamp_millis_opt(clock.now_ms()).unwrap();
+        for (id, sets) in [
+            ("no-host", vec![Configure, Credentials]),
+            ("no-configure", vec![Host, Credentials]),
+            ("no-credentials", vec![Host, Configure]),
+            ("full", vec![Host, Configure, Credentials]),
+        ] {
+            let (_, token) = operators::mint(&dir, id.into(), sets, 1, id.into(), now).unwrap();
+            let key = operators::authenticate(&dir, Some(&format!("Bearer {token}")), now).unwrap();
+            for phase in ["preview", "execute"] {
+                let path = format!("{BASE}/settings/history/restore/{phase}");
+                // No real settings file is touched. Only authorized callers reach body validation.
+                let send = |auth| api.dispatch_authenticated(engine, "POST", &path, "{}", auth, None);
+                let reply = send(Authentication::Operator(&key));
+                if id == "full" {
+                    error(reply, "400 Bad Request", "invalid_request");
+                    error(send(Authentication::Socket(1000)), "400 Bad Request", "invalid_request");
+                } else {
+                    error(reply, "403 Forbidden", "permission_required");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn startup_retries_state_on_the_next_request() {
+    let dir = own_dir("host-startup-retry");
+    let blocked = dir.join("host-state.automation-held");
+    std::fs::create_dir(&blocked).unwrap();
+    let clock = Arc::new(TestClock::new(1_000));
+    let random = TestRandom::new(23);
+    let cache = Mutex::new(None);
+    let engine = engine();
+    let probe = || dispatch_at(&cache, &dir, &clock, &random, &engine, ("GET", PROBE, "", AUTH, None));
+    error(probe(), "503 Service Unavailable", "state_unavailable");
+    std::fs::remove_dir(blocked).unwrap();
+    assert!(expect(probe(), "200 OK")["hostId"].is_string());
+}
+
+#[test]
+fn startup_state_failure_still_accepts_only_a_valid_graceful_stop() {
+    let dir = own_dir("host-startup-stop");
+    let blocked = dir.join("host-state.automation-held");
+    std::fs::create_dir(&blocked).unwrap();
+    let clock = Arc::new(TestClock::new(1_000));
+    let random = TestRandom::new(23);
+    let identity = identity::Identity::open(&dir, &random).unwrap();
+    let cache = Mutex::new(None);
+    let engine = engine();
+    engine.live()[0].state = State::Starting;
+    let post = |route, body: Value| {
+        let path = format!("{BASE}/profiles/test-id/{route}");
+        dispatch_at(
+            &cache,
+            &dir,
+            &clock,
+            &random,
+            &engine,
+            ("POST", &path, &body.to_string(), AUTH, None),
+        )
+    };
+    let input = json!({"hostId": identity.id, "requestId": "stop", "minutes": 0});
+    error(post("restart", input.clone()), "503 Service Unavailable", "state_unavailable");
+    error(
+        post("kill/preview", json!({"hostId": identity.id})),
+        "503 Service Unavailable",
+        "state_unavailable",
+    );
+    let accepted = expect(post("stop", input), "202 Accepted");
+    assert_eq!(accepted["hostId"], identity.id);
+    assert!(accepted["warning"].is_string());
+    assert_eq!(accepted.get("jobId"), Some(&Value::Null));
+    assert!(engine.live()[0].auto_start_paused_until.is_some());
+    error(
+        post("stop", json!({"hostId": "another-host", "requestId": "stop", "minutes": 0})),
+        "409 Conflict",
+        "host_mismatch",
+    );
+    let api = lock(&cache).clone().unwrap();
+    let mut state = lock(&api.state);
+    assert!(state.watching_stops);
+    std::fs::remove_dir(blocked).unwrap();
+    engine.live()[0].state = State::Stopped;
+    state.refresh_stops(&engine, clock.as_ref()).unwrap();
+    let log = std::fs::read_to_string(dir.join("host-audit.jsonl")).unwrap();
+    assert_eq!(log.matches("\"outcome\":\"unrecorded\"").count(), 1, "{log}");
+}
+
+#[test]
+fn idle_refresh_reopens_audit_and_replays_the_unrecorded_start() {
+    let dir = own_dir("host-idle-audit");
+    let audit = dir.join("host-audit.jsonl");
+    std::fs::create_dir(&audit).unwrap();
+    let clock = Arc::new(TestClock::new(1_000));
+    let random = TestRandom::new(23);
+    let engine = engine();
+    engine.live()[0].state = State::Starting;
+    let api = HostApi::open_with_key(&dir, HOST_ID.into(), b"fixture", &clock, &random, 2).unwrap();
+    let plan = preview(&api, &engine);
+    let body = expect(
+        call(&api, &engine, "/profiles/test-id/kill/execute", execute(&plan, "kill")),
+        "202 Accepted",
+    );
+    assert!(body["warning"].is_string());
+    let mut state = lock(&api.state);
+    assert!(state.watching_stops);
+    std::fs::remove_dir(&audit).unwrap();
+    state.refresh_stops(&engine, clock.as_ref()).unwrap();
+    let log = std::fs::read_to_string(audit).expect("idle refresh did not reopen the audit log");
+    assert_eq!(log.matches("\"outcome\":\"unrecorded\"").count(), 1, "{log}");
+}
+
+#[test]
+fn capability_probe_and_unknown_paths() {
+    let dir = own_dir("host-identity-contract");
+    let random = TestRandom::new(14);
+    let first = identity::Identity::load(&dir, "test-machine-a", &random).unwrap();
+    let same = identity::Identity::load(&dir, "test-machine-a", &random).unwrap();
+    assert_eq!(first.id.len(), 32);
+    assert_eq!(first.id, same.id);
+    let key = first.revision_key(&dir, &random).unwrap();
+    assert_eq!(key.as_ref(), same.revision_key(&dir, &random).unwrap().as_ref());
+    let moved = identity::Identity::load(&dir, "test-machine-b", &random).unwrap();
+    assert_ne!(first.id, moved.id);
+    assert_ne!(key.as_ref(), moved.revision_key(&dir, &random).unwrap().as_ref());
+    let key_path = dir.join("host-revision.key");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o077, 0);
+    }
+    #[cfg(windows)]
+    {
+        let stored = std::fs::read(&key_path).unwrap();
+        assert!(stored.starts_with(b"dpapi-v1:"), "Windows key must be DPAPI-sealed");
+        assert_ne!(stored.len(), 32, "Windows key must not be plaintext 32 bytes");
+    }
+    std::fs::write(&key_path, b"damaged").unwrap();
+    assert!(moved.revision_key(&dir, &random).is_err());
+    assert_eq!(std::fs::read(key_path).unwrap(), b"damaged");
+    let path = dir.join("host.json");
+    let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(doc["previous"], first.id);
+    let newer = br#"{"schemaVersion":2}"#;
+    std::fs::write(&path, newer).unwrap();
+    let refusal = identity::Identity::load(&dir, "test-machine-b", &random).err().unwrap();
+    assert_eq!(refusal.code, ErrorCode::SchemaTooNew);
+    assert_eq!(std::fs::read(path).unwrap(), newer);
+    fixture(|api, engine, _| {
+        let caps = expect(api.dispatch(engine, "GET", "/api/host/capabilities", "", AUTH, None), "200 OK");
+        assert_eq!(caps["protocolMajor"], 1);
+        assert_eq!(caps["protocolMinor"], 0);
+        assert_eq!(caps["hostId"], HOST_ID);
+        assert_eq!(caps["appVersion"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(caps["commit"], env!("HUB_GIT_HASH"));
+        assert_eq!(caps["os"], if cfg!(windows) { "windows" } else { "linux" });
+        assert!(!caps["zoneName"].as_str().unwrap().is_empty());
+        assert!(caps["utcOffsetSeconds"].is_i64());
+        assert_eq!(caps["limits"]["requestBodyBytes"], 65_536);
+        assert_eq!(caps["features"]["cpuPinning"], cfg!(any(windows, target_os = "linux")));
+        let systemd_headless = cfg!(all(target_os = "linux", feature = "headless"));
+        assert_eq!(
+            caps["features"]["serviceManager"],
+            if systemd_headless { "systemd" } else { "none" }
+        );
+        assert_eq!(caps["features"]["unattended"], systemd_headless);
+        assert_eq!(caps["operations"]["restartCountdownMinutes"], 1);
+        assert!(caps["operations"].get("restore").is_none());
+        for path in ["/api/host/1/unknown", "/api/host/2/profiles", "/api/host/1/capabilities"] {
+            let body = expect(api.dispatch(engine, "GET", path, "", AUTH, None), "404 Not Found");
+            assert_eq!(body.to_string(), r#"{"error":"not found"}"#);
+        }
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn plain_host_routes_name_the_windows_pipe() {
+    let engine = engine();
+    for path in ["/api/host/capabilities", "/api/host/1/profiles", "/api/host/1/missing"] {
+        let body = error(
+            serve(&engine, "GET", path, "", Some(AUTH), true, None).unwrap(),
+            "421 Misdirected Request",
+            "local_transport_required",
+        );
+        assert_eq!(body["socket"], crate::pipe_name::pipe_name().unwrap());
+    }
+}
+
+#[test]
+fn restricted_profile_settings_omit_admin_ids_and_tags_without_hiding_other_fields() {
+    let server = Server {
+        name: "Island".into(),
+        admins: vec!["private-id".into()],
+        admin_tags: "private-tag".into(),
+        ..Server::default()
+    };
+    let mut full = profiles::settings_view(&server, true);
+    let admins = full.as_object_mut().unwrap().remove("admin_lists").unwrap();
+    assert_eq!(admins["admins"], json!(["private-id"]));
+    assert_eq!(admins["admin_tags"], "private-tag");
+    let restricted = profiles::settings_view(&server, false);
+    assert_eq!(restricted, full);
+    assert_eq!(restricted["identity_and_network"]["name"], "Island");
+    assert!(!restricted.to_string().contains("private-"));
+}
+
+#[test]
+fn profiles_keep_stable_ids_and_content_revisions() {
+    fixture(|api, engine, _| {
+        let first = expect(call(api, engine, "/profiles", Value::Null), "200 OK");
+        let one = expect(call(api, engine, "/profiles/test-id", Value::Null), "200 OK");
+        assert_eq!(first["hostId"], HOST_ID);
+        assert_eq!(one["profile"], first["profiles"][0]);
+        assert_eq!(one["profile"]["id"], "test-id");
+        let revision = &one["profile"]["revisions"]["identity_and_network"];
+        assert_eq!(revision.as_str().unwrap().len(), 64);
+        engine.live()[0].state = State::Running;
+        let live_changes = expect(call(api, engine, "/profiles/test-id", Value::Null), "200 OK");
+        assert_eq!(&live_changes["profile"]["revisions"]["identity_and_network"], revision);
+        engine.config().servers[0].name = "The Island".into();
+        let edited = expect(call(api, engine, "/profiles/test-id", Value::Null), "200 OK");
+        assert_ne!(&edited["profile"]["revisions"]["identity_and_network"], revision);
+        error(call(api, engine, "/profiles/0", Value::Null), "404 Not Found", "server_not_found");
+    });
+}
+
+#[test]
+fn the_profile_list_says_how_long_a_countdown_has_left() {
+    fixture(|api, engine, _| {
+        let idle = expect(call(api, engine, "/profiles", Value::Null), "200 OK");
+        assert!(idle["profiles"][0].get("countdownSeconds").is_none(), "{idle}");
+        {
+            let mut live = engine.live();
+            live[0].state = State::Stopping;
+            live[0].countdown = Some(754);
+        }
+        let counting = expect(call(api, engine, "/profiles", Value::Null), "200 OK");
+        assert_eq!(counting["profiles"][0]["countdownSeconds"], 754, "{counting}");
+    });
+}
+
+#[test]
+fn lifecycle_writers_require_explicit_minutes_and_refuse_unknown_fields() {
+    fixture(|api, engine, _| {
+        for action in ["stop", "restart"] {
+            let path = format!("/profiles/test-id/{action}");
+            let base = json!({"hostId": HOST_ID, "requestId": "missing-minutes"});
+            let body = error(call(api, engine, &path, base.clone()), "400 Bad Request", "invalid_request");
+            assert_eq!(body["fields"], json!(["minutes"]));
+            let mut unknown = base;
+            unknown["minutes"] = json!(0);
+            unknown["override"] = json!(true);
+            let body = error(call(api, engine, &path, unknown), "400 Bad Request", "unknown_field");
+            assert_eq!(body["fields"], json!(["override"]));
+        }
+        let mismatch = json!({"hostId": "another-host", "requestId": "wrong-host", "minutes": 0});
+        error(
+            call(api, engine, "/profiles/test-id/stop", mismatch),
+            "409 Conflict",
+            "host_mismatch",
+        );
+    });
+}
+
+#[test]
+fn a_host_stop_or_restart_countdown_can_be_cancelled_by_its_job() {
+    for (action, after) in [("stop", After::Nothing), ("restart", After::Restart)] {
+        fixture(|api, engine, _| {
+            // The desktop preference must not override a remote caller's explicit minutes.
+            {
+                let mut config = engine.config();
+                config.stop_countdown = false;
+                config.skip_countdown_if_empty = false;
+                config.countdown_broadcast = false;
+                config.countdown_chat = false;
+            }
+            engine.live()[0].state = State::Running;
+            let started = expect(
+                call(
+                    api,
+                    engine,
+                    &format!("/profiles/test-id/{action}"),
+                    json!({"hostId": HOST_ID, "requestId": "start-countdown", "minutes": 1}),
+                ),
+                "202 Accepted",
+            );
+            let id = started["jobId"].as_str().unwrap();
+            let token = {
+                let live = engine.live();
+                assert!(live[0].stop_after == Some(after));
+                live[0].cancel.clone()
+            };
+            let job = expect(call(api, engine, &format!("/jobs/{id}"), Value::Null), "200 OK");
+            assert_eq!(job["job"]["state"], "running");
+            assert_eq!(job["job"]["cancellableNow"], true);
+            let cancelled = expect(
+                call(
+                    api,
+                    engine,
+                    &format!("/jobs/{id}/cancel"),
+                    json!({"hostId": HOST_ID, "requestId": "cancel-countdown"}),
+                ),
+                "202 Accepted",
+            );
+            assert_eq!(cancelled["job"]["state"], "cancelled");
+            assert!(token.load(std::sync::atomic::Ordering::Relaxed));
+        });
+    }
+}
+
+#[test]
+fn safety_stop_survives_request_write_failure() {
+    fixture(|api, engine, _| {
+        engine.live()[0].state = State::Starting;
+        lock(&api.state)
+            .db()
+            .db
+            .execute_batch("CREATE TEMP TRIGGER fail_request BEFORE INSERT ON requests BEGIN SELECT RAISE(FAIL, 'fixture'); END;")
+            .unwrap();
+        let input = json!({"hostId": HOST_ID, "requestId": "stop", "minutes": 0});
+        error(
+            call(api, engine, "/profiles/test-id/restart", input.clone()),
+            "503 Service Unavailable",
+            "state_unavailable",
+        );
+        assert_eq!(engine.live()[0].state, State::Starting);
+        let body = expect(call(api, engine, "/profiles/test-id/stop", input), "202 Accepted");
+        assert!(body["warning"].is_string());
+        assert!(body["jobId"].is_null());
+        assert_eq!(engine.live()[0].state, State::Stopping);
+        engine.live()[0].state = State::Stopped;
+    });
+}
+
+#[test]
+fn safety_kill_survives_job_write_failure() {
+    fixture(|api, engine, _| {
+        engine.live()[0].state = State::Starting;
+        let plan = preview(api, engine);
+        lock(&api.state)
+            .db()
+            .db
+            .execute_batch("CREATE TEMP TRIGGER fail_job BEFORE INSERT ON jobs BEGIN SELECT RAISE(FAIL, 'fixture'); END;")
+            .unwrap();
+        let body = expect(
+            call(api, engine, "/profiles/test-id/kill/execute", execute(&plan, "kill")),
+            "202 Accepted",
+        );
+        assert!(body["warning"].is_string());
+        assert!(body["jobId"].is_null());
+        assert!(engine.live()[0].exit_asked);
+    });
+}
+
+#[test]
+fn safety_job_write_failure_queues_an_unrecorded_line() {
+    fixture(|api, engine, clock| {
+        engine.live()[0].state = State::Starting;
+        let plan = preview(api, engine);
+        let audit = {
+            let state = lock(&api.state);
+            state
+                .db()
+                .db
+                .execute_batch("CREATE TEMP TRIGGER fail_job BEFORE INSERT ON jobs BEGIN SELECT RAISE(FAIL, 'fixture'); END;")
+                .unwrap();
+            state.dir.join("host-audit.jsonl")
+        };
+        expect(
+            call(api, engine, "/profiles/test-id/kill/execute", execute(&plan, "kill")),
+            "202 Accepted",
+        );
+        lock(&api.state).refresh_stops(engine, clock).unwrap();
+        let log = std::fs::read_to_string(audit).unwrap();
+        assert_eq!(log.matches("\"outcome\":\"unrecorded\"").count(), 1, "{log}");
+        assert!(
+            log.lines()
+                .any(|line| line.contains("\"operation\":\"force_stop\"") && line.contains("\"outcome\":\"unrecorded\"")),
+            "{log}"
+        );
+    });
+}
+
+#[test]
+fn safety_cancel_survives_cancel_write_failure() {
+    fixture(|api, engine, _| {
+        {
+            let mut config = engine.config();
+            config.skip_countdown_if_empty = false;
+            config.countdown_broadcast = false;
+            config.countdown_chat = false;
+        }
+        engine.live()[0].state = State::Running;
+        let started = expect(
+            call(
+                api,
+                engine,
+                "/profiles/test-id/stop",
+                json!({"hostId": HOST_ID, "requestId": "countdown", "minutes": 1}),
+            ),
+            "202 Accepted",
+        );
+        let id = started["jobId"].as_str().unwrap();
+        let token = engine.live()[0].cancel.clone();
+        lock(&api.state).db().db.execute_batch(
+            "CREATE TEMP TRIGGER fail_cancel BEFORE UPDATE ON jobs WHEN NEW.state = 'cancelled' BEGIN SELECT RAISE(FAIL, 'fixture'); END;",
+        ).unwrap();
+        let body = expect(
+            call(
+                api,
+                engine,
+                &format!("/jobs/{id}/cancel"),
+                json!({"hostId": HOST_ID, "requestId": "cancel"}),
+            ),
+            "202 Accepted",
+        );
+        assert!(body["warning"].is_string());
+        assert!(body["jobId"].is_null());
+        assert!(token.load(std::sync::atomic::Ordering::Relaxed));
+        lock(&api.state).db().db.execute_batch("DROP TRIGGER fail_cancel").unwrap();
+        let path = format!("/jobs/{id}");
+        wait_until(|| expect(call(api, engine, &path, Value::Null), "200 OK")["job"]["state"] == "cancelled");
+    });
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "stop worker did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn stop_records_completion_without_an_api_read() {
+    let dir = own_dir("host-stop-completion");
+    let clock = Arc::new(TestClock::new(1_000));
+    let random = TestRandom::new(23);
+    let engine = engine();
+    let api = HostApi::open_with_key(&dir, HOST_ID.into(), b"fixture", &clock, &random, 2).unwrap();
+    engine.live()[0].state = State::Starting;
+    let started = expect(
+        call(
+            &api,
+            &engine,
+            "/profiles/test-id/stop",
+            json!({"hostId": HOST_ID, "requestId": "stop", "minutes": 0}),
+        ),
+        "202 Accepted",
+    );
+    engine.live()[0].state = State::Stopped;
+    let id = started["jobId"].as_str().unwrap();
+    wait_until(|| lock(&api.state).db().job(id).unwrap().state == JobState::Succeeded);
+    let log = std::fs::read_to_string(dir.join("host-audit.jsonl")).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.contains(id) && line.contains("\"outcome\":\"succeeded\"")),
+        "{log}"
+    );
+}
+
+#[test]
+fn restart_reports_a_start_hold_and_a_scheduled_retry_as_failed() {
+    for held in [true, false] {
+        fixture(|api, engine, _| {
+            engine.config().servers[0].folder = own_dir("host-restart-no-game").to_string_lossy().into_owned();
+            engine.live()[0].state = State::Starting;
+            let started = expect(
+                call(
+                    api,
+                    engine,
+                    "/profiles/test-id/restart",
+                    json!({"hostId": HOST_ID, "requestId": "restart", "minutes": 0}),
+                ),
+                "202 Accepted",
+            );
+            if held {
+                engine.config().servers[0].missing_secrets.push("fixture".into());
+            }
+            engine.live()[0].state = State::Stopped;
+            let id = started["jobId"].as_str().unwrap();
+            let path = format!("/jobs/{id}");
+            wait_until(|| {
+                let job = expect(call(api, engine, &path, Value::Null), "200 OK");
+                match job["job"]["state"].as_str() {
+                    Some("running") => false,
+                    state => {
+                        assert_eq!(state, Some("failed"), "start held: {held}");
+                        true
+                    }
+                }
+            });
+            if !held {
+                assert!(engine.live()[0].start_retry.is_some_and(|(_, waiting)| waiting));
+            }
+        });
+    }
+}
+
+#[test]
+fn restart_only_succeeds_once_a_new_generation_is_running() {
+    fixture(|api, engine, _| {
+        engine.live()[0].state = State::Starting;
+        let started = expect(
+            call(
+                api,
+                engine,
+                "/profiles/test-id/restart",
+                json!({"hostId": HOST_ID, "requestId": "restart", "minutes": 0}),
+            ),
+            "202 Accepted",
+        );
+        let id = started["jobId"].as_str().unwrap();
+        let path = format!("/jobs/{id}");
+        {
+            let mut live = engine.live();
+            live[0].run_generation += 1;
+            live[0].state = State::Starting;
+        }
+        assert_eq!(expect(call(api, engine, &path, Value::Null), "200 OK")["job"]["state"], "running");
+        engine.live()[0].state = State::Running;
+        assert_eq!(expect(call(api, engine, &path, Value::Null), "200 OK")["job"]["state"], "succeeded");
+    });
+}
+
+#[test]
+fn reopens_audit_after_a_startup_failure() {
+    let dir = own_dir("host-audit-reopen");
+    let audit = dir.join("host-audit.jsonl");
+    std::fs::create_dir(&audit).unwrap();
+    let clock = Arc::new(TestClock::new(1_000));
+    let random = TestRandom::new(23);
+    let engine = engine();
+    let api = HostApi::open_with_key(&dir, HOST_ID.into(), b"fixture", &clock, &random, 2).unwrap();
+    let question = api.seed_question(&clock);
+    let path = format!("/questions/{question}/answer");
+    let mut body = json!({"hostId": HOST_ID, "requestId": "before", "choice": "leave_running"});
+    error(
+        call(&api, &engine, &path, body.clone()),
+        "503 Service Unavailable",
+        "audit_unavailable",
+    );
+    engine.live()[0].state = State::Starting;
+    let plan = preview(&api, &engine);
+    let killed = expect(
+        call(&api, &engine, "/profiles/test-id/kill/execute", execute(&plan, "unrecorded")),
+        "202 Accepted",
+    );
+    assert!(killed["warning"].is_string());
+    std::fs::remove_dir(&audit).unwrap();
+    body["requestId"] = json!("after");
+    expect(call(&api, &engine, &path, body), "202 Accepted");
+    let log = std::fs::read_to_string(audit).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("force_stop") && line.contains("\"outcome\":\"unrecorded\"")),
+        "{log}"
+    );
+}
+
+#[test]
+fn accepts_alternate_basic_encodings_as_the_same_caller() {
+    fixture(|api, _, _| {
+        assert_eq!(api.caller_id("Basic dTpwdw=="), api.caller_id("Basic dTpwdw"));
+        assert_ne!(api.caller_id("Basic dTpwdw=="), api.caller_id("Basic dTpxdw=="));
+        assert_eq!(api.caller_id(AUTH), api.caller_id(&format!("{AUTH}  ")));
+    });
+}
+
+fn preview(api: &HostApi<'_>, engine: &Arc<Engine>) -> Value {
+    expect(
+        call(api, engine, "/profiles/test-id/kill/preview", json!({"hostId": HOST_ID})),
+        "200 OK",
+    )
+}
+
+fn execute(plan: &Value, id: &str) -> Value {
+    json!({"hostId": HOST_ID, "requestId": id, "planId": plan["plan"]["id"]})
+}
+
+#[test]
+fn kill_plan_is_stale_when_mod_reset_changes() {
+    fixture(|api, engine, _| {
+        engine.live()[0].state = State::Starting;
+        let plan = preview(api, engine);
+        engine.config().servers[0].reset_mods_on_restart = true;
+        error(
+            call(api, engine, "/profiles/test-id/kill/execute", execute(&plan, "changed-mods")),
+            "409 Conflict",
+            "plan_stale",
+        );
+    });
+}
+
+#[test]
+fn revisions_include_saved_maps_launch_flags_mod_names_and_live_overrides() {
+    fixture(|api, engine, _| {
+        let before = engine.config().servers[0].clone();
+        let revisions = |server: &Server| profiles::revisions(&api.revision_key, server);
+        let original = revisions(&before);
+        let mut server = before.clone();
+        server.map = "Example".into();
+        server.custom_map = true;
+        let unsaved_map = revisions(&server);
+        assert!(server.save_map().unwrap());
+        assert_ne!(revisions(&server)["launch_and_map"], unsaved_map["launch_and_map"]);
+        let before_launch = revisions(&server);
+        server.force_respawn_dinos = true;
+        assert_ne!(revisions(&server)["launch_and_map"], before_launch["launch_and_map"]);
+        server.mod_names.insert(42, "Example".into());
+        assert_ne!(revisions(&server)["mods"], original["mods"]);
+        server.dynamic_override_id = "Example".into();
+        let with_override = revisions(&server);
+        assert_ne!(with_override["live_settings"], original["live_settings"]);
+        server.dynamic_override_until = Some(42);
+        assert_ne!(revisions(&server)["live_settings"], with_override["live_settings"]);
+    });
+}
+
+#[test]
+fn kill_reply_lost_after_commit_replays_one_effect_and_refuses_id_reuse() {
+    fixture(|api, engine, _| {
+        engine.live()[0].state = State::Starting;
+        let path = "/profiles/test-id/kill/execute";
+        let plan = preview(api, engine);
+        assert_eq!(plan["plan"]["expiresAtMs"], 601_000);
+        let body = execute(&plan, "lost-reply");
+        let (status, dropped) = call(api, engine, path, body.clone());
+        assert_eq!(status, "202 Accepted");
+        assert!(engine.live()[0].exit_asked);
+        engine.live()[0].exit_asked = false;
+        let replay = expect(call(api, engine, path, body.clone()), "202 Accepted");
+        assert_eq!(dropped, replay);
+        assert!(!engine.live()[0].exit_asked, "replay issued the force stop again");
+        let mut different = body;
+        different["planId"] = json!("different-body");
+        let refused = error(call(api, engine, path, different), "409 Conflict", "request_id_reused");
+        assert_eq!(refused["fields"], json!(["requestId"]));
+        let job = expect(
+            call(api, engine, &format!("/jobs/{}", replay["jobId"].as_str().unwrap()), Value::Null),
+            "200 OK",
+        );
+        assert_eq!(job["job"]["hostId"], HOST_ID);
+        assert_eq!(job["job"]["cancellableNow"], false);
+        assert!(job["job"]["createdMs"].is_i64());
+    });
+}
+
+#[test]
+fn kill_plans_bind_the_caller_expires_stale_and_only_work_once() {
+    fixture(|api, engine, clock| {
+        engine.live()[0].state = State::Starting;
+        let path = "/profiles/test-id/kill/execute";
+        let plan = preview(api, engine);
+        error(
+            request(api, engine, path, execute(&plan, "wrong-caller"), OTHER),
+            "403 Forbidden",
+            "plan_not_yours",
+        );
+        expect(call(api, engine, path, execute(&plan, "first")), "202 Accepted");
+        error(call(api, engine, path, execute(&plan, "second")), "409 Conflict", "plan_used");
+        let plan = preview(api, engine);
+        clock.advance(600_000);
+        error(call(api, engine, path, execute(&plan, "expired")), "410 Gone", "plan_expired");
+        let plan = preview(api, engine);
+        engine.live()[0].run_generation += 1;
+        error(call(api, engine, path, execute(&plan, "stale")), "409 Conflict", "plan_stale");
+        error(call(api, engine, path, execute(&plan, "stale-again")), "409 Conflict", "plan_used");
+        let plan = preview(api, engine);
+        engine.config().servers[0].name = "Changed after preview".into();
+        error(
+            call(api, engine, path, execute(&plan, "changed-profile")),
+            "409 Conflict",
+            "plan_stale",
+        );
+    });
+}
+
+#[test]
+fn job_cancel_is_idempotent_and_enforces_the_no_cancel_point() {
+    fixture(|api, engine, _| {
+        {
+            let mut config = engine.config();
+            config.skip_countdown_if_empty = false;
+            config.countdown_broadcast = false;
+            config.countdown_chat = false;
+        }
+        engine.live()[0].state = State::Running;
+        let started = expect(
+            call(
+                api,
+                engine,
+                "/profiles/test-id/stop",
+                json!({"hostId": HOST_ID, "requestId": "countdown", "minutes": 1}),
+            ),
+            "202 Accepted",
+        );
+        let id = started["jobId"].as_str().unwrap();
+        let path = format!("/jobs/{id}/cancel");
+        let mut body = json!({"hostId": HOST_ID, "requestId": "cancel-one"});
+        let first = expect(call(api, engine, &path, body.clone()), "202 Accepted");
+        assert_eq!(first["jobId"], id);
+        assert_eq!(first["job"]["state"], "cancelled");
+        assert_eq!(expect(call(api, engine, &path, body.clone()), "202 Accepted"), first);
+        body["requestId"] = json!("cancel-two");
+        assert_eq!(expect(call(api, engine, &path, body.clone()), "202 Accepted"), first);
+        wait_until(|| engine.live()[0].stop_after.is_none());
+        engine.live()[0].state = State::Starting;
+        let started = expect(
+            call(
+                api,
+                engine,
+                "/profiles/test-id/stop",
+                json!({"hostId": HOST_ID, "requestId": "no-countdown", "minutes": 0}),
+            ),
+            "202 Accepted",
+        );
+        let sealed = started["jobId"].as_str().unwrap();
+        body["requestId"] = json!("too-late");
+        error(
+            call(api, engine, &format!("/jobs/{sealed}/cancel"), body),
+            "409 Conflict",
+            "not_cancellable",
+        );
+        engine.live()[0].state = State::Stopped;
+    });
+}
+
+#[test]
+fn event_cursors_recover_from_a_gap_and_read_forward() {
+    fixture(|api, engine, _| {
+        let path = "/events?epoch=retired&sequence=0";
+        let first = expect(call(api, engine, path, Value::Null), "200 OK");
+        assert_eq!(first["kind"], "gap");
+        assert_eq!(first["lowestSequence"], 1);
+        assert_eq!(first["snapshot"]["profiles"][0]["id"], "test-id");
+        let epoch = first["cursor"]["epoch"].as_str().unwrap();
+        let resume = |sequence| format!("/events?epoch={epoch}&sequence={sequence}");
+        api.seed_event(1);
+        let lines = expect(call(api, engine, &resume(0), Value::Null), "200 OK");
+        assert_eq!(lines["kind"], "lines");
+        assert_eq!(lines["lines"][0]["sequence"], 1);
+        api.seed_event(2);
+        api.seed_event(3);
+        let overrun = expect(call(api, engine, &resume(0), Value::Null), "200 OK");
+        assert_eq!(overrun["kind"], "gap");
+        assert_eq!(overrun["lowestSequence"], 2);
+        assert_eq!(overrun["cursor"]["sequence"], 3);
+        assert_eq!(expect(call(api, engine, &resume(3), Value::Null), "200 OK")["lines"], json!([]));
+    });
+}
+
+#[test]
+fn question_first_answer_wins_and_is_attributed() {
+    fixture(|api, engine, clock| {
+        let id = api.seed_question(clock);
+        let pending = expect(call(api, engine, "/questions", Value::Null), "200 OK");
+        assert_eq!(pending["questions"][0]["id"], id);
+        assert_eq!(pending["questions"][0]["timeoutDefault"], "leave_running");
+        assert_eq!(pending["questions"][0]["deadlineMs"], 2_000);
+        let path = format!("/questions/{id}/answer");
+        let first = expect(
+            call(
+                api,
+                engine,
+                &path,
+                json!({"hostId": HOST_ID, "requestId": "first-answer", "choice": "leave_running"}),
+            ),
+            "202 Accepted",
+        );
+        assert!(first["jobId"].is_string());
+        assert_eq!(first["answer"]["answeredAtMs"], 1_000);
+        let operator = first["answer"]["operator"].as_str().unwrap();
+        assert!(!operator.contains(AUTH.strip_prefix("Bearer ").unwrap()));
+        let second = error(
+            request(
+                api,
+                engine,
+                &path,
+                json!({"hostId": HOST_ID, "requestId": "another-answer", "choice": "force"}),
+                OTHER,
+            ),
+            "409 Conflict",
+            "question_answered",
+        );
+        assert!(second["message"].as_str().unwrap().contains(operator));
+        assert_eq!(
+            expect(call(api, engine, "/questions", Value::Null), "200 OK")["questions"],
+            json!([])
+        );
+    });
+}
+
+#[test]
+fn legacy_credentials_cannot_call_host_scoped_profile_or_mod_routes() {
+    fixture(|api, engine, _| {
+        let body = json!({"hostId": HOST_ID, "requestId": "legacy-host-1"}).to_string();
+        for path in [
+            "/api/host/1/profiles/test-id/folder",
+            "/api/host/1/profiles/test-id/copy",
+            "/api/host/1/profiles/test-id/move/preview",
+            "/api/host/1/profiles/test-id/move/execute",
+            "/api/host/1/profiles/test-id/mods/import",
+            "/api/host/1/profiles/test-id/mods/delete-cache/preview",
+            "/api/host/1/profiles/test-id/mods/delete-cache/execute",
+        ] {
+            let reply = api.dispatch_authenticated(engine, "POST", path, &body, Authentication::Legacy(AUTH), None);
+            error(reply, "403 Forbidden", "permission_required");
+        }
+    });
+}
+
+#[test]
+fn state_full_notice_is_delivered_on_events_stream() {
+    fixture(|api, engine, _| {
+        let initial = expect(call(api, engine, "/events", Value::Null), "200 OK");
+        let epoch = initial["cursor"]["epoch"].as_str().unwrap();
+        let seq = initial["cursor"]["sequence"].as_u64().unwrap();
+        api.emit_state_full_notice(engine, "disk full");
+        let reply = expect(
+            call(api, engine, &format!("/events?epoch={epoch}&sequence={seq}"), Value::Null),
+            "200 OK",
+        );
+        let lines = reply["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 1, "{reply}");
+        assert_eq!(lines[0]["value"]["kind"], "notice");
+        assert_eq!(lines[0]["value"]["key"], "host-state-full");
+        assert_eq!(lines[0]["value"]["message"], "disk full");
+    });
+}
+
+impl HostApi<'_> {
+    fn seed_event(&self, number: u32) {
+        lock(&self.state).events.push(StreamId::Jobs, json!(number));
+    }
+
+    fn seed_question(&self, clock: &TestClock) -> String {
+        use crate::host::questions::QuestionSpec;
+        lock(&self.questions)
+            .raise(QuestionSpec {
+                server: "test-id".into(),
+                choices: vec!["leave_running".into(), "force".into()],
+                timeout_default: "leave_running".into(),
+                deadline_ms: clock.now_ms() + 1_000,
+                started_by: "automatic".into(),
+            })
+            .unwrap()
+            .id
+    }
+}

@@ -1,0 +1,3 @@
+[build]
+# tools/package.py and tools/test_mcp.py look for the programs here.
+target-dir = "target/current"

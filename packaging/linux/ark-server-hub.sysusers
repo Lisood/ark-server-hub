@@ -1,0 +1,3 @@
+# The service account, its own group, and the administrator group of the Hub's socket.
+u arkhub - "Ark Server Hub" /var/lib/ark-server-hub /usr/sbin/nologin
+g ark-server-hub -

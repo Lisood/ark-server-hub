@@ -1,0 +1,10 @@
+# Files the Linux desktop package installs from this folder, for the packaging step (tools/package.py).
+# The desktop role packs each row at its DESTINATION; install.sh links it into /usr/local. A test in src/desktop.rs keeps rows and files in step.
+# SOURCE (from the repository root)	DESTINATION (under the install prefix)	MODE
+assets/linux/ark-server-hub.desktop	share/applications/ark-server-hub.desktop	0644
+assets/linux/icons/hicolor/16x16/apps/ark-server-hub.png	share/icons/hicolor/16x16/apps/ark-server-hub.png	0644
+assets/linux/icons/hicolor/32x32/apps/ark-server-hub.png	share/icons/hicolor/32x32/apps/ark-server-hub.png	0644
+assets/linux/icons/hicolor/48x48/apps/ark-server-hub.png	share/icons/hicolor/48x48/apps/ark-server-hub.png	0644
+assets/linux/icons/hicolor/64x64/apps/ark-server-hub.png	share/icons/hicolor/64x64/apps/ark-server-hub.png	0644
+assets/linux/icons/hicolor/128x128/apps/ark-server-hub.png	share/icons/hicolor/128x128/apps/ark-server-hub.png	0644
+assets/linux/icons/hicolor/256x256/apps/ark-server-hub.png	share/icons/hicolor/256x256/apps/ark-server-hub.png	0644

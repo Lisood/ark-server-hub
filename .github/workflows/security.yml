@@ -1,0 +1,51 @@
+name: Security review
+
+on:
+  schedule:
+    - cron: "23 19 * * *"
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      # Use the current verifier and trusted keys even when reviewing an older release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: cargo install cargo-audit --version 0.22.0 --locked --debug
+      - name: Check all source lockfiles
+        run: |
+          status=0
+          for lock in Cargo.lock tools/asa-compat/Cargo.lock tools/linux-contract/Cargo.lock; do
+            cargo audit --deny unsound --deny yanked --file "$lock" || status=1
+          done
+          exit "$status"
+      - name: Verify and audit the published release
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -o pipefail
+          # GitHub's /latest endpoint excludes prereleases.
+          if [[ -z "$TAG" ]]; then
+            TAG=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft == false) | [.published_at, .tag_name] | @tsv' | sort | tail -1 | cut -f2)
+            if [[ -z "$TAG" ]]; then
+              echo "No published release to verify yet."
+              exit 0
+            fi
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.+-]*$ ]]
+          gh release download "$TAG" --dir "$RUNNER_TEMP/release"
+          unset GH_TOKEN
+          python3 -I tools/audit_release.py "$RUNNER_TEMP/release" "$TAG"

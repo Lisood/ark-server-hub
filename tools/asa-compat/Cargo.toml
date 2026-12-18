@@ -1,0 +1,10 @@
+[package]
+name = "hub-asa-compat-tests"
+license = "MIT"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[test]]
+name = "asa_compat"
+path = "../test_asa_compat.rs"

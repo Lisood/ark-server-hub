@@ -1,0 +1,4 @@
+# The root for installs, saves, cluster data, runner generations, prefixes and the SteamCMD home.
+d /srv/ark-server-hub 0700 arkhub arkhub -
+# Match systemd's x11.conf where it is shipped.
+D! /tmp/.X11-unix 1777 root root 10d

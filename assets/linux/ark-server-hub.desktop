@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Ark Server Hub
+GenericName=Server manager
+Comment=Run and look after ARK: Survival Ascended servers
+Exec=ark-server-hub
+Icon=ark-server-hub
+StartupWMClass=ark-server-hub
+StartupNotify=true
+Terminal=false
+Categories=Game;Utility;
+Keywords=ARK;ASA;server;dedicated;

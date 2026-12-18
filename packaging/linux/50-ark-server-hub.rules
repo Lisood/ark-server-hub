@@ -1,0 +1,15 @@
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "arkhub" || action.id.indexOf("org.freedesktop.systemd1.") !== 0) return;
+    if (subject.system_unit) {
+        if (subject.system_unit !== "ark-server-hub.service" || subject.no_new_privileges !== true) return polkit.Result.NO;
+    } else if (!subject.isInGroup("ark-server-hub")) {
+        // Ubuntu 24.04's system bus can report process groups but lacks ProcessFD.
+        // Only the Hub unit runs arkhub with Group=ark-server-hub.
+        return polkit.Result.NO;
+    }
+    var verbs = ["start", "stop", "kill", "reset-failed"];
+    if (action.id === "org.freedesktop.systemd1.manage-units"
+        && /^ark-hub-(game|weight-(low|normal|high))@[A-Za-z0-9_-]{1,64}\.service$/.test(action.lookup("unit"))
+        && verbs.indexOf(action.lookup("verb")) >= 0) return polkit.Result.YES;
+    return polkit.Result.NO;
+});

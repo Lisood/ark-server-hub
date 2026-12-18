@@ -1,0 +1,1590 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ark Server Hub</title>
+<link rel="icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABVklEQVR42s2XPW7CQBCF3w3cpaBL4gIpQokoQoEouABdatekpI7kLjUFVUoOQE3FCZB8DTpKSrNjYcusl5j5IcTSkyzb+/M+z6xmgNr10HmMnFKnzCk3VnaaO0Loci8Sp/0NFvZFayShxfM/VlLHLnI+GXcLKUhEOP0X1uD4+Snf/gzyw3pUiO7pmWATKSQBt/zqV4uXomeSwAR3UL8XNxYvRe+488HCvYYCrNxLKcDKvZQCLN1LKMDSvYQCNO53q2EhDQVo3H9PXwtpKEDjnk4/koYCNO7LbzQUII38xeyt+gV0L80IWEW+NCNgkfeacwG3dH8NBXAjfzN//1XcjIA08i+JmxHg5v011RKHAizdSyjA0r2EAvwqV+u+jYJfRZ8VpSECXPdtFDwCWaMs93f++fEibj5obAvJNNiY0C4JlaTKDWXVhbn2VZ9419bsXzSn92zPj3/Ty4nBpU3AAAAAAElFTkSuQmCC">
+<style>
+:root {
+  color-scheme: dark;
+  /* Mirror src/ui/theme.rs and the fixed metric and action columns in home.rs. */
+  --rail: #06080b; --surface: #15191c; --line: #2d3135; --subtle: #9ca1a7; --gold: #f7b83d;
+  --blue: #7ccaff; --green: #6cdcb1; --orange: #ff914d; --text: #eceff2; --hover: #262b30;
+  --mono: 'Cascadia Mono', Consolas, monospace;
+  --columns: minmax(155px, 1fr) minmax(136px, .65fr) 76px 52px 84px 264px;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: #0d1013; color: var(--text); font: 14px/1.4 "Segoe UI", Inter, system-ui, sans-serif; }
+main { padding: 16px 24px 28px; min-width: 0; }
+header, #filter, #views, .actions, .extras, .credentials { display: flex; align-items: center; gap: 9px; }
+header { justify-content: space-between; margin-bottom: 16px; }
+h1 { margin: 0; font-size: 22px; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
+#overview { color: var(--subtle); margin-top: 8px; }
+#overview:empty::before { content: 'Ark Server Hub'; }
+button, input { border: 1px solid #6c7279; border-radius: 8px; background: #1c2024; color: inherit; padding: 5px 14px; min-height: 32px; font: inherit; }
+button { cursor: pointer; }
+input { background: #090b0e; min-width: 0; }
+input::placeholder { color: var(--subtle); opacity: 1; }
+button:not([aria-disabled="true"]):hover { border-color: #82888f; background: var(--hover); }
+button:not([aria-disabled="true"]):active { filter: brightness(.86); }
+button[aria-disabled="true"] { cursor: not-allowed; opacity: .55; }
+button.go { background: #f7b83d; color: #1c0e00; border-color: var(--gold); font-weight: 600; }
+#views [aria-pressed="true"] { background: var(--gold); color: #201504; border-color: var(--gold); font-weight: 600; }
+button.go:not([aria-disabled="true"]):hover, #views [aria-pressed="true"]:hover { background: #ffce6d; }
+button.kill { color: #ff9696; border-color: #884b50; background: #271e21; }
+:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+#login, #empty, #stats, #servers { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+#login, #empty { padding: 20px; }
+main:has(#login:not([hidden])) { max-width: 490px; margin: 72px auto 0; }
+#login { display: grid; gap: 12px; }
+h2, #empty p { margin: 0; }
+h2 { font-size: 17px; font-weight: 600; }
+#empty p, #login small, #matches { color: var(--subtle); }
+#pw { flex: 1; font-size: 16px; }
+#login button, #pw { min-height: 42px; }
+#filter { flex-wrap: wrap; margin-bottom: 10px; }
+#views { flex-wrap: wrap; }
+#find {
+  margin-left: auto; width: clamp(180px, 21vw, 320px); padding-left: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23aab4bf' stroke-width='1.5' stroke-linecap='round'%3E%3Ccircle cx='6.5' cy='6.5' r='4.75'/%3E%3Cpath d='m10 10 4.25 4.25'/%3E%3C/svg%3E");
+  background-position: 10px center; background-size: 15px 15px; background-repeat: no-repeat;
+}
+#back { white-space: nowrap; flex: none; }
+#back::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 8px;
+  border: solid currentColor; border-width: 0 0 1.5px 1.5px; transform: rotate(45deg);
+}
+#matches:empty, #note:empty { display: none; }
+#queue-note, #note { margin: 0 0 10px; padding: 11px 14px; border-radius: 8px; overflow-wrap: anywhere; }
+#queue-note { background: #17222b; border: 1px solid #345467; color: var(--blue); font-size: 13px; }
+#queue-note::before { content: "i"; display: inline-grid; place-content: center; border: 1px solid currentColor; width: 12px; height: 12px; border-radius: 50%; font: bold 11px Georgia, serif; margin-right: 8px; }
+#note { background: #383427; color: #ffdf96; }
+#login:not([hidden]) ~ #note { margin-top: 12px; }
+#stats { display: grid; grid-template-columns: repeat(4, 1fr); padding: 12px 0; margin-bottom: 14px; }
+#stats div { padding: 0 16px; color: var(--subtle); font-size: 12px; }
+#stats div + div { border-left: 1px solid var(--line); }
+#stats strong { display: block; font: 18px/1.2 var(--mono); color: var(--text); margin-bottom: 4px; }
+.columns, .card { display: grid; grid-template-columns: var(--columns); align-items: center; column-gap: 10px; padding: 9px 14px; }
+.columns { color: var(--subtle); padding-block: 12px 6px; }
+.columns span { font-size: 12px; }
+.card { border-top: 1px solid var(--line); position: relative; min-height: 56px; padding-block: 6px; }
+.card:last-child { border-radius: 0 0 11px 11px; }
+.card:hover, .card:focus-within { background: #1b1f22; }
+.card:focus-visible { outline-offset: -2px; }
+.name { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+[data-tone="0"] { --badge: #a6b3f1; }
+[data-tone="1"] { --badge: #7cc1e9; }
+[data-tone="2"] { --badge: #83caa4; }
+[data-tone="3"] { --badge: #d2b373; }
+[data-tone="4"] { --badge: #eaa0aa; }
+[data-tone="5"] { --badge: #c9a8e3; }
+[data-tone="6"] { --badge: #6bcac9; }
+[data-tone="7"] { --badge: #e7a783; }
+[data-letter]::before { content: attr(data-letter); width: 34px; height: 34px; border-radius: 6px; display: grid; place-content: center; overflow: hidden; flex: none; background: #293137; background: color-mix(in srgb, var(--badge) 30%, transparent); color: var(--badge); font: 600 12px "Segoe UI", sans-serif; }
+.name strong { display: block; font-weight: 600; font-size: 16px; }
+.name div { min-width: 0; }
+.name strong, .name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name small { display: block; }
+.name small, .info, .extras { font-size: 12px; color: var(--subtle); }
+.state { display: flex; align-items: flex-start; gap: 3px 6px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+[data-state] { --status: var(--subtle); }
+[data-state="Running"] { --status: var(--green); --mark: var(--status); }
+[data-state="Starting"], [data-state="Stopping"], [data-state="Busy"] { --status: var(--orange); --mark: linear-gradient(90deg, var(--status) 50%, var(--rail) 50%); }
+[data-state="Queued"] { --status: var(--blue); --radius: 3px; }
+[data-state="Updating"], [data-state="Installing"] { --status: var(--blue); --mark: var(--status); --radius: 0; --shape: polygon(0 15%,100% 15%,50% 100%); }
+#tabs i, .state b::before, #server-menu small::before {
+  box-sizing: border-box; border: 2px solid var(--status); background: var(--mark, var(--rail));
+  border-radius: var(--radius, 50%); clip-path: var(--shape, none);
+}
+.state b::before, #server-menu small::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px; vertical-align: -1px; }
+.state b { border-radius: 4px; padding: 0 8px; font: 12px/20px "Segoe UI", system-ui, sans-serif; font-variant-numeric: tabular-nums; color: var(--status); border: 1px solid; border-color: color-mix(in srgb, currentColor 45%, transparent); background: color-mix(in srgb, currentColor 8%, transparent); }
+.queue-tag { color: var(--blue); font: 12px/1.4 "Segoe UI", system-ui, sans-serif; flex-basis: 100%; }
+#servers[data-single="false"] .queue-tag:not(:empty) + .info { display: none; }
+.info { flex-basis: 100%; }
+.info[data-alert="true"] { color: var(--orange); }
+/* Decorative masks leave the visible and spoken command text identical. */
+@supports (mask: none) {
+  .info[data-update="true"], [data-command="update"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='black' stroke-width='1.6' d='M8 1v9M4 6l4 4 4-4M2 10v4h12v-4'/%3E%3C/svg%3E"); }
+  [data-command="start"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1v14l11-7z'/%3E%3C/svg%3E"); }
+  [data-command="stop"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 2h12v12H2z'/%3E%3C/svg%3E"); }
+  [data-command="restart"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='black' stroke-width='1.6' d='M14 8a6 6 0 1 1-1-3M14 1v5H9'/%3E%3C/svg%3E"); }
+  [data-command="kill"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M8 1l8 14H0zM7 6h2v4H7zM7 11h2v2H7z'/%3E%3C/svg%3E"); }
+  [data-command="cancel"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath stroke='black' stroke-width='2' d='M3 3l10 10M13 3L3 13'/%3E%3C/svg%3E"); }
+  .info[data-update="true"]::before, [data-command]::before { content: ""; display: inline-block; width: 1em; height: 1em; margin-right: 6px; vertical-align: -0.14em; background: currentColor; mask: var(--icon) center / contain no-repeat; }
+}
+.metric { text-align: right; font: 14px/1.5 var(--mono); color: var(--subtle); }
+.card[data-running="true"] .metric { color: var(--text); }
+.columns span:nth-child(n+3) { text-align: right; }
+.actions { justify-content: flex-end; flex-wrap: wrap; }
+.actions button { min-width: 62px; }
+.actions button.more { min-width: 32px; padding-inline: 6px; font-weight: 700; }
+.actions button.more[aria-expanded="true"] { color: var(--gold); border-color: var(--gold); }
+#server-menu { position: fixed; z-index: 5; width: min(244px, calc(100% - 16px)); max-height: calc(100% - 16px); overflow: auto; overscroll-behavior: contain; padding: 5px; background: var(--surface); color: var(--text); border: 1px solid #41474d; border-radius: 10px; box-shadow: 0 10px 34px #0009; }
+#server-menu .caption { padding: 6px 10px 9px; display: flex; align-items: center; gap: 10px; }
+#server-menu strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#server-menu small { display: block; color: var(--status); font-weight: 400; }
+#server-menu button { display: block; width: 100%; text-align: left; border: 0; padding: 6px 10px; background: transparent; border-radius: 5px; }
+#server-menu button:focus-visible { outline-offset: -2px; }
+#server-menu button:hover, #server-menu button:focus-visible { background: var(--hover); }
+#server-menu hr { height: 1px; border: none; background: var(--line); margin: 4px 6px; }
+@media (pointer: coarse) { #server-menu button, .actions button.more { min-height: 44px; min-width: 44px; } }
+.extras, .players, .history, .feedback { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
+.extras { border-top: 1px solid var(--line); padding: 10px 0 2px; margin-top: 10px; flex-wrap: wrap; }
+.extras span { margin-right: auto; }
+.feedback ul { margin: 0; padding-left: 1.25em; color: #ffb9b7; }
+.feedback div:not(:empty), .feedback li, .players li { margin-top: 6px; }
+.feedback li button, .players li button { margin-inline-start: 8px; }
+summary { cursor: pointer; padding: 8px 2px; color: var(--blue); font-weight: 600; }
+details[open] > summary { color: var(--gold); }
+summary:hover { color: #fff; }
+.players ul { margin: 6px 0 0; padding-left: 1.25em; }
+.history { flex: 1 0 100%; min-width: 0; }
+.history .ranges { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.history .ranges button[aria-pressed="true"] { background: #4a3815; border-color: #f7b83d; color: #ffcd70; }
+.history p { margin: 6px 0; color: #c3c7d1; }
+.chart { margin: 12px 0 0; }
+.chart figcaption { color: #c3c7d1; }
+.chart figcaption b { color: #e4e6eb; margin-inline-end: 6px; }
+.chart .plot { display: flex; gap: 6px; margin-top: 4px; }
+.chart .axis, .chart .times { font-size: 12px; color: #c3c7d1; }
+.chart .axis { display: flex; flex-direction: column; justify-content: space-between; text-align: right; min-width: 4.5em; }
+.chart svg { flex: 1; min-width: 0; height: 90px; background: #0d1013; border-radius: 6px; touch-action: pan-y; }
+.chart .times { display: flex; justify-content: space-between; margin-inline-start: calc(4.5em + 6px); }
+.chart p { text-wrap: balance; font-variant-numeric: tabular-nums; }
+#titlebar, #rail { background: var(--rail); }
+#titlebar { display: flex; height: 36px; padding: 0 12px 0 16px; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); font-size: 12px; position: sticky; top: 0; z-index: 3; }
+#titlebar strong { font-weight: 600; white-space: nowrap; }
+#titlebar button { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 3px 10px; min-height: 28px; background: transparent; border-color: transparent; border-radius: 5px; }
+#titlebar button:hover { background: var(--hover); }
+#context { flex: 1; color: var(--subtle); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#connection { display: flex; align-items: center; gap: 7px; color: var(--subtle); }
+#connection::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+#connection[data-stale="true"]::before { background: var(--orange); }
+#titlebar svg, #rail svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
+kbd { font: inherit; color: var(--subtle); }
+#rail { display: flex; flex-direction: column; position: fixed; inset: 36px auto 0 0; width: 72px; align-items: center; gap: 10px; padding: 12px 0; z-index: 2; border-right: 1px solid var(--line); }
+#rail:not([hidden]) + main { margin-left: 72px; }
+#rail button { display: flex; position: relative; flex: none; padding: 4px; align-items: center; gap: 16px; text-align: left; background: transparent; border: 0; width: 44px; height: 44px; }
+#rail button[aria-current] { background: var(--surface); }
+#rail button[aria-current]::after { content: ""; width: 3px; height: 24px; border-radius: 2px; position: absolute; left: -14px; top: 10px; background: var(--gold); }
+#rail button:hover, #rail button:focus-visible { background: var(--hover); }
+#rail button:hover::before, #rail button[aria-current]::before { background: color-mix(in srgb, var(--badge) 30%, transparent); }
+#rail svg { width: 20px; height: 20px; flex: none; margin-inline: 8px; }
+#rail [aria-current] svg { color: var(--gold); }
+#rail button span { display: none; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#rail small { display: block; color: var(--subtle); font-size: 12px; }
+#tabs button span > div { overflow: hidden; text-overflow: ellipsis; }
+#tabs { width: 100%; min-height: 0; display: flex; flex: 1; flex-direction: column; gap: 10px; padding-bottom: 6px; align-items: center; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+#tabs::before { content: ""; height: 1px; flex: none; width: calc(100% - 44px); background: var(--line); }
+#tabs button::before { width: 36px; height: 36px; background: color-mix(in srgb, var(--badge) 16%, transparent); font-size: 13px; }
+#tabs i { display: block; position: absolute; left: 29px; top: 29px; width: 12px; height: 12px; box-shadow: 0 0 0 2px var(--rail); }
+#rail #widen { display: none; }
+@media (min-width: 1172px) {
+  #rail #widen { display: flex; }
+  #rail[data-wide="true"] { width: 244px; }
+  #rail[data-wide="true"] + main { margin-left: 244px; }
+  #rail[data-wide="true"] button { width: 216px; }
+  #rail[data-wide="true"] button span { display: block; }
+  #rail[data-wide="true"] #widen svg { transform: scaleX(-1); }
+}
+.uptime { color: var(--subtle); font-size: 12px; margin-left: 12px; }
+.facts { display: none; }
+.actions[data-busy="true"]::before { content: ""; width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--blue); border-top-color: transparent; }
+@media (prefers-reduced-motion: no-preference) {
+  .actions[data-busy="true"]::before { animation: load 1.1s linear infinite; }
+  @keyframes load { to { transform: rotate(360deg); } }
+}
+#servers[data-single="true"] { background: none; border: 0; }
+#servers[data-single="true"] :is(.columns, .metric, .name, .actions button[aria-expanded]:not(.more)) { display: none; }
+#servers[data-single="true"] .card { display: flex; flex-wrap: wrap; gap: 10px; padding: 0; border: 0; background: none; }
+#servers[data-single="true"] .state { flex: 1 1 140px; text-align: left; justify-content: start; max-width: none; }
+#servers[data-single="true"] .actions, #servers[data-single="true"] .extras { margin: 0; padding: 0; border: 0; }
+#servers[data-single="true"] .extras button { color: var(--text); }
+#servers[data-single="true"] .extras .kill { color: #ff8b94; }
+#servers[data-single="true"] :is(.facts, details) { flex-basis: 100%; padding: 12px 16px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line); }
+#servers[data-single="true"] .facts { display: flex; flex-wrap: wrap; gap: 12px 30px; }
+.facts div { min-width: 0; overflow-wrap: anywhere; color: var(--subtle); font-size: 12px; }
+.facts strong { display: block; color: var(--text); font: 600 16px/1.5 "Segoe UI", sans-serif; }
+#servers[data-single="true"] .feedback { flex-basis: 100%; }
+#servers[data-single="true"] .feedback:has(> div:empty + ul:empty) { position: absolute; }
+.players ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit,minmax(min(230px,100%),1fr)); gap: 8px 20px; }
+.players li { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.history .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px,100%),1fr)); gap: 16px; }
+@media (max-width: 1050px) {
+  :root { --columns: minmax(9em, 1fr) minmax(9em, 1fr) 5em 18em; }
+  main { padding: 14px; }
+  .cpu, .memory { display: none; }
+  .actions { gap: 6px; }
+  .actions button { padding-inline: 10px; }
+  #views { gap: 5px; }
+  #views button { padding-inline: 10px; }
+}
+@media (max-width: 830px) {
+  #rail { display: none; }
+  #rail:not([hidden]) + main { margin-left: 0; }
+  #titlebar { gap: 5px; padding-inline: 10px; }
+  #titlebar #connection, #titlebar kbd { display: none; }
+}
+@media (max-width: 690px) {
+  .info[data-update="true"]::before { display: none; }
+  .uptime { display: none; }
+  #views { flex: 1 0 100%; }
+  #find { margin: 0; flex: 1; }
+  #stats div { padding: 0 10px; }
+  .columns { display: none; }
+  .card { grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; padding: 11px 12px; }
+  .card:first-child { border-top: 0; border-radius: 11px 11px 0 0; }
+  .state { justify-content: flex-end; text-align: right; max-width: 13em; }
+  .online { grid-row: 2; grid-column: 1; margin-top: 10px; text-align: left; }
+  .online::before { content: "Online  "; color: var(--subtle); font: 12px "Segoe UI", sans-serif; }
+  .actions { grid-row: 2; grid-column: 2; margin-top: 10px; }
+  .actions button { min-width: 0; }
+  button, #find { min-height: 40px; }
+  #find { font-size: 16px; }
+  .history .ranges { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .history .ranges button { padding-inline: 4px; }
+}
+@media (max-width: 530px) {
+  main { padding: 12px 10px; }
+  h1 { font-size: 19px; }
+  #views { display: grid; grid-template-columns: repeat(5, 1fr); }
+  #views button { padding-inline: 2px; font-size: 12px; }
+  #stats { grid-template-columns: 1.25fr 1fr .9fr .9fr; }
+  #stats div { padding: 0 7px; font-size: 11px; }
+  #stats strong { font-size: 15px; }
+  #titlebar { height: 44px; }
+  #titlebar button { min-height: 38px; padding-inline: 6px; }
+  #overview { font-size: 13px; }
+  .name { gap: 7px; }
+  .name::before { width: 28px; height: 30px; }
+  .state { max-width: 10em; }
+  .actions { grid-column: 1 / -1; grid-row: 3; }
+  .actions button { flex: 1 1 auto; min-height: 44px; padding-inline: 5px; }
+  .actions button.more { flex: 0 0 44px; }
+  #servers[data-single="true"] :is(.actions, .extras) { flex-basis: 100%; }
+  #servers[data-single="true"] .extras button { flex: 1 1 auto; min-height: 44px; }
+  .online { margin: 2px 0 0 35px; grid-column: 1 / -1; }
+  .chart .times span:nth-child(2) { display: none; }
+}
+@media (max-width: 360px) {
+  #titlebar strong { display: none; }
+  #views { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #stats { grid-template-columns: repeat(2, 1fr); row-gap: 12px; }
+  #stats div:nth-child(3) { border-left: 0; }
+  .state { max-width: 8em; }
+  .name::before { display: none; }
+  .online { margin-left: 0; }
+}
+</style>
+<div id="titlebar">
+  <img id="logo" alt="" width="20" height="20" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABVklEQVR42s2XPW7CQBCF3w3cpaBL4gIpQokoQoEouABdatekpI7kLjUFVUoOQE3FCZB8DTpKSrNjYcusl5j5IcTSkyzb+/M+z6xmgNr10HmMnFKnzCk3VnaaO0Loci8Sp/0NFvZFayShxfM/VlLHLnI+GXcLKUhEOP0X1uD4+Snf/gzyw3pUiO7pmWATKSQBt/zqV4uXomeSwAR3UL8XNxYvRe+488HCvYYCrNxLKcDKvZQCLN1LKMDSvYQCNO53q2EhDQVo3H9PXwtpKEDjnk4/koYCNO7LbzQUII38xeyt+gV0L80IWEW+NCNgkfeacwG3dH8NBXAjfzN//1XcjIA08i+JmxHg5v011RKHAizdSyjA0r2EAvwqV+u+jYJfRZ8VpSECXPdtFDwCWaMs93f++fEibj5obAvJNNiY0C4JlaTKDWXVhbn2VZ9419bsXzSn92zPj3/Ty4nBpU3AAAAAAElFTkSuQmCC"><strong>Ark Server Hub</strong>
+  <span id="context"></span>
+  <button id="goto" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg> Go to <kbd>Ctrl+K</kbd></button>
+  <span id="connection" hidden></span>
+  <button id="disconnect" hidden>Disconnect</button>
+</div>
+<nav id="rail" aria-label="Server navigation" hidden>
+  <button id="home" aria-label="Dashboard" title="Dashboard" aria-current="page">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 2l9 8v11h-6v-8H9v8H3Z"/></svg><span>Dashboard</span>
+  </button>
+  <div id="tabs"></div>
+  <button id="widen" aria-label="Show server names" title="Show server names" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m4-11 3 3-3 3"/></svg><span>Hide names</span></button>
+</nav>
+<main>
+<header>
+  <div><h1 id="page-title" tabindex="-1">Server dashboard</h1><div id="overview" role="status"></div></div>
+  <button id="back" hidden>All servers</button>
+</header>
+<form id="login">
+  <h2>Connect to your servers</h2>
+  <label for="pw">Password or access key</label>
+  <div class="credentials">
+    <input id="pw" type="password" autocomplete="current-password" aria-describedby="help" required>
+    <button id="reveal" type="button" aria-controls="pw" aria-label="Show password or access key">Show</button>
+  </div>
+  <button class="go">Connect</button>
+  <small id="help">In Ark Server Hub, open App settings → Web page to set a password or create a key.</small>
+</form>
+<div id="filter" hidden>
+  <div id="views" role="group" aria-label="Filter servers by status"></div>
+  <input id="find" type="search" aria-label="Find a server by name" aria-controls="list" placeholder="Find a server" autocomplete="off">
+  <button id="reset" hidden>Clear</button>
+  <span id="matches" role="status"></span>
+</div>
+<p id="note" role="status"></p>
+<div id="queue-note" role="status" hidden></div>
+<section id="stats" aria-label="All server totals" hidden>
+  <div><strong id="running"></strong>servers running</div>
+  <div><strong id="online"></strong>players online</div>
+  <div><strong id="starting"></strong>starting</div>
+  <div><strong id="waiting"></strong>waiting</div>
+</section>
+<section id="empty" hidden>
+  <h2>No servers yet</h2>
+  <p>On the host computer, open the Ark Server Hub dashboard and choose <strong>Add server</strong>. Your server will appear here automatically.</p>
+</section>
+<section id="servers" aria-label="Servers" hidden>
+  <div class="columns" aria-hidden="true"><span>Server</span><span>State</span><span>Online</span><span class="cpu">CPU</span><span class="memory">Memory</span></div>
+  <div id="list"></div>
+</section>
+</main>
+<div id="server-menu" role="menu" hidden></div>
+<script>
+const ACTIONS = { Stopped: ['start', 'update'], Running: ['stop', 'restart', 'update', 'kill'], Starting: ['kill'], Stopping: ['kill'] };
+// Object.hasOwn needs Safari 15.4 or Chrome 93; older browsers would stop drawing after the first poll.
+const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+const stopQuestion = (verb, minutes) => minutes
+  ? `${verb} this server with a ${minutes}-minute countdown? It may end early if the server is empty. Player alerts depend on your settings.`
+  : `${verb} this server now, without a countdown?`;
+const CHECK = {
+  stop: m => stopQuestion('Stop', m),
+  restart: m => stopQuestion('Restart', m),
+  // A running server is updated by restarting it, with its own update warning; a stopped one just updates.
+  updateRunning: () => 'Update and restart this server? The Hub uses your update countdown, saves the world and installs the update. All running servers that share this installation will also restart.',
+  kill: () => 'Force stop this server? Anything since the last save is lost.',
+};
+// Older Hubs only tell us the access level when they refuse an action.
+let watchOnly = '';
+const LABELS = { start: 'Start', update: 'Update', stop: 'Stop', restart: 'Restart', kill: 'Force stop', cancel: 'Cancel countdown' };
+// The Hub answers these paths directly. Never replay an authenticated
+// command through a redirect or use cached state for an admission decision.
+const api = (path, signal, body) => {
+  const headers = { Authorization: 'Bearer ' + password };
+  const options = { headers, signal, mode: 'same-origin', redirect: 'error', cache: 'no-store' };
+  if (body !== undefined) {
+    options.method = 'POST';
+    if (body !== null) {
+      headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body);
+    }
+  }
+  return fetch('/api/v1/' + path, options);
+};
+const login = document.getElementById('login');
+const disconnect = document.getElementById('disconnect');
+const pw = document.getElementById('pw');
+const reveal = document.getElementById('reveal');
+function showPassword(visible) {
+  pw.type = visible ? 'text' : 'password';
+  reveal.textContent = visible ? 'Hide' : 'Show';
+  reveal.setAttribute('aria-label', reveal.textContent + ' password or access key');
+}
+reveal.onclick = () => showPassword(pw.type !== 'text');
+const setText = (element, value) => { if (element.textContent !== value) element.textContent = value; };
+const note = t => setText(document.getElementById('note'), t);
+const BASE = 5000, MAX_WAIT = 60000;
+let timer, wait = BASE, epoch = 0;
+const FETCH_LIMIT = 10000;
+// How long a command may go unanswered before the page says its outcome is unknown.
+const ACTION_LIMIT = 15000;
+// One status request at a time. A burst of commands can request one follow-up, not one poll per command.
+let listRequest, listStale = true;
+// Servers with a command still waiting for its answer. Their buttons stay off until it comes.
+const pending = new Set();
+const pendingKicks = new Set();
+const kickKey = (id, player) => JSON.stringify([id, player.toLowerCase()]);
+// The password as it was when Connect was pressed, so editing the box doesn't change what polls send.
+let password = '';
+const cards = new Map();
+let currentOrder = [];
+const filter = document.getElementById('filter');
+const find = document.getElementById('find');
+const reset = document.getElementById('reset');
+const matches = document.getElementById('matches');
+const rail = document.getElementById('rail');
+const tabs = document.getElementById('tabs');
+const home = document.getElementById('home');
+const back = document.getElementById('back');
+const widen = document.getElementById('widen');
+const goTo = document.getElementById('goto');
+const connection = document.getElementById('connection');
+let currentServer;
+// Keep the same initials and FNV-1a colour on the web and in ui/theme.rs.
+function badge(name, ...elements) {
+  const words = name.trim().split(/\s+/);
+  const first = word => [...word][0] || '';
+  const last = words[words.length - 1];
+  const initials = words.length > 1 && /^\d+$/.test(last) ? first(words[0]) + last : words.slice(0, 2).map(first).join('');
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(name)) hash = Math.imul(hash ^ byte, 0x01000193);
+  for (const el of elements) {
+    el.setAttribute('data-letter', initials.toUpperCase());
+    el.setAttribute('data-tone', String(hash >>> 29));
+  }
+}
+
+widen.onclick = () => {
+  const wide = rail.getAttribute('data-wide') !== 'true';
+  rail.setAttribute('data-wide', String(wide));
+  widen.setAttribute('aria-expanded', String(wide));
+  widen.title = wide ? 'Hide server names' : 'Show server names';
+  widen.setAttribute('aria-label', widen.title);
+};
+
+// One menu for both the sidebar and the list. Keep the server identity and
+// button instances that were shown, even if a poll reorders the dashboard.
+const popup = document.getElementById('server-menu');
+let menu;
+function closeMenu(restore = false) {
+  if (!menu) return;
+  const { entry, trigger } = menu;
+  menu = undefined;
+  entry.more.setAttribute('aria-expanded', 'false');
+  popup.hidden = true;
+  popup.removeAttribute('aria-label');
+  popup.replaceChildren();
+  if (restore) trigger.focus({ preventScroll: true });
+}
+function menuKey(event) {
+  const { key } = event;
+  if (key === 'Tab' || event.ctrlKey || event.metaKey) {
+    closeMenu(true);
+    return false;
+  }
+  if (!['Escape', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) return false;
+  event.preventDefault();
+  if (key === 'Escape') closeMenu(true);
+  else {
+    const { items } = menu;
+    const pos = items.indexOf(document.activeElement);
+    const next = key === 'Home' ? 0 : key === 'End' ? items.length - 1 : pos + (key === 'ArrowDown' ? 1 : -1);
+    items[(next + items.length) % items.length].focus();
+  }
+  return true;
+}
+document.addEventListener('pointerdown', event => {
+  if (menu && !popup.contains(event.target) && !menu.entry.more.contains(event.target)) closeMenu();
+});
+document.addEventListener('focusin', event => {
+  if (menu && !popup.contains(event.target) && event.target !== menu.entry.more) closeMenu();
+});
+document.addEventListener('scroll', event => {
+  if (menu && !popup.contains(event.target)) closeMenu();
+}, true);
+document.defaultView?.addEventListener('resize', () => closeMenu());
+
+function bindMenu(entry, id) {
+  const { tab, card, more } = entry;
+  more.onclick = () => menu?.entry === entry ? closeMenu(true) : openMenu(entry, id, more);
+  // Preserve the browser menu for text selections, charts and player lists.
+  const inRow = event => !entry.players.contains(event.target) && !entry.history.contains(event.target)
+    && !entry.feedback.contains(event.target) && !document.getSelection?.()?.toString();
+  for (const target of [tab, card]) {
+    const trigger = target === tab ? tab : more;
+    target.oncontextmenu = event => {
+      if (event.shiftKey || (target === card && !inRow(event))) return;
+      event.preventDefault();
+      openMenu(entry, id, trigger, event);
+    };
+    target.onkeydown = event => {
+      if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
+      if (target === card && !inRow(event)) return;
+      event.preventDefault();
+      openMenu(entry, id, trigger);
+    };
+  }
+  card.ondblclick = event => {
+    if (currentServer === undefined && !event.target.closest('button, a, input, summary')) navigate(id);
+  };
+}
+
+function openMenu(entry, id, trigger, event) {
+  if (cards.get(id) !== entry) return;
+  closeMenu();
+  const shown = menu = { entry, trigger, title: entry.tab.title, actions: entry.actions,
+    hasPlayers: !!entry.playerCount, items: [], commands: [] };
+  popup.setAttribute('aria-label', shown.title);
+  const caption = cell('div', 'caption');
+  badge(entry.serverName, caption);
+  const name = document.createElement('strong');
+  name.textContent = entry.serverName;
+  const state = document.createElement('small');
+  state.setAttribute('data-state', entry.tab.getAttribute('data-state'));
+  state.textContent = entry.tabState.textContent;
+  name.append(state);
+  caption.append(name);
+  popup.append(caption);
+  function item(label, run) {
+    const button = document.createElement('button');
+    button.setAttribute('role', 'menuitem');
+    button.tabIndex = -1;
+    button.textContent = label;
+    button.onclick = () => {
+      if (menu !== shown || cards.get(id) !== entry || button.getAttribute('aria-disabled') === 'true') return;
+      closeMenu(true);
+      return run();
+    };
+    shown.items.push(button);
+    popup.append(button);
+    return button;
+  }
+  item(currentServer === id ? 'All servers' : 'Open server', () => entry.open.onclick());
+  function section(label, details) {
+    item(label, () => {
+      navigate(id);
+      details.open = true;
+      details.scrollIntoView({ block: 'center' });
+      details.firstElementChild.focus({ preventScroll: true });
+    });
+  }
+  if (shown.hasPlayers) section('Players', entry.players);
+  section('History', entry.history);
+  if (entry.buttons.size) popup.append(document.createElement('hr'));
+  for (const action of ['start', 'restart', 'stop', 'cancel', 'update', 'kill']) {
+    const control = entry.buttons.get(action);
+    if (!control) continue;
+    const label = action === 'update' && entry.state === 'Running' ? 'Update and restart' : LABELS[action];
+    const command = item(label, () => {
+      // Sidebar actions can target a card hidden behind another server's
+      // overview or a filter. Keep its confirmation and result visible.
+      if (entry.card.hidden) navigate(id);
+      return control.onclick();
+    });
+    command.setAttribute('data-command', action);
+    if (action === 'kill') command.className = 'kill';
+    updateButton(command, actionsDisabled(id, entry));
+    shown.commands.push(command);
+  }
+  popup.hidden = false;
+  const anchor = trigger.getBoundingClientRect();
+  const pointer = event && (event.clientX || event.clientY);
+  const x = pointer ? event.clientX : trigger === entry.tab ? anchor.right + 4 : anchor.right - popup.offsetWidth;
+  const { clientWidth, clientHeight } = document.documentElement;
+  const below = pointer ? event.clientY : trigger === entry.tab ? anchor.top : anchor.bottom + 4;
+  const above = (pointer ? event.clientY : anchor.top) - popup.offsetHeight - 4;
+  const y = below + popup.offsetHeight > clientHeight - 8 && above >= 8 ? above : below;
+  popup.style.left = Math.max(8, Math.min(x, clientWidth - popup.offsetWidth - 8)) + 'px';
+  popup.style.top = Math.max(8, Math.min(y, clientHeight - popup.offsetHeight - 8)) + 'px';
+  popup.scrollTop = 0;
+  entry.more.setAttribute('aria-expanded', 'true');
+  shown.items[0].focus({ preventScroll: true });
+}
+
+function navigate(id) {
+  closeMenu();
+  const entry = cards.get(id);
+  if (id !== undefined && !entry) return;
+  const previous = cards.get(currentServer);
+  if (previous && previous !== entry) expand(previous, false);
+  currentServer = id;
+  if (entry) expand(entry, true);
+  filterServers();
+  const target = entry ? back : document.getElementById('page-title');
+  target.focus({ preventScroll: true });
+  document.documentElement?.scrollTo?.(0, 0);
+  if (entry) {
+    entry.history.open = true;
+    if (entry.playerCount) entry.players.open = true;
+  }
+}
+back.onclick = () => navigate();
+home.onclick = () => {
+  selected = 'All';
+  find.value = '';
+  navigate();
+};
+goTo.onclick = () => {
+  if (login.hidden && cards.size) {
+    home.onclick();
+    filter.hidden = false;
+    find.focus();
+  }
+};
+document.addEventListener('keydown', event => {
+  if (menu && menuKey(event)) return;
+  if (!login.hidden || !cards.size || event.altKey) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    goTo.onclick();
+  } else if (event.key === 'Escape' && currentServer) navigate();
+});
+find.onkeydown = event => {
+  if (event.key === 'Enter') {
+    const match = currentOrder.find(id => !cards.get(id).card.hidden);
+    if (match !== undefined) navigate(match);
+  }
+};
+const views = {
+  All: () => true, Running: s => s.state === 'Running', Starting: s => s.state === 'Starting',
+  Waiting: s => queued(s), Updates: s => s.updateAvailable === true,
+};
+let selected = 'All';
+const viewButtons = Object.keys(views).map(label => {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.setAttribute('aria-controls', 'list');
+  button.onclick = () => { selected = label; filterServers(); };
+  document.getElementById('views').append(button);
+  return button;
+});
+function filterServers() {
+  const active = cards.get(currentServer);
+  if (!active) currentServer = undefined;
+  if (active) home.removeAttribute('aria-current');
+  else home.setAttribute('aria-current', 'page');
+  back.hidden = !active;
+  document.getElementById('servers').setAttribute('data-single', String(!!active));
+  goTo.hidden = rail.hidden = !cards.size;
+  document.getElementById('stats').hidden = !!active || !cards.size;
+  setText(document.getElementById('page-title'), active ? active.serverName : 'Server dashboard');
+  setText(document.getElementById('context'), active ? active.serverName : '');
+  setText(document.getElementById('overview'), active ? active.snapshot.sessionName || 'Server overview' : cards.size
+    ? 'Choose Open to manage a server. Right-click or choose ⋯ for more actions.' : 'Connected to Ark Server Hub');
+  const query = find.value.trim().toLowerCase();
+  const filtered = selected !== 'All';
+  for (const b of viewButtons) b.setAttribute('aria-pressed', String(b.textContent === selected));
+  // Leave a way to clear an active filter even if the host's server count drops.
+  filter.hidden = !!active || (cards.size < 4 && !filtered && !find.value && document.activeElement !== find);
+  reset.hidden = !find.value;
+  let count = 0;
+  for (const [id, entry] of cards) {
+    if (entry === active) entry.tab.setAttribute('aria-current', 'page');
+    else entry.tab.removeAttribute('aria-current');
+    const hidden = active ? active !== entry : !views[selected](entry.snapshot) || (!!query && !entry.serverName.toLowerCase().includes(query));
+    if (!hidden) count++;
+    if (entry.card.hidden === hidden) continue;
+    entry.card.hidden = hidden;
+    if (hidden) {
+      cancelRead(entry, 'rosterRead');
+      entry.rosterStale = true;
+      setKickButtons(entry);
+    } else if (entry.players.open) {
+      showPlayers(id);
+    }
+  }
+  setText(matches, !query && !filtered ? '' : count ? `Showing ${count} of ${cards.size}`
+    : filtered ? 'No matching servers. Select All to clear the status filter.' : 'No matching servers. Try a shorter name.');
+  document.getElementById('servers').hidden = !count;
+}
+find.oninput = filterServers;
+reset.onclick = () => { find.value = ''; find.focus(); filterServers(); };
+// A browser only sends printable ASCII in a header, and drops spaces at either end. The app checks the same rule.
+const UNSENDABLE = pw => pw.length > 1024 ? 'This password is too long to send. In the app, use at most 1024 characters.'
+  : !/^[\x20-\x7E]*$/.test(pw) ? 'This password has characters a browser cannot send. In the app, change it to English letters, digits, spaces and keyboard symbols.'
+  : pw !== pw.trim() ? 'A browser drops spaces at the start and end of a password. In the app, remove them from the password.' : '';
+
+const stop = () => { clearTimeout(timer); timer = undefined; };
+// A tab nobody can see doesn't poll; it loads once when shown again.
+const later = () => { stop(); if (!document.hidden || wait > BASE) timer = setTimeout(load, wait); };
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && pw.type === 'text') showPassword(false);
+  if (!password) return;
+  if (document.hidden) {
+    // Suspend normal polls immediately. Keep any longer server-requested backoff.
+    if (wait === BASE) stop();
+    // The Hub may already have counted this login. Don't retry it on every tab switch.
+    if (!login.hidden) return;
+    cancelListRequest();
+    setStale(true, true);
+  } else if (timer === undefined && !listRequest) {
+    note('Refreshing server status…');
+    load();
+  }
+});
+function cancelRead(entry, key) {
+  const request = entry[key];
+  entry[key] = undefined;
+  if (request) {
+    clearTimeout(request.limit);
+    request.cut.abort();
+  }
+}
+
+function cancelCardReads(entry, keepRoster = false) {
+  cancelRead(entry, 'confirmation');
+  cancelRead(entry, 'rosterRead');
+  if (keepRoster) entry.rosterStale = true;
+  else clearRoster(entry);
+}
+
+function releaseCard(entry) {
+  if (menu?.entry === entry) closeMenu();
+  cancelCardReads(entry);
+  clearTimeout(entry.history.again);
+  cancelRead(entry.history, 'read');
+}
+
+function clearList() {
+  for (const entry of cards.values()) releaseCard(entry);
+  cards.clear();
+  currentOrder = [];
+  currentServer = undefined;
+  tabs.replaceChildren();
+  rail.hidden = goTo.hidden = connection.hidden = true;
+  back.hidden = true;
+  setText(document.getElementById('page-title'), 'Server dashboard');
+  setText(document.getElementById('context'), '');
+  setText(document.getElementById('overview'), '');
+  for (const id of ['running', 'online', 'starting', 'waiting']) setText(document.getElementById(id), '');
+  selected = 'All';
+  document.getElementById('servers').hidden = true;
+  document.getElementById('stats').hidden = true;
+  document.getElementById('empty').hidden = true;
+  find.value = '';
+  filter.hidden = true;
+  setText(matches, '');
+  pending.clear();
+  pendingKicks.clear();
+  document.getElementById('list').replaceChildren();
+}
+
+function signOut(message) {
+  epoch++;
+  stop();
+  cancelListRequest();
+  clearList();
+  watchOnly = '';
+  setStale(true);
+  password = '';
+  pw.value = '';
+  showPassword(false);
+  login.hidden = false;
+  disconnect.hidden = true;
+  showQueue([]);
+  note(message);
+}
+// Editing a pending login withdraws the previous credential, including offline retries.
+// Leave the replacement in the field until the user explicitly connects again.
+pw.oninput = () => {
+  if (login.hidden || !password || pw.value === password) return;
+  stop();
+  cancelListRequest();
+  password = '';
+  note('Connection cancelled. Choose Connect to try again.');
+};
+// A dashboard restored from browser history must require a fresh login.
+window.addEventListener('pagehide', () => signOut('Disconnected.'));
+window.addEventListener('pageshow', event => { if (event.persisted) signOut('Disconnected.'); });
+disconnect.onclick = () => {
+  signOut(pending.size || pendingKicks.size ? 'Disconnected. Commands already sent may still finish.' : 'Disconnected.');
+  pw.focus();
+};
+const DONE = { started: 'started', queued: 'is waiting for another job to finish', completed: 'done', requested: 'requested' };
+
+function cancelListRequest() {
+  const old = listRequest;
+  listRequest = undefined;
+  if (old) {
+    clearTimeout(old.limit);
+    old.cut.abort();
+  }
+}
+
+function setStale(stale, keepRosters = false) {
+  if (stale) closeMenu();
+  connection.setAttribute('data-stale', String(stale));
+  setText(connection, stale ? 'Refreshing' : watchOnly ? 'Watch only' : 'Connected');
+  if (stale) showQueue([]);
+  if (listStale === stale && (!stale || keepRosters)) return;
+  listStale = stale;
+  if (stale) for (const entry of cards.values()) cancelCardReads(entry, keepRosters);
+  for (const id of cards.keys()) setButtons(id);
+}
+
+// A command may have changed the state. Keep its old controls off until a fresh list arrives.
+function actionsDisabled(id, entry) {
+  return listStale || !!watchOnly || pending.has(id) || !!entry.confirmation || !!entry.refreshing;
+}
+
+// Never sent again by the page: a command that may have run must not run twice.
+async function act(id, action) {
+  const entry = cards.get(id);
+  if (!entry || !entry.buttons.has(action) || actionsDisabled(id, entry)) return;
+  const check = action === 'update' && entry.state === 'Running' ? 'updateRunning' : action;
+  // An update sends no countdown, so the app uses the longest update warning of the servers it restarts.
+  const counts = action === 'stop' || action === 'restart';
+  const mine = epoch;
+  let minutes;
+  if (counts) {
+    const cut = new AbortController();
+    const request = { cut, limit: setTimeout(() => cut.abort(), FETCH_LIMIT) };
+    entry.confirmation = request;
+    setButtons(id);
+    let status;
+    try {
+      const r = await api('status', cut.signal);
+      status = r.status;
+      if (r.ok) minutes = (await r.json()).manualCountdownMinutes;
+    } catch { /* no stop without a readable policy */ }
+    finally { clearTimeout(request.limit); }
+    if (mine !== epoch || cards.get(id) !== entry || entry.confirmation !== request) return;
+    entry.confirmation = undefined;
+    setButtons(id);
+    if (listStale || watchOnly || pending.has(id) || !entry.buttons.has(action)) return;
+    if (status === 401) return signOut('Access refused. Connect again.');
+    if (cut.signal.aborted || !Number.isSafeInteger(minutes) || minutes < 0) {
+      entry.status.textContent = 'Could not check the countdown. No command was sent. Try again.';
+      return;
+    }
+  }
+  if (CHECK[check] && !confirm(`${entry.serverName}\n\n${CHECK[check](minutes)}`)) return;
+  const label = `${entry.serverName} — ${LABELS[action]}`;
+  pending.add(id);
+  setButtons(id);
+  entry.status.textContent = `${label}: sending…`;
+  const cut = new AbortController();
+  const limit = setTimeout(() => cut.abort(), ACTION_LIMIT);
+  let text, failed = true, refusedWatching;
+  try {
+    const body = counts ? { minutes, confirmManualCountdown: true }
+      : action === 'update' && entry.state === 'Stopped' ? { requireStopped: true } : {};
+    const r = await api(`servers/${encodeURIComponent(id)}/${action}`, cut.signal, body);
+    if (mine !== epoch) return;
+    if (r.status === 401) return signOut('Access refused. Connect again.');
+    // A reply that was cut off or can't be read says nothing about what happened, even after an OK.
+    const e = await r.json().catch(() => undefined);
+    // API v2 says started, queued or completed; accepted alone means the work goes on.
+    const said = e && (has(DONE, e.status) ? DONE[e.status] : e.accepted === true ? DONE.started : '');
+    if (r.ok && (!said || (has(e, 'id') && e.id !== id) || (has(e, 'action') && e.action !== action))) throw new Error('unreadable reply');
+    // A completed action's own words say what happened, such as that there was no process to stop.
+    const told = e && e.status === 'completed' && typeof e.response === 'string' && e.response.trim();
+    const refusal = e && [e.message, e.error].find(value => typeof value === 'string' && value.trim());
+    // The update of a running server goes on through a countdown, a stop and a start.
+    const also = r.ok && Array.isArray(e.alsoRestarting) ? e.alsoRestarting.filter(name => typeof name === 'string') : [];
+    const restarting = !r.ok || e.restart !== true || !Number.isSafeInteger(e.minutes) ? ''
+      : (e.minutes > 0 ? `players are warned for ${e.minutes} minute${e.minutes === 1 ? '' : 's'}, then it saves, stops, updates and starts again`
+        : 'it saves, stops, updates and starts again now') + (also.length ? `; ${also.join(', ')} restart${also.length === 1 ? 's' : ''} with it` : '');
+    text = r.ok ? told || restarting || said : refusal || `That did not work (${r.status}).`;
+    failed = !r.ok;
+    refusedWatching = watchOnlyRefusal(r, e, refusal);
+  } catch {
+    text = cut.signal.aborted
+      ? `No answer within ${ACTION_LIMIT / 1000} seconds. The outcome is unknown; check the server state before trying again.`
+      : 'No readable answer. The outcome is unknown; check the server state before trying again.';
+  } finally { clearTimeout(limit); }
+  // Connect was pressed again meanwhile; that list and its messages are gone.
+  if (mine !== epoch) return;
+  if (refusedWatching) setAccess(refusedWatching);
+  pending.delete(id);
+  const current = cards.get(id);
+  if (current) current.refreshing = true;
+  setButtons(id);
+  if (current === entry) {
+    // With the time, so a success that is still shown after the server moved on says when it was true.
+    current.status.textContent = failed ? '' : `${label}: ${text} (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
+    if (failed) {
+      const item = document.createElement('li');
+      const dismiss = document.createElement('button');
+      dismiss.textContent = 'Dismiss';
+      dismiss.setAttribute('aria-label', `Dismiss ${label} message`);
+      dismiss.onclick = () => {
+        item.remove();
+        ([...current.buttons.values()].find(b => b.getAttribute('aria-disabled') !== 'true') || current.card).focus();
+      };
+      item.textContent = `${label}: ${text}`;
+      item.append(dismiss);
+      current.errors.append(item);
+    }
+  }
+  load();
+}
+
+// What a Watch only key's refusal says, if this is one.
+const watchOnlyRefusal = (r, e, message) =>
+  r.status === 403 && e && e.error === 'watch_only' ? message || 'This key is Watch only, so it can only look.' : '';
+
+function setAccess(message) {
+  if (watchOnly === message) return;
+  watchOnly = message;
+  if (!listStale) note(watchOnly);
+  for (const [id, entry] of cards) {
+    if (watchOnly) cancelRead(entry, 'confirmation');
+    setButtons(id);
+  }
+}
+
+const clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+const upFor = s => s >= 86400 ? `${Math.floor(s / 86400)}d ${Math.floor(s % 86400 / 3600)}h`
+  : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m` : `${Math.floor(s / 60)}m`;
+
+const queued = s => typeof s.queuedAction === 'string' && !!s.queuedAction && (s.state === 'Stopped' || s.state === 'Running');
+function queueLabel(s) {
+  if (!queued(s)) return '';
+  return Number.isSafeInteger(s.queuePosition) && s.queuePosition > 0
+    ? `Queued #${s.queuePosition}` : s.state === 'Stopped' && s.queuedAction === 'update' ? 'Update queued' : `Waiting to ${s.queuedAction}`;
+}
+
+function showQueue(data) {
+  const banner = document.getElementById('queue-note');
+  const jobs = data.filter(queued);
+  const loading = data.filter(s => s.state === 'Starting').length;
+  const reason = jobs.find(s => typeof s.startWaitReason === 'string' && s.startWaitReason)?.startWaitReason;
+  const next = jobs.find(s => s.queuePosition === 1);
+  const line = [`${jobs.length} waiting`, loading && `${loading} starting`, next && `First in queue: ${next.name}`, reason].filter(Boolean).join(' · ');
+  setText(banner, jobs.length ? line : '');
+  banner.hidden = !jobs.length;
+}
+
+// What needs attention on a card, from what the list already says.
+function infoLine(s) {
+  const parts = [];
+  if (s.updateAvailable === true) parts.push('Update available');
+  if (s.state === 'Stopping' && Number.isSafeInteger(s.countdownSeconds)) parts.push(`Stopping in ${clock(s.countdownSeconds)}`);
+  return parts.join(' · ');
+}
+
+// The actions a server's state allows. A countdown that is under way can be called off.
+function actionsFor(s) {
+  const actions = has(ACTIONS, s.state) ? ACTIONS[s.state] : [];
+  if (queued(s)) {
+    return actions.filter(action => action === 'stop' || action === 'kill');
+  }
+  return s.state === 'Stopping' && Number.isSafeInteger(s.countdownSeconds) ? ['cancel', ...actions] : actions;
+}
+
+function updateButton(button, disabled) {
+  if (button.getAttribute('aria-disabled') !== String(disabled)) button.setAttribute('aria-disabled', String(disabled));
+  if ((button.title || '') !== watchOnly) {
+    button.title = watchOnly;
+    if (watchOnly) button.setAttribute('aria-describedby', 'note');
+    else button.removeAttribute('aria-describedby');
+  }
+}
+
+const kickDisabled = (entry, key) =>
+  listStale || !!entry.rosterStale || !!watchOnly || entry.state !== 'Running' || pendingKicks.has(key);
+
+function setKickButtons(entry) {
+  for (const [key, kick] of entry.kicks) {
+    updateButton(kick, kickDisabled(entry, key));
+  }
+}
+
+function clearRoster(entry) {
+  entry.kicks.clear();
+  entry.rosterStale = false;
+  entry.rosterKey = undefined;
+  entry.roster.replaceChildren();
+}
+
+// Expanded cards refresh on each poll. A changed count or a kick supersedes any older read.
+async function showPlayers(id) {
+  const entry = cards.get(id);
+  if (!entry || entry.card.hidden || !entry.players.open || listStale) return;
+  const mine = epoch;
+  cancelRead(entry, 'rosterRead');
+  const cut = new AbortController();
+  const request = { cut, limit: setTimeout(() => cut.abort(), FETCH_LIMIT), count: entry.playerCount };
+  entry.rosterRead = request;
+  let list, status;
+  try {
+    const r = await api(`servers/${encodeURIComponent(id)}`, cut.signal);
+    status = r.status;
+    if (r.ok) {
+      const details = await r.json();
+      if (details.id === undefined || details.id === id) list = details.players;
+    }
+  } catch { /* indicate failure below and try again on the next poll */ }
+  finally { clearTimeout(request.limit); }
+  if (mine !== epoch || cards.get(id) !== entry || entry.rosterRead !== request) return;
+  entry.rosterRead = undefined;
+  if (!entry.players.open) return;
+  if (status === 401) return signOut('Access refused. Connect again.');
+  if (!Array.isArray(list) || !list.every(p => p && typeof p.id === 'string')) {
+    clearRoster(entry);
+    const failure = document.createElement('li');
+    failure.textContent = 'Cannot refresh players. Trying again.';
+    entry.roster.append(failure);
+    return;
+  }
+  // Preserve keyboard focus when the roster is unchanged.
+  const rosterKey = JSON.stringify(list.map(p => [p.id, p.profileName, p.characterName]));
+  if (entry.rosterKey === rosterKey) {
+    if (entry.rosterStale) {
+      entry.rosterStale = false;
+      setKickButtons(entry);
+    }
+    return;
+  }
+  clearRoster(entry);
+  entry.rosterKey = rosterKey;
+  for (const p of list) {
+    const name = String(p.profileName || p.characterName || p.id);
+    const item = document.createElement('li');
+    item.textContent = `${name} `;
+    entry.roster.append(item);
+    const key = kickKey(id, p.id);
+    if (!/^[a-z0-9]+$/i.test(p.id) || entry.kicks.has(key)) continue;
+    const kick = document.createElement('button');
+    kick.textContent = 'Kick';
+    kick.setAttribute('aria-label', `Kick ${name}`);
+    entry.kicks.set(key, kick);
+    kick.onclick = () => {
+      if (cards.get(id) === entry && entry.kicks.get(key) === kick) return kickPlayer(id, p.id, name);
+    };
+    item.append(kick);
+  }
+  setKickButtons(entry);
+  if (!list.length) {
+    const none = document.createElement('li');
+    none.textContent = 'No players online.';
+    entry.roster.append(none);
+  }
+}
+
+// Never sent again by the page, like any other command.
+async function kickPlayer(id, player, name) {
+  const entry = cards.get(id);
+  const key = kickKey(id, player);
+  if (!entry || !entry.players.open || kickDisabled(entry, key) ||
+      !confirm(`${entry.serverName}\n\nKick ${name}? They can join again straight away.`)) return;
+  const mine = epoch;
+  pendingKicks.add(key);
+  setKickButtons(entry);
+  entry.status.textContent = `Kick ${name}: sending…`;
+  const cut = new AbortController();
+  const limit = setTimeout(() => cut.abort(), ACTION_LIMIT);
+  let text, refusedWatching;
+  try {
+    const r = await api(`servers/${encodeURIComponent(id)}/players/${encodeURIComponent(player)}/kick`, cut.signal, null);
+    if (mine !== epoch) return;
+    if (r.status === 401) return signOut('Access refused. Connect again.');
+    const e = await r.json().catch(() => undefined);
+    const refusal = e && [e.message, e.error].find(value => typeof value === 'string' && value.trim());
+    if (!r.ok) text = refusal || `That did not work (${r.status}).`;
+    else if (e?.status === 'completed' && e.action === 'kick' && e.id === id && e.playerId === player &&
+             typeof e.response === 'string' && typeof e.responseComplete === 'boolean') {
+      text = e.responseComplete ? 'sent. Check the player list to confirm.'
+        : 'sent, but the console reply may be incomplete. Check the player list to confirm.';
+    }
+    refusedWatching = watchOnlyRefusal(r, e, refusal);
+  } catch { /* an unreadable or missing reply leaves the outcome unknown */ }
+  finally {
+    clearTimeout(limit);
+    if (mine === epoch) {
+      pendingKicks.delete(key);
+      const current = cards.get(id);
+      if (current) setKickButtons(current);
+    }
+  }
+  if (mine !== epoch) return;
+  if (!text) text = `${cut.signal.aborted ? 'Timed out.' : 'No readable answer.'} The outcome is unknown. Check the player list before trying again.`;
+  if (refusedWatching) setAccess(refusedWatching);
+  if (cards.get(id) !== entry) return;
+  entry.status.textContent = `Kick ${name}: ${text}`;
+  await showPlayers(id);
+}
+
+function validList(data) {
+  if (!Array.isArray(data)) return false;
+  const ids = new Set();
+  return data.every(s => {
+    if (!s || typeof s.id !== 'string' || !s.id || s.id === '.' || s.id === '..' || ids.has(s.id) ||
+        (s.queuedAction != null && (typeof s.queuedAction !== 'string' || !s.queuedAction.trim())) ||
+        (s.queuePosition != null && (!s.queuedAction || !Number.isSafeInteger(s.queuePosition) || s.queuePosition < 1)) ||
+        typeof s.name !== 'string' || typeof s.state !== 'string' ||
+        !Number.isSafeInteger(s.playerCount) || s.playerCount < 0) return false;
+    ids.add(s.id);
+    return true;
+  });
+}
+
+async function load() {
+  stop();
+  if (document.hidden || !password) return;
+  if (listRequest) {
+    listRequest.followUp = true;
+    return;
+  }
+  let r, data;
+  // A request that never answers must not end the polling, so it is cut off and treated as unreachable.
+  const cut = new AbortController();
+  const limit = setTimeout(() => cut.abort(), FETCH_LIMIT);
+  const request = { cut, limit, followUp: false };
+  listRequest = request;
+  // A 429 is either the lockout after wrong passwords or, with its own error, the app being too busy to take
+  // another connection just now. Busy is not a refusal: the password stays and polling goes on.
+  let busy = false, missingPermission = false;
+  try {
+    r = await api('servers', cut.signal);
+    if (r.ok) data = await r.json();
+    else if (r.status === 429) busy = (await r.json().catch(() => undefined))?.error === 'too_many_requests';
+    else if (r.status === 403) missingPermission = (await r.json().catch(() => undefined))?.error === 'permission_required';
+  }
+  catch { /* handled below as unreachable or unreadable */ }
+  finally { clearTimeout(limit); }
+  // A new login cancels the old poll, but never resends or cancels an action on the wire.
+  if (listRequest !== request) return;
+  listRequest = undefined;
+  if (r && (r.status === 401 || r.status === 403 || (r.status === 429 && !busy))) {
+    if (missingPermission) return signOut('This operator key needs permission to read servers.');
+    return signOut(r.status === 429 ? 'Too many wrong passwords. Try again in a few minutes.' : r.status === 403 ? 'Remote access from this network is turned off.' : 'Wrong password or access key. Check it and connect again.');
+  }
+  if (!validList(data)) {
+    setStale(true);
+    const reason = !r ? 'Could not reach the app.' : busy ? 'The app is busy.' : !r.ok
+      ? `The app returned an error (${r.status}).` : 'The app sent an unreadable server list.';
+    // A busy app says how long to wait, in seconds.
+    const after = busy ? Number(r.headers?.get('Retry-After')) * 1000 : 0;
+    wait = Math.min(Math.max(wait * 2, Number.isFinite(after) ? after : 0), MAX_WAIT);
+    const stale = cards.size ? ' Controls are paused until server status refreshes.' : '';
+    note(`${reason}${stale} Retrying in ${Math.ceil(wait / 1000)} seconds.`);
+    return later();
+  }
+  // The old poll may predate the completed action. Do not render it in place of the next result.
+  if (request.followUp) return load();
+  wait = BASE;
+  const access = r.headers?.get('X-Hub-Access');
+  if (access === 'watch') setAccess('Watch only. You can view servers, players and history. To make changes, disconnect and use a key with Control access.');
+  else if (access === 'control') setAccess('');
+  if (!login.hidden) {
+    login.hidden = true;
+    disconnect.hidden = false;
+    pw.value = '';
+  }
+  // A successful login can arrive while hidden. Verify its snapshot again before allowing actions.
+  setStale(document.hidden);
+  note(watchOnly);
+  const count = data.length;
+  const running = data.filter(views.Running).length;
+  const online = data.reduce((sum, s) => sum + s.playerCount, 0);
+  connection.hidden = false;
+  setText(document.getElementById('running'), `${running} / ${count}`);
+  setText(document.getElementById('online'), String(online));
+  setText(document.getElementById('starting'), String(data.filter(views.Starting).length));
+  setText(document.getElementById('waiting'), String(data.filter(views.Waiting).length));
+  document.getElementById('empty').hidden = count !== 0;
+  showQueue(document.hidden ? [] : data);
+  render(data);
+  later();
+}
+
+function setButtons(id) {
+  const entry = cards.get(id);
+  if (!entry) return;
+  const disabled = actionsDisabled(id, entry);
+  if (menu?.entry === entry) {
+    if (menu.title !== entry.tab.title || menu.actions !== entry.actions || menu.hasPlayers !== !!entry.playerCount) closeMenu(true);
+    else for (const item of menu.commands) updateButton(item, disabled);
+  }
+  setKickButtons(entry);
+  entry.buttons.forEach(b => updateButton(b, disabled));
+}
+
+function setActions(entry, id, actions) {
+  const buttons = new Map();
+  for (const action of actions) {
+    let b = entry.buttons.get(action);
+    if (!b) {
+      b = document.createElement('button');
+      b.textContent = LABELS[action];
+      if (action === 'kill') b.className = 'kill';
+      if (action === 'start') b.className = 'go';
+      b.onclick = () => {
+        if (cards.get(id) === entry && entry.buttons.get(action) === b) return act(id, action);
+      };
+    }
+    buttons.set(action, b);
+  }
+  const lostFocus = [...entry.buttons].some(([action, b]) => !buttons.has(action) && document.activeElement === b);
+  for (const [action, b] of entry.buttons) if (!buttons.has(action)) b.remove();
+  // Insert around existing controls, rather than moving a focused button that already fits.
+  const primary = buttons.has('stop') ? ['restart', 'stop'] : buttons.has('cancel') ? ['cancel'] : [...buttons.keys()];
+  for (const [parent, keys, anchor] of [[entry.actionsBar, primary, entry.open], [entry.extras, ['update', 'kill'], null]]) {
+    let before = anchor;
+    for (const action of [...keys].reverse()) {
+      const b = buttons.get(action);
+      if (!b || (parent === entry.extras && primary.includes(action))) continue;
+      const focused = document.activeElement === b;
+      if (focused && parent === entry.extras && parent.hidden) entry.open.focus({ preventScroll: true });
+      if (b.parentNode !== parent || b.nextSibling !== before) parent.insertBefore(b, before);
+      if (focused && document.activeElement !== b && !parent.hidden) b.focus({ preventScroll: true });
+      before = b;
+    }
+  }
+  entry.buttons = buttons;
+  if (lostFocus) entry.card.focus({ preventScroll: true });
+}
+
+function expand(entry, expanded) {
+  entry.open.setAttribute('aria-expanded', String(expanded));
+  setText(entry.open, expanded ? 'Close' : 'Open');
+  entry.extras.hidden = entry.history.hidden = !expanded;
+  entry.players.hidden = !expanded || (!entry.playerCount && !entry.players.open);
+  if (!expanded) {
+    entry.players.open = false;
+    entry.history.open = false;
+  }
+}
+
+function cell(tag, cls) {
+  const element = document.createElement(tag);
+  element.className = cls;
+  return element;
+}
+
+// Keep the same action button across state transitions where that action is still available.
+function render(servers) {
+  currentOrder = servers.map(s => s.id);
+  const list = document.getElementById('list');
+  const seen = new Set();
+  servers.forEach((s, i) => {
+    seen.add(s.id);
+    let entry = cards.get(s.id);
+    if (!entry) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.tabIndex = -1;
+      card.setAttribute('role', 'group');
+      // The id is permanent, so a button always reaches this server however the list changes.
+      card.title = `Server id ${s.id}`;
+      const heading = document.createElement('div');
+      heading.className = 'name';
+      const name = document.createElement('strong');
+      const stateLabel = document.createElement('b');
+      const identity = document.createElement('div');
+      const map = document.createElement('span');
+      const stateBox = cell('div', 'state');
+      const onlineCount = cell('span', 'metric online');
+      const cpu = cell('span', 'metric cpu');
+      const memory = cell('span', 'metric memory');
+      const actionsBar = cell('div', 'actions');
+      const open = document.createElement('button');
+      const more = cell('button', 'more');
+      more.textContent = '⋯';
+      more.title = 'More actions';
+      more.setAttribute('aria-haspopup', 'menu');
+      more.setAttribute('aria-controls', 'server-menu');
+      more.setAttribute('aria-expanded', 'false');
+      actionsBar.append(open, more);
+      const extras = cell('div', 'extras');
+      const facts = cell('div', 'facts');
+      const fields = {};
+      for (const key of ['Players', 'Map', 'Uptime', 'CPU', 'Memory', 'Mods', 'Game version', 'Build']) {
+        const tile = document.createElement('div');
+        tile.textContent = key;
+        fields[key] = document.createElement('strong');
+        tile.append(fields[key]);
+        facts.append(tile);
+      }
+      const queueTag = document.createElement('em');
+      queueTag.className = 'queue-tag';
+      const uptime = cell('span', 'uptime');
+      const subtitle = document.createElement('small');
+      subtitle.append(map, uptime);
+      identity.append(name, subtitle);
+      heading.append(identity);
+      const feedback = document.createElement('div');
+      feedback.className = 'feedback';
+      const status = document.createElement('div');
+      status.setAttribute('role', 'status');
+      const errors = document.createElement('ul');
+      errors.setAttribute('aria-live', 'polite');
+      feedback.append(status, errors);
+      const info = document.createElement('div');
+      info.className = 'info';
+      // A native disclosure, so it opens from the keyboard and is announced by screen readers.
+      const players = document.createElement('details');
+      players.className = 'players';
+      const summary = document.createElement('summary');
+      const roster = document.createElement('ul');
+      players.append(summary, roster);
+      stateBox.append(stateLabel, info);
+      card.append(heading, stateBox, onlineCount, cpu, memory, actionsBar, extras, feedback, facts, players);
+      const history = historyDetails(s.id);
+      card.append(history);
+      entry = { card, name, stateLabel, onlineCount, feedback, status, errors, info, players, summary, roster, history, buttons: new Map(), actions: '', playerCount: 0, kicks: new Map() };
+      Object.assign(entry, { heading, map, uptime, queueTag, cpu, memory, actionsBar, open, extras, fields });
+      open.onclick = () => navigate(currentServer === s.id ? undefined : s.id);
+      const tab = document.createElement('button');
+      const caption = document.createElement('span');
+      const tabName = document.createElement('div');
+      const tabState = document.createElement('small');
+      caption.append(tabName, tabState);
+      tab.append(document.createElement('i'), caption);
+      tab.onclick = () => navigate(s.id);
+      Object.assign(entry, { tab, tabName, tabState, more });
+      bindMenu(entry, s.id);
+      expand(entry, false);
+      players.ontoggle = () => {
+        if (cards.get(s.id) !== entry) return;
+        if (players.open) return showPlayers(s.id);
+        cancelRead(entry, 'rosterRead');
+        clearRoster(entry);
+      };
+      cards.set(s.id, entry);
+    }
+    if (entry.state !== s.state) {
+      cancelCardReads(entry);
+    }
+    else if (entry.playerCount !== s.playerCount) clearRoster(entry);
+    entry.state = s.state;
+    entry.snapshot = s;
+    const label = queueLabel(s);
+    const showPosition = label && s.state === 'Stopped';
+    setText(entry.stateLabel, showPosition ? label : s.state);
+    const state = showPosition ? 'Queued' : s.state;
+    const tabStatus = showPosition ? label : s.state;
+    setText(entry.tabState, tabStatus);
+    entry.tab.title = `${s.name} · ${tabStatus}`;
+    entry.more.setAttribute('aria-label', `More actions for ${s.name}`);
+    entry.tab.setAttribute('aria-label', entry.tab.title);
+    entry.tab.setAttribute('data-state', state);
+    if (tabs.children[i] !== entry.tab) {
+      const focused = document.activeElement === entry.tab;
+      tabs.insertBefore(entry.tab, tabs.children[i] || null);
+      if (focused) entry.tab.focus({ preventScroll: true });
+    }
+    if (entry.stateLabel.getAttribute('data-state') !== state) entry.stateLabel.setAttribute('data-state', state);
+    if (s.state === 'Running' && label) {
+      setText(entry.queueTag, label);
+      if (!entry.queueTag.parentNode) entry.stateLabel.parentNode.insertBefore(entry.queueTag, entry.info);
+    } else if (entry.queueTag.parentNode) entry.queueTag.remove();
+    entry.refreshing = false;
+    if (entry.serverName !== s.name) {
+      entry.serverName = s.name;
+      entry.name.textContent = s.name;
+      badge(s.name, entry.heading, entry.tab);
+      entry.heading.title = s.name;
+      setText(entry.tabName, s.name);
+      entry.open.setAttribute('aria-label', `Server details for ${s.name}`);
+      entry.card.setAttribute('aria-label', s.name);
+    }
+    const mapName = typeof s.map === 'string' ? s.map.replace(/_WP$/i, '').replace(/_/g, ' ') : '';
+    setText(entry.map, mapName);
+    const capacity = Number.isSafeInteger(s.maxPlayers) && s.maxPlayers > 0 ? s.maxPlayers : null;
+    setText(entry.onlineCount, capacity ? `${s.playerCount} / ${capacity}` : `${s.playerCount} online`);
+    const running = s.state === 'Running';
+    entry.card.setAttribute('data-running', String(running));
+    const cpu = running && finite(s.cpu) && s.cpu >= 0 ? (s.cpu < 1 ? '< 1%' : Math.round(s.cpu) + '%') : '–';
+    const memory = running && finite(s.memory) && s.memory > 0 ? bytes(s.memory) : '–';
+    setText(entry.cpu, cpu);
+    setText(entry.memory, memory);
+    entry.onlineCount.setAttribute('aria-label', `Online ${entry.onlineCount.textContent}`);
+    entry.cpu.setAttribute('aria-label', `CPU ${cpu}`);
+    entry.memory.setAttribute('aria-label', `Memory ${memory}`);
+    entry.actionsBar.setAttribute('data-busy', String(['Starting', 'Updating', 'Installing', 'Busy'].includes(s.state)));
+    const uptime = running && Number.isSafeInteger(s.uptimeSeconds) ? upFor(s.uptimeSeconds) : '';
+    setText(entry.uptime, uptime ? `Up ${uptime}` : '');
+    const facts = { Players: entry.onlineCount.textContent, Map: mapName, Uptime: uptime, CPU: running && cpu,
+      Memory: running && memory, Mods: s.modCount, 'Game version': s.gameVersion, Build: s.installedBuild };
+    for (const [key, value] of Object.entries(facts)) {
+      const field = entry.fields[key];
+      field.parentNode.hidden = !value && value !== 0;
+      setText(field, field.parentNode.hidden ? '' : String(value));
+    }
+    const line = infoLine(s);
+    entry.info.setAttribute('data-alert', String(s.updateAvailable === true || s.state === 'Stopping'));
+    entry.info.setAttribute('data-update', String(s.updateAvailable === true));
+    if (entry.info.textContent !== line) entry.info.textContent = line;
+    if (entry.info.hidden !== !line) entry.info.hidden = !line;
+    const online = `Players (${s.playerCount})`;
+    if (entry.summary.textContent !== online) entry.summary.textContent = online;
+    const hidePlayers = entry.extras.hidden || (s.playerCount === 0 && !entry.players.open);
+    if (entry.players.hidden !== hidePlayers) entry.players.hidden = hidePlayers;
+    entry.playerCount = s.playerCount;
+    const actions = actionsFor(s);
+    if (entry.actions !== actions.join()) {
+      entry.actions = actions.join();
+      setActions(entry, s.id, actions);
+    }
+    setButtons(s.id);
+    if (list.children[i] !== entry.card) {
+      const focused = document.activeElement;
+      list.insertBefore(entry.card, list.children[i] || null);
+      if (focused && entry.card.contains(focused) && document.activeElement !== focused) focused.focus({ preventScroll: true });
+    }
+  });
+  for (const [id, entry] of cards) if (!seen.has(id)) {
+    releaseCard(entry);
+    entry.tab.remove();
+    entry.card.remove();
+    cards.delete(id);
+  }
+  filterServers();
+  for (const [id, entry] of cards) {
+    if (entry.players.open && entry.rosterRead?.count !== entry.playerCount) showPlayers(id);
+  }
+}
+// History: a server's players, CPU and memory over time, read when opened and each minute while open.
+const HISTORY_RANGES = [['1h', '1 hour'], ['24h', '24 hours'], ['7d', '7 days'], ['30d', '30 days']];
+const HISTORY_EVERY = 60000;
+const SVG = 'http://www.w3.org/2000/svg';
+const bytes = n => {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let unit = 0;
+  while (n >= 1024 && unit < units.length - 1) { n /= 1024; unit++; }
+  return `${n.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+};
+const HISTORY_METRICS = [
+  { key: 'players', name: 'Players', unit: 'online at once', colour: '#f7b83d', shown: v => Number.isInteger(v) ? String(v) : v.toFixed(1) },
+  { key: 'cpu', name: 'CPU', unit: 'percent of all cores', colour: '#7ccaff', shown: v => `${v.toFixed(1)}%` },
+  { key: 'memory', name: 'Memory', unit: 'in RAM', colour: '#6cdcb1', shown: bytes },
+];
+const finite = v => typeof v === 'number' && Number.isFinite(v);
+const measured = s => !!s && HISTORY_METRICS.every(m => finite(s[m.key]) && s[m.key] >= 0);
+const validHistory = h => !!h && finite(h.from) && finite(h.to) && h.to > h.from && finite(h.stepSeconds) && h.stepSeconds > 0
+  && Array.isArray(h.points) && h.points.length <= 1000 && h.points.every(p => measured(p) && finite(p.at))
+  && measured(h.peak) && measured(h.average) && (h.latest === null || measured(h.latest));
+const when = (seconds, options) => new Date(seconds * 1000).toLocaleString([], options);
+
+function historyDetails(id) {
+  // A native disclosure, as the players list is.
+  const box = document.createElement('details');
+  box.className = 'history';
+  const summary = document.createElement('summary');
+  summary.textContent = 'History';
+  const ranges = document.createElement('div');
+  ranges.className = 'ranges';
+  ranges.setAttribute('role', 'group');
+  ranges.setAttribute('aria-label', 'Time range');
+  box.range = '1h';
+  box.buttons = HISTORY_RANGES.map(([key, label]) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.setAttribute('aria-pressed', String(key === box.range));
+    b.onclick = () => {
+      box.range = key;
+      box.buttons.forEach((other, i) => other.setAttribute('aria-pressed', String(HISTORY_RANGES[i][0] === key)));
+      box.shown = false;
+      showHistory(id, box);
+    };
+    return b;
+  });
+  ranges.append(...box.buttons);
+  box.state = document.createElement('p');
+  box.state.setAttribute('role', 'status');
+  box.charts = document.createElement('div');
+  box.charts.className = 'charts';
+  box.append(summary, ranges, box.state, box.charts);
+  box.ask = 0;
+  box.ontoggle = () => {
+    // Closing drops a read still out; opening starts the only one that counts.
+    box.ask++;
+    clearTimeout(box.again);
+    cancelRead(box, 'read');
+    if (box.open) showHistory(id, box);
+  };
+  return box;
+}
+
+async function showHistory(id, box) {
+  clearTimeout(box.again);
+  cancelRead(box, 'read');
+  // Each read replaces any earlier one, so only the newest answer is drawn and schedules the next.
+  const ask = ++box.ask, mine = epoch, range = box.range;
+  const current = () => mine === epoch && box.ask === ask && box.open && box.range === range && !!cards.get(id)?.card.contains(box);
+  if (!current()) return;
+  const again = () => { box.again = setTimeout(() => showHistory(id, box), HISTORY_EVERY); };
+  if (document.hidden || cards.get(id).card.hidden) return again();
+  const label = HISTORY_RANGES.find(([key]) => key === range)[1];
+  if (!box.shown) {
+    box.charts.replaceChildren();
+    box.state.textContent = 'Reading the history…';
+  }
+  const cut = new AbortController();
+  const limit = setTimeout(() => cut.abort(), FETCH_LIMIT);
+  box.read = { cut, limit };
+  let data, status;
+  try {
+    const r = await api(`servers/${encodeURIComponent(id)}/history?range=${range}`, cut.signal);
+    status = r.status;
+    if (r.ok) data = await r.json();
+  } catch { /* said below */ }
+  finally { clearTimeout(limit); }
+  // Another range was chosen, the list closed, or Connect pressed again meanwhile.
+  if (!current()) return;
+  box.read = undefined;
+  if (status === 401) return signOut('Access refused. Connect again.');
+  if (!validHistory(data) || data.id !== id || data.range !== range) {
+    box.state.textContent = 'The history couldn\'t be read. Trying again in a minute.';
+  } else if (!data.points.length) {
+    box.shown = true;
+    box.charts.replaceChildren();
+    box.state.textContent = `No history yet for the last ${label}. It builds up while the server runs.`;
+  } else {
+    box.shown = true;
+    box.state.textContent = '';
+    box.charts.replaceChildren();
+    box.charts.append(...HISTORY_METRICS.map(m => historyChart(data, m, label)));
+  }
+  again();
+}
+
+// One metric as a line, with its scale and times beside it as text, so they stay readable at any width.
+function historyChart(data, m, label) {
+  const text = (tag, words, className) => {
+    const element = document.createElement(tag);
+    element.textContent = words;
+    if (className) element.className = className;
+    return element;
+  };
+  const peak = data.peak[m.key];
+  const top = m.key === 'players' ? Math.max(1, Math.ceil(peak * 1.2)) : Math.max(1, peak * 1.2);
+  const words = `Latest ${data.latest ? m.shown(data.latest[m.key]) : 'none'}, peak ${m.shown(peak)}, average ${m.shown(data.average[m.key])}`;
+  const span = data.to - data.from;
+  const x = p => (Math.min(p.at + data.stepSeconds / 2, data.to) - data.from) / span * 1000;
+  const y = p => 100 - p[m.key] / top * 100;
+  // A gap where no samples came, as the server was stopped. A lone point is drawn as a dot.
+  const d = data.points.map((p, i) => i === 0 || p.at - data.points[i - 1].at > data.stepSeconds + 120
+    ? `M${x(p).toFixed(1)} ${y(p).toFixed(1)}h0` : `L${x(p).toFixed(1)} ${y(p).toFixed(1)}`).join('');
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 1000 100');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `${m.name} over the last ${label}: ${words}`);
+  const line = document.createElementNS(SVG, 'path');
+  const marker = document.createElementNS(SVG, 'path');
+  for (const [shape, colour] of [[line, m.colour], [marker, '#c3c7d1']]) {
+    shape.setAttribute('fill', 'none');
+    shape.setAttribute('stroke', colour);
+    shape.setAttribute('stroke-width', '2');
+    shape.setAttribute('stroke-linecap', 'round');
+    shape.setAttribute('vector-effect', 'non-scaling-stroke');
+  }
+  line.setAttribute('d', d);
+  svg.append(line, marker);
+  const axis = text('div', '', 'axis');
+  axis.append(text('span', m.shown(top)), text('span', m.shown(0)));
+  const plot = text('div', '', 'plot');
+  plot.append(axis, svg);
+  const short = data.to - data.from <= 86400;
+  const times = text('div', '', 'times');
+  const time = seconds => text('span', when(seconds, short ? { hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short' }));
+  // A middle time too, so a week or a month reads without pointing at it.
+  times.append(time(data.from), time(data.from + (data.to - data.from) / 2), text('span', 'Now'));
+  const value = text('p', words);
+  // The value under the pointer or finger, in the line under the chart.
+  let selected;
+  svg.onpointermove = e => {
+    const rect = svg.getBoundingClientRect();
+    const at = (e.clientX - rect.left) / rect.width * 1000;
+    const p = data.points.reduce((best, p) => Math.abs(x(p) - at) < Math.abs(x(best) - at) ? p : best);
+    if (p === selected) return;
+    selected = p;
+    marker.setAttribute('d', `M${x(p).toFixed(1)} 0V100`);
+    value.textContent = `${when(p.at, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}: ${m.shown(p[m.key])}`;
+  };
+  svg.onpointerleave = () => {
+    selected = undefined;
+    marker.setAttribute('d', '');
+    value.textContent = words;
+  };
+  const figure = text('figure', '', 'chart');
+  const caption = text('figcaption', '');
+  caption.append(text('b', m.name), text('span', m.unit));
+  figure.append(caption, plot, times, value);
+  return figure;
+}
+
+login.onsubmit = e => {
+  e.preventDefault();
+  showPassword(false);
+  password = pw.value;
+  watchOnly = '';
+  epoch++;
+  stop();
+  cancelListRequest();
+  clearList();
+  setStale(true);
+  wait = BASE;
+  if (!password) return signOut('Enter a password or access key.');
+  // Sent as typed, this would fail in the browser and look like the app can't be reached.
+  const unsendable = UNSENDABLE(password);
+  if (unsendable) return signOut(unsendable);
+  note('Connecting…');
+  load();
+};
+</script>
+</html>

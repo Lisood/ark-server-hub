@@ -1,0 +1,6 @@
+[Unit]
+Description=CPU weight 100 for ARK game %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl set-property --runtime ark-hub-game@%i.service CPUWeight=100

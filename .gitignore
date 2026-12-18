@@ -1,0 +1,22 @@
+target/
+shots/
+dist/
+
+__pycache__/
+
+# Private signing material stays outside this checkout, even when encrypted.
+*.dpapi
+*.key
+*.minisign-secret-key
+
+# Working notes and scratch files that no commit or release should pick up.
+CODE_REVIEW_LIVE.md
+ASADedicatedManager-feature-gaps.md
+
+/CODE_REVIEW.md
+/FINDINGS.md
+/MECHANICS.md
+/mechanics.json
+/reference/
+/.hallmark/
+/tools/linux-evidence/desktop/*/

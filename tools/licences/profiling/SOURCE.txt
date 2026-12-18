@@ -1,0 +1,4 @@
+The licence files in this folder are copied unchanged from https://github.com/aclysma/profiling at the commit
+8271551172eb6fa4cba47369aedd93790c623df9, which the crate below was published from. The crate is published
+without them, and tools/package.py uses them for this exact version only.
+crate profiling 1.0.18

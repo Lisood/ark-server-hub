@@ -1,0 +1,44 @@
+[Unit]
+Description=Ark Server Hub
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=arkhub
+Group=ark-server-hub
+SupplementaryGroups=ark-server-hub
+ExecStart=/opt/ark-server-hub/current/ark-server-hubd
+Sockets=ark-server-hub-web.socket ark-server-hub-feed.socket
+UMask=0077
+LimitCORE=1
+KillMode=mixed
+OOMPolicy=continue
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+# systemd cannot filter the mode inside openat2's argument, so this setting would block openat2 entirely.
+RestrictSUIDSGID=no
+RestrictRealtime=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RuntimeDirectory=ark-server-hub
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=ark-server-hub
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5s
+# the codes for lock held, schema too new, bad zone and bad state folder
+RestartPreventExitStatus=64 65 66 67
+WatchdogSec=60
+WatchdogSignal=SIGKILL
+TimeoutStartSec=10min
+TimeoutStopSec=12min
+
+[Install]
+WantedBy=multi-user.target

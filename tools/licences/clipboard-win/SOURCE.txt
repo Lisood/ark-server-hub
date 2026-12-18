@@ -1,0 +1,4 @@
+The licence file in this folder is copied unchanged from https://github.com/DoumanAsh/clipboard-win at the commit
+ed27008ae5d1f10cfbb266de039f0fb35fd05a56, which the crate below was published from. The crate is published
+without it, and tools/package.py uses it for this exact version only.
+crate clipboard-win 5.4.3

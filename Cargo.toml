@@ -1,0 +1,108 @@
+[package]
+name = "ark-server-hub"
+default-run = "ark-server-hub"
+version = "0.1.0-beta.1"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+description = "Free, open-source server manager for ARK: Survival Ascended"
+publish = false
+# A new file in src/bin must not become a target that needs no feature.
+autobins = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rfd", "dep:wgpu"]
+headless = []
+
+[[bin]]
+name = "ark-server-hub"
+path = "src/main.rs"
+required-features = ["desktop"]
+test = false
+
+[[bin]]
+name = "ark-server-hubd"
+path = "src/bin/hubd.rs"
+required-features = ["headless"]
+test = false
+
+[[bin]]
+name = "ark-server-hubctl"
+path = "src/bin/hubctl.rs"
+
+[dependencies]
+# `clipboard` reaches the Windows clipboard, `accesskit` publishes the widget tree to screen readers
+# and `links` opens help links in the browser. Without them egui keeps a private
+# clipboard string, Narrator sees nothing and links only log. Each needs a manual check on a real desktop.
+# Every eframe, rfd and wgpu entry stays optional, or headless on Linux would pull in the GUI.
+eframe = { version = "0.37", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit", "links"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["json", "gzip"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+crc32fast = "1.5"
+# Keep the existing calendar and DST API on the maintained fork (RUSTSEC-2026-0543).
+chrono = { package = "sad-chrono", version = "0.5.2", default-features = false, features = ["clock"] }
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = { version = "0.17", optional = true, default-features = false }
+rusqlite = { version = "0.42.0", features = ["bundled"] }
+# Already pulled in by egui; a direct dependency only so its warnings can be sent to hub.log.
+log = "0.4"
+# Unpacks Mesa, which is only published as 7z, on a PC with no graphics card (see mesa.rs).
+sevenz-rust2 = { version = "0.25", default-features = false }
+# Computes the SHA-256 of that download.
+ring = "0.17"
+# Serves the web page over HTTPS. rcgen makes the page's own self-signed certificate.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.37", optional = true, default-features = false, features = ["wgpu_no_default_features"] }
+# DirectX 12 only, for when OpenGL 2.0 isn't there (a Windows server with no graphics card or over
+# Remote Desktop): Windows' own software renderer then draws the window.
+wgpu = { version = "30", optional = true, default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+tungstenite = { version = "0.28", features = ["native-tls"] }
+# Windows' own certificate trust for outgoing HTTPS (REL-19).
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+constant_time_eq = "0.6.2"
+eframe = { version = "0.37", optional = true, default-features = false, features = ["x11", "wayland"] }
+rfd = { version = "0.17", optional = true, default-features = false, features = ["xdg-portal", "wayland"] }
+tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+# No OpenSSL on Linux: rustls with ring, which the web page already uses.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# openat2, renameat2, statx, name_to_handle_at, file leases and pidfd for src/linux (std has none of them).
+libc = "0.2.191"
+
+[build-dependencies]
+embed-resource = "3"
+
+# CI runs clippy with -D warnings, so "warn" here fails the build too.
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "warn"
+
+# Debug builds still optimise the libraries (egui, its painter, TLS, image decoding), so the window
+# doesn't burn CPU drawing; the app's own code stays quick to build and debug.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# Line tables go to a PDB beside the exe, which tools/package.py keeps for each release and leaves out of the zip, so a crash's
+# stack in hub.log can be turned into function names and lines. The exe itself carries no symbols.
+strip = "none"
+debug = "line-tables-only"
+split-debuginfo = "packed"
+# Unwind, so the supervisor's catch_unwind can keep the app running after a bug.
+panic = "unwind"

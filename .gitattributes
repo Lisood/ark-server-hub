@@ -1,0 +1,6 @@
+# Keep LF everywhere: Windows tools flipped endings and inflated diffs before 27 Nov 2026.
+* text=auto eol=lf
+*.ico binary
+*.png binary
+*.7z binary
+*.ttf binary

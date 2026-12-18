@@ -1,0 +1,45 @@
+"AppState"
+{
+	"appid"		"2430930"
+	"Universe"		"1"
+	"name"		"ARK: Survival Ascended Dedicated Server"
+	"StateFlags"		"4"
+	"installdir"		"ARK Survival Ascended Dedicated Server"
+	"LastUpdated"		"1795536146"
+	"LastPlayed"		"0"
+	"SizeOnDisk"		"12331678614"
+	"StagingSize"		"0"
+	"buildid"		"26164521"
+	"LastOwner"		"0"
+	"DownloadType"		"1"
+	"UpdateResult"		"0"
+	"BytesToDownload"		"5384089056"
+	"BytesDownloaded"		"5384089056"
+	"BytesToStage"		"12109949388"
+	"BytesStaged"		"12109949388"
+	"TargetBuildID"		"26164521"
+	"AutoUpdateBehavior"		"0"
+	"AllowOtherDownloadsWhileRunning"		"0"
+	"ScheduledAutoUpdate"		"0"
+	"InstalledDepots"
+	{
+		"1004"
+		{
+			"manifest"		"7604377918839582995"
+			"size"		"67863136"
+		}
+		"2430931"
+		{
+			"manifest"		"2129055993456720667"
+			"size"		"12263815478"
+		}
+	}
+	"UserConfig"
+	{
+		"BetaKey"		"public_test_realm"
+	}
+	"MountedConfig"
+	{
+		"BetaKey"		"public_test_realm"
+	}
+}

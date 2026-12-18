@@ -1,0 +1,37 @@
+"depots"
+{
+		"2430931"
+		{
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"6268348989345964786"
+					"size"		"12244009375"
+					"download"		"9384705328"
+				}
+				"public_test_realm"
+				{
+					"gid"		"2129055993456720667"
+					"size"		"12263815478"
+					"download"		"9381155488"
+				}
+			}
+		}
+		"branches"
+		{
+			"public"
+			{
+				"buildid"		"26749470"
+				"timeupdated"		"1795025910"
+				"timebuildupdated"		"1794977570"
+			}
+			"public_test_realm"
+			{
+				"buildid"		"26164521"
+				"description"		"Try out the new stuff"
+				"timeupdated"		"1792778215"
+				"timebuildupdated"		"1792770733"
+			}
+		}
+}

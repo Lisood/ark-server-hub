@@ -1,0 +1,33 @@
+[Unit]
+Description=ARK game %i
+After=network.target ark-server-hub.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=arkhub
+Group=arkhub
+UMask=0077
+# Leave only the launch records and X authority visible under the Hub's state root.
+TemporaryFileSystem=/var/lib/ark-server-hub:ro /run/ark-server-hub:ro /run/dbus:ro
+BindPaths=/var/lib/ark-server-hub/games
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+LimitCORE=1
+LimitNOFILE=524288
+CPUWeight=100
+ExecStart=/opt/ark-server-hub/current/ark-server-hubctl game-run %i
+ExecStop=/opt/ark-server-hub/current/ark-server-hubctl game-stop %i
+TimeoutStopSec=15min
+TimeoutStopFailureMode=kill
+Restart=no
+KillMode=control-group
+OOMPolicy=stop
+ManagedOOMPreference=avoid
+StandardOutput=null
+StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+

@@ -1,0 +1,740 @@
+{
+  "servers": [
+    {
+      "name": "Alpha",
+      "folder": "C:\\ASA\\Servers\\Alpha",
+      "map": "TheIsland_WP",
+      "port": 7777,
+      "rcon_port": 27020,
+      "udp_port": null,
+      "rcon_enabled": true,
+      "rcon_password": {
+        "dpapi_v1": "<sealed>"
+      },
+      "max_players": 40,
+      "battleye": true,
+      "multihome_ip": "",
+      "active_event": "",
+      "manual_event_mod": null,
+      "event_colour_chance": null,
+      "auto_managed_mods": true,
+      "mods": [
+        731604991,
+        928708
+      ],
+      "mod_names": {},
+      "disabled_mods": [
+        928708
+      ],
+      "passive_mods": [
+        731604991
+      ],
+      "clean_mods_on_start": false,
+      "reset_mods_on_restart": false,
+      "restart_on_mod_update": false,
+      "platforms": [
+        "PC"
+      ],
+      "force_respawn_dinos": false,
+      "respawn_after_restart": false,
+      "memory_restart_gb": 0,
+      "advanced_messages": false,
+      "no_wild_babies": false,
+      "no_game_analytics": true,
+      "no_hang_detection": false,
+      "no_anti_speed_hack": false,
+      "clamp_item_quality": false,
+      "wipe_tinker_exploit": false,
+      "wipe_tinker_exploit_no_dinos": false,
+      "clear_item_traits": false,
+      "exclusive_join": false,
+      "cluster_id": "main",
+      "cluster_dir": "D:\\ASA Clusters",
+      "extra_args": "?AltSaveDirectoryName=Save1 -foo=bar",
+      "use_server_api": false,
+      "auto_start": false,
+      "auto_update": false,
+      "update_check_minutes": 0,
+      "update_warn_minutes": null,
+      "startup_timeout_minutes": 0,
+      "rollback_manifest": "",
+      "skip_multi": false,
+      "restart_enabled": true,
+      "restart_time": "04:30",
+      "restarts_per_day": 1,
+      "auto_times": true,
+      "manual_times": [],
+      "restart_days": 127,
+      "restart_update": true,
+      "warning_times": "",
+      "restart_every_hours": 0,
+      "dino_wipe": false,
+      "dino_wipe_minutes": 60,
+      "omit_start": false,
+      "countdown_command": "",
+      "shutdown_command": "",
+      "backup_minutes": 15,
+      "max_backups": 100,
+      "settings_backup": false,
+      "settings_backup_minutes": 60,
+      "settings_backup_keep": 10,
+      "player_backup": false,
+      "player_backup_keep": 10,
+      "advanced_backups": true,
+      "include_profiles": true,
+      "include_cluster": false,
+      "tiered_backups": false,
+      "keep_all_hours": 4,
+      "per_day_days": 3,
+      "per_day": 4,
+      "daily_days": 7,
+      "webhook_url": "<sealed>",
+      "alerts": [
+        {
+          "enabled": true,
+          "message": "Startup in progress",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "Ready for players",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "Shutdown in progress",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "Server offline",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "Update in progress",
+          "hook": ""
+        },
+        {
+          "enabled": false,
+          "message": "",
+          "hook": ""
+        },
+        {
+          "enabled": false,
+          "message": "",
+          "hook": ""
+        },
+        {
+          "enabled": false,
+          "message": "",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "No response from the server",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "",
+          "hook": ""
+        }
+      ],
+      "session_name": "My ARK Server",
+      "server_password": {
+        "dpapi_v1": "<sealed>"
+      },
+      "motd": "",
+      "motd_seconds": 30,
+      "firewall_rule": true,
+      "console_timestamps": true,
+      "broadcast_mod": false,
+      "cpu_mask": 0,
+      "cpu_extra": [],
+      "priority": 0,
+      "messages": [],
+      "endpoint": "",
+      "tool_access": 0,
+      "dynamic_enabled": false,
+      "dynamic_base": "",
+      "dynamic_tuning": "",
+      "dynamic_profiles": [],
+      "dynamic_paused": false,
+      "dynamic_override_id": "",
+      "dynamic_override_until": null,
+      "schedule_events": false,
+      "events": [
+        {
+          "name": "Love Ascended",
+          "code": "927084",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            2,
+            12
+          ],
+          "end": [
+            2,
+            19
+          ]
+        },
+        {
+          "name": "Eggcellent Adventure",
+          "code": "877745",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            4,
+            16
+          ],
+          "end": [
+            4,
+            30
+          ]
+        },
+        {
+          "name": "Anniversary Event",
+          "code": "Birthday",
+          "is_mod": false,
+          "scheduled": true,
+          "start": [
+            6,
+            5
+          ],
+          "end": [
+            6,
+            17
+          ]
+        },
+        {
+          "name": "Summer Bash",
+          "code": "927091",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            7,
+            2
+          ],
+          "end": [
+            7,
+            17
+          ]
+        },
+        {
+          "name": "Fear Ascended",
+          "code": "877752",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            10,
+            29
+          ],
+          "end": [
+            11,
+            12
+          ]
+        },
+        {
+          "name": "Turkey Trial",
+          "code": "927083",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            11,
+            25
+          ],
+          "end": [
+            12,
+            8
+          ]
+        },
+        {
+          "name": "Winter Wonderland",
+          "code": "927090",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            12,
+            19
+          ],
+          "end": [
+            1,
+            5
+          ]
+        }
+      ],
+      "wipe_day": 0,
+      "wipe_weeks": false,
+      "wipe_frequency": 1,
+      "next_wipe": null,
+      "manage_admins": false,
+      "admin_link_written": false,
+      "admin_list_written": "",
+      "admins": [],
+      "history": [],
+      "ark_version": "",
+      "ark_version_stamp": 0,
+      "tab_order": 0,
+      "custom_map": false,
+      "map_mod": null,
+      "saved_maps": [],
+      "hide_from_status": false,
+      "backup_dir": "E:\\Backups\\Alpha",
+      "auto_update_api": false,
+      "api_version": "",
+      "dev_mods": [],
+      "pause_messages": false,
+      "alert_folder_name": false,
+      "alert_ten_seconds": false,
+      "admin_tags": "",
+      "broadcast_mod_id": 950341,
+      "broadcast_command": "ScriptCommand BroadcastMessage",
+      "pending_files": [],
+      "pending_ini": [
+        [
+          "GameUserSettings.ini",
+          "ServerSettings",
+          "XPMultiplier",
+          {
+            "dpapi_v1": "<sealed>"
+          }
+        ]
+      ],
+      "lock_ini": true
+    },
+    {
+      "name": "Beta",
+      "folder": "C:\\ASA\\Servers\\Beta",
+      "map": "TheIsland_WP",
+      "port": 7787,
+      "rcon_port": 27030,
+      "udp_port": 7788,
+      "rcon_enabled": true,
+      "rcon_password": "",
+      "max_players": 32,
+      "battleye": false,
+      "multihome_ip": "192.168.1.50",
+      "active_event": "",
+      "manual_event_mod": null,
+      "event_colour_chance": null,
+      "auto_managed_mods": true,
+      "mods": [],
+      "mod_names": {},
+      "disabled_mods": [],
+      "passive_mods": [],
+      "clean_mods_on_start": false,
+      "reset_mods_on_restart": false,
+      "restart_on_mod_update": false,
+      "platforms": [
+        "PC"
+      ],
+      "force_respawn_dinos": true,
+      "respawn_after_restart": false,
+      "memory_restart_gb": 0,
+      "advanced_messages": false,
+      "no_wild_babies": false,
+      "no_game_analytics": true,
+      "no_hang_detection": false,
+      "no_anti_speed_hack": false,
+      "clamp_item_quality": false,
+      "wipe_tinker_exploit": false,
+      "wipe_tinker_exploit_no_dinos": false,
+      "clear_item_traits": false,
+      "exclusive_join": false,
+      "cluster_id": "",
+      "cluster_dir": "",
+      "extra_args": "",
+      "use_server_api": true,
+      "auto_start": false,
+      "auto_update": false,
+      "update_check_minutes": 0,
+      "update_warn_minutes": null,
+      "startup_timeout_minutes": 0,
+      "rollback_manifest": "",
+      "skip_multi": false,
+      "restart_enabled": false,
+      "restart_time": "04:00",
+      "restarts_per_day": 1,
+      "auto_times": true,
+      "manual_times": [],
+      "restart_days": 127,
+      "restart_update": true,
+      "warning_times": "",
+      "restart_every_hours": 0,
+      "dino_wipe": false,
+      "dino_wipe_minutes": 60,
+      "omit_start": false,
+      "countdown_command": "",
+      "shutdown_command": "",
+      "backup_minutes": 15,
+      "max_backups": 100,
+      "settings_backup": false,
+      "settings_backup_minutes": 60,
+      "settings_backup_keep": 10,
+      "player_backup": false,
+      "player_backup_keep": 10,
+      "advanced_backups": true,
+      "include_profiles": true,
+      "include_cluster": false,
+      "tiered_backups": false,
+      "keep_all_hours": 4,
+      "per_day_days": 3,
+      "per_day": 4,
+      "daily_days": 7,
+      "webhook_url": "",
+      "alerts": [
+        {
+          "enabled": true,
+          "message": "Startup in progress",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "Ready for players",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "Shutdown in progress",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "Server offline",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "Update in progress",
+          "hook": ""
+        },
+        {
+          "enabled": false,
+          "message": "",
+          "hook": ""
+        },
+        {
+          "enabled": false,
+          "message": "",
+          "hook": ""
+        },
+        {
+          "enabled": false,
+          "message": "",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "No response from the server",
+          "hook": ""
+        },
+        {
+          "enabled": true,
+          "message": "",
+          "hook": ""
+        }
+      ],
+      "session_name": "My ARK Server",
+      "server_password": "",
+      "motd": "",
+      "motd_seconds": 30,
+      "firewall_rule": true,
+      "console_timestamps": true,
+      "broadcast_mod": false,
+      "cpu_mask": 0,
+      "cpu_extra": [],
+      "priority": 0,
+      "messages": [],
+      "endpoint": "",
+      "tool_access": 0,
+      "dynamic_enabled": true,
+      "dynamic_base": "",
+      "dynamic_tuning": "",
+      "dynamic_profiles": [],
+      "dynamic_paused": false,
+      "dynamic_override_id": "",
+      "dynamic_override_until": null,
+      "schedule_events": true,
+      "events": [
+        {
+          "name": "Love Ascended",
+          "code": "927084",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            2,
+            12
+          ],
+          "end": [
+            2,
+            19
+          ]
+        },
+        {
+          "name": "Eggcellent Adventure",
+          "code": "877745",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            4,
+            16
+          ],
+          "end": [
+            4,
+            30
+          ]
+        },
+        {
+          "name": "Anniversary Event",
+          "code": "Birthday",
+          "is_mod": false,
+          "scheduled": true,
+          "start": [
+            6,
+            5
+          ],
+          "end": [
+            6,
+            17
+          ]
+        },
+        {
+          "name": "Summer Bash",
+          "code": "927091",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            7,
+            2
+          ],
+          "end": [
+            7,
+            17
+          ]
+        },
+        {
+          "name": "Fear Ascended",
+          "code": "877752",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            10,
+            29
+          ],
+          "end": [
+            11,
+            12
+          ]
+        },
+        {
+          "name": "Turkey Trial",
+          "code": "927083",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            11,
+            25
+          ],
+          "end": [
+            12,
+            8
+          ]
+        },
+        {
+          "name": "Winter Wonderland",
+          "code": "927090",
+          "is_mod": true,
+          "scheduled": true,
+          "start": [
+            12,
+            19
+          ],
+          "end": [
+            1,
+            5
+          ]
+        }
+      ],
+      "wipe_day": 0,
+      "wipe_weeks": false,
+      "wipe_frequency": 1,
+      "next_wipe": null,
+      "manage_admins": false,
+      "admin_link_written": false,
+      "admin_list_written": "",
+      "admins": [],
+      "history": [],
+      "ark_version": "",
+      "ark_version_stamp": 0,
+      "tab_order": 0,
+      "custom_map": true,
+      "map_mod": 1005400,
+      "saved_maps": [],
+      "hide_from_status": false,
+      "backup_dir": "",
+      "auto_update_api": false,
+      "api_version": "",
+      "dev_mods": [],
+      "pause_messages": false,
+      "alert_folder_name": false,
+      "alert_ten_seconds": false,
+      "admin_tags": "",
+      "broadcast_mod_id": 950341,
+      "broadcast_command": "ScriptCommand BroadcastMessage",
+      "pending_files": [],
+      "pending_ini": [],
+      "lock_ini": true
+    }
+  ],
+  "steamcmd_path": "C:\\SteamCMD\\steamcmd.exe",
+  "servers_folder": "C:\\ASA\\Servers",
+  "curseforge_key": "<sealed>",
+  "discord_token": "<sealed>",
+  "status_channel": "123",
+  "bot_permissions": {
+    "restart": {
+      "roles": [
+        "admins"
+      ],
+      "users": [
+        "42"
+      ]
+    }
+  },
+  "window_size": [
+    1280.0,
+    800.0
+  ],
+  "window_maximized": true,
+  "window_pos": null,
+  "last_server": "Alpha",
+  "hooks": [
+    {
+      "name": "Ops",
+      "url": "<sealed>"
+    }
+  ],
+  "rcon_profiles": [
+    {
+      "name": "Remote",
+      "host": "10.0.0.5",
+      "port": 27020,
+      "password": "<sealed>"
+    }
+  ],
+  "rcon_commands": [
+    "saveworld"
+  ],
+  "shared_profiles": [],
+  "eos_client_id": "",
+  "eos_client_secret": "<sealed>",
+  "eos_deployment": "",
+  "dynamic_port": 8765,
+  "shutdown_reason": "for a server update",
+  "shared_cache": true,
+  "smart_copy": true,
+  "update_on_start_all": false,
+  "update_retries": 5,
+  "restart_countdown": 15,
+  "auto_start_pause_minutes": 20,
+  "countdown_broadcast": false,
+  "countdown_chat": true,
+  "stop_texts": {
+    "start": "This server will stop in",
+    "minutes": "minutes",
+    "seconds": "seconds",
+    "end": "Log out now to protect your progress"
+  },
+  "stop_countdown": true,
+  "stop_minutes": 15,
+  "stop_update": false,
+  "run_as_admin": false,
+  "use_cpu_settings": true,
+  "login_task": false,
+  "directx": false,
+  "mesa_tip_hidden": false,
+  "window_state": 0,
+  "editor_path": "notepad.exe",
+  "editor_args": "{file}",
+  "repeatable_settings": [
+    "LastJoinedSessionPerCategory",
+    "Customconfig",
+    "NPCReplacements",
+    "ConfigOverrideItemMaxQuantity",
+    "ConfigAddNPCSpawnEntriesContainer"
+  ],
+  "global_messages": [],
+  "global_messages_enabled": false,
+  "check_certificates": true,
+  "update_project": "",
+  "update_test_releases": false,
+  "bot_enabled": true,
+  "bot_guild": "",
+  "bot_folder_names": false,
+  "bot_folder_and_name": false,
+  "web_port": 8080,
+  "show_console_on_start": false,
+  "allow_mod_dev": false,
+  "web_user": "admin",
+  "allow_force_kill": false,
+  "skip_countdown_if_empty": false,
+  "skip_messages_if_empty": false,
+  "one_start_at_a_time": false,
+  "start_memory_gib": 0,
+  "max_parallel_starts": 12,
+  "one_restart_at_a_time": false,
+  "redownload_mods_after_update": true,
+  "restart_after_ip_change": false,
+  "always_validate": false,
+  "ui_scale": 1.0,
+  "always_on_top": false,
+  "rail_wide": false,
+  "tabs_locked": false,
+  "lock_while_running": true,
+  "server_timeout_minutes": 0,
+  "check_duplicate_sessions": true,
+  "hide_public_ip": false,
+  "display_ini_changes": false,
+  "ini_change_warning": false,
+  "editor_mode": 0,
+  "tab_style": 0,
+  "title_style": 6,
+  "web_enabled": false,
+  "web_lan": false,
+  "web_password": "<sealed>",
+  "api_keys": [
+    {
+      "description": "Bot",
+      "key": "<sealed>",
+      "created": 1700000000,
+      "last_used": 0,
+      "access": 2
+    }
+  ],
+  "cli_enabled": false,
+  "cli_allow_risky": false,
+  "favourite_mods": [
+    731604991
+  ],
+  "mod_searches": [
+    {
+      "term": "structures",
+      "sort": 1,
+      "results": 20
+    }
+  ],
+  "mod_page_size": 50,
+  "mod_compact": false,
+  "settings_last_writer": "<settings-version>"
+}

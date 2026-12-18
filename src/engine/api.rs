@@ -1,0 +1,493 @@
+//! The Server API of an install: adding, updating and removing it.
+use super::*;
+
+fn api_restart_allowed(current: &Server, original: &Server, entry: &Live, version: &str) -> bool {
+    current.endpoint == original.endpoint
+        && current.folder == original.folder
+        && current.use_server_api
+        && current.auto_update_api
+        && current.auto_update
+        && current.api_version == original.api_version
+        && !current.api_version.eq_ignore_ascii_case(version)
+        && entry.api_mode == ApiMode::Loader
+        && entry.api_problem.is_none()
+        && entry.api_latest.as_deref() == Some(version)
+        && entry.api_failed.as_ref().is_none_or(|failed| !failed.eq_ignore_ascii_case(version))
+}
+
+fn pending_update<'a>(
+    entry: &'a Live,
+    cancel: &Arc<AtomicBool>,
+    current: &Server,
+    original: &Server,
+) -> Option<&'a Arc<steam::PreparedApi>> {
+    let (owner, ready) = entry.prepared_api.as_ref()?;
+    (Arc::ptr_eq(owner, cancel)
+        && Arc::ptr_eq(&entry.cancel, cancel)
+        && !cancel.load(Ordering::Relaxed)
+        && current.start_hold().is_none()
+        && api_restart_allowed(current, original, entry, &ready.version))
+    .then_some(ready)
+}
+
+impl Engine {
+    /// Installs the newest Ark Server API next to the server program.
+    pub fn install_api(self: &Arc<Self>, index: usize) {
+        let Some(server) = self.server(index) else { return };
+        if !self.has_folder(&server) {
+            return;
+        }
+        if self.live().get(index).is_some_and(|l| l.state != State::Stopped) {
+            self.toast("Stop the server before changing the server API");
+            return;
+        }
+        self.run_busy(index, "Installing the server API", move |engine| {
+            engine
+                .install_api_quietly(index, &server)
+                .inspect_err(|error| engine.note(index, error.clone()))
+        });
+    }
+
+    pub(crate) fn prepare_api_restart(self: &Arc<Self>, index: usize, server: &Server, generation: u64, release: &steam::ApiRelease) {
+        let prepared = match steam::PreparedApi::download(release) {
+            Ok(ready) => Arc::new(ready),
+            Err(error) => {
+                self.with_profile_live(index, server, |entry| {
+                    if entry.run_generation == generation {
+                        let message = format!("Server API update postponed before shutdown. {error}");
+                        entry.note(&message);
+                        entry.api_problem = Some(message);
+                        entry.next_api_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
+                    }
+                });
+                return;
+            }
+        };
+        if !self.api_update_ready(index, server) || self.session_ending() {
+            return;
+        }
+        let after = After::ApiUpdateRestart;
+        let mut replaced = None;
+        self.stop_checked_at_with_token(
+            index,
+            Some(&server.endpoint),
+            (self.countdown_minutes(self.restart_countdown(), after), None),
+            "for a server API update",
+            after,
+            |entry, current, cancel| {
+                let Some(current) = current else { return false };
+                if entry.state != State::Running
+                    || entry.run_generation != generation
+                    || !api_restart_allowed(current, server, entry, &prepared.version)
+                    || current.start_hold().is_some()
+                {
+                    return false;
+                }
+                replaced = entry.prepared_api.replace((cancel.clone(), prepared));
+                true
+            },
+        );
+        drop(replaced); // Delete any superseded ZIP outside the live lock.
+    }
+
+    pub(super) fn api_stop_ready(&self, index: usize, server: &Server, run: &RunKey, cancel: &Arc<AtomicBool>) -> bool {
+        let pending = || {
+            let config = self.config();
+            let current = config.servers.get(index)?;
+            let live = self.live();
+            let entry = live.get(index)?;
+            if entry.state != State::Stopping || !run.matches(entry) {
+                return None;
+            }
+            pending_update(entry, cancel, current, server).cloned()
+        };
+        let Some(ready) = pending() else { return false };
+        // Hashing can take time. Recheck the same stop, release and consent after all disk work.
+        ready.verify().is_ok()
+            && self.api_update_ready(index, server)
+            && !self.session_ending()
+            && pending().is_some_and(|still| Arc::ptr_eq(&ready, &still))
+    }
+
+    pub(super) fn install_api_now(&self, index: usize, server: &Server, cancel: &Arc<AtomicBool>) {
+        let ready = {
+            let config = self.config();
+            let Some(current) = config.servers.get(index) else { return };
+            if current.endpoint != server.endpoint || current.folder != server.folder {
+                return;
+            }
+            let mut live = self.live();
+            let Some(entry) = live.get_mut(index) else { return };
+            if entry.state != State::Busy || !Arc::ptr_eq(&entry.cancel, cancel) || cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if entry.prepared_api.is_none() {
+                None
+            } else if pending_update(entry, cancel, current, server).is_none() {
+                entry.note("The prepared Server API update is no longer current. Keeping the installed version.");
+                return;
+            } else {
+                entry.prepared_api.take().map(|(_, ready)| ready)
+            }
+        };
+        let Some(ready) = ready else {
+            self.fail(
+                Some(index),
+                "Server API install failed because the prepared update was lost. Starting with the installed version.",
+            );
+            return;
+        };
+        match self.install_api_with(index, server, |win64| ready.install(win64)) {
+            Ok(message) => self.toast(message),
+            Err(error) => {
+                self.fail(Some(index), &error);
+            }
+        }
+    }
+
+    /// Whether the API could be installed if this server stopped now: not while another profile on its
+    /// install is up or at work, which would refuse it once players were already off. Said once.
+    pub(crate) fn api_update_ready(&self, index: usize, server: &Server) -> bool {
+        const WHAT: &str = "server API wait";
+        let others: Vec<usize> = self.on_install(&server.folder).into_iter().filter(|i| *i != index).collect();
+        let busy: Vec<usize> = {
+            let live = self.live();
+            others
+                .into_iter()
+                .filter(|i| live.get(*i).is_some_and(|l| l.state != State::Stopped || !l.free_of_file_work()))
+                .collect()
+        };
+        if busy.is_empty() {
+            self.worked(&server.endpoint, WHAT);
+            return true;
+        }
+        let names: Vec<String> = busy.into_iter().filter_map(|i| self.server(i).map(|s| s.name)).collect();
+        self.fail_once(
+            &server.endpoint,
+            WHAT,
+            &format!("The Server API update waits, as {} uses the same install", names.join(" and ")),
+        );
+        false
+    }
+
+    fn install_api_quietly(&self, index: usize, server: &Server) -> Result<String, String> {
+        self.install_api_with(index, server, steam::install_server_api)
+    }
+
+    /// Every other profile on the install is held meanwhile, as its API files are the ones replaced.
+    pub(super) fn install_api_with(
+        &self,
+        index: usize,
+        server: &Server,
+        install: impl FnOnce(&Path) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let held = match self.hold_install(index) {
+            Ok(held) => Sharing { engine: self, held },
+            // Nothing was tried, so this release is tried again later (`api_update_ready`).
+            Err(error) => {
+                if let Some(entry) = self.live().get_mut(index) {
+                    entry.next_api_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
+                }
+                return Err(format!("Server API install failed: {error}"));
+            }
+        };
+        let installed = if install_process(server).is_some() {
+            Err("A server or loader on this install is still running".into())
+        } else {
+            // A panic counts as a failed install, so what comes after it still happens.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install(&server.win64())))
+                .unwrap_or_else(|_| Err("it stopped unexpectedly".into()))
+        };
+        drop(held);
+        match installed {
+            Ok(version) => {
+                if let Some(stored) = self.config().servers.get_mut(index) {
+                    stored.api_version.clone_from(&version);
+                }
+                if let Some(entry) = self.live().get_mut(index) {
+                    entry.api_failed = None;
+                }
+                self.save();
+                let message = format!("Server API {version} installed");
+                self.note(index, message.clone());
+                Ok(message)
+            }
+            Err(error) => {
+                if let Some(entry) = self.live().get_mut(index) {
+                    entry.next_api_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
+                    // The version last found is the one that was being installed.
+                    entry.api_failed.clone_from(&entry.api_latest);
+                }
+                Err(format!("Server API install failed: {error}"))
+            }
+        }
+    }
+
+    /// As `install_api` for a host route, on the server with this id: Err when it can't begin, else `done` is
+    /// told whether it installed.
+    pub(crate) fn install_api_as(self: &Arc<Self>, endpoint: &str, done: std::sync::mpsc::Sender<bool>) -> Result<(), String> {
+        let (index, server) = {
+            let config = self.config();
+            let index = super::endpoint_index(&config, endpoint).ok_or("Profile not found")?;
+            (index, config.servers[index].clone())
+        };
+        if server.folder.trim().is_empty() {
+            return Err("Choose an install folder first".into());
+        }
+        if self.live().get(index).is_some_and(|l| l.state != State::Stopped) {
+            return Err("Stop the server before changing the server API".into());
+        }
+        let began = self.run_busy_as(index, Some(endpoint), "Installing the server API", move |engine| {
+            let result = engine
+                .install_api_quietly(index, &server)
+                .inspect_err(|error| engine.note(index, error.clone()));
+            let _ = done.send(result.is_ok());
+            result
+        });
+        if began {
+            Ok(())
+        } else {
+            Err("Stop the server and wait for its current work to finish first".into())
+        }
+    }
+
+    /// As `remove_api` for a host route, on the server with this id: `done` is told whether it was removed.
+    pub(crate) fn remove_api_as(self: &Arc<Self>, endpoint: &str, done: std::sync::mpsc::Sender<bool>) -> Result<(), String> {
+        let (index, server) = {
+            let config = self.config();
+            let index = super::endpoint_index(&config, endpoint).ok_or("Profile not found")?;
+            (index, config.servers[index].clone())
+        };
+        let engine = self.clone();
+        thread::Builder::new()
+            .name("server-api-remove".into())
+            .spawn(move || {
+                let result = engine.remove_api_on_install(index, &server, install_process, steam::remove_server_api);
+                let _ = done.send(result.is_ok());
+                match result {
+                    Ok(count) => engine.note(
+                        index,
+                        format!("Server API removed. Disabled for {count} profile(s) on this install."),
+                    ),
+                    Err(error) => engine.note(index, error),
+                }
+            })
+            .map(drop)
+            .map_err(|error| format!("The removal could not start: {error}"))
+    }
+
+    /// The confirmation captures the profile and install, not just its position in the list.
+    pub(crate) fn remove_api(self: &Arc<Self>, index: usize, server: Server) {
+        let engine = self.clone();
+        thread::spawn(move || {
+            let result = engine.remove_api_on_install(index, &server, install_process, steam::remove_server_api);
+            engine.toast(match result {
+                Ok(count) => format!("Server API removed. Disabled for {count} profile(s) on this install. The console says where its plugin data was backed up."),
+                Err(error) => error,
+            });
+        });
+    }
+
+    pub(super) fn remove_api_on_install(
+        &self,
+        index: usize,
+        server: &Server,
+        running: impl FnOnce(&Server) -> Option<u32>,
+        remove: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<usize, String> {
+        if server.folder.trim().is_empty() {
+            return Err("Choose an install folder first".into());
+        }
+        let snapshot: Vec<_> = self
+            .config()
+            .servers
+            .iter()
+            .map(|s| (s.endpoint.clone(), s.folder.clone()))
+            .collect();
+        if snapshot
+            .get(index)
+            .is_none_or(|(id, folder)| *id != server.endpoint || *folder != server.folder)
+        {
+            return Err(LIST_MOVED.into());
+        }
+        // Both the install root and the Win64 directory can be shared through an alias.
+        let resolve =
+            |path: &Path| crate::paths::Real::of(path).map_err(|e| format!("Could not verify the install at {}: {e}", path.display()));
+        let root = resolve(Path::new(&server.folder))?;
+        let binaries = resolve(&server.win64())?;
+        let mut indexes = vec![index];
+        for (i, (_, folder)) in snapshot
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, folder))| *i != index && !folder.trim().is_empty())
+        {
+            let sibling = Server {
+                folder: folder.clone(),
+                ..Server::default()
+            };
+            if resolve(Path::new(folder))? == root || resolve(&sibling.win64())? == binaries {
+                indexes.push(i);
+            }
+        }
+        let held = {
+            let config = self.config();
+            if !config
+                .servers
+                .iter()
+                .map(|s| (&s.endpoint, &s.folder))
+                .eq(snapshot.iter().map(|(id, folder)| (id, folder)))
+            {
+                return Err(LIST_MOVED.into());
+            }
+            if !self.hold_all(&indexes) {
+                return Err(
+                    "Stop every profile on this install and wait for its current work to finish before removing the Server API".into(),
+                );
+            }
+            Sharing {
+                engine: self,
+                held: indexes,
+            }
+        };
+        if running(server).is_some() {
+            return Err("An unmanaged server or loader on this install is still running. Stop it before removing the Server API".into());
+        }
+        // What the plugins keep there (settings, and databases such as shop points) goes with it, so it's backed up
+        // first, or nothing is removed. Not pruned, as someone may want it back much later.
+        let mut kept = Vec::new();
+        let plugins = server.win64().join("ArkApi");
+        if plugins
+            .try_exists()
+            .map_err(|error| format!("The plugins' folder couldn't be checked, so nothing was removed: {error}"))?
+        {
+            let recovery = server.backups_dir().join(backup::IMPORT_FOLDER);
+            let inside = crate::paths::Real::of(&recovery)
+                .and_then(|target| Ok(target.within(&crate::paths::Real::of(&plugins)?)))
+                .map_err(|error| format!("The backup folder couldn't be checked, so nothing was removed: {error}"))?;
+            if inside {
+                return Err(
+                    "Choose a backup folder outside ArkApi first. The current folder would be deleted, so nothing was removed.".into(),
+                );
+            }
+            files_under(&plugins, &mut kept)
+                .map_err(|error| format!("The plugins' files couldn't be listed, so nothing was removed: {error}"))?;
+            kept.retain(|path| {
+                !["dll", "pdb"]
+                    .iter()
+                    .any(|ext| path.extension().is_some_and(|found| found.eq_ignore_ascii_case(ext)))
+            });
+        }
+        if !kept.is_empty() {
+            let zip = backup::create_plugins(Path::new(&server.folder), &kept, &server.backups_dir())
+                .map_err(|error| format!("The plugins' settings and data couldn't be backed up, so nothing was removed: {error}"))?;
+            self.note(
+                index,
+                format!("The Server API's plugin settings and data were backed up to {}", zip.display()),
+            );
+        }
+        let turn = lock(&self.save_lock);
+        let original = {
+            let mut config = self.config();
+            held.iter()
+                .map(|&i| {
+                    let stored = &mut config.servers[i];
+                    let old = (
+                        i,
+                        stored.use_server_api,
+                        stored.auto_update_api,
+                        std::mem::take(&mut stored.api_cache_fallback),
+                        std::mem::take(&mut stored.api_version),
+                    );
+                    stored.use_server_api = false;
+                    stored.auto_update_api = false;
+                    old
+                })
+                .collect::<Vec<_>>()
+        };
+        // Persist the switch before removing files. If deletion only partly succeeds, leaving
+        // the loader disabled is safer than starting or auto-updating a broken API install.
+        if let Err(error) = self.save_in_turn(&turn).and_then(crate::config::SaveOutcome::require_persisted) {
+            let mut config = self.config();
+            for (i, use_api, auto_update, fallback, version) in original {
+                let stored = &mut config.servers[i];
+                stored.use_server_api = use_api;
+                stored.auto_update_api = auto_update;
+                stored.api_cache_fallback = fallback;
+                stored.api_version = version;
+            }
+            return Err(format!("Could not save the launch settings; no API files were removed: {error}"));
+        }
+        drop(turn);
+        remove(&server.win64())
+            .map_err(|error| format!("Could not fully remove the Server API (launching with it remains disabled): {error}"))?;
+        Ok(held.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn prepared_api_is_bound_to_the_reserved_stop_and_current_profile() {
+        let server = Server {
+            endpoint: "api-owner".into(),
+            auto_update: true,
+            auto_update_api: true,
+            use_server_api: true,
+            ..Server::default()
+        };
+        let owner = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(AtomicBool::new(false));
+        let mut entry = Live {
+            api_mode: ApiMode::Loader,
+            api_latest: Some("2.11".into()),
+            prepared_api: Some((owner.clone(), Arc::new(steam::PreparedApi::test_update()))),
+            cancel: owner.clone(),
+            ..Live::default()
+        };
+        assert!(pending_update(&entry, &owner, &server, &server).is_some());
+        let mut changed = server.clone();
+        changed.auto_update_api = false;
+        assert!(pending_update(&entry, &owner, &changed, &server).is_none());
+        changed = server.clone();
+        changed.folder.push_str("other");
+        assert!(pending_update(&entry, &owner, &changed, &server).is_none());
+        entry.cancel = other.clone();
+        assert!(pending_update(&entry, &owner, &server, &server).is_none());
+        assert!(pending_update(&entry, &other, &server, &server).is_none());
+        entry.cancel = owner.clone();
+        owner.store(true, Ordering::Relaxed);
+        assert!(pending_update(&entry, &owner, &server, &server).is_none());
+    }
+
+    #[test]
+    fn api_update_restart_needs_a_current_loader_run_and_fresh_release() {
+        let server = Server {
+            auto_update: true,
+            auto_update_api: true,
+            use_server_api: true,
+            ..Server::default()
+        };
+        let mut live = Live {
+            api_mode: ApiMode::Loader,
+            api_latest: Some("2.11".into()),
+            ..Live::default()
+        };
+        let allowed = |s: &Server, entry: &Live| api_restart_allowed(s, &server, entry, "2.11");
+        assert!(allowed(&server, &live));
+        let mut changed = server.clone();
+        changed.auto_update_api = false;
+        assert!(!allowed(&changed, &live));
+        for mode in [ApiMode::Bypassed, ApiMode::Direct, ApiMode::Unknown] {
+            live.api_mode = mode;
+            assert!(!allowed(&server, &live));
+        }
+        live.api_mode = ApiMode::Loader;
+        live.api_problem = Some("offline".into());
+        assert!(!allowed(&server, &live));
+        live.api_problem = None;
+        live.api_latest = Some("2.12".into());
+        assert!(!allowed(&server, &live));
+    }
+}

@@ -1,0 +1,74 @@
+# The proposed Linux manifest (LINUX_RELEASE_PLAN.md, "Cargo and package contracts") on stub programs, so the
+# features, dependencies, build packages and run-time behaviour can be proven before the app itself is ported.
+# Run by tools/test_linux_contract.py.
+[package]
+name = "linux-contract"
+license = "MIT"
+version = "0.0.0"
+edition = "2021"
+default-run = "ark-server-hub"
+rust-version = "1.95"
+publish = false
+autobins = false
+
+[workspace]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rfd", "dep:wgpu"]
+headless = []
+
+[[bin]]
+name = "ark-server-hub"
+path = "src/main.rs"
+required-features = ["desktop"]
+test = false
+
+[[bin]]
+name = "ark-server-hubd"
+path = "src/bin/hubd.rs"
+required-features = ["headless"]
+test = false
+
+[[bin]]
+name = "ark-server-hubctl"
+path = "src/bin/hubctl.rs"
+required-features = ["headless"]
+test = false
+
+[dependencies]
+eframe = { version = "0.37", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit", "links"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+crc32fast = "1.5"
+chrono = { package = "sad-chrono", version = "0.5.2", default-features = false, features = ["clock"] }
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = { version = "0.17", optional = true, default-features = false }
+rusqlite = { version = "0.42.0", features = ["bundled"] }
+log = "0.4"
+sevenz-rust2 = { version = "0.25", default-features = false }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.37", optional = true, default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", optional = true, default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+tungstenite = { version = "0.28", features = ["native-tls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37", optional = true, default-features = false, features = ["x11", "wayland"] }
+rfd = { version = "0.17", optional = true, default-features = false, features = ["xdg-portal", "wayland"] }
+tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "none"
+debug = "line-tables-only"
+split-debuginfo = "packed"
+panic = "unwind"

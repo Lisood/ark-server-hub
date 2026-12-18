@@ -1,0 +1,150 @@
+tab	heading	mode	section	key	type	default
+world	Wild levels and population	both	ServerSettings	DifficultyOffset	float	0.2
+world	Wild levels and population	both	ServerSettings	OverrideOfficialDifficulty	float	1
+world	Wild levels and population	both	/script/shootergame.shootergamemode	MaxDifficulty	bool	false
+world	Wild levels and population	both	ServerSettings	DinoCountMultiplier	float	1
+world	Clock speed	both	ServerSettings	DayCycleSpeedScale	float	1
+world	Clock speed	both	ServerSettings	NightTimeSpeedScale	float	1
+world	Clock speed	both	ServerSettings	DayTimeSpeedScale	float	1
+world	Visibility and combat feedback	both	ServerSettings	ShowFloatingDamageText	bool	False
+world	Visibility and combat feedback	pvp	ServerSettings	EnablePvPGamma	bool	False
+world	Visibility and combat feedback	pve	ServerSettings	DisablePvEGamma	bool	False
+world	Supply drops	both	/script/shootergame.shootergamemode	SupplyCrateLootQualityMultiplier	float	1
+world	Supply drops	both	ServerSettings	AllowCrateSpawnsOnTopOfStructures	bool	False
+world	Supply drops	pve	ServerSettings	PvEAllowStructuresAtSupplyDrops	bool	False
+world	Item and corpse cleanup	both	/script/shootergame.shootergamemode	GlobalItemDecompositionTimeMultiplier	float	1
+world	Item and corpse cleanup	both	/script/shootergame.shootergamemode	GlobalCorpseDecompositionTimeMultiplier	float	1
+world	Item and corpse cleanup	both	/script/shootergame.shootergamemode	UseCorpseLifeSpanMultiplier	float	1
+world	Item and corpse cleanup	both	/script/shootergame.shootergamemode	GlobalSpoilingTimeMultiplier	float	1
+world	Item and corpse cleanup	both	ServerSettings	ClampItemSpoilingTimes	bool	False
+survivors	Experience by activity	both	ServerSettings	XPMultiplier	float	1
+survivors	Experience by activity	both	/script/shootergame.shootergamemode	KillXPMultiplier	float	1
+survivors	Experience by activity	both	/script/shootergame.shootergamemode	HarvestXPMultiplier	float	1
+survivors	Experience by activity	both	/script/shootergame.shootergamemode	CraftXPMultiplier	float	1
+survivors	Experience by activity	both	/script/shootergame.shootergamemode	SpecialXPMultiplier	float	1
+survivors	Experience by activity	both	/script/shootergame.shootergamemode	GenericXPMultiplier	float	1
+survivors	Health and endurance	both	ServerSettings	PlayerCharacterHealthRecoveryMultiplier	float	1
+survivors	Health and endurance	both	ServerSettings	PlayerCharacterStaminaDrainMultiplier	float	1
+survivors	Health and endurance	both	ServerSettings	PlayerCharacterWaterDrainMultiplier	float	1
+survivors	Health and endurance	both	ServerSettings	PlayerCharacterFoodDrainMultiplier	float	1
+survivors	Health and endurance	both	ServerSettings	PreventDiseases	bool	False
+survivors	Health and endurance	both	ServerSettings	NonPermanentDiseases	bool	false
+survivors	Combat and respawning	both	ServerSettings	PlayerDamageMultiplier	float	1
+survivors	Combat and respawning	both	ServerSettings	PlayerResistanceMultiplier	float	1
+survivors	Combat and respawning	both	/script/shootergame.shootergamemode	bUseCorpseLocator	bool	True
+survivors	Combat and respawning	both	ServerSettings	PreventSpawnAnimations	bool	False
+survivors	Level restrictions	both	/script/shootergame.shootergamemode	bAllowUnlimitedRespecs	bool	False
+survivors	Level restrictions	both	/script/shootergame.shootergamemode	bAllowSpeedLeveling	bool	False
+survivors	Starting attributes	both	/script/shootergame.shootergamemode	PlayerBaseStatMultipliers[0]	float	1
+survivors	Starting attributes	both	/script/shootergame.shootergamemode	PlayerBaseStatMultipliers[1]	float	1
+survivors	Starting attributes	both	/script/shootergame.shootergamemode	PlayerBaseStatMultipliers[2]	float	1
+survivors	Starting attributes	both	/script/shootergame.shootergamemode	PlayerBaseStatMultipliers[3]	float	1
+survivors	Starting attributes	both	/script/shootergame.shootergamemode	PlayerBaseStatMultipliers[4]	float	1
+survivors	Starting attributes	both	/script/shootergame.shootergamemode	PlayerBaseStatMultipliers[5]	float	1
+survivors	Starting attributes	both	/script/shootergame.shootergamemode	PlayerBaseStatMultipliers[7]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[0]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[1]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[3]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[4]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[5]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[7]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[8]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[9]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[10]	float	1
+survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[11]	float	1
+creatures	Tame speed and ownership limits	both	ServerSettings	TamingSpeedMultiplier	float	1
+creatures	Tame speed and ownership limits	both	ServerSettings	MaxPersonalTamedDinos	int	250
+creatures	Tame speed and ownership limits	both	ServerSettings	MaxTamedDinos	int	5000
+creatures	Riding and flight	both	/script/shootergame.shootergamemode	bDisableDinoRiding	bool	False
+creatures	Riding and flight	both	/script/shootergame.shootergamemode	bAllowFlyerSpeedLeveling	bool	False
+creatures	Riding and flight	both	ServerSettings	ForceAllowCaveFlyers	bool	False
+creatures	Riding and flight	pve	ServerSettings	AllowFlyerCarryPvE	bool	False
+creatures	Feeding and torpor	both	ServerSettings	DinoCharacterFoodDrainMultiplier	float	1
+creatures	Feeding and torpor	both	/script/shootergame.shootergamemode	TamedDinoCharacterFoodDrainMultiplier	float	1
+creatures	Feeding and torpor	both	/script/shootergame.shootergamemode	TamedDinoTorporDrainMultiplier	float	1
+creatures	Feeding and torpor	both	ServerSettings	AllowRaidDinoFeeding	bool	False
+creatures	Feeding and torpor	both	ServerSettings	RaidDinoCharacterFoodDrainMultiplier	float	1.0
+creatures	Creature combat	both	ServerSettings	DinoResistanceMultiplier	float	1
+creatures	Creature combat	both	ServerSettings	DinoDamageMultiplier	float	1
+creatures	Creature combat	both	/script/shootergame.shootergamemode	DinoTurretDamageMultiplier	float	1
+creatures	Cryopod deployment	both	ServerSettings	DisableCryopodFridgeRequirement	bool	False
+creatures	Cryopod deployment	both	ServerSettings	DisableCryopodEnemyCheck	bool	False
+creatures	Cryopod deployment	pve	ServerSettings	EnableCryoSicknessPVE	bool	False
+creatures	Cryopod deployment	both	ServerSettings	AllowCryoFridgeOnSaddle	bool	false
+creatures	Combat after release	both	ServerSettings	EnableCryopodNerf	bool	false
+creatures	Combat after release	both	ServerSettings	CryopodNerfDuration	float	10
+creatures	Combat after release	both	ServerSettings	CryopodNerfIncomingDamageMultPercent	float	0.25
+creatures	Combat after release	both	ServerSettings	CryopodNerfDamageMult	float	0.01
+creatures	Abandoned tames	pve	ServerSettings	DisableDinoDecayPvE	bool	False
+creatures	Abandoned tames	pvp	ServerSettings	DisableDinoDecayPvP	bool	False
+creatures	Abandoned tames	pve	ServerSettings	PvEDinoDecayPeriodMultiplier	float	1
+creatures	Abandoned tames	both	ServerSettings	AutoDestroyDecayedDinos	bool	False
+creatures	Abandoned tames	both	/script/shootergame.shootergamemode	bDisableDinoDecayClaiming	bool	True
+nursery	Mating and eggs	both	/script/shootergame.shootergamemode	MatingIntervalMultiplier	float	1
+nursery	Mating and eggs	both	/script/shootergame.shootergamemode	MatingSpeedMultiplier	float	1
+nursery	Mating and eggs	both	/script/shootergame.shootergamemode	LayEggIntervalMultiplier	float	1
+nursery	Mating and eggs	both	/script/shootergame.shootergamemode	EggHatchSpeedMultiplier	float	1
+nursery	Growth and feeding	both	/script/shootergame.shootergamemode	BabyFoodConsumptionSpeedMultiplier	float	1
+nursery	Growth and feeding	both	/script/shootergame.shootergamemode	BabyMatureSpeedMultiplier	float	1
+nursery	Imprint care	both	ServerSettings	AllowAnyoneBabyImprintCuddle	bool	false
+nursery	Imprint care	both	/script/shootergame.shootergamemode	BabyCuddleIntervalMultiplier	float	1
+nursery	Imprint care	both	/script/shootergame.shootergamemode	BabyCuddleGracePeriodMultiplier	float	1
+nursery	Imprint care	both	/script/shootergame.shootergamemode	BabyCuddleLoseImprintQualitySpeedMultiplier	float	1
+nursery	Imprint care	both	/script/shootergame.shootergamemode	BabyImprintAmountMultiplier	float	1
+nursery	Imprint care	both	/script/shootergame.shootergamemode	BabyImprintingStatScaleMultiplier	float	1
+resources	Yield and stacks	both	ServerSettings	HarvestAmountMultiplier	float	1
+resources	Yield and stacks	both	ServerSettings	ItemStackSizeMultiplier	float	1
+resources	Yield and stacks	both	ServerSettings	HarvestHealthMultiplier	float	1
+resources	Yield and stacks	both	ServerSettings	UseOptimizedHarvestingHealth	bool	False
+resources	Yield and stacks	both	ServerSettings	ClampResourceHarvestDamage	bool	False
+resources	Gathering strength	both	/script/shootergame.shootergamemode	DinoHarvestingDamageMultiplier	float	3.2
+resources	Gathering strength	both	/script/shootergame.shootergamemode	PlayerHarvestingDamageMultiplier	float	1
+resources	Regrowth near bases and players	both	ServerSettings	ResourcesRespawnPeriodMultiplier	float	1
+resources	Regrowth near bases and players	both	/script/shootergame.shootergamemode	ResourceNoReplenishRadiusStructures	float	1
+resources	Regrowth near bases and players	both	/script/shootergame.shootergamemode	ResourceNoReplenishRadiusPlayers	float	1
+resources	Crop life cycle	both	/script/shootergame.shootergamemode	CropGrowthSpeedMultiplier	float	1
+resources	Crop life cycle	both	/script/shootergame.shootergamemode	CropDecaySpeedMultiplier	float	1
+building	Placement limits	both	/script/shootergame.shootergamemode	bDisableStructurePlacementCollision	bool	False
+building	Placement limits	both	ServerSettings	IgnoreLimitMaxStructuresInRangeTypeFlag	bool	false
+building	Placement limits	both	ServerSettings	EnableExtraStructurePreventionVolumes	bool	false
+building	Placement limits	both	/script/shootergame.shootergamemode	bIgnoreStructuresPreventionVolumes	bool	False
+building	Placement limits	pve	ServerSettings	AllowCaveBuildingPvE	bool	False
+building	Placement limits	pvp	ServerSettings	AllowCaveBuildingPvP	bool	False
+building	Access and pickup	both	ServerSettings	ForceAllStructureLocking	bool	False
+building	Access and pickup	both	ServerSettings	AlwaysAllowStructurePickup	bool	False
+building	Access and pickup	both	ServerSettings	StructurePickupHoldDuration	float	0.5
+building	Saddle platforms	both	ServerSettings	PerPlatformMaxStructuresMultiplier	float	1
+building	Saddle platforms	both	ServerSettings	MaxPlatformSaddleStructureLimit	float	75
+building	Saddle platforms	both	ServerSettings	PlatformSaddleBuildAreaBoundsMultiplier	float	1
+building	Saddle platforms	both	/script/shootergame.shootergamemode	bAllowPlatformSaddleMultiFloors	bool	false
+building	Damage and repairs	both	ServerSettings	StructureResistanceMultiplier	float	1
+building	Damage and repairs	both	/script/shootergame.shootergamemode	StructureDamageRepairCooldown	float	180
+building	Damage and repairs	pvp	/script/shootergame.shootergamemode	PvPZoneStructureDamageMultiplier	float	6
+building	Structure lifetime	pve	ServerSettings	DisableStructureDecayPvE	bool	False
+building	Structure lifetime	pvp	ServerSettings	DisableStructureDecayPvP	bool	False
+building	Structure lifetime	pve	ServerSettings	PvEStructureDecayPeriodMultiplier	float	1
+building	Structure lifetime	both	ServerSettings	OnlyDecayUnsnappedCoreStructures	bool	false
+building	Structure lifetime	both	ServerSettings	FastDecayUnsnappedCoreStructures	bool	false
+building	Structure lifetime	both	/script/shootergame.shootergamemode	FastDecayInterval	int	43200
+building	Automatic demolition	both	ServerSettings	AutoDestroyStructures	bool	False
+building	Automatic demolition	both	ServerSettings	AutoDestroyOldStructuresMultiplier	float	1
+building	Automatic demolition	both	ServerSettings	OnlyAutoDestroyCoreStructures	bool	False
+community	Membership and alliances	both	/script/shootergame.shootergamemode	MaxNumberOfPlayersInTribe	int	0
+community	Membership and alliances	both	ServerSettings	PreventTribeAlliances	bool	False
+community	Membership and alliances	both	/script/shootergame.shootergamemode	MaxTribesPerAlliance	int	0
+community	Membership and alliances	both	/script/shootergame.shootergamemode	MaxAlliancesPerTribe	int	0
+community	Friendly fire	pvp	/script/shootergame.shootergamemode	bDisableFriendlyFire	bool	False
+community	Friendly fire	pve	/script/shootergame.shootergamemode	bPvEDisableFriendlyFire	bool	False
+community	Chat and tribe logs	both	/script/shootergame.shootergameusersettings	bChatShowSteamName	bool	False
+community	Chat and tribe logs	both	ServerSettings	AllowHideDamageSourceFromLogs	bool	False
+community	Chat and tribe logs	both	ServerSettings	TribeLogDestroyedEnemyStructures	bool	False
+community	Administrator access	both	ServerSettings	AdminListURL	text
+community	Administrator access	both	ServerSettings	UpdateAllowedCheatersInterval	float	600
+transfers	Downloads to this server	both	ServerSettings	noTributeDownloads	bool	false
+transfers	Downloads to this server	both	ServerSettings	PreventDownloadSurvivors	bool	false
+transfers	Downloads to this server	both	ServerSettings	PreventDownloadItems	bool	false
+transfers	Downloads to this server	both	ServerSettings	PreventDownloadDinos	bool	false
+transfers	Downloads to this server	both	ServerSettings	CrossARKAllowForeignDinoDownloads	bool	false
+transfers	Uploads from this server	both	ServerSettings	PreventUploadSurvivors	bool	false
+transfers	Uploads from this server	both	ServerSettings	PreventUploadItems	bool	false
+transfers	Uploads from this server	both	ServerSettings	PreventUploadDinos	bool	false
