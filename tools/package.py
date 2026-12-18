@@ -705,6 +705,7 @@ def program_readme(data, revision, guide=b""):
     repo = b"https://github.com/Lisood/ark-server-hub"
     rev = revision.encode("ascii")
     data = re.sub(rb'<img src="assets/icon.png" [^>]+> ', b"", data)
+    data = re.sub(rb"(?s)<!-- desktop-hero -->.*?<!-- /desktop-hero -->\s*", b"", data)
     data = re.sub(rb"(?s)<!-- desktop-gallery -->.*?<!-- /desktop-gallery -->",
                   b"[Explore the desktop on GitHub](" + repo + b"/tree/" + rev + b"#explore-the-desktop)", data)
     if guide:

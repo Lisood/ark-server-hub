@@ -86,6 +86,7 @@ class DocumentationTests(unittest.TestCase):
         for image in ("stats-running", "restore", "game-settings", "mod-updates"):
             self.assertRegex(readme, rf"!\[[^\]]+\]\(assets/screenshots/{image}\.png\)")
         self.assertIn("## Explore the desktop\n", readme)
+        self.assertIn("[Full feature list](#full-feature-list)", readme)
 
     def test_program_readme_links_to_gallery_and_preserves_instructions(self):
         source = (package.APP / "README.md").read_bytes()
@@ -95,6 +96,9 @@ class DocumentationTests(unittest.TestCase):
         self.assertNotIn(b"assets/screenshots/", output)
         self.assertNotIn(b"assets/icon.png", output)
         self.assertTrue(output.startswith(b"# Ark Server Hub\n"))
+        features = output.split(b"## Full feature list\n", 1)[1].split(b"\n## ", 1)[0]
+        for label in (b"Dedicated server setup", b"CurseForge mods", b"Selective restore", b"Player history"):
+            self.assertIn(b"| **" + label + b"** |", features)
         base = b"https://github.com/Lisood/ark-server-hub/blob/" + b"a" * 40 + b"/"
         for path in (b"packaging/release-keys/ark-server-hub-release.pub", b"packaging/release-keys/ark-server-hub-backup.pub",
                      b"packaging/RELEASING.md", b"SECURITY.md#report-a-vulnerability-privately"):

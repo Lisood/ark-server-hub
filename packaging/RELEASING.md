@@ -21,7 +21,7 @@ The two public keys live in `packaging/release-keys`. The signer reads the encry
 ## Update the documentation
 
 1. Add a section at the top of [CHANGELOG.md](../CHANGELOG.md) headed `## vVERSION`, using the exact package version from Cargo.toml. Describe the visible change, who needs it and any upgrade steps. Use absolute links in release notes so they work on the GitHub release page.
-2. Check the [desktop screenshots](../README.md#explore-the-desktop) against the build. Replace changed screens with sample data. Review the operator guide, permissions, network connections and in-app help for changes to defaults or behaviour.
+2. Check the [full feature list](../README.md#full-feature-list) against the build. Add new features, remove retired ones and note any platform limits. Review the [screenshots](../README.md#explore-the-desktop) and replace changed screens with sample data. Check the operator guide, permissions, network connections and in-app help for changes to defaults or behaviour.
 3. Run `python -I tools/release_docs.py --write` and review the diff. Commit the notes, README and any updated guides or screenshots together. Run `python -I tools/release_docs.py` to check them.
 
 The README shows the first entry. The publisher takes the same text from the signed source archive for the GitHub draft. If a change is needed, update the source and rebuild before signing.

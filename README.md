@@ -1,14 +1,72 @@
 # <img src="assets/icon.png" width="36" height="36" alt=""> Ark Server Hub
 
-Run **ARK: Survival Ascended** dedicated servers from a Windows desktop. Start a whole cluster, check which maps still have players and restore a single survivor without rolling back everyone else.
+Ark Server Hub is a **free, open-source ARK: Survival Ascended server manager for Windows**. Run one ASA dedicated server or a whole cluster from your desktop. Install CurseForge mods, schedule restarts and restore a single survivor without rolling back the map. No Hub account is required.
 
-**[Download the Windows x64 beta](https://github.com/Lisood/ark-server-hub/releases)** · [Install or upgrade](#install-or-upgrade-on-windows) · [Import a server](GUIDE.md#choosing-an-import-source) · [Operator guide](GUIDE.md) · [Build from source](CONTRIBUTING.md#building)
+**[Download the Windows x64 beta](https://github.com/Lisood/ark-server-hub/releases)** · **[Full feature list](#full-feature-list)** · [Install or upgrade](#install-or-upgrade-on-windows) · [Import a server](GUIDE.md#choosing-an-import-source) · [Operator guide](GUIDE.md) · [Build from source](CONTRIBUTING.md#building)
 
-<!-- desktop-gallery -->
+<!-- desktop-hero -->
 [![The Island PvE with 28 of 32 players online, CPU and memory history over the last hour](assets/screenshots/stats-running.png)](assets/screenshots/stats-running.png)
 
 *The Island, 28 players online. CPU peaked at 80.7% earlier in the hour. Memory is still climbing. Switch to 24 hours, 7 days or 30 days to see how that compares with a typical evening.*
+<!-- /desktop-hero -->
 
+## Full feature list
+
+### Server setup and cluster management
+
+| Feature | What you can do |
+| --- | --- |
+| **Dedicated server setup** | Choose a map and install folder. The wizard downloads SteamCMD and the ASA server files, generates an admin password and shows the game ports players need. |
+| **Import and migration** | Adopt an existing installation, copy one into another server folder or [import supported settings, launch options and mods](GUIDE.md#choosing-an-import-source) from ArkASM or ASADedicatedManager. |
+| **Home dashboard** | See every server, reorder and lock the sidebar, or press **Ctrl+K** to find a map or setting. Right-click a server for actions. |
+| **Server controls** | Start, save, stop, restart or force stop a map. Set a player countdown, update on shutdown or reconnect to running servers when the Hub reopens. |
+| **Clusters** | Set a cluster ID and shared transfer folder. Copy settings to selected maps and stagger restarts so later maps can stay online until their turn. |
+| **CPU and memory** | Set process priority and CPU affinity. Limit simultaneous map loads, reserve memory for the host and see why the [startup queue](GUIDE.md#starting-several-servers) is waiting. |
+| **Windows hosting** | Run in the notification area, start in the background at sign-in or stop all servers when you quit. [Windows Server setup](GUIDE.md#running-on-a-windows-server) covers hosts without a graphics card. |
+
+### Game settings, mods and plugins
+
+| Feature | What you can do |
+| --- | --- |
+| **Game settings** | Search for taming, breeding and harvesting rates. Filter by PvE or PvP, show only changed values, apply presets, reset settings or lock a page against edits. |
+| **INI editor** | Edit `Game.ini` and `GameUserSettings.ini` directly, import individual files, add custom sections and review which lines changed. |
+| **Game data** | Replace dinos, change crafting ingredients and stack sizes, and adjust player and dino stats. |
+| **Launch options** | Set the map, ports, passwords and extra launch arguments for each profile. Check the installed game build and verify server files. |
+| **CurseForge mods** | Browse by category, save favourites and revisit searches. Find mods on disk, set load order, switch mods on or off, use development mode and clean up unused files. |
+| **Mod collections** | Save a named set for other maps, copy mods between servers, import a list or server folder, and export a Markdown list for players. |
+| **ArkAPI on Windows** | Install, update or remove ArkAPI. Check download mirrors for your game build. [Start once without plugins](GUIDE.md#when-arkapi-cannot-start) only if your server can run safely without them. |
+
+### Updates, backups and scheduled events
+
+| Feature | What you can do |
+| --- | --- |
+| **Game and mod updates** | Set separate update policies for Steam and CurseForge. Install game updates automatically or at scheduled restarts. Choose whether a mod update triggers a restart. |
+| **Shared Steam downloads** | [Cache a public build](GUIDE.md#shared-steam-downloads-and-cluster-storage) while maps are online. Smart Copy transfers only changed files to compatible installations. |
+| **Restarts and recovery** | Restart at set times, after a running interval or after memory stays above your limit for 30 seconds. Enable **Keep running** to restart a crashed server. |
+| **World backups** | Back up on demand or on a schedule. Choose the destination and how many recent and older copies to keep. Back up external cluster transfers separately. |
+| **Selective restore** | Search backups for a player or tribe. Recover one profile, a tribe, the world, tribute data or settings. Undo the last file restore or return to an earlier Hub configuration. |
+| **Scheduler** | Schedule world wipes, wild dino wipes, seasonal events, chat messages and console commands. Set your own warnings before maintenance. |
+| **Live settings** | Share rate profiles across maps, choose dino colours and run temporary overrides. After the initial restart, change supported rates live. The normal schedule resumes when an override ends. |
+| **Hub updates** | Review signed Windows updates, choose whether to include beta releases and decide when the desktop restarts. |
+
+### Monitoring, players and remote access
+
+| Feature | What you can do |
+| --- | --- |
+| **Server stats** | Compare player count, CPU and RAM over an hour, a day, a week or 30 days. Check uptime, ports and installation details. |
+| **Smart checks** | Find port conflicts, low disk space, overdue backups and missing prerequisites. Apply suggested fixes such as assigning new ports or setting up SteamCMD. |
+| **Server visibility** | Check the public server listing and official ARK network status. Copy a join address or hide your public address on screen. |
+| **Console and logs** | Follow live output and chat, browse log files, monitor events and connected players, and run saved commands. Use RCON over a private connection for servers outside the Hub. |
+| **Player history** | See who’s online. Search a server’s history by name or player ID to find visit counts and first and last connection dates. |
+| **Bans and permissions** | Kick, ban or unban players, look up names for banned IDs, and manage each server’s whitelist and in-game administrators. |
+| **Discord bot** | Pick servers by name in slash commands, set permissions and keep a live status board in a channel. Run console presets and read replies in Discord. |
+| **Alerts** | Send crash notifications and reports of failed starts, updates or backups to Discord, Slack or Microsoft Teams. |
+| **Web dashboard** | Check maps, players and queued jobs from a phone or browser on your network. Connect another Hub desktop to manage a remote host. |
+| **REST API, CLI and MCP** | Give monitoring tools read-only API keys. Choose which servers local scripts and assistants can watch or control through `arkhub.exe` and MCP. [Review access and permissions](GUIDE.md#security). |
+
+In **App settings → Help**, search for **queue**, **import** or **fingerprint** to find the steps in the app.
+
+<!-- desktop-gallery -->
 ## Explore the desktop
 
 | Game settings | Mods |
@@ -49,18 +107,9 @@ If you manage servers remotely, update both the desktop and the host. The restar
 
 [Adjust the start queue](GUIDE.md#starting-several-servers) · [Share Steam downloads](GUIDE.md#shared-steam-downloads-and-cluster-storage) · [Troubleshoot ArkAPI](GUIDE.md#when-arkapi-cannot-start)
 
-## Day-to-day administration
-
-- **Worlds and events.** Copy settings between maps, save mod collections and schedule temporary rates. Live settings revert when the event ends.
-- **Players.** Check player history, manage bans and administrators, or warn everyone in chat before a scheduled restart.
-- **Monitoring.** Post a status board to Discord and send crash or backup alerts to Discord, Slack or Teams. The optional web dashboard and REST API support read-only access.
-- **Automation.** Run scheduled console commands or grant the local CLI and MCP tools access to individual servers. Start with **Watch only**. [Access and permissions](GUIDE.md#security)
-
-In **App settings → Help**, search for **queue**, **import** or **fingerprint** to find the steps in the app.
-
 ## Install or upgrade on Windows
 
-The Windows x64 beta includes the desktop app and `arkhub.exe`. No Hub account is required. Linux packages are [for testing](packaging/linux/INSTALL.md).
+The Windows x64 beta includes the desktop app and `arkhub.exe`. Linux packages are [for testing](packaging/linux/INSTALL.md).
 
 **Already running the Hub?** Open **App settings → General → App updates**, enable **Include test releases** for betas and select **Check now**. [Review the update](GUIDE.md#update-the-hub) and choose when to restart.
 
@@ -98,4 +147,4 @@ If you need to roll back, stop the servers, quit the Hub and keep a separate cop
 
 [Network connections](GUIDE.md#privacy-and-network-connections) · [Password recovery](GUIDE.md#migrating-saved-passwords-and-waiting-edits) · [Contributing](CONTRIBUTING.md) · [Release process](packaging/RELEASING.md)
 
-Ark Server Hub is free and open source under the [MIT licence](LICENSE). Built with Rust and egui. Independent of Studio Wildcard.
+Ark Server Hub is written in Rust with egui and released under the [MIT licence](LICENSE). It’s independent of Studio Wildcard.
