@@ -2832,7 +2832,8 @@ impl Engine {
         let waiting = lock(&self.queue).iter().any(|queued| queued.index() == index) || lock(&self.pending_restarts).contains(&index);
         let (ids, dev, every, key) = {
             let config = self.config();
-            if config.curseforge_key.trim().is_empty() || config.servers.get(index).is_none_or(|stored| stored.endpoint != server.endpoint)
+            if !crate::mods::has_connection(&config.curseforge_key)
+                || config.servers.get(index).is_none_or(|stored| stored.endpoint != server.endpoint)
             {
                 return;
             }

@@ -3086,8 +3086,11 @@ fn a_first_known_address_and_check_now_bring_lobby_checks_forward() {
 }
 
 #[test]
-fn no_mod_poll_is_reserved_without_a_configured_key() {
+fn mod_polls_use_the_default_connection_or_a_personal_key() {
     let engine = two_servers(false);
+    // A missing test library stops the worker before any network request.
+    let dir = TestDir::new("hub-mod-poll");
+    engine.config().servers[0].folder = dir.to_string_lossy().into_owned();
     let server = engine.server(0).unwrap();
     {
         let mut live = engine.live();
@@ -3095,11 +3098,15 @@ fn no_mod_poll_is_reserved_without_a_configured_key() {
         live[0].started = Some(Instant::now() - MOD_CHECK_SETTLE);
         live[0].applied_line = "TheIsland_WP?listen -mods=1 -automanagedmods".into();
     }
-    for missing in ["", "  "] {
-        engine.config().curseforge_key = missing.into();
+    for key in ["", "  ", "personal"] {
+        engine.live()[0].next_mod_check = None;
+        engine.config().curseforge_key = key.into();
         engine.check_mod_updates(0, &server);
-        assert!(engine.live()[0].next_mod_check.is_none());
-        assert!(!engine.mod_checking.load(Ordering::Acquire));
+        assert_eq!(
+            engine.live()[0].next_mod_check.is_some(),
+            cfg!(asa_client) || !key.trim().is_empty()
+        );
+        assert!(within(Duration::from_secs(5), || Arc::strong_count(&engine) == 1));
     }
 }
 

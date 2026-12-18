@@ -1534,7 +1534,7 @@ impl App {
                 if !server.mods.is_empty() {
                     let checking = self.mods.checking.is_some();
                     let checked = Some(format!(
-                        "Refreshes every mod's name and last updated date. Without a CurseForge key this uses CFWidget.{}",
+                        "Refreshes every mod's name and last updated date. CFWidget can fill in if the default connection fails.{}",
                         self.mods
                             .checked_at
                             .map_or(String::new(), |at| format!(" Last checked {}.", ago(at.elapsed().as_secs())))
@@ -1608,7 +1608,7 @@ impl App {
             shown.on_disabled_hover_text("Turn on mod downloads in Launch options first.");
         }
         let mut restart = server.restart_on_mod_update;
-        let has_key = !self.engine.config().curseforge_key.trim().is_empty() || self.host_has_mod_key();
+        let has_key = mods::has_connection(&self.engine.config().curseforge_key) || self.host_has_mod_key();
         if !has_key {
             ui.label(
                 RichText::new("Automatic mod checks are paused. Add a CurseForge API key under Mod search in App settings.").color(MUTED),
