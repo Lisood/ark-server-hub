@@ -15,6 +15,7 @@ import win32crypt
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package
+import release_docs
 
 PUBLIC = package.APP / "packaging" / "release-keys"
 PRIVATE = Path(os.environ["LOCALAPPDATA"]) / "ArkServerHubSigning"
@@ -81,6 +82,10 @@ def check_keys():
         print(f"Verified {role} key {load(role)[0][::-1].hex().upper()}")
 
 
+def archive_notes(archive, version):
+    return release_docs.check(lambda name: archive.read("ark-server-hub-source/" + name), version)
+
+
 def prepare(folder, lanes, role):
     # Only sign what the normal packager has assembled, including its revision and archive checks.
     package.release(folder, lanes)
@@ -92,6 +97,7 @@ def prepare(folder, lanes, role):
     if not (folder / program).is_file() or not (folder / source).is_file():
         raise SystemExit("Include both Windows archives for a GitHub release")
     with zipfile.ZipFile(folder / source) as archive:
+        archive_notes(archive, version)
         for name in ROLES:
             path = public_path(name)
             member = "ark-server-hub-source/packaging/release-keys/" + path.name
@@ -120,11 +126,14 @@ def draft(folder, role):
     if targets.get(ref + "^{}", targets.get(ref)) != manifest["revision"]:
         raise SystemExit(f"Push {tag} at the signed revision before creating its draft")
     names = [*manifest["archives"], package.RELEASE_MANIFEST, package.SUMS, package.SIGNATURE]
-    command = ["gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft", "--generate-notes",
+    with zipfile.ZipFile(folder / package.archive_names(version)[1]) as archive:
+        notes = archive_notes(archive, version)
+    notes += f"\n\n[Install or upgrade on Windows](https://github.com/{REPO}/blob/{tag}/README.md#install-or-upgrade-on-windows)\n"
+    command = ["gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft", "--notes-file", "-",
                "--title", f"Ark Server Hub {tag}"]
     if "-" in version.partition("+")[0]:
         command.append("--prerelease")
-    subprocess.run([*command, *(str((folder / name).resolve()) for name in names)], check=True)
+    subprocess.run([*command, *(str((folder / name).resolve()) for name in names)], input=notes.encode("utf-8"), check=True)
 
 
 def main():
