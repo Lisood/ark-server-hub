@@ -47,7 +47,7 @@ chrono = { package = "sad-chrono", version = "0.5.2", default-features = false, 
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = { version = "0.17", optional = true, default-features = false }
-rusqlite = { version = "0.42.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 log = "0.4"
 sevenz-rust2 = { version = "0.25", default-features = false }
 ring = "0.17"
