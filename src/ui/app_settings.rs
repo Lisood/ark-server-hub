@@ -970,14 +970,23 @@ impl App {
         section(
             ui,
             "Mod search",
-            "Add a CurseForge API key for search, downloads and automatic mod updates. Without a key, manual ID checks use CFWidget.",
+            if self.built_in_mod_connection() {
+                "Search, downloads and automatic mod updates use ARK's CurseForge connection by default."
+            } else {
+                "Add a CurseForge API key for search, downloads and automatic mod updates. Without a key, manual ID checks use CFWidget."
+            },
             |ui| {
                 if !can_edit {
                     ui.disable();
                 }
                 ui.collapsing("CurseForge access", |ui| {
                     let saved = self.host_connection_hint("curseforge_key");
-                    ui.label(RichText::new(saved.unwrap_or("Use your own API key. Keep it private.")).color(MUTED));
+                    let hint = if self.built_in_mod_connection() {
+                        "Optional personal key. Clear it to use the default connection."
+                    } else {
+                        "Use your own API key. Keep it private."
+                    };
+                    ui.label(RichText::new(saved.unwrap_or(hint)).color(MUTED));
                     changed |= password(ui, &mut c.curseforge_key, "CurseForge API key").changed();
                     let button = ui.add_enabled(saved.is_some() || !c.curseforge_key.is_empty(), egui::Button::new("Remove key"));
                     if button.on_disabled_hover_text("No key is set").clicked() {

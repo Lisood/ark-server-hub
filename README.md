@@ -45,7 +45,7 @@ Check how a busy evening affected server performance, adjust world rules, or rec
    Replace the example ZIP version below with the one you downloaded. Compare the entire hash with the line for that ZIP in the verified list. If the filename is missing or the hash differs, stop. The signature covers the archives through the checksum list. The individual Windows programs have no Authenticode signature.
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 -LiteralPath .\ark-server-hub-0.1.0-beta.1.zip
+   Get-FileHash -Algorithm SHA256 -LiteralPath .\ark-server-hub-0.1.0-beta.2.zip
    ```
 
 3. **Upgrading an existing Hub?** Finish active work, stop the servers and quit the Hub from its notification icon. Keep a private copy of the old program folder, both Hub folders listed [below](#running-on-a-windows-server), server installations and external cluster data. A second copy of the executable normally uses the same settings.
@@ -91,7 +91,9 @@ Open the app and follow the guide. It sets up everything and creates a secure ad
 
 Open **App settings → Help** for searchable, step-by-step guides. Try **queue** to check startup limits, **ArkASM** to migrate a server or **fingerprint** to connect a browser. Settings shortcuts open the matching tab or section. On a remote connection, host-only changes are marked in the guide.
 
-For mod searches, category filters, downloads and automatic mod updates, enter your own CurseForge API key under **App settings → Mod search → CurseForge access**. Keep it private. Without a key, you can still manage the load order, import mods, and check individual mod IDs through [CFWidget](https://cfwidget.com). Public results can lag behind CurseForge and do not trigger automatic restarts.
+When the build includes the ASA CurseForge connection, leave **App settings → Mod search → CurseForge access** blank to use it for browsing, downloads and automatic mod checks. A personal key overrides it. Builds without the ASA connection need a personal key for those features. Keep personal keys private. Manual ID checks can fall back to [CFWidget](https://cfwidget.com) when the default connection is unavailable. Public results can lag behind CurseForge and do not trigger automatic restarts.
+
+For maintainers, the optional build input `.cargo/asa-client.key` supplies the ASA client value for the game-specific endpoint. It is excluded from Git but embedded in the built program. Never use a personal API key there.
 
 Epic online lookups work immediately. App settings includes **Test connection** and an optional custom connection under **Custom connection (advanced)**. Clear all three custom fields, or choose **Use built-in connection**, to restore the default.
 

@@ -1686,7 +1686,7 @@ fn mod_update_controls_respect_the_running_lock_and_download_settings() {
     assert!(!w.app.engine.config().servers[0].restart_on_mod_update);
     w.app.engine.live()[0].state = State::Stopped;
     w.frames(4);
-    assert!(w.named(restart).disabled);
+    assert_eq!(w.named(restart).disabled, !cfg!(asa_client));
     w.app.engine.config().curseforge_key = "fixture".into();
     w.frames(4);
     assert!(!w.named(restart).disabled);

@@ -1,4 +1,4 @@
-//! ASA mod browsing with a user-supplied key and public lookups by ID.
+//! ASA mod browsing, optional personal keys and public fallback lookups by ID.
 use crate::config::Server;
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
@@ -18,6 +18,11 @@ pub(crate) use list_file::MARKS;
 
 const GAME_ID: u32 = 83_374;
 const API: &str = "https://api.curseforge.com/v1";
+const ASA_API: &str = "https://83374.api.curseforge.com/v1";
+#[cfg(asa_client)]
+const ASA_CLIENT: &str = include_str!("../.cargo/asa-client.key");
+#[cfg(not(asa_client))]
+const ASA_CLIENT: &str = "";
 const SERVER_PLATFORM: &str = "windows_server";
 const MAX_PICTURE: u64 = 4 * 1024 * 1024;
 /// The most pixels along a side, and bytes to decode into, for a downloaded picture.
@@ -302,17 +307,27 @@ pub struct Query {
 }
 
 fn connection(key: &str) -> Result<(&str, &str), String> {
+    select_connection(key, ASA_CLIENT)
+}
+
+pub(crate) fn has_connection(key: &str) -> bool {
+    !key.trim().is_empty() || !ASA_CLIENT.trim().is_empty()
+}
+
+fn select_connection<'a>(key: &'a str, client: &'a str) -> Result<(&'static str, &'a str), String> {
     let key = key.trim();
-    if key.is_empty() {
-        Err("Add your CurseForge API key under App settings → Mod search to use this feature.".into())
-    } else {
+    if !key.is_empty() {
         Ok((API, key))
+    } else if !client.trim().is_empty() {
+        Ok((ASA_API, client.trim()))
+    } else {
+        Err("This build needs a CurseForge API key under App settings → Mod search.".into())
     }
 }
 
 fn api_error(error: ureq::Error) -> String {
     match error {
-        ureq::Error::StatusCode(401 | 403) => "CurseForge rejected the API key. Check it under App settings → Mod search.".into(),
+        ureq::Error::StatusCode(401 | 403) => "CurseForge rejected the connection. Check the key under App settings → Mod search.".into(),
         ureq::Error::StatusCode(429) => "CurseForge is busy. Wait a little, then try again.".into(),
         other => format!("CurseForge didn't answer: {other}"),
     }
@@ -661,8 +676,18 @@ fn tidy_library(server: &Server, partly: &[(PathBuf, std::io::Error)]) {
     }
 }
 
+/// Only manual lookups may use the public fallback. Never mask a rejected personal key.
+fn manual_lookup(key: &str, ids: &[u64], fetch: impl Fn(u64) -> Result<PublicReply, String>) -> Result<(Vec<ModInfo>, Vec<u64>), String> {
+    match by_id(key, ids) {
+        Ok(found) => Ok((found, Vec::new())),
+        Err(api_error) if key.trim().is_empty() => {
+            public_by_id(ids, fetch, std::thread::sleep).map_err(|error| format!("{api_error} The backup lookup also failed ({error})."))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Compares the game's installed Windows server files with the same platform on CurseForge.
-/// Without a key, look up IDs individually until the check is cancelled.
 pub fn check(key: &str, server: &Server, stopped: impl Fn() -> bool) -> Result<HashMap<u64, ModCheck>, String> {
     let fetch = |id| {
         if stopped() {
@@ -671,11 +696,7 @@ pub fn check(key: &str, server: &Server, stopped: impl Fn() -> bool) -> Result<H
             public_mod(id)
         }
     };
-    let (found, queued) = if key.trim().is_empty() {
-        public_by_id(&server.mods, fetch, std::thread::sleep)?
-    } else {
-        (by_id(key, &server.mods)?, Vec::new())
-    };
+    let (found, queued) = manual_lookup(key, &server.mods, fetch)?;
     let library = crate::ini::read_text(&library_path(server)).unwrap_or_else(|error| {
         crate::engine::write_app_log(
             &server.name,
@@ -1786,11 +1807,7 @@ pub struct FavouriteLookup {
 }
 
 pub fn lookup(key: &str, ids: &[u64]) -> Result<FavouriteLookup, String> {
-    let (found, queued) = if key.trim().is_empty() {
-        public_by_id(ids, public_mod, std::thread::sleep)?
-    } else {
-        (by_id(key, ids)?, Vec::new())
-    };
+    let (found, queued) = manual_lookup(key, ids, public_mod)?;
     Ok(favourite_lookup(ids, found, queued))
 }
 
@@ -2904,12 +2921,15 @@ mod tests {
     }
 
     #[test]
-    fn only_user_supplied_keys_can_start_authenticated_requests() {
-        assert!(connection("").is_err());
-        assert!(connection("  \n").is_err());
-        assert_eq!(connection("  custom-key \n").unwrap(), (API, "custom-key"));
-        assert!(search("", &Query::default()).unwrap_err().contains("Mod search"));
-        assert!(by_id("", &[1]).unwrap_err().contains("Mod search"));
+    fn blank_keys_select_asa_and_personal_keys_use_only_the_general_api() {
+        for blank in ["", "  \n"] {
+            assert_eq!(select_connection(blank, " client\r\n").unwrap(), (ASA_API, "client"));
+            assert!(select_connection(blank, " ").is_err());
+            assert_eq!(has_connection(blank), connection(blank).is_ok());
+        }
+        for client in ["", "client"] {
+            assert_eq!(select_connection("  custom-key \n", client).unwrap(), (API, "custom-key"));
+        }
         assert!(lookup("", &[]).unwrap().found.is_empty());
     }
 
@@ -2953,7 +2973,7 @@ mod tests {
     #[test]
     #[ignore = "read-only live CurseForge requests"]
     fn the_configured_connection_searches_filters_pages_and_checks_server_files() {
-        let key = std::env::var("CURSEFORGE_API_KEY").expect("set CURSEFORGE_API_KEY to run this live test");
+        let key = std::env::var("CURSEFORGE_API_KEY").unwrap_or_default();
         let category_list = categories(&key).unwrap();
         assert!(!category_list.is_empty());
         let query = Query {

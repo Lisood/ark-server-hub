@@ -685,6 +685,19 @@ fn server_api_status_install_and_a_planned_remove() {
 }
 
 #[test]
+fn mod_check_capabilities_describe_the_host_without_sending_a_key() {
+    with_api(Vec::new(), |api, engine, _| {
+        for key in ["", "   ", "private-mod-fixture"] {
+            engine.config().curseforge_key = key.into();
+            let read = expect(get(api, engine, "/settings"), "200 OK");
+            assert_eq!(read["modChecksAvailable"], crate::mods::has_connection(key));
+            assert_eq!(read["builtInModConnection"], crate::mods::has_connection(""));
+            assert!(!read.to_string().contains("private-mod-fixture"));
+        }
+    });
+}
+
+#[test]
 fn app_settings_commit_three_way_and_keep_secrets_and_links_write_only() {
     with_api(Vec::new(), |api, engine, _| {
         {

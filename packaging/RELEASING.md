@@ -51,8 +51,8 @@ When ready, push the release commit and its matching tag. Run `python -P tools/s
 Review the draft notes and prerelease setting. To verify the uploaded bytes, download the draft assets into a new directory and check them before publishing. Substitute the intended tag and the backup public key if appropriate.
 
 ```powershell
-gh release download v0.1.0-beta.1 --repo Lisood/ark-server-hub --dir dist/review
-python tools/package.py --check-assets dist/review --tag v0.1.0-beta.1 --key packaging/release-keys/ark-server-hub-release.pub
+gh release download v0.1.0-beta.2 --repo Lisood/ark-server-hub --dir dist/review
+python tools/package.py --check-assets dist/review --tag v0.1.0-beta.2 --key packaging/release-keys/ark-server-hub-release.pub
 $env:ARK_HUB_SIGNED_ASSETS = (Resolve-Path dist/review).Path
 try {
     cargo test --locked --config .github/ci.toml --lib selfupdate::smoke::github_windows_upgrade -- --ignored

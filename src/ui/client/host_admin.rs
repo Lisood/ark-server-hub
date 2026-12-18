@@ -1127,13 +1127,30 @@ impl App {
         }
     }
 
-    pub(in crate::ui) fn host_has_mod_key(&self) -> bool {
-        self.client.as_ref().is_some_and(|link| {
-            let view = lock(&link.session.view);
-            view.settings
-                .get(APP_SETTINGS)
-                .is_some_and(|app| app["settings"][host_app::SECRETS_GROUP]["curseforge_key"] == "set")
+    /// Mod checks run on the host. Unsaved desktop settings cannot enable them.
+    pub(in crate::ui) fn mod_checks_available(&mut self) -> Option<bool> {
+        let Some(link) = self.client.as_mut() else {
+            return Some(crate::mods::has_connection(&self.engine.config().curseforge_key));
+        };
+        link.request_app_settings().ok()?;
+        let view = lock(&link.session.view);
+        let app = view.settings.get(APP_SETTINGS)?;
+        // Older hosts only support personal keys.
+        app["modChecksAvailable"].as_bool().or_else(|| {
+            app["settings"][host_app::SECRETS_GROUP]["curseforge_key"]
+                .as_str()
+                .map(|state| state == "set")
         })
+    }
+
+    pub(in crate::ui) fn built_in_mod_connection(&self) -> bool {
+        let Some(link) = &self.client else {
+            return crate::mods::has_connection("");
+        };
+        let view = lock(&link.session.view);
+        view.settings
+            .get(APP_SETTINGS)
+            .is_some_and(|app| app["builtInModConnection"] == true)
     }
 
     pub(in crate::ui) fn host_connection_hint(&self, field: &str) -> Option<&'static str> {
@@ -1617,6 +1634,33 @@ mod tests {
         assert!(!shown.contains("Copy settings for"));
         assert!(!shown.contains("force stop"));
         assert!(view(&app).drafts.is_empty());
+    }
+
+    #[test]
+    fn remote_mod_checks_follow_the_host_even_when_the_desktop_has_a_different_connection() {
+        let (mut app, commands) = host("https://198.51.100.61:8443");
+        app.engine.config().curseforge_key = "local-draft".into();
+        assert_eq!(app.mod_checks_available(), None);
+        assert!(matches!(commands.try_recv(), Ok(Command::Load(id)) if id == APP_SETTINGS));
+        for available in [false, true] {
+            view(&app).finish_app_load(Ok(json!({
+                "settings": {"app": {}, "passwords": {"curseforge_key": "unset"}},
+                "revisions": {"app": "a1", "passwords": "s1"},
+                "modChecksAvailable": available,
+                "builtInModConnection": available
+            })));
+            assert_eq!(app.mod_checks_available(), Some(available));
+            assert_eq!(app.built_in_mod_connection(), available);
+            app.engine.config().curseforge_key.clear();
+        }
+        for state in ["set", "unset", "unreadable"] {
+            view(&app).finish_app_load(Ok(json!({
+                "settings": {"app": {}, "passwords": {"curseforge_key": state}},
+                "revisions": {"app": "a1", "passwords": "s1"}
+            })));
+            assert_eq!(app.mod_checks_available(), Some(state == "set"));
+            assert!(!app.built_in_mod_connection());
+        }
     }
 
     #[test]

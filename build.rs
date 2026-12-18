@@ -53,6 +53,12 @@ fn source_revision(package: &Path) -> Option<String> {
 }
 
 fn main() {
+    // An ASA client identifier is part of the resulting binary. Never put a personal API key here.
+    println!("cargo:rustc-check-cfg=cfg(asa_client)");
+    println!("cargo:rerun-if-changed=.cargo");
+    if Path::new(".cargo/asa-client.key").is_file() {
+        println!("cargo:rustc-cfg=asa_client");
+    }
     let package = env::var_os("CARGO_MANIFEST_DIR").expect("Cargo did not set CARGO_MANIFEST_DIR");
     let package = Path::new(&package);
     let own_git = git(&["rev-parse", "--show-toplevel"])
