@@ -46,7 +46,7 @@ crc32fast = "1.5"
 chrono = { package = "sad-chrono", version = "0.5.2", default-features = false, features = ["clock"] }
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-rfd = { version = "0.17", optional = true, default-features = false }
+rfd = { version = "0.18", optional = true, default-features = false }
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 # Already pulled in by egui; a direct dependency only so its warnings can be sent to hub.log.
 log = "0.4"
