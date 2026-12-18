@@ -459,7 +459,7 @@ fn conflict_reply(groups: Vec<super::super::revisions::GroupConflict>) -> ApiFai
 impl HostApi<'_> {
     /// Contract: `GET /api/host/1/settings`, operation `appSettings`, read set (not a legacy login). `{settings:
     /// {app: {field: value}, passwords: {field: "set" | "unset" | "unreadable"}}, revisions: {app, passwords},
-    /// hostFields: [...]}`. Each alert link is `{name, url: state, at}`; links and secrets are never served.
+    /// hostFields: [...], modChecksAvailable: bool, builtInModConnection: bool}`. Alert links and secrets are never served.
     pub(super) fn app_settings(&self, engine: &Engine) -> Result<(u16, Value)> {
         let config = engine.config();
         Ok((
@@ -468,6 +468,8 @@ impl HostApi<'_> {
                 "settings": {APP_GROUP: app_values(&self.revision_key, &config), SECRETS_GROUP: secret_states(&config)},
                 "revisions": revisions_of(&self.revision_key, &config),
                 "hostFields": HOST_FIELDS,
+                "modChecksAvailable": crate::mods::has_connection(&config.curseforge_key),
+                "builtInModConnection": crate::mods::has_connection(""),
             }),
         ))
     }

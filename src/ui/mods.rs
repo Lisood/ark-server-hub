@@ -1608,14 +1608,16 @@ impl App {
             shown.on_disabled_hover_text("Turn on mod downloads in Launch options first.");
         }
         let mut restart = server.restart_on_mod_update;
-        let has_key = mods::has_connection(&self.engine.config().curseforge_key) || self.host_has_mod_key();
-        if !has_key {
+        let available = self.mod_checks_available();
+        if available.is_none() {
+            ui.label(RichText::new("Waiting for the host's mod check settings.").color(MUTED));
+        } else if available == Some(false) {
             ui.label(
                 RichText::new("Automatic mod checks are paused. Add a CurseForge API key under Mod search in App settings.").color(MUTED),
             );
         }
         let shown = ui
-            .add_enabled_ui(!locked && ((fetches && has_key) || restart), |ui| {
+            .add_enabled_ui(!locked && ((fetches && available == Some(true)) || restart), |ui| {
                 tick(ui, &mut restart, "Restart when a mod updates")
             })
             .inner;

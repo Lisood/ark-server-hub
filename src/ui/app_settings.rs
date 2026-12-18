@@ -970,7 +970,7 @@ impl App {
         section(
             ui,
             "Mod search",
-            if crate::mods::has_connection("") {
+            if self.built_in_mod_connection() {
                 "Search, downloads and automatic mod updates use ARK's CurseForge connection by default."
             } else {
                 "Add a CurseForge API key for search, downloads and automatic mod updates. Without a key, manual ID checks use CFWidget."
@@ -981,7 +981,7 @@ impl App {
                 }
                 ui.collapsing("CurseForge access", |ui| {
                     let saved = self.host_connection_hint("curseforge_key");
-                    let hint = if crate::mods::has_connection("") {
+                    let hint = if self.built_in_mod_connection() {
                         "Optional personal key. Clear it to use the default connection."
                     } else {
                         "Use your own API key. Keep it private."
