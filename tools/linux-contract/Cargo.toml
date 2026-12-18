@@ -57,7 +57,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.37", optional = true, default-features = false, features = ["wgpu_no_default_features"] }
 wgpu = { version = "30", optional = true, default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
-tungstenite = { version = "0.28", features = ["native-tls"] }
+tungstenite = { version = "0.30", features = ["native-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.37", optional = true, default-features = false, features = ["x11", "wayland"] }
