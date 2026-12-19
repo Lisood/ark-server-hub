@@ -938,6 +938,23 @@ mod tests {
     }
 
     #[test]
+    fn disaster_snapshot_preserves_the_startup_review_journal_in_data() {
+        let root = test_folder("hub-offsite-drill-startup");
+        let data = root.join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(root.join("config.json"), br#"{"servers":[]}"#).unwrap();
+        let journal = br#"{"version":2,"next":42,"runs":[]}"#;
+        fs::write(data.join("startup-review.json"), journal).unwrap();
+        let mut copy = disaster::capture(&root, &data).unwrap();
+        archive(copy.try_clone().unwrap(), None, &AtomicBool::new(false), &mut Receipt::default()).unwrap();
+        copy.rewind().unwrap();
+        let mut zip = zip::ZipArchive::new(copy).unwrap();
+        let mut restored = Vec::new();
+        zip.by_name("data/startup-review.json").unwrap().read_to_end(&mut restored).unwrap();
+        assert_eq!(restored, journal);
+    }
+
+    #[test]
     fn a_real_snapshot_of_an_active_wal_database_can_be_tested_without_touching_it() {
         let root = test_folder("hub-offsite-drill-wal");
         fs::write(root.join("config.json"), br#"{"servers":[]}"#).unwrap();

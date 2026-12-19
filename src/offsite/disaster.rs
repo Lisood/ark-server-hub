@@ -23,6 +23,7 @@ pub(super) const SETTINGS: &[&str] = &[
 pub(super) const DATA: &[&str] = &[
     "notices.json",
     "startup-history.json",
+    "startup-review.json",
     "status_board.json",
     #[cfg(target_os = "linux")]
     "root-identities.json",

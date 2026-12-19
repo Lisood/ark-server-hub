@@ -48,7 +48,9 @@ The steps below apply to encrypted `.ashb` objects. If you chose destination-man
 
 ## Scope and limits
 
-The disaster ZIP contains `settings/config.json`, dated settings history, saved remote hosts and drafts, host identity and revision key, operators, web certificate, active and rotated host audit files, and the host-state database when present. The data section includes available notices, startup history, status board, metrics database and Linux root identities and sealing key. Each live database is copied through SQLite and checked before upload. The files are captured in sequence, so avoid administrative changes while capturing. Unsaved edits can be absent.
+The disaster ZIP contains `settings/config.json`, dated settings history, saved remote hosts and drafts, host identity and revision key, operators, web certificate, active and rotated host audit files, and the host-state database when present. The data section includes available notices, startup history, the startup review journal, status board, metrics database and Linux root identities and sealing key. Each live database is copied through SQLite and checked before upload. The files are captured in sequence, so avoid administrative changes while capturing. Unsaved edits can be absent.
+
+Restore `data/startup-review.json` before the first launch. The empty-mod-list hold uses this journal to identify a previous successful start with active mods. If the journal is absent or you change the profile endpoint, installation folder or map, check the active mods manually before starting the world.
 
 The archive excludes game installations, worlds, plugin binaries, arbitrary files, the remote backup configuration and transfer queue, and OS account keys. Reinstall software separately. Reconfigure the destination and schedules after recovery. Retain the relevant keys and access to your storage outside the Hub.
 
