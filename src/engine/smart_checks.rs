@@ -52,7 +52,7 @@ impl CheckClock {
             let facts = live.iter().map(|entry| CheckLive::snapshot(entry, now)).collect::<Vec<_>>();
             (config.clone(), facts)
         };
-        let issues = checks::issues_with_facts(&config, &facts);
+        let issues = checks::issues_for_engine(engine, &config, &facts);
         engine.publish_checks(&config, issues);
     }
 }
@@ -142,7 +142,7 @@ impl Engine {
             let facts: Vec<_> = self.live().iter().map(|entry| CheckLive::snapshot(entry, now)).collect();
             (config.clone(), facts)
         };
-        *lock(&self.check_issues) = checks::issues_with_facts(&config, &facts).into();
+        *lock(&self.check_issues) = checks::issues_for_engine(self, &config, &facts).into();
     }
 
     pub(crate) fn check_issues(&self) -> Arc<[Issue]> {
@@ -162,7 +162,7 @@ impl Engine {
             let facts: Vec<_> = self.live().iter().map(|entry| CheckLive::snapshot(entry, now)).collect();
             (config.clone(), facts)
         };
-        let issues: Arc<[Issue]> = checks::issues_with_facts(&config, &facts).into();
+        let issues: Arc<[Issue]> = checks::issues_for_engine(self, &config, &facts).into();
         *lock(&self.check_issues) = issues.clone();
         issues
     }

@@ -622,7 +622,7 @@ impl Dialog {
 }
 
 /// Read in the background, as each copy holds every server's settings.
-fn read_history() -> mpsc::Receiver<Vec<SavedSettings>> {
+pub(super) fn read_history() -> mpsc::Receiver<Vec<SavedSettings>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || sender.send(Config::settings_history()));
     receiver
@@ -2257,6 +2257,16 @@ impl App {
     fn confirm_close_dialog(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
         let mut close = false;
         dialog_title(ui, "Close Ark Server Hub?");
+        let transfers = self.engine.offsite.status();
+        if !transfers.checking && (transfers.active.is_some() || transfers.pending > 0) {
+            ui.label("Queued remote copies stay on this machine. An unfinished upload restarts from the beginning when the Hub reopens.");
+        }
+        if self.plugins.unsaved() {
+            ui.colored_label(
+                WARN,
+                "Closing can discard unsaved plugin settings or interrupt a plugin change. Check Server plugins before closing.",
+            );
+        }
         if let Some(warning) = self.update_lost_on_close() {
             ui.label(RichText::new(warning).color(WARN));
         }

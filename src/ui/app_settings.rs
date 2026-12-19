@@ -17,6 +17,7 @@ const UPDATES_OPEN: &str = "app-updates-open";
 enum UpdateAction {
     None,
     Check,
+    Choose,
     Review,
     Open(String),
 }
@@ -781,7 +782,7 @@ impl App {
             ui.add_space(6.0);
             button_row(ui, &[("Close", Look::Plain)])[0].clicked() || close
         });
-        if window.inner || window.should_close() || matches!(action, UpdateAction::Review) {
+        if window.inner || window.should_close() || matches!(action, UpdateAction::Review | UpdateAction::Choose) {
             ctx.data_mut(|data| data.remove::<bool>(id));
         }
         self.apply_update_action(ctx, action);
@@ -795,6 +796,7 @@ impl App {
                 self.engine.check_app_update_now();
             }
             UpdateAction::Review => self.ask_install(ctx),
+            UpdateAction::Choose => self.version_picker.open(ctx),
             UpdateAction::Open(page) => super::title_bar::open_release(ctx, &page),
         }
     }
@@ -808,6 +810,18 @@ impl App {
             let custom = automatic && project != UPDATE_PROJECT;
             let valid = !automatic || crate::appupdate::project(project).is_some();
             self.update_status(ui, valid, c.update_test_releases, action);
+            if self.app_install.available()
+                && matches!(
+                    self.app_install.progress().stage,
+                    crate::selfupdate::Stage::Idle | crate::selfupdate::Stage::Failed(_)
+                )
+                && ui
+                    .button("Choose version")
+                    .on_hover_text("Browse official Windows releases, including betas.")
+                    .clicked()
+            {
+                *action = UpdateAction::Choose;
+            }
             ui.add_space(8.0);
             let source = if !valid {
                 "Automatic checks are paused until the project is valid.".into()
@@ -1950,6 +1964,17 @@ impl App {
             self.client_tools_tab(ui);
             return;
         }
+        if self.offsite.tools_open {
+            if icon_button(ui, icon::CHEVRON_LEFT, "Back to tools", Look::Plain).clicked() {
+                self.offsite.tools_open = false;
+                ui.scroll_to_cursor(Some(egui::Align::Min));
+            }
+            self.offsite.show(ui, &self.engine.offsite, None);
+            if matches!(self.offsite.handoff.take(), Some(super::offsite::Handoff::Settings)) {
+                self.dialog = Some(super::dialogs::Dialog::settings_history());
+            }
+            return;
+        }
         let (cache, data) = (self.engine.config().update_cache(), crate::config::data_dir());
         section(
             ui,
@@ -2049,6 +2074,13 @@ impl App {
             |ui| {
                 if ui.button("Go back to earlier settings...").clicked() {
                     self.dialog = Some(super::dialogs::Dialog::settings_history());
+                }
+                if icon_button(ui, icon::HOSTS, "Remote copies", Look::Plain)
+                    .on_hover_text("Upload Hub settings and server profiles, or manage remote backups")
+                    .clicked()
+                {
+                    self.offsite.open_tools();
+                    ui.ctx().request_repaint();
                 }
             },
         );
@@ -2632,7 +2664,8 @@ impl App {
             _ if self.on_client() && self.client_why("appSettingsEdit").is_some() => "Host settings are read-only.",
             _ if self.on_client() => "Save changes to the connected host when you’re ready.",
             IMPORT_TAB => "Choose a manager to import from, or add one existing installation below.",
-            5 => "Check shared files, refresh your public address or recover earlier settings.",
+            5 if self.offsite.tools_open => "Manage uploads on this computer or decrypt a downloaded backup.",
+            5 => "Check shared files, manage remote copies or recover earlier settings.",
             REMOTE_TAB => "Connect to a server outside this app or save commands for your server consoles.",
             _ => "Changes save automatically.",
         };
@@ -2661,12 +2694,18 @@ impl App {
             return;
         }
         // Keep navigation and independent tools available even on older or restricted hosts.
+        if self.tab == 5 && self.offsite.tools_open && !self.on_client() {
+            self.tools_tab(ui);
+            return;
+        }
         let host_settings = self.on_client() && !matches!(self.tab, REMOTE_TAB | 5 | IMPORT_TAB);
         if host_settings && !self.client_app_settings_card(ui) {
             return;
         }
         let read_only = host_settings && self.tab != 0 && self.client_why("appSettingsEdit").is_some();
-        let area = egui::ScrollArea::vertical().id_salt(("settings-page", self.tab)).auto_shrink(false);
+        let area = egui::ScrollArea::vertical()
+            .id_salt(("settings-page", self.tab, self.tab == 5 && self.offsite.tools_open))
+            .auto_shrink(false);
         area.show(ui, |ui| {
             if read_only {
                 ui.disable();

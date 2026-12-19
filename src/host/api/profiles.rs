@@ -236,6 +236,7 @@ pub(super) fn group_fields(s: &Server, group: &ProfileGroup) -> Map<String, Valu
             mod_names,
             auto_managed_mods,
             clean_mods_on_start,
+            hold_empty_mods,
             reset_mods_on_restart,
             restart_on_mod_update,
             broadcast_mod,

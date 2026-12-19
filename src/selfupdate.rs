@@ -169,6 +169,7 @@ impl Installer {
     pub(crate) fn start(
         &self,
         release: Release,
+        revert_to: Option<String>,
         settled: impl Fn() -> Result<(), String> + Send + 'static,
         failed: impl Fn(String) + Send + 'static,
         wake: impl Fn() + Send + Sync + 'static,
@@ -206,6 +207,7 @@ impl Installer {
                 folder: &folder,
                 release: &release,
                 current: env!("CARGO_PKG_VERSION"),
+                revert_to: revert_to.as_deref(),
                 keys: &me.keys,
                 cancel: &me.cancel,
                 to_verify: &to_verify,
@@ -432,12 +434,17 @@ fn install_folder() -> Result<PathBuf, String> {
 
 /// Whether the app can close for the restart now. Servers that are running carry on by themselves; one that is
 /// starting, stopping, updating or busy, or a queued command, would be cut off.
-pub(crate) fn settled(states: impl IntoIterator<Item = State>, queued: usize) -> Result<(), String> {
+pub(crate) fn settled(states: impl IntoIterator<Item = State>, queued: usize, reverting: bool) -> Result<(), String> {
     if queued > 0 {
         return Err("commands are still waiting in the queue".to_string());
     }
-    if states.into_iter().any(|state| !matches!(state, State::Running | State::Stopped)) {
-        return Err("a server is starting, stopping, updating or busy".to_string());
+    for state in states {
+        match state {
+            State::Stopped => {}
+            State::Running if !reverting => {}
+            State::Running => return Err("stop all local servers before reverting the Hub".into()),
+            _ => return Err("a server is starting, stopping, updating or busy".into()),
+        }
     }
     Ok(())
 }
@@ -446,10 +453,22 @@ struct Job<'a> {
     folder: &'a Path,
     release: &'a Release,
     current: &'a str,
+    /// Only an explicit confirmation in the version picker can authorize this exact older build.
+    revert_to: Option<&'a str>,
     keys: &'a [ReleaseKey],
     cancel: &'a AtomicBool,
     /// Moves on to the checks; false when Cancel came first.
     to_verify: &'a dyn Fn() -> bool,
+}
+
+impl Job<'_> {
+    fn accepts(&self, version: &str) -> bool {
+        use crate::appupdate::{newer, FIRST_SWITCHABLE};
+        match self.revert_to {
+            None => newer(version, self.current),
+            Some(target) => target == version && newer(self.current, version) && !newer(FIRST_SWITCHABLE, version),
+        }
+    }
 }
 
 /// Saves an asset to a path; the callback takes the bytes so far and says whether to go on.
@@ -470,7 +489,10 @@ fn install(
         .package
         .as_ref()
         .ok_or("this release has no Windows download the app can install")?;
-    if !crate::appupdate::newer(version, job.current) {
+    if !job.accepts(version) {
+        if job.revert_to.is_some() {
+            return Err("The download does not match the selected earlier version".into());
+        }
         return Err(format!("version {version} is not newer than this one ({})", job.current));
     }
     let wanted = [
@@ -479,7 +501,10 @@ fn install(
         (&package.signature, SIGNATURE.to_string(), MAX_SIGNATURE),
     ];
     for (asset, name, limit) in &wanted {
-        if asset.name != *name || !asset.url.starts_with("https://github.com/") {
+        if asset.name != *name
+            || !asset.url.starts_with("https://github.com/")
+            || (job.revert_to.is_some() && !crate::appupdate::official_asset(asset, version))
+        {
             return Err(format!("{} is not a download this version trusts", asset.name));
         }
         if asset.size > *limit {
@@ -561,7 +586,7 @@ fn install(
             job.keys,
             std::env::consts::ARCH,
         )?;
-        if verified.version != *version || !crate::appupdate::newer(&verified.version, job.current) {
+        if verified.version != *version || !job.accepts(&verified.version) {
             return Err(format!(
                 "the download is signed as version {}, not the {version} offered",
                 verified.version

@@ -455,6 +455,10 @@ fn lowest_free<'a>(folders: impl Iterator<Item = &'a str>, free: impl Fn(&str) -
 
 impl App {
     pub(super) fn refresh_home_facts(&mut self, ctx: &egui::Context) {
+        self.refresh_home_facts_with(ctx, process::disk_free);
+    }
+
+    fn refresh_home_facts_with(&mut self, ctx: &egui::Context, disk_free: fn(&Path) -> Option<u64>) {
         if self.on_client() {
             // A host's folders are on the host, so nothing here looks at them; the host refuses a start it can't do.
             let count = self.engine.config().servers.len();
@@ -519,9 +523,7 @@ impl App {
         off_window(move || {
             let servers = engine.config().servers.clone();
             // No engine lock is held during any file or drive access.
-            let lowest = lowest_free(servers.iter().map(|s| s.folder.as_str()), |folder| {
-                process::disk_free(Path::new(folder))
-            });
+            let lowest = lowest_free(servers.iter().map(|s| s.folder.as_str()), |folder| disk_free(Path::new(folder)));
             let facts = HomeFacts {
                 identities: servers.iter().map(|s| (s.endpoint.clone(), s.folder.clone())).collect(),
                 installed: servers.iter().map(Server::installed).collect(),
@@ -1868,13 +1870,15 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         }
         app.home_facts.checked = app.home_facts.checked.map(|_| Instant::now() - FACTS_REFRESH);
-        app.refresh_home_facts(ctx);
+        // Other tests can move the real drive across a displayed free-space boundary.
+        let fixed_space = |_: &Path| Some(10_u64 << 30);
+        app.refresh_home_facts_with(ctx, fixed_space);
         for _ in 0..500 {
             if app.home_facts.pending.is_none() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
-            app.refresh_home_facts(ctx);
+            app.refresh_home_facts_with(ctx, fixed_space);
         }
         assert!(app.home_facts.pending.is_none(), "the check never answered");
         // It asks for its frame just after it answers.

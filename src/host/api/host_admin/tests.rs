@@ -270,6 +270,10 @@ fn server_stats_are_profile_scoped_and_use_only_the_supported_ranges() {
             entries[1].cpu = 24.5;
             entries[1].memory = 1 << 30;
         }
+        let startup = expect(get(api, engine, "/profiles/island/stats/startup"), "200 OK");
+        assert_eq!(startup["profileId"], "island");
+        assert!(startup["data"].as_array().is_some_and(|rows| !rows.is_empty()));
+        assert!(!startup.to_string().contains("secret-"));
         let live = expect(get(api, engine, "/profiles/island/stats/live"), "200 OK");
         assert_eq!(live["profileId"], "island");
         assert!(!live.to_string().contains("secret-"));

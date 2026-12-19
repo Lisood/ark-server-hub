@@ -411,13 +411,112 @@ impl HostApi<'_> {
 
     /// GET /api/host/1/profiles/{id}/stats/{live|1h|24h|7d|30d}, operation `serverStats`, read set.
     /// Keep the frequent live read independent of SQLite and bound all chart reads to the desktop's resolution.
-    pub(super) fn server_stats(&self, engine: &Engine, id: &str, kind: &str, query: &str) -> Result<(u16, Value)> {
+    pub(super) fn server_stats(&self, engine: &Engine, id: &str, kind: &str, query: &str, caller: &Caller) -> Result<(u16, Value)> {
         use crate::history::{range_seconds, ServerStats, CHART_POINTS};
 
         if !query.is_empty() {
             return Err(error(ErrorCode::InvalidRequest, "Server stats take no query parameters"));
         }
         let id = crate::web::decoded(id);
+        let visible = |server: &crate::config::Server| !caller.tool_controls || crate::ipc::visible(server);
+        if matches!(kind, "startup" | "mod-review" | "mod-requirements") {
+            let (server, _, _) = profiles::snapshot(engine, &id)?;
+            if !visible(&server) {
+                return Err(profiles::no_server());
+            }
+            let recheck = || {
+                let (now, _, _) = profiles::snapshot(engine, &id)?;
+                if !visible(&now) || server.map != now.map || server.folder != now.folder {
+                    return Err(profiles::no_server());
+                }
+                Ok(now)
+            };
+            if kind == "startup" {
+                let mut lines = engine.startup_comparison(&server);
+                if lines.len() > 512 {
+                    lines.truncate(511);
+                    lines.push("Additional changes omitted. Review the host for full details.".into());
+                }
+                let current = recheck()?;
+                let approval = if caller.allows_check_permission(crate::checks::Permission::Operate)
+                    && caller.allows_check_permission(crate::checks::Permission::Configure)
+                    && (!caller.tool_controls || crate::ipc::controls(&current))
+                {
+                    engine.empty_start_revision(&current)
+                } else {
+                    None
+                };
+                return Ok((OK, json!({"profileId": id, "data": lines, "emptyStartRevision": approval})));
+            }
+            let next = crate::launch::resolved_mods(&crate::launch::arguments(&server));
+            let files = crate::mods::startup_file_ids(&server).map(|mut files| {
+                let ids: std::collections::HashSet<_> = next.iter().map(|m| m.id).collect();
+                files.retain(|id, file| *file != 0 && ids.contains(id));
+                files
+            });
+            let ready = engine.last_ready_mods(&server);
+            let mut notes = Vec::new();
+            if engine.empty_mod_risk(&server) {
+                notes.push(if server.hold_empty_mods {
+                    "The host will hold the start because all active mods disappeared.".to_owned()
+                } else {
+                    "All active mods disappeared. This server warns and continues.".to_owned()
+                });
+            }
+            match &ready {
+                None => notes.push("No successful start recorded for this map yet.".into()),
+                Some(previous) if previous != &next => notes.push("The proposed mod list differs from the last successful start.".into()),
+                Some(_) => notes.push("Mod order and flags match the last successful start.".into()),
+            }
+            if !next.is_empty() {
+                let known = files.as_ref().map_or(0, |f| f.len());
+                notes.push(format!("Installed file IDs available for {known} of {} mods.", next.len()));
+            }
+            if kind == "mod-requirements" {
+                let ids: Vec<_> = files.iter().flat_map(|f| f.values().copied()).collect();
+                let related = if ids.is_empty() || ids.len() > 500 {
+                    None
+                } else {
+                    let key = engine.config().curseforge_key.clone();
+                    crate::mods::file_relations(&key, &ids).ok()
+                };
+                let mut checked = 0;
+                let active: std::collections::HashSet<_> = next.iter().map(|m| m.id).collect();
+                'mods: for m in &next {
+                    let Some(file) = files.as_ref().and_then(|f| f.get(&m.id)) else {
+                        continue;
+                    };
+                    let Some(edges) = related.as_ref().and_then(|r| r.get(file)) else {
+                        continue;
+                    };
+                    checked += 1;
+                    for edge in edges.iter().filter(|e| e.mod_id != m.id) {
+                        if notes.len() >= 250 {
+                            notes.push("More findings omitted. Review these mods on the host.".into());
+                            break 'mods;
+                        }
+                        match (edge.kind, active.contains(&edge.mod_id)) {
+                            (3, false) => notes.push(format!("Mod {} requires missing mod {}.", m.id, edge.mod_id)),
+                            (5, true) => notes.push(format!("Mod {} conflicts with mod {}.", m.id, edge.mod_id)),
+                            _ => {}
+                        }
+                    }
+                }
+                notes.push(format!(
+                    "CurseForge requirements checked for {checked} mods. Unknown for {}.",
+                    next.len() - checked
+                ));
+            }
+            recheck()?;
+            return Ok((
+                OK,
+                json!({
+                    "profileId": id, "notes": notes, "nextMods": next,
+                    "readyMods": ready, "installedFiles": files,
+                    "emptyModRisk": engine.empty_mod_risk(&server), "holdEmptyMods": server.hold_empty_mods,
+                }),
+            ));
+        }
         if kind == "live" {
             let stats = {
                 let config = engine.config();
@@ -426,7 +525,7 @@ impl HostApi<'_> {
                     .servers
                     .iter()
                     .zip(live.iter())
-                    .find(|(server, _)| !id.is_empty() && server.endpoint == id)
+                    .find(|(server, _)| !id.is_empty() && server.endpoint == id && visible(server))
                     .ok_or_else(profiles::no_server)?;
                 ServerStats::capture(server, entry)
             };
@@ -434,10 +533,19 @@ impl HostApi<'_> {
         }
 
         let seconds = range_seconds(kind).ok_or_else(|| invalid_field("kind", "Choose live, 1h, 24h, 7d or 30d"))?;
-        profiles::find(engine, &id)?;
+        let check_access = || {
+            engine
+                .config()
+                .servers
+                .iter()
+                .any(|s| !id.is_empty() && s.endpoint == id && visible(s))
+                .then_some(())
+                .ok_or_else(profiles::no_server)
+        };
+        check_access()?;
         let chart = engine.history.read(&id, seconds, CHART_POINTS, chrono::Utc::now().timestamp());
         // The profile can be removed while the database is being read. Never send its old data or a file error.
-        profiles::find(engine, &id)?;
+        check_access()?;
         let chart = chart.map_err(|_| error(ErrorCode::StateUnavailable, "Server history is unavailable. Try again in a minute."))?;
         Ok((OK, json!({"profileId": id, "data": chart})))
     }
@@ -445,14 +553,14 @@ impl HostApi<'_> {
     /// Contract: `GET /api/host/1/profiles/{id}/players/history`, operation `playerHistory`, read set. The
     /// players this server has seen, newest first, as the Players page's history: `{players: [{id, name, profile,
     /// firstSeen, lastSeen, sessions}]}`, times in UTC (`YYYY-MM-DDTHH:MM:SSZ`) or null when unreadable.
-    pub(super) fn player_history(&self, engine: &Engine, id: &str) -> Result<(u16, Value)> {
+    pub(super) fn player_history(&self, engine: &Engine, id: &str, caller: &Caller) -> Result<(u16, Value)> {
         let id = crate::web::decoded(id);
         let history = {
             let config = engine.config();
             config
                 .servers
                 .iter()
-                .find(|s| !id.is_empty() && s.endpoint == id)
+                .find(|s| !id.is_empty() && s.endpoint == id && (!caller.tool_controls || crate::ipc::visible(s)))
                 .map(|s| s.history.clone())
                 .ok_or_else(profiles::no_server)?
         };

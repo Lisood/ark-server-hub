@@ -272,10 +272,16 @@ impl Mcp {
                 0,
                 "MCP ended before replying to {method}"
             );
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if message["id"] == id {
-                return message["result"].clone();
+            let mut message: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(message["jsonrpc"], "2.0", "{method}: {message}");
+            if message.get("id").is_none() && message["method"].as_str().is_some_and(|name| name.starts_with("notifications/")) {
+                continue;
             }
+            // This fixture issues one request at a time. A different reply ID is never pending.
+            assert_eq!(message["id"], id, "unexpected reply to {method}: {message}");
+            assert!(message.get("error").is_none(), "{method} request {id} failed: {message}");
+            assert!(message["result"].is_object(), "missing result for {method}: {message}");
+            return message["result"].take();
         }
     }
 
@@ -289,13 +295,18 @@ impl Mcp {
     }
 }
 
-fn hubctl(fixture: &Fixture, config: &str) -> Command {
+fn hubctl(fixture: &Fixture, exe: &Path, config: &str) -> Command {
     let home = fixture.dir.join(config);
     if !home.exists() {
         fs::create_dir(&home).unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::chown(&home, Some(fixture.uid), Some(fixture.gid)).unwrap();
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ark-server-hubctl"));
+    let mut command = Command::new(exe);
+    // SAFETY: geteuid has no arguments. Match the socket owner, including in the root-run WSL gate.
+    if unsafe { libc::geteuid() } == 0 {
+        command.uid(fixture.uid).gid(fixture.gid);
+    }
     command
         .env("RUNTIME_DIRECTORY", fixture.dir.join("run"))
         .env("XDG_CONFIG_HOME", home)
@@ -810,13 +821,22 @@ fn hubctl_mcp_serves_tools_over_the_socket_and_over_pinned_tls() {
     let settings = json!({"web_port": port, "web_enabled": true, "cli_enabled": false, "servers": [server]});
     fixture.write_state("config.json", settings.to_string(), 0o600);
 
+    // Like hubd, hubctl needs an executable outside a root-only checkout when demoted.
+    let mut exe = PathBuf::from(env!("CARGO_BIN_EXE_ark-server-hubctl"));
+    // SAFETY: geteuid has no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        let accessible = fixture.dir.join("ark-server-hubctl");
+        fs::copy(&exe, &accessible).unwrap();
+        fs::set_permissions(&accessible, fs::Permissions::from_mode(0o755)).unwrap();
+        exe = accessible;
+    }
+    let client = |name: &str| hubctl(&fixture, &exe, name);
     // Client settings start this program, locally or against the paired host.
     let config = |args: &[&str]| -> Value {
-        let output = hubctl(&fixture, "client").args(args).output().unwrap();
+        let output = client("client").args(args).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         serde_json::from_slice(&output.stdout).unwrap()
     };
-    let exe = env!("CARGO_BIN_EXE_ark-server-hubctl");
     assert_eq!(
         config(&["mcp", "config", "claude-desktop"])["mcpServers"]["ark-server-hub"],
         json!({"command": exe, "args": ["mcp"]})
@@ -827,7 +847,7 @@ fn hubctl_mcp_serves_tools_over_the_socket_and_over_pinned_tls() {
     );
 
     // With hubd stopped a tool says how to start it.
-    let mut offline = Mcp::start(hubctl(&fixture, "client"));
+    let mut offline = Mcp::start(client("client"));
     let result = offline.tool("list_servers", json!({}));
     assert_eq!(result["structuredContent"]["error"], "hub_not_running", "{result}");
     assert!(result["content"][0]["text"]
@@ -837,8 +857,8 @@ fn hubctl_mcp_serves_tools_over_the_socket_and_over_pinned_tls() {
     offline.end();
 
     let _daemon = fixture.start();
-    // This account owns the socket (or is root), so it is an administrator: tools work with CLI access off.
-    let mut local = Mcp::start(hubctl(&fixture, "client"));
+    // This account owns the socket, so it is an administrator: tools work with CLI access off.
+    let mut local = Mcp::start(client("client"));
     let tools = local.call("tools/list", json!({}));
     assert!(
         tools["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "start_server"),
@@ -846,6 +866,7 @@ fn hubctl_mcp_serves_tools_over_the_socket_and_over_pinned_tls() {
     );
     let listed = local.tool("list_servers", json!({}));
     assert_eq!(listed["isError"], false, "{listed}");
+    assert_eq!(listed["structuredContent"]["items"][0]["id"], "mcp-fixture", "{listed}");
     assert!(listed["content"][0]["text"].as_str().unwrap().contains("mcp-fixture"), "{listed}");
     local.end();
 
@@ -861,16 +882,18 @@ fn hubctl_mcp_serves_tools_over_the_socket_and_over_pinned_tls() {
     let token = minted["body"]["token"].as_str().unwrap().to_owned();
     until(|| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
     let remote = |config: &str, trust: &str| {
-        let mut command = hubctl(&fixture, config);
+        let mut command = client(config);
         command.env("ARK_HUB_TOKEN", &token).args(["--host", &address, "--trust", trust]);
         command
     };
     let mut paired = Mcp::start(remote("client", &pin));
     let listed = paired.tool("list_servers", json!({}));
     assert_eq!(listed["isError"], false, "{listed}");
+    assert_eq!(listed["structuredContent"]["items"][0]["id"], "mcp-fixture", "{listed}");
     assert!(listed["content"][0]["text"].as_str().unwrap().contains("mcp-fixture"), "{listed}");
     let status = paired.tool("get_server", json!({"id": "mcp-fixture"}));
     assert_eq!(status["isError"], false, "{status}");
+    assert_eq!(status["structuredContent"]["id"], "mcp-fixture", "{status}");
     // A force stop still needs the server id as confirmation, checked before anything is sent.
     let refused = paired.tool("stop_server", json!({"id": "mcp-fixture", "minutes": 0}));
     assert_eq!(refused["structuredContent"]["error"], "invalid_arguments", "{refused}");

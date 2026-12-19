@@ -240,7 +240,7 @@ impl Engine {
                     })
             };
             let (server, running) = found.map_or((None, false), |(server, running)| (Some(server), running));
-            let base = (!running).then(|| edit.read.clone());
+            let base = (!running || edit.whole).then(|| edit.read.clone());
             let Some(server) = server else {
                 let mut queue = lock(&self.edits.state);
                 let generation = queue.pending.remove(&key).map_or(edit.generation, |edit| edit.generation);
@@ -272,6 +272,12 @@ impl Engine {
                 })
             } else if server.folder.trim().is_empty() {
                 Err(std::io::Error::other(format!("Choose an install folder for {} first", server.name)))
+            } else if edit.whole {
+                self.save_whole(&server, file, &text[0].1, &edit.read)
+            } else if server.ini_guards.contains_key(file) {
+                Err(std::io::Error::other(
+                    "A protected whole-file edit is waiting. Apply or discard it before changing guided settings.",
+                ))
             } else {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&server, &text, base.clone())))
                     .map_err(|_| std::io::Error::other("the save stopped unexpectedly"))
@@ -315,10 +321,6 @@ impl Engine {
                     report = current.held_retries == HELD_RETRIES;
                     current.held_retries = HELD_RETRIES + 1;
                 }
-                // A whole file saved while running is queued on its first attempt.
-                if running {
-                    current.whole = false;
-                }
             } else {
                 queue.pending.remove(&key);
             }
@@ -337,10 +339,6 @@ impl Engine {
             // A forced write can arm a retry while the timer waits for a different deadline.
             self.edits.wake.notify_one();
 
-            if edit.whole && (status == IniStatus::Saved || running) {
-                let [(_, text)] = text;
-                self.queue_written_file(endpoint, file, text, running, now);
-            }
             if !report {
                 continue;
             }
@@ -379,6 +377,9 @@ impl Engine {
             else {
                 return;
             };
+            if server.ini_guards.contains_key(file) {
+                return;
+            }
             let replaced = server.forget_waiting_key(key);
             let waiting = server.pending_ini.len() + server.pending_files.len();
             server.retain_pending_ini(|row| !(row[0] == file && row[1].eq_ignore_ascii_case(section) && row[2].eq_ignore_ascii_case(key)));
@@ -399,22 +400,96 @@ impl Engine {
         }
     }
 
-    fn queue_written_file(&self, endpoint: &str, file: &str, text: String, ran: bool, now: Instant) {
-        let changed = {
-            let mut config = self.config();
-            config
-                .servers
-                .iter_mut()
-                .enumerate()
-                .find(|(_, server)| server.endpoint == endpoint)
-                .is_some_and(|(index, server)| {
-                    let running = ran || self.state_of(index).is_some_and(|state| state != State::Stopped);
-                    server.queue_file(file, text, running)
-                })
-        };
-        if changed {
-            self.touched(now);
+    fn save_whole(&self, server: &Server, file: &'static str, text: &str, expected: &Revisions) -> std::io::Result<Written> {
+        use std::io::Error;
+        let endpoint = &server.endpoint;
+        let index = self
+            .config()
+            .servers
+            .iter()
+            .position(|s| &s.endpoint == endpoint)
+            .ok_or_else(|| Error::other(super::LIST_MOVED))?;
+        let (held, running) = self.hold_for_setting_edit(index, endpoint, true).map_err(Error::other)?;
+        struct Claim<'a>(&'a Engine, Vec<usize>);
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                self.0.release_settings(&self.1)
+            }
         }
+        let claim = Claim(self, held);
+        let peers: Vec<_> = claim.1.iter().copied().filter(|i| *i != index).collect();
+        if !self
+            .server(index)
+            .is_some_and(|s| s.endpoint == *endpoint && s.folder == server.folder)
+        {
+            return Err(Error::other(super::LIST_MOVED));
+        }
+        self.ini_edit_conflict(index, file, server, &peers)?;
+        let dir = server.ini_dir();
+        if let Some(first) = dir.ancestors().find(|parent| parent.exists()) {
+            if !first.is_dir() {
+                return Err(Error::other(
+                    "The INI destination is blocked by a file. Check the installation folder and retry.",
+                ));
+            }
+        }
+        let old = match crate::ini_guard::read(server, file) {
+            Err(error) if crate::settings_file::held_open(&dir.join(file), &error, false) => {
+                return Ok(Written {
+                    stamps: crate::launch::ini_stamps(server),
+                    revisions: expected.clone(),
+                    wrote: [false; 2],
+                    skipped: vec![],
+                    held: vec![file],
+                    error: None,
+                })
+            }
+            result => result?,
+        };
+        let at = slot(file);
+        let mut revisions = expected.clone();
+        revisions[at] = old.as_deref().map(crate::host::sha256_hex);
+        let mut result = Written {
+            stamps: crate::launch::ini_stamps(server),
+            revisions,
+            wrote: [false; 2],
+            skipped: Vec::new(),
+            held: Vec::new(),
+            error: None,
+        };
+        if result.revisions[at] != expected[at] {
+            result.skipped.push(file);
+            return Ok(result);
+        }
+        let mut queue = crate::config::QueuedEdits::default();
+        if running {
+            let guard = crate::ini_guard::capture(server, file, text, old.as_deref())?;
+            queue.ini_guards.insert(file.into(), guard);
+            queue.files.push([file.into(), text.into()]);
+            self.commit_ini_edit(index, file, server, &peers, queue)?;
+            result.wrote[at] = true;
+        } else {
+            let queued = crate::settings_file::waiting_for(server, file);
+            if queued {
+                self.check_saving_enabled()?
+            }
+            if let Some(bytes) = old.as_deref() {
+                crate::ini_guard::keep_revision(server, file, bytes)?
+            }
+            let publish = || {
+                let written = write_files(server, &[(file, text.into())], Some(expected.clone()));
+                if written.wrote[at] && queued {
+                    self.commit_ini_edit(index, file, server, &peers, queue)?;
+                }
+                Ok(written)
+            };
+            result = if queued {
+                crate::ini::rollback_on_error(&dir, &[file], publish)?
+            } else {
+                publish()?
+            };
+        }
+        Ok(result)
     }
 }
 

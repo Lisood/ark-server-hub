@@ -862,6 +862,17 @@ fn folder_ids(dir: &std::path::Path) -> std::io::Result<Vec<u64>> {
     Ok(ids)
 }
 
+/// Only retain installed file IDs in the startup record.
+pub(crate) fn startup_file_ids(server: &Server) -> Option<HashMap<u64, u64>> {
+    Some(
+        installed_files(server)
+            .ok()?
+            .into_iter()
+            .map(|(id, item)| (id, item.file))
+            .collect(),
+    )
+}
+
 /// A library or mods folder that can't be read is an error, never "nothing installed".
 fn installed_files(server: &Server) -> Result<HashMap<u64, Downloaded>, String> {
     let library =
@@ -877,6 +888,82 @@ fn installed_files(server: &Server) -> Result<HashMap<u64, Downloaded>, String> 
         .into_iter()
         .filter(|(id, _)| folders.contains(id))
         .collect())
+}
+
+/// The mods with a folder in this install, each with the file ID the game recorded, or None when it recorded none.
+/// Reads the disk only. An install that has never had a mod is empty; one that can't be read is an error.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn inventory(server: &Server) -> Result<HashMap<u64, Option<u64>>, String> {
+    if server.folder.trim().is_empty() {
+        return Err("no install folder is set".into());
+    }
+    let folders = match folder_ids(&server.mods_dir()) {
+        Ok(folders) => folders,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(format!("the mods folder couldn't be read: {error}")),
+    };
+    if folders.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let installed = installed_files(server)?;
+    Ok(folders
+        .into_iter()
+        .map(|id| (id, installed.get(&id).map(|have| have.file).filter(|file| *file > 0)))
+        .collect())
+}
+
+/// What one CurseForge file says about another mod. `kind` is CurseForge's FileRelationType: 2 optional,
+/// 3 required and 5 incompatible.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) struct Relation {
+    #[serde(rename = "modId")]
+    pub(crate) mod_id: u64,
+    #[serde(rename = "relationType")]
+    pub(crate) kind: u8,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+struct RelatedFile {
+    id: u64,
+    /// None when the reply leaves it out, which says nothing about what the file needs.
+    #[serde(default)]
+    dependencies: Option<Vec<Relation>>,
+}
+
+/// The relations CurseForge lists for exactly these installed files, by file ID. A file it doesn't answer for is
+/// left out, never taken to need nothing. Asks the network, so only when the operator does.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn file_relations(key: &str, files: &[u64]) -> Result<HashMap<u64, Vec<Relation>>, String> {
+    #[derive(Deserialize)]
+    struct FilesReply {
+        data: Vec<RelatedFile>,
+    }
+    // The same wait as the update checks keep after CurseForge turned one away.
+    if let Some((_, error)) = crate::engine::lock(&ANSWERS)
+        .for_key(key)
+        .failed
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < SHARED_ANSWER)
+    {
+        return Err(error.clone());
+    }
+    let (api, key) = connection(key)?;
+    let mut unique = files.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut found = HashMap::new();
+    for files in unique.chunks(MODS_PER_REQUEST) {
+        let reply: FilesReply = keyed(crate::net::http().post(format!("{api}/mods/files")), key)
+            .send_json(serde_json::json!({ "fileIds": files }))
+            .map_err(api_error)?
+            .body_mut()
+            .read_json()
+            .map_err(|e| e.to_string())?;
+        found.extend(reply.data.into_iter().filter_map(|file| Some((file.id, file.dependencies?))));
+    }
+    Ok(found)
 }
 
 /// A server's own mods, and as many of `others` as fit in the requests they need anyway. More would add a
@@ -3006,6 +3093,11 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, 1005639);
         let latest = server_file(&found[0]).expect("Windows server file");
+        let requirements = file_relations(&key, &[latest.id, latest.id]).unwrap();
+        assert!(
+            requirements.contains_key(&latest.id),
+            "No dependency metadata for the requested file"
+        );
         assert_eq!(
             freshness(
                 Some(&Downloaded {

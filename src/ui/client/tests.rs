@@ -543,6 +543,11 @@ fn on_a_hosts_screens_every_action_goes_to_the_host_or_is_unreachable() {
         ),
         ("game_settings.rs", "stage_ini", "stage_settings returns first on a host's screens"),
         (
+            "compare.rs",
+            "flush_ini_edits",
+            "apply refuses client copies before flushing any local edits",
+        ),
+        (
             "game_settings.rs",
             "flush_ini_in_turn",
             "flush_settings and save_replacement return first on a host's screens",

@@ -118,6 +118,54 @@ struct ClusterFolderCache {
     matching: Arc<Vec<std::path::PathBuf>>,
 }
 
+/// Keep one source of truth for manually supplied flags, imported profiles and older hosts.
+/// ASA v101.16 introduced the switch and enabled it on official Dragontopia servers.
+fn hexagon_store_option(ui: &mut Ui, extra: &mut String) -> bool {
+    const FLAG: &str = "-DisableHexagonStore";
+    let bare = |arg: &str| {
+        let whole = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        whole.map_or(arg, str::trim).eq_ignore_ascii_case(FLAG)
+    };
+    let mut disabled = false;
+    let mut conflict = false;
+    for arg in launch::argument_tokens(extra) {
+        disabled |= bare(arg);
+        conflict |= arg
+            .split_once('=')
+            .is_some_and(|(name, _)| name.trim_matches('"').trim().eq_ignore_ascii_case(FLAG));
+    }
+    let warning = if conflict {
+        Some("In Advanced, use -DisableHexagonStore without the equals sign or a value.")
+    } else if !extra.bytes().filter(|&b| b == b'"').count().is_multiple_of(2) {
+        Some("Close the unmatched quote in Extra arguments under Advanced first.")
+    } else {
+        None
+    };
+    let switched = tick_if(ui, warning.is_none(), &mut disabled, "Disable the Hexagon Store")
+        .on_hover_text(
+            "On the next start, players cannot open the store or spend hexagons. This updates -DisableHexagonStore in Extra arguments.",
+        )
+        .changed();
+    if let Some(reason) = warning {
+        ui.colored_label(WARN, reason);
+    }
+    if switched {
+        if disabled {
+            if !extra.is_empty() && !extra.ends_with(char::is_whitespace) {
+                extra.push(' ');
+            }
+            extra.push_str(FLAG);
+        } else {
+            // Remove every spelling of the flag so duplicates cannot turn it back on.
+            *extra = launch::argument_tokens(extra)
+                .filter(|arg| !bare(arg))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+    }
+    switched
+}
+
 fn cpu_section(
     ui: &mut Ui,
     s: &mut Server,
@@ -501,6 +549,7 @@ impl App {
             section(ui, "Gameplay", "", |ui| {
                 changed |= tick(ui, &mut s.force_respawn_dinos, "Replace all wild dinos on every start").changed();
                 changed |= tick(ui, &mut s.no_wild_babies, "No wild babies").changed();
+                changed |= hexagon_store_option(ui, &mut s.extra_args);
                 let mut colours = s.event_colour_chance.is_some();
                 if tick(ui, &mut colours, "Change how often event colours appear on dinos").changed() {
                     s.event_colour_chance = colours.then_some(0.5);
@@ -679,6 +728,9 @@ impl App {
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| self.client_server_api(ui, index));
+            return;
+        }
+        if Engine::API_BYPASS_SUPPORTED && self.plugin_manager(ui, index) {
             return;
         }
         let mut changed = false;
@@ -1057,6 +1109,47 @@ mod tests {
     use super::*;
 
     use crate::ui::tests::{draw_headless, test_app, TALL};
+
+    #[test]
+    fn hexagon_store_switch_edits_the_actual_launch_line_and_respects_manual_flags() {
+        use crate::ui::tests::click_named;
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let other = r#"?Foo=2 -Title="keep -DisableHexagonStore here" -DisableHexagonStoreTest"#;
+        let screen = egui::vec2(1200., 2400.);
+        let toggle = |app: &mut App| {
+            // Let the form grid settle before taking the switch's pointer coordinates.
+            crate::ui::tests::draw_headless(&ctx, screen, Vec::new(), &mut |ui| app.launch_options(ui, 0));
+            click_named(&ctx, screen, "Disable the Hexagon Store", &mut |ui| app.launch_options(ui, 0));
+            app.engine.server(0).unwrap()
+        };
+        app.ip_looked = true;
+        app.engine.config().servers[0].extra_args = other.into();
+        let server = toggle(&mut app);
+        assert_eq!(server.extra_args, format!("{other} -DisableHexagonStore"));
+        assert_eq!(
+            launch::argument_tokens(&launch::arguments(&server))
+                .filter(|&a| a == "-DisableHexagonStore")
+                .count(),
+            1
+        );
+        assert_eq!(toggle(&mut app).extra_args, other);
+        app.engine.config().servers[0].extra_args = format!(r#""-disablehexagonstore" {other} -DISABLEHEXAGONSTORE"#);
+        assert_eq!(toggle(&mut app).extra_args, other);
+    }
+
+    #[test]
+    fn hexagon_store_leaves_ambiguous_arguments_for_manual_review() {
+        let ctx = egui::Context::default();
+        for line in ["-DisableHexagonStore=False", "-Title=\"unclosed"] {
+            let mut extra = line.to_string();
+            let drawn = crate::ui::tests::click_named(&ctx, TALL, "Disable the Hexagon Store", &mut |ui| {
+                assert!(!hexagon_store_option(ui, &mut extra));
+            });
+            assert!(drawn.text.contains("Advanced"));
+            assert_eq!(extra, line);
+        }
+    }
 
     #[test]
     fn api_status_shows_the_version_only_when_installed_and_known() {

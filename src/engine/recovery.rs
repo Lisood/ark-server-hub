@@ -235,6 +235,16 @@ impl RunFiles {
     }
 }
 
+impl Live {
+    /// Read the launched map without cloning the full profile on every search frame.
+    pub(crate) fn roster_map(&self) -> Option<&str> {
+        if self.state != State::Running {
+            return None;
+        }
+        self.recovery_run.as_ref().map(|run| run.map.as_str())
+    }
+}
+
 /// Keep this adapter as the single point where a planned profile becomes a run-specific one.
 pub(crate) fn active_data_profile(server: &Server, live: &Live) -> Result<Option<Server>, String> {
     if !matches!(live.state, State::Starting | State::Running | State::Stopping) {

@@ -1,4 +1,8 @@
 //! Everything that happens by itself: restarts, messages, wipes and yearly events.
+mod connected;
+mod guide;
+mod planner;
+
 use super::dialogs::Dialog;
 use super::theme::*;
 use super::{put_back, App, Page};
@@ -1589,17 +1593,31 @@ impl App {
     }
 
     pub(super) fn schedule_page(&mut self, ui: &mut Ui, index: usize) {
-        marked_tabs(
-            ui,
-            &mut self.tab,
-            &["Restarts", "Wipes", "Events"],
-            &[icon::REFRESH, icon::WARNING, icon::SCHEDULE],
-        );
-        let tab = [Self::restarts_tab, Self::wipes_tab, Self::events_tab][self.tab.min(2)];
-        egui::ScrollArea::vertical()
-            .id_salt(self.tab)
-            .auto_shrink(false)
-            .show(ui, |ui| tab(self, ui, index));
+        if self.on_client() && self.client_why("profiles").is_some() {
+            self.tab = self.tab.min(2);
+            marked_tabs(
+                ui,
+                &mut self.tab,
+                &["Restarts", "Wipes", "Events"],
+                &[icon::REFRESH, icon::WARNING, icon::SCHEDULE],
+            );
+        } else {
+            self.tab = self.tab.min(4);
+            marked_tabs(
+                ui,
+                &mut self.tab,
+                &["Restarts", "Wipes", "Events", "Calendar", "Export guide"],
+                &[icon::REFRESH, icon::WARNING, icon::SCHEDULE, icon::SCHEDULE, icon::DOCUMENT],
+            );
+        }
+        let tab = [Self::restarts_tab, Self::wipes_tab, Self::events_tab, planner::show, guide::show][self.tab];
+        egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink(false).show(ui, |ui| {
+            if self.on_client() && self.tab >= 3 {
+                connected::show(self, ui, index);
+            } else {
+                tab(self, ui, index);
+            }
+        });
     }
 }
 
@@ -1740,6 +1758,26 @@ fn manual_event(ui: &mut Ui, s: &mut Server) -> bool {
 mod tests {
     use super::*;
     use crate::supervise::next_restart;
+
+    #[test]
+    fn calendar_and_guide_require_profiles_and_start_with_masked_addresses() {
+        use crate::ui::tests::{draw_headless, test_app, TALL};
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.page = Page::Schedule;
+        app.tab = 4;
+        app.engine.config().hide_public_ip = true;
+        let frame = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.schedule_page(ui, 0));
+        assert!(frame.text.contains("Community guide"));
+        assert!(frame.text.contains("Address masking is on"));
+        assert!(!frame.text.contains("Include a public join address"));
+        let (mut remote, _commands) = crate::ui::client::live_host(&[], serde_json::json!({}));
+        remote.page = Page::Schedule;
+        remote.tab = 4;
+        let frame = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| remote.schedule_page(ui, 0));
+        assert!(!frame.text.contains("Export guide") && !frame.text.contains("Community guide"));
+        assert!(remote.tab < 3);
+    }
 
     #[test]
     fn remote_automation_does_not_offer_unavailable_dialogs_or_guess_a_first_wipe() {

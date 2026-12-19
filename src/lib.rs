@@ -59,6 +59,7 @@ pub use host_runtime::daemon;
 mod import;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod ini;
+mod ini_guard;
 #[cfg_attr(all(windows, not(feature = "desktop")), allow(dead_code))]
 mod ipc;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
@@ -81,11 +82,24 @@ mod mods;
 mod net;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod notices;
+#[cfg(feature = "desktop")]
+mod offsite;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod paths;
 #[cfg(windows)]
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod pipe_name;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[path = "ui/plugins/document.rs"]
+mod plugin_document;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod plugin_feed;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod plugin_merge;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod plugin_schema;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod plugins;
 #[cfg_attr(not(windows), path = "process/linux.rs")]
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod process;

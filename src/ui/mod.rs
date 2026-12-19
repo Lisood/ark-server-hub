@@ -2,8 +2,10 @@
 mod alerts;
 mod app_settings;
 mod backups;
+mod breeding;
 mod cli_tools;
 mod client;
+mod compare;
 mod console;
 mod dialogs;
 mod game_editors;
@@ -21,8 +23,10 @@ mod log_viewer;
 mod menus;
 mod mods;
 mod name_edits;
+mod offsite;
 mod overview;
 mod players;
+mod plugins;
 mod quick_nav;
 pub(crate) mod redraw;
 mod storage;
@@ -31,6 +35,7 @@ mod schedule;
 mod stats;
 mod theme;
 mod title_bar;
+mod versions;
 #[cfg(test)]
 mod window_tests;
 mod wizard;
@@ -173,12 +178,12 @@ impl Page {
             Page::Overview => "Check status, installation and connection details.",
             Page::Stats => "Track players, CPU and memory over time.",
             Page::Console => "Read logs, send commands or chat with players.",
-            Page::Players => "Manage access and history. Right-click a name for actions.",
+            Page::Players => "Manage access, search across servers and find missing survivors.",
             Page::GameSettings => "Rates and rules for your world. Most changes need a restart.",
             Page::Launch => "Set ports, player limits and startup options for the next launch.",
             Page::Mods => "Browse CurseForge, add mods and set their load order.",
             Page::Live => "Once enabled, adjust rates while the server runs.",
-            Page::ServerApi => "Manage ArkAPI and startup recovery.",
+            Page::ServerApi => "Manage plugins, ArkAPI and startup recovery.",
             Page::Schedule => "Plan restarts, wipes and seasonal events.",
             Page::Updates => "Control game and mod updates.",
             Page::Recovery => "Restart after a crash or a stalled start.",
@@ -261,6 +266,7 @@ pub struct App {
     kept_consoles: HashMap<String, console::ConsoleState>,
     settings: game_settings::SettingsState,
     mods: mods::ModsState,
+    plugins: plugins::Manager,
     players: players::PlayersState,
     history: history::HistoryState,
     logs: log_viewer::LogView,
@@ -268,6 +274,7 @@ pub struct App {
     /// And whether to also trim the working set then, as only leaving a page should cost the refaulting.
     give_back_at: Option<(Instant, bool)>,
     backups: backups::BackupsState,
+    offsite: offsite::Panel,
     remote: app_settings::RemoteState,
     web_drafts: app_settings::WebDrafts,
     schedule_gap: u32,
@@ -305,6 +312,7 @@ pub struct App {
     /// even if a question about the close has shown the window since.
     update_hidden: bool,
     app_install: crate::selfupdate::Installer,
+    version_picker: versions::Picker,
     /// When this copy started, until what an earlier update left has been settled.
     update_tidy: Option<std::time::Instant>,
     current_server: Option<usize>,
@@ -328,6 +336,8 @@ pub struct App {
     card_rects: Vec<egui::Rect>,
     preview_menu: Option<f32>,
     preview_scroll: bool,
+    preview_compare: bool,
+    preview_breeding: bool,
     tab_rects: Vec<(usize, egui::Rect)>,
     rail_states: Vec<home::ServerStatus>,
     /// Cached key for this PC's title bar (`(server index, config_edits, epoch minute)`).
@@ -400,6 +410,7 @@ impl App {
         let mut app = Self::with_context(&cc.egui_ctx, screenshot, page);
         // A screenshot run asks for its own frames.
         if !screenshot_run {
+            app.engine.offsite.start();
             redraw::watch(app.engine.clone(), cc.egui_ctx.clone());
             theme::pickers_belong_to(cc);
             crate::desktop::watch_breaks(&app.engine, cc);
@@ -664,11 +675,13 @@ impl App {
             kept_consoles: HashMap::new(),
             settings: Default::default(),
             mods: Default::default(),
+            plugins: Default::default(),
             players: Default::default(),
             history: Default::default(),
             logs: Default::default(),
             give_back_at: None,
             backups: Default::default(),
+            offsite: Default::default(),
             remote: Default::default(),
             web_drafts: Default::default(),
             schedule_gap: 30,
@@ -690,6 +703,7 @@ impl App {
             update_restart: false,
             update_hidden: false,
             app_install: Default::default(),
+            version_picker: Default::default(),
             update_tidy: None,
             current_server: None,
             name_edits: Vec::new(),
@@ -708,6 +722,8 @@ impl App {
             card_rects: Vec::new(),
             preview_menu: None,
             preview_scroll: false,
+            preview_compare: false,
+            preview_breeding: false,
             tab_rects: Vec::new(),
             rail_states: Vec::new(),
             title_cache: None,
@@ -747,6 +763,15 @@ impl App {
     fn preview(&mut self, name: &str) {
         let (target, tab) = name.split_once(':').map_or((name, 0), |(n, t)| (n, t.parse().unwrap_or(0)));
         match target {
+            "remote-queue" | "remote-schedule" | "remote-nas" | "remote-browser" | "remote-detail" | "remote-download" | "remote-error"
+            | "remote-verified"
+                if self.screenshot.is_some() =>
+            {
+                self.open_server(0);
+                self.open_page(Page::Backups);
+                self.tab = 4;
+                self.offsite.preview(target);
+            }
             "go-to" | "find-task" => {
                 self.open_server(0);
                 self.quick_nav = Some(quick_nav::Picker::with_query(if target == "find-task" { "player" } else { "" }));
@@ -798,6 +823,31 @@ impl App {
             "wizard" => self.wizard = Some(wizard::Wizard::default()),
             "mod-updates" => self.preview_mod_updates(),
             "mod-browse" => self.preview_mod_browse(),
+            "compare" | "breeding" => {
+                self.open_server(0);
+                self.open_page(Page::GameSettings);
+                self.preview_compare = target == "compare";
+                self.preview_breeding = target == "breeding";
+            }
+            target @ ("dragontopia" | "lostcolony" | "extinction" | "genesis" | "tides" | "bobs" | "valguero" | "astraeos"
+            | "shared_dlc") => {
+                self.open_server(0);
+                self.open_page(Page::GameSettings);
+                self.settings.group = crate::catalog::GROUPS.iter().position(|(id, _)| *id == target).unwrap();
+            }
+            "ini" => {
+                self.open_server(0);
+                self.open_page(Page::GameSettings);
+                self.tab = 1;
+                self.settings.screenshot_ini();
+            }
+            "plugins" | "plugin-settings" | "plugin-updates" => {
+                self.open_server(0);
+                self.open_page(Page::ServerApi);
+                self.tab = usize::from(target == "plugin-updates");
+                self.plugins.preview_installed = true;
+                self.plugins.sample_settings = target == "plugin-settings";
+            }
             "stop" => self.dialog = Some(dialogs::Dialog::stop(Some(0), false)),
             "find-player" => {
                 let when = chrono::Local::now();
@@ -1007,6 +1057,7 @@ impl App {
         // A stopped server's backup runs on a detached worker, so it counts too. A close for the updater leaves
         // running servers as they are, as the reopened app reconnects to them.
         let active = self.settings_would_be_lost()
+            || self.plugins.unsaved()
             || self.engine.queued() > 0
             || self
                 .engine
@@ -2307,6 +2358,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         crate::hang::frame(true);
         self.poll_settings_edits(ctx);
+        if !self.on_client() {
+            self.plugins.poll_write(ctx, &self.engine);
+        }
         // Here rather than in `ui`, which doesn't run while minimized, so closing from the taskbar still asks.
         self.confirm_close(ctx);
         self.hosts.close_when_saved(ctx);
@@ -2327,6 +2381,18 @@ impl eframe::App for App {
         }
         // The minimized window only wakes to collect edit results.
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true));
+        if hidden
+            || !ctx.input(|i| i.focused)
+            || self.page != Page::ServerApi
+            || !matches!(self.view, View::Server(_))
+            || self.on_client()
+            || self.quick_nav.is_some()
+            || self.wizard.is_some()
+            || self.locked
+            || self.dialog.is_some()
+        {
+            self.plugins.hide();
+        }
         if hidden || !ctx.input(|i| i.focused) {
             ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::unique("api-key-new")));
         }
@@ -2361,6 +2427,7 @@ impl eframe::App for App {
         }
         self.keep_for_close();
         host_runtime::shutdown(&self.engine, self.notices_ready.take(), CLOSE_WRITE);
+        self.engine.offsite.shutdown();
         if self.reopen && !crate::process::reopen() {
             crate::desktop::tell("The app couldn't open itself again, so please open it yourself.");
         }
@@ -2540,6 +2607,7 @@ impl App {
             set_host_paths(&ctx, None);
             self.draw_this_pc(ui, &ctx);
         }
+        self.offsite.finish_frame();
         self.finish_name_edits(Some(&ctx), false);
         self.finish_folder_draft(Some(&ctx));
         self.notification_centre(&ctx);
@@ -3462,10 +3530,7 @@ mod tests {
         page_at(ctx, app, Vec::new())
     }
 
-    #[test]
-    fn a_locked_page_still_scrolls_and_switches_tabs() {
-        let ctx = egui::Context::default();
-        let (mut app, before) = locked_page(&ctx, Page::Launch);
+    fn scroll_locked_page(ctx: &egui::Context, app: &mut App) -> Vec<egui::WidgetRect> {
         let middle = egui::pos2(500.0, 300.0);
         let wheel = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
@@ -3474,8 +3539,15 @@ mod tests {
             source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
-        page_at(&ctx, &mut app, vec![egui::Event::PointerMoved(middle), wheel]);
-        let after = (0..60).map(|_| page_at(&ctx, &mut app, Vec::new())).last().unwrap();
+        page_at(ctx, app, vec![egui::Event::PointerMoved(middle), wheel]);
+        (0..60).map(|_| page_at(ctx, app, Vec::new())).last().unwrap()
+    }
+
+    #[test]
+    fn a_locked_page_still_scrolls_and_switches_tabs() {
+        let ctx = egui::Context::default();
+        let (mut app, before) = locked_page(&ctx, Page::Launch);
+        let after = scroll_locked_page(&ctx, &mut app);
         assert!(
             before
                 .iter()
@@ -3523,20 +3595,40 @@ mod tests {
             );
             assert!(app.engine.config_edit_due().is_none() && app.unlocked.is_none());
 
-            // The sweep can change the search and filters even while editing is locked.
-            // Compare the same result set on either side of Unlock.
-            let enabled_before = clickable(&page_at(&ctx, &mut app, vec![])).len();
+            // The sweep can open the read-only comparison over the banner. Dismiss it
+            // before locating Unlock in the current layout, keeping the same search and filters.
+            for pressed in [true, false, true, false] {
+                page_at(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            let current = page_at(&ctx, &mut app, vec![]);
+            let unlock = unlock_button(&current);
+            let enabled_before = clickable(&current).len();
             let unlocked = click_at(&ctx, &mut app, unlock.center());
             assert!(!app.page_locked(0), "Unlock must unlock");
             assert!(clickable(&unlocked).len() > enabled_before, "Unlock must turn the controls back on");
         }
         // Once unlocked, a control that was off changes the server again.
-        let (mut app, widgets) = locked_page(&ctx, Page::Launch);
+        let (mut app, _) = locked_page(&ctx, Page::Launch);
+        // Network stays disabled on a running server. Bring the editable Players controls into view.
+        let widgets = scroll_locked_page(&ctx, &mut app);
         let was_on: Vec<egui::Id> = clickable(&widgets).iter().map(|w| w.id).collect();
         let unlocked = click_at(&ctx, &mut app, unlock_button(&widgets).center());
+        assert!(!app.page_locked(0));
+        let before = serde_json::to_string(&app.engine.config().servers[0]).unwrap();
         for control in clickable(&unlocked).iter().filter(|w| !was_on.contains(&w.id)) {
             click_at(&ctx, &mut app, control.rect.center());
             if app.engine.config_edit_due().is_some() {
+                assert_ne!(serde_json::to_string(&app.engine.config().servers[0]).unwrap(), before);
                 return;
             }
         }

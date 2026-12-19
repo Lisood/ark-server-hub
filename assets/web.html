@@ -349,7 +349,7 @@ let watchOnly = '';
 const LABELS = { start: 'Start', update: 'Update', stop: 'Stop', restart: 'Restart', kill: 'Force stop', cancel: 'Cancel countdown' };
 // The Hub answers these paths directly. Never replay an authenticated
 // command through a redirect or use cached state for an admission decision.
-const api = (path, signal, body) => {
+const api = (path, signal, body, host = false) => {
   const headers = { Authorization: 'Bearer ' + password };
   const options = { headers, signal, mode: 'same-origin', redirect: 'error', cache: 'no-store' };
   if (body !== undefined) {
@@ -359,7 +359,7 @@ const api = (path, signal, body) => {
       options.body = JSON.stringify(body);
     }
   }
-  return fetch('/api/v1/' + path, options);
+  return fetch((host ? '/api/host/1/' : '/api/v1/') + path, options);
 };
 const login = document.getElementById('login');
 const disconnect = document.getElementById('disconnect');
@@ -468,7 +468,7 @@ function bindMenu(entry, id) {
   const { tab, card, more } = entry;
   more.onclick = () => menu?.entry === entry ? closeMenu(true) : openMenu(entry, id, more);
   // Preserve the browser menu for text selections, charts and player lists.
-  const inRow = event => !entry.players.contains(event.target) && !entry.history.contains(event.target)
+  const inRow = event => !entry.players.contains(event.target) && !entry.history.contains(event.target) && !entry.operations.contains(event.target)
     && !entry.feedback.contains(event.target) && !document.getSelection?.()?.toString();
   for (const target of [tab, card]) {
     const trigger = target === tab ? tab : more;
@@ -530,6 +530,7 @@ function openMenu(entry, id, trigger, event) {
   }
   if (shown.hasPlayers) section('Players', entry.players);
   section('History', entry.history);
+  section('Server tools', entry.operations);
   if (entry.buttons.size) popup.append(document.createElement('hr'));
   for (const action of ['start', 'restart', 'stop', 'cancel', 'update', 'kill']) {
     const control = entry.buttons.get(action);
@@ -1200,11 +1201,12 @@ function setActions(entry, id, actions) {
 function expand(entry, expanded) {
   entry.open.setAttribute('aria-expanded', String(expanded));
   setText(entry.open, expanded ? 'Close' : 'Open');
-  entry.extras.hidden = entry.history.hidden = !expanded;
+  entry.extras.hidden = entry.history.hidden = entry.operations.hidden = !expanded;
   entry.players.hidden = !expanded || (!entry.playerCount && !entry.players.open);
   if (!expanded) {
     entry.players.open = false;
     entry.history.open = false;
+    entry.operations.open = false;
   }
 }
 
@@ -1283,9 +1285,10 @@ function render(servers) {
       stateBox.append(stateLabel, info);
       card.append(heading, stateBox, onlineCount, cpu, memory, actionsBar, extras, feedback, facts, players);
       const history = historyDetails(s.id);
-      card.append(history);
+      const operations = operationDetails(s.id);
+      card.append(history, operations);
       entry = { card, name, stateLabel, onlineCount, feedback, status, errors, info, players, summary, roster, history, buttons: new Map(), actions: '', playerCount: 0, kicks: new Map() };
-      Object.assign(entry, { heading, map, uptime, queueTag, cpu, memory, actionsBar, open, extras, fields });
+      Object.assign(entry, { heading, map, uptime, queueTag, cpu, memory, actionsBar, open, extras, fields, operations });
       open.onclick = () => navigate(currentServer === s.id ? undefined : s.id);
       const tab = document.createElement('button');
       const caption = document.createElement('span');
@@ -1478,7 +1481,7 @@ async function showHistory(id, box) {
   box.read = { cut, limit };
   let data, status;
   try {
-    const r = await api(`servers/${encodeURIComponent(id)}/history?range=${range}`, cut.signal);
+    const r = await api(`servers/${encodeURIComponent(id)}/history?range=${range}&events=1`, cut.signal);
     status = r.status;
     if (r.ok) data = await r.json();
   } catch { /* said below */ }
@@ -1498,6 +1501,9 @@ async function showHistory(id, box) {
     box.state.textContent = '';
     box.charts.replaceChildren();
     box.charts.append(...HISTORY_METRICS.map(m => historyChart(data, m, label)));
+  }
+  if (validHistory(data) && data.id === id && data.range === range && data.events?.length) {
+    appendHistoryEvents(box.charts, data.events);
   }
   again();
 }
@@ -1535,6 +1541,15 @@ function historyChart(data, m, label) {
   }
   line.setAttribute('d', d);
   svg.append(line, marker);
+  if (Array.isArray(data.events)) {
+    const ticks = document.createElementNS(SVG, 'path');
+    const xs = new Set(data.events.filter(e => e.at >= data.from && e.at <= data.to)
+      .map(e => Math.round((e.at - data.from) / span * 1000)));
+    ticks.setAttribute('d', [...xs].map(n => `M${n},92v8`).join(' '));
+    ticks.setAttribute('stroke', '#e3b564');
+    ticks.setAttribute('pointer-events', 'none');
+    svg.append(ticks);
+  }
   const axis = text('div', '', 'axis');
   axis.append(text('span', m.shown(top)), text('span', m.shown(0)));
   const plot = text('div', '', 'plot');
@@ -1586,5 +1601,6 @@ login.onsubmit = e => {
   note('Connecting…');
   load();
 };
+/* HUB_OPERATIONS */
 </script>
 </html>

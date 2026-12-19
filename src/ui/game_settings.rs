@@ -1,4 +1,6 @@
 //! Every game setting, grouped and searchable, plus the raw files for experts.
+mod document;
+mod workbench;
 use super::dialogs::{finished_pick, start_pick, Dialog};
 use super::theme::*;
 use super::App;
@@ -216,13 +218,12 @@ fn waiting_values(file: &str, text: &str) -> RowValues {
     let mut values = HashMap::new();
     for row in catalog::all().iter().filter(|row| row.file == file) {
         let pairs = sections.entry(row.section).or_insert_with(|| {
-            ini::pairs(text, row.section, "")
-                .into_iter()
+            document::fields(text, row.section)
                 .map(|(key, value)| (key.to_ascii_lowercase(), value))
                 .collect::<HashMap<_, _>>()
         });
         if let Some(value) = pairs.remove(&row.key.to_ascii_lowercase()) {
-            values.insert((row.section, row.key), value);
+            values.insert((row.section, row.key), document::field_value(value));
         }
     }
     values
@@ -295,7 +296,7 @@ pub struct SettingsState {
     refresh: Refresh,
     /// Which files changed on screen since they were last staged with the host.
     changed: [bool; 2],
-    group: usize,
+    pub(super) group: usize,
     filter: String,
     only_changed: bool,
     /// For each setting in the catalog, whether it differs from its default, kept while the files' text stays the same.
@@ -307,6 +308,8 @@ pub struct SettingsState {
     waiting_cache: Option<WaitingCache>,
     /// Which catalog settings the search words match, kept while the words stay the same.
     search_cache: Option<(String, Vec<bool>)>,
+    work: workbench::Workspace,
+    encodings: [&'static str; 2],
     raw_file: usize,
     raw_text: String,
     raw_dirty: bool,
@@ -364,18 +367,29 @@ pub struct SettingsState {
 
 /// Every place the term starts, in characters. One pass, as a settings file can be large.
 fn match_starts(text: &str, term: &str, match_case: bool, whole_word: bool) -> Vec<usize> {
-    let fold = |c: char| if match_case { c } else { c.to_ascii_lowercase() };
-    let hay: Vec<char> = text.chars().map(fold).collect();
-    let needle: Vec<char> = term.chars().map(fold).collect();
-    if needle.is_empty() || needle.len() > hay.len() {
+    if term.is_empty() || term.len() > text.len() {
         return Vec::new();
     }
-    let in_word = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric() || *c == '_');
-    let fits = |at: &usize| {
-        let before = at.checked_sub(1).and_then(|i| hay.get(i));
-        hay[*at..].starts_with(&needle) && (!whole_word || (!in_word(before) && !in_word(hay.get(*at + needle.len()))))
-    };
-    (0..=hay.len() - needle.len()).filter(fits).collect()
+    let fold = |s: &str| if match_case { None } else { Some(s.to_ascii_lowercase()) };
+    let hay = fold(text);
+    let needle = fold(term);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut offset = 0;
+    let mut character = 0;
+    hay.as_deref()
+        .unwrap_or(text)
+        .match_indices(needle.as_deref().unwrap_or(term))
+        .filter_map(|(at, _)| {
+            if whole_word && (text[..at].chars().next_back().is_some_and(word) || text[at + term.len()..].chars().next().is_some_and(word))
+            {
+                return None;
+            }
+            character += text[offset..at].chars().count();
+            offset = at;
+            Some(character)
+        })
+        .take(workbench::MATCH_LIMIT + 1)
+        .collect()
 }
 
 pub(super) fn preset_name(which: usize) -> &'static str {
@@ -384,6 +398,31 @@ pub(super) fn preset_name(which: usize) -> &'static str {
 
 pub(super) fn preset_help(which: usize) -> &'static str {
     PRESETS.get(which).map_or("", |preset| preset.1)
+}
+
+// Do disk reads, decryption and any three-way merge on the reader thread.
+// Never associate a stale whole-file draft with the revision seen after shutdown.
+fn read_editor_files(server: &Server) -> Read {
+    let mut read = read_files(server);
+    if read.error.is_none() {
+        for (file, text) in &mut read.texts {
+            match crate::ini_guard::prepare(server, file) {
+                Ok(Some(prepared)) if prepared.revision == read.revisions[slot(file)] => {
+                    let kind = crate::config::WaitingIni::parse(file).expect("editor INI");
+                    *text = launch::waiting_entries(prepared.text, kind, &server.pending_ini);
+                }
+                Ok(Some(_)) => read.error = Some(format!("{file} changed while opening it. Reload settings.")),
+                Err(error) => read.error = Some(format!("{file}: {error}")),
+                Ok(None) if server.pending_files.iter().any(|item| item[0] == *file) => {
+                    if let Some(waiting) = launch::queued_over(server, file, text) {
+                        *text = waiting;
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+    }
+    read
 }
 
 impl SettingsState {
@@ -444,7 +483,7 @@ impl SettingsState {
     }
 
     pub fn raw_unsaved(&self) -> bool {
-        self.raw_dirty
+        self.raw_dirty || self.work.other.is_some()
     }
 
     #[cfg(test)]
@@ -458,6 +497,16 @@ impl SettingsState {
     }
 
     pub fn discard_raw(&mut self) {
+        self.work.other = None;
+        self.work.joined = [false; 2];
+        self.discard_current();
+    }
+
+    fn discard_current(&mut self) {
+        self.work.joined[self.raw_file] = false;
+        self.work.status[self.raw_file] = None;
+        self.text_changed();
+        self.work.invalidate();
         self.raw_dirty = false;
         self.reset_find();
         if let Some(text) = self.text.get(FILES[self.raw_file]) {
@@ -470,7 +519,7 @@ impl SettingsState {
     fn discard_raw_edits(&mut self) {
         let at = self.raw_file;
         let reload = std::mem::take(&mut self.raw_outside) || self.staged[at].is_some() || self.changed[at];
-        self.discard_raw();
+        self.discard_current();
         if reload {
             self.changed[at] = false;
             self.reload();
@@ -479,7 +528,7 @@ impl SettingsState {
 
     /// True while the Raw files or Game data tab has edits, which are only saved by hand.
     pub fn drafts_unsaved(&self) -> bool {
-        self.raw_dirty || self.editors.dirty()
+        self.raw_unsaved() || self.editors.dirty()
     }
 
     pub fn discard_drafts(&mut self) {
@@ -518,6 +567,7 @@ impl SettingsState {
             self.reading = None;
             self.checking = None;
             let empty = Read {
+                encodings: ["UTF-8"; 2],
                 texts: FILES.into_iter().map(|file| (file, String::new())).collect(),
                 error: None,
                 stamps: Default::default(),
@@ -542,7 +592,8 @@ impl SettingsState {
                 self.reading = Some((server.endpoint.clone(), slot.clone()));
                 let (server, done, ctx) = (server.clone(), slot, ctx.clone());
                 std::thread::spawn(move || {
-                    *crate::engine::lock(&done) = Some(read_files(&server));
+                    let read = read_editor_files(&server);
+                    *crate::engine::lock(&done) = Some(read);
                     ctx.request_repaint();
                 });
                 false
@@ -589,6 +640,8 @@ impl SettingsState {
         self.removing = None;
         self.read_error = read.error;
         self.drafts.clear();
+        self.encodings = read.encodings;
+        self.work.reset_session(endpoint);
         self.text.extend(read.texts);
         self.text_changed();
         self.stamps = read.stamps;
@@ -606,6 +659,8 @@ impl SettingsState {
     /// On a host's screens: both files as this window shows them, the host's text or this window's draft of
     /// it. Nothing waits to be written here; the drafts are the host's to take.
     fn show_host_files(&mut self, index: usize, endpoint: &str, texts: impl IntoIterator<Item = (&'static str, String)>) {
+        self.work.reset_session(endpoint);
+        self.encodings = ["Host text"; 2];
         self.staged = Default::default();
         self.typed = Default::default();
         self.changed = [false; 2];
@@ -627,12 +682,22 @@ impl SettingsState {
         self.text.get("Game.ini").map_or("", String::as_str)
     }
 
+    pub(super) fn game_user_settings_ini(&self) -> &str {
+        self.text.get("GameUserSettings.ini").map_or("", String::as_str)
+    }
+
     /// Puts a whole new text in for a file, keeping the Raw files tab in step so saving there can't undo it.
     fn replace_file(&mut self, file: &'static str, text: String) {
+        self.work.invalidate();
         if !self.raw_dirty && FILES[self.raw_file] == file {
             self.reset_find();
             self.raw_text.clone_from(&text);
         }
+        self.record_file_edit(file, text);
+    }
+
+    // The raw editor has already scheduled its own reindex. Keep that work and its focus.
+    fn record_file_edit(&mut self, file: &'static str, text: String) {
         self.text.insert(file, text);
         self.text_changed();
         self.stored_cache.1.clear();
@@ -642,17 +707,23 @@ impl SettingsState {
 
     fn value(&self, setting: &Setting) -> String {
         let text = self.text.get(setting.file).map_or("", String::as_str);
-        ini::get(text, setting.section, setting.key).unwrap_or_else(|| setting.default.to_string())
+        document::stored_value(text, setting).unwrap_or_else(|| setting.default.to_string())
     }
 
-    /// Whether each catalog setting differs from its default. Finding out reads the file once per setting,
-    /// so it is redone only when the text of a file has changed.
+    /// Index each known section once per revision instead of walking the file for every row.
     fn differing(&mut self) -> &[bool] {
         let stamp = self.text_stamp();
         if self.changed_cache.as_ref().is_none_or(|(known, _)| *known != stamp) {
+            self.check_stored();
             let flags = catalog::all()
                 .iter()
-                .map(|setting| !same_as_default(setting, &self.value(setting)))
+                .map(|s| {
+                    self.stored_cache
+                        .1
+                        .get(&(s.file, s.section, s.key))
+                        .and_then(Option::as_deref)
+                        .is_some_and(|v| !same_as_default(s, v))
+                })
                 .collect();
             self.changed_cache = Some((stamp, flags));
         }
@@ -673,8 +744,16 @@ impl SettingsState {
     /// Lets go of the remembered values once the text of a file has changed. Called before the rows are drawn.
     fn check_stored(&mut self) {
         let stamp = self.text_stamp();
-        if self.stored_cache.0 != stamp {
-            self.stored_cache = (stamp, HashMap::new());
+        if self.stored_cache.0 != stamp || self.stored_cache.1.len() != catalog::all().len() {
+            let values = FILES.map(|file| waiting_values(file, self.source(file)));
+            let cache = catalog::all()
+                .iter()
+                .map(|row| {
+                    let value = values[slot(row.file)].get(&(row.section, row.key)).cloned();
+                    ((row.file, row.section, row.key), value)
+                })
+                .collect();
+            self.stored_cache = (stamp, cache);
         }
     }
 
@@ -685,15 +764,16 @@ impl SettingsState {
         if let Some(value) = self.stored_cache.1.get(&key) {
             return value.clone();
         }
-        let value = ini::get(self.text.get(setting.file).map_or("", String::as_str), setting.section, setting.key);
+        let value = document::stored_value(self.source(setting.file), setting);
         self.stored_cache.1.insert(key, value.clone());
         value
     }
 
     fn set(&mut self, setting: &'static Setting, value: &str) {
+        self.work.invalidate();
         remember_typed(&mut self.typed[slot(setting.file)], setting, value.to_string());
         if let Some(text) = self.text.get_mut(setting.file) {
-            *text = ini::set(text, setting.section, setting.key, value);
+            *text = document::set_scalar(text, setting, value);
             self.text_generation += 1;
             self.stored_cache.1.clear();
             self.changed[slot(setting.file)] = true;
@@ -792,7 +872,77 @@ fn shows_one_group(filter: &str, only_changed: bool, play: Option<Play>) -> bool
 
 /// Enough for the search box, the switch and both buttons on one line.
 const ONE_ROW_WIDTH: f32 = 600.0;
-const SETTING_ROW: f32 = 40.0;
+pub(super) const SETTING_ROW: f32 = 40.0;
+pub(super) use workbench::plugin_source;
+
+// All text here comes from the built-in catalogue, never from the open file.
+fn setting_summary(ui: &mut Ui, setting: &Setting) {
+    let inline = ui.available_width() > 430. && setting.help.values.is_some_and(|v| v.len() <= 38);
+    ui.label(setting.help.description);
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(setting.input_label());
+        ui.colored_label(MUTED, setting.default_label());
+        if let Some(values) = setting.help.values.filter(|_| inline) {
+            ui.label(values);
+        }
+    });
+    if let Some(values) = setting.help.values.filter(|_| !inline) {
+        ui.label(values);
+    }
+}
+
+fn setting_reference(ui: &mut Ui, setting: &Setting, interactive: bool) {
+    ui.monospace(setting.key);
+    ui.colored_label(MUTED, format!("{}   [{}]", setting.file, setting.section));
+    if setting.implicit_default() {
+        ui.label("Remove the override to let ARK use its own default.");
+    } else {
+        ui.label("The Hub default is an explicit value. Omit the line to use ARK’s own default.");
+    }
+    if interactive {
+        if let Some(url) = setting.help.reference {
+            ui.hyperlink_to("Open setting reference", url);
+        }
+    }
+}
+
+fn setting_tip(ui: &mut Ui, setting: &Setting) {
+    ui.set_max_width(350.);
+    setting_summary(ui, setting);
+    ui.separator();
+    setting_reference(ui, setting, false);
+}
+
+/// Game and plugin settings use the same label, focus and value geometry.
+pub(super) fn setting_controls<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(egui::Vec2::new(ui.available_width(), SETTING_ROW), layout, |ui| {
+        ui.set_min_height(SETTING_ROW);
+        add(ui)
+    })
+    .inner
+}
+
+pub(super) fn setting_input(ui: &mut Ui, label: &str, text: &mut String, numeric: bool, valid: bool, locked: bool) -> egui::Response {
+    setting_field(ui, label, text, numeric, valid, locked, "")
+}
+
+fn setting_field(ui: &mut Ui, label: &str, text: &mut String, numeric: bool, valid: bool, locked: bool, hint: &str) -> egui::Response {
+    let width = if !hint.is_empty() {
+        144.0
+    } else if numeric {
+        110.0
+    } else {
+        (ui.available_width() - 420.0).clamp(110.0, 300.0)
+    };
+    let mut edit = egui::TextEdit::singleline(text).desired_width(width).hint_text(hint);
+    if !valid {
+        edit = edit.text_color(BAD);
+    }
+    let response = ui.add_enabled(!locked, edit);
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(label));
+    response
+}
 
 impl App {
     /// Flushes the edits for this page before another operation uses the files.
@@ -957,7 +1107,7 @@ impl App {
                 failed |= !self.took(&endpoint, file, outcome);
             }
         }
-        if self.settings.conflict_reload && !self.settings.unsaved() && !self.settings.raw_dirty {
+        if self.settings.conflict_reload && !self.settings.unsaved() && !self.settings.raw_unsaved() {
             self.settings.reload();
         }
         failed
@@ -997,7 +1147,7 @@ impl App {
         !self.finish_write() && !self.settings.unsaved()
     }
 
-    /// Saves a whole file, queued for the next start too while the server runs (see `Server::queue_file`).
+    /// A running server receives a whole replacement only through its durable next-start queue.
     fn save_file(&mut self, index: usize, file: &'static str, text: String) -> bool {
         self.save_replacement(index, file, text, true)
     }
@@ -1044,7 +1194,7 @@ impl App {
 
     /// Saves a Game.ini another editor built from the text on screen, the way the Raw files tab does.
     pub(super) fn save_game_ini(&mut self, index: usize, text: String) -> bool {
-        if self.settings.raw_dirty {
+        if self.settings.dirty_file(slot("Game.ini")) {
             self.engine.toast("Save or discard your edits on the Raw files tab first");
             return false;
         }
@@ -1061,7 +1211,7 @@ impl App {
             "Choose an install folder on Overview first"
         } else if !self.settings.greyed_by_page {
             "Unlock to change this"
-        } else if self.settings.raw_dirty {
+        } else if self.settings.raw_unsaved() {
             "Save or discard your edits on the Raw files tab first"
         } else {
             "The settings files couldn't be read, so saving is off"
@@ -1074,7 +1224,7 @@ impl App {
             self.engine.toast("Unlock this page to change settings");
             return false;
         }
-        if self.settings.raw_dirty {
+        if self.settings.raw_unsaved() {
             self.engine.toast("Save or discard your edits on the Raw files tab first");
             return false;
         }
@@ -1088,7 +1238,14 @@ impl App {
     /// Takes a setting's line out of its file, so the game uses its own default again. A running
     /// server keeps the change for its next start, and nothing waiting can put the line back.
     fn remove_from_file(&mut self, index: usize, file: &'static str, section: &str, key: &str) -> bool {
-        if !self.editable() {
+        if self.settings.dirty_file(slot(file)) && self.settings.work.joined[slot(file)] && !self.locked {
+            let (new, gone) = ini::remove_key(self.settings.source(file), section, key);
+            if gone > 0 {
+                self.settings.change_manual(file, new);
+            }
+            return gone > 0;
+        }
+        if self.locked || self.settings.read_error.is_some() || self.settings.dirty_file(slot(file)) {
             return false;
         }
         // The app's own admin and join passwords live in the server's profile and are written to the file at each
@@ -1119,6 +1276,22 @@ impl App {
             }
         }
         saved
+    }
+
+    fn guarded_edit(&self, index: usize, file: &str) -> bool {
+        if self
+            .engine
+            .config()
+            .servers
+            .get(index)
+            .is_some_and(|s| s.ini_guards.contains_key(file))
+        {
+            self.engine.toast_error(format!(
+                "Apply or discard the waiting {file} edit before editing individual settings."
+            ));
+            return true;
+        }
+        false
     }
 
     /// Writes the setting typed into the Add a setting form.
@@ -1207,7 +1380,7 @@ impl App {
                 .loaded_endpoint
                 .as_deref()
                 .is_some_and(|endpoint| engine.config().servers.get(index).is_some_and(|server| server.endpoint == endpoint));
-            if !matches_server {
+            if !matches_server || self.guarded_edit(index, file) {
                 false
             } else {
                 self.settings.replace_file(file, text);
@@ -1295,6 +1468,14 @@ impl App {
         if self.locked || self.settings.read_error.is_some() {
             return;
         }
+        if self.settings.dirty_file(slot(setting.file)) {
+            if self.settings.work.joined[slot(setting.file)] {
+                let current = self.settings.source(setting.file);
+                let next = document::set_scalar(current, setting, value);
+                self.settings.change_manual(setting.file, next);
+            }
+            return;
+        }
         // On a host's screens the text changes here and becomes a draft for the host once the page is drawn.
         if self.on_client() {
             if let Some(endpoint) = self.settings.loaded_endpoint.clone().filter(|endpoint| {
@@ -1316,6 +1497,9 @@ impl App {
         let turn = engine.files_turn();
         self.finish_write();
         if engine.config().servers.get(index).is_none_or(|server| server.endpoint != endpoint) {
+            return;
+        }
+        if self.guarded_edit(index, setting.file) {
             return;
         }
         self.settings.forget_offers(&endpoint, |row| std::ptr::eq(row, setting));
@@ -1351,67 +1535,95 @@ impl App {
         }
         let values = self.settings.waiting_cache.as_ref()?.values[slot(setting.file)].as_ref()?;
         let next = values.get(&(setting.section, setting.key)).map_or(setting.default, String::as_str);
-        (!same_meaning(setting, next, now)).then(|| next.to_string())
+        (!same_meaning(setting, next, now)).then(|| {
+            if next.is_empty() && setting.implicit_default() {
+                setting.default_label().to_owned()
+            } else {
+                next.to_string()
+            }
+        })
     }
 
     fn setting_row(&mut self, ui: &mut Ui, index: usize, setting: &'static Setting) {
         let stored = self.settings.stored(setting);
         let in_file = stored.is_some();
         let value = stored.unwrap_or_else(|| setting.default.to_string());
-        let label = catalog::pretty(setting.key);
+        let label = &setting.label;
         let modified = !same_as_default(setting, &value);
         let waiting = self.waiting_value(index, setting, &value);
         let colour = if modified { ACCENT } else { TEXT };
         let is_switch = setting.kind == Kind::Bool;
-        let locked = self.locked;
+        let at = slot(setting.file);
+        let locked = self.locked || (self.settings.dirty_file(at) && !self.settings.work.joined[at]);
         let on = is_true(&value);
         let flipped = if on { "False" } else { "True" };
-        let show_help = |ui: &mut Ui| {
-            if let Some(hint) = catalog::hint(setting.key) {
-                ui.label(hint);
-            }
-            ui.monospace(setting.key);
-            ui.colored_label(MUTED, format!("{}  [{}]", setting.file, setting.section));
-            ui.label(format!("Default value: {}", setting.default));
+        let show_help = |ui: &mut Ui| setting_tip(ui, setting);
+        let why_greyed = if self.settings.dirty_file(at) && !self.settings.work.joined[at] {
+            "Join, save or discard the Raw files draft first"
+        } else {
+            self.greyed_reason()
         };
-        let layout = egui::Layout::right_to_left(egui::Align::Center);
-        ui.allocate_ui_with_layout(egui::Vec2::new(ui.available_width(), SETTING_ROW), layout, |ui| {
-            ui.set_min_height(SETTING_ROW);
+        setting_controls(ui, |ui| {
             if is_switch {
                 let mut shown = on;
                 if ui
-                    .add_enabled_ui(!locked, |ui| switch(ui, &mut shown, &label))
+                    .add_enabled_ui(!locked, |ui| switch(ui, &mut shown, label))
                     .inner
                     .on_hover_ui(show_help)
+                    .on_disabled_hover_text(why_greyed)
                     .changed()
                 {
                     self.change(index, setting, flipped);
                 }
             } else {
                 let mut text = self.settings.drafts.get(setting.key).cloned().unwrap_or_else(|| value.clone());
-                let is_valid = |text: &str| number_fits(setting.kind, text);
+                let is_valid = |text: &str| document::valid(setting, text);
                 let valid_now = is_valid(&text);
-                let width = if setting.kind == Kind::Text {
-                    // Leave room for the name and its reset/remove confirmation.
-                    (ui.available_width() - 420.0).clamp(110.0, 300.0)
+                let implicit = setting.implicit_default();
+                let absent = implicit && !in_file && text.is_empty();
+                let response = setting_field(
+                    ui,
+                    label,
+                    &mut text,
+                    setting.kind != Kind::Text,
+                    valid_now || absent,
+                    locked,
+                    if implicit && !in_file { "Game default" } else { "" },
+                );
+                let valid_after_edit = if response.changed() { is_valid(&text) } else { valid_now };
+                let invalid = !(valid_after_edit || implicit && !in_file && text.is_empty());
+                let error = if implicit && in_file && text.trim().is_empty() {
+                    "Choose Remove to restore the game default."
                 } else {
-                    110.0
+                    setting.input_error()
                 };
-                let mut edit = egui::TextEdit::singleline(&mut text).desired_width(width);
-                if !valid_now {
-                    edit = edit.text_color(BAD);
-                }
-                let mut response = ui.add_enabled(!locked, edit);
-                ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(label.as_str()));
-                if !valid_now {
-                    response = response.on_hover_text(if setting.kind == Kind::Int {
-                        "This needs a whole number, like 5. Nothing is saved until it is one."
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_description(if invalid {
+                        error.to_owned()
                     } else {
-                        "This needs a number that isn't negative, like 1.5. Nothing is saved until it is one."
+                        format!(
+                            "{}. {}. {}",
+                            setting.input_label(),
+                            setting.default_label(),
+                            setting.help.description
+                        )
                     });
+                });
+                let response = response.on_disabled_hover_text(why_greyed).on_hover_ui(|ui| {
+                    if invalid {
+                        ui.colored_label(BAD, error);
+                    }
+                    show_help(ui);
+                });
+                if invalid {
+                    if response.lost_focus() && self.settings.drafts.contains_key(setting.key) {
+                        self.engine.toast(format!("{label} kept its last valid value. {error}"));
+                    } else if response.has_focus() {
+                        ui.colored_label(BAD, "Invalid").on_hover_text(error);
+                    }
                 }
                 if response.changed() {
-                    if is_valid(&text) {
+                    if valid_after_edit {
                         self.change(
                             index,
                             setting,
@@ -1428,12 +1640,12 @@ impl App {
                     self.settings.drafts.remove(setting.key);
                 }
             }
-            let why_greyed = self.greyed_reason();
             if modified
+                && !setting.implicit_default()
                 && ui
                     .add_enabled(!locked, egui::Button::new("Reset"))
                     .on_hover_ui(|ui| {
-                        ui.label(format!("Writes the default, {}, into the file", setting.default));
+                        ui.label(format!("Write the Hub default ({}) into the file", setting.default));
                     })
                     .on_disabled_hover_text(why_greyed)
                     .clicked()
@@ -1443,10 +1655,7 @@ impl App {
             }
             if in_file {
                 let show_remove_why = |ui: &mut Ui| {
-                    ui.label(format!(
-                        "Takes {} out of the file, so the game uses its own default, {}",
-                        setting.key, setting.default
-                    ));
+                    ui.label(format!("Remove {} so ARK uses its own default.", setting.key));
                 };
                 if self.settings.removing == Some(setting.key) {
                     if ui
@@ -1485,7 +1694,41 @@ impl App {
                     ui.label("The game writes its old value back into the file as it stops.");
                 });
             }
+            if ui.available_width() >= 530. && waiting.is_none() && !self.settings.drafts.contains_key(setting.key) {
+                if !setting.implicit_default() {
+                    ui.label(RichText::new(setting.default_label()).size(scale::SMALL).color(MUTED))
+                        .on_hover_ui(show_help);
+                }
+                let input = match setting.domain {
+                    catalog::Domain::Count => "Whole number ≥ 0",
+                    catalog::Domain::CountOrMinusOne => "Whole number ≥ −1",
+                    _ => setting.input_label(),
+                };
+                ui.label(RichText::new(input).size(scale::SMALL).color(MUTED))
+                    .on_hover_ui(show_help);
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let info = spoken(
+                    ui.add(egui::Button::new(icon::INFO).frame(false).min_size(egui::vec2(26., 26.))),
+                    &format!("About {label}"),
+                );
+                let open = egui::Popup::menu(&info)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_width(320.);
+                        card_title(ui, label);
+                        setting_summary(ui, setting);
+                        ui.separator();
+                        setting_reference(ui, setting, true);
+                    });
+                if open.is_none() {
+                    info.on_hover_ui(|ui| {
+                        show_help(ui);
+                        ui.colored_label(MUTED, "Select for details and references.");
+                    });
+                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    info.request_focus();
+                }
                 let mut name = egui::Label::new(RichText::new(label.as_str()).color(colour)).truncate();
                 if is_switch {
                     name = name.sense(egui::Sense::click()).selectable(false);
@@ -1499,7 +1742,7 @@ impl App {
 
     /// Applies several setting edits in one files turn and stages the resulting files once.
     /// Returns false when the loaded files no longer belong to `index`.
-    fn apply_batch(&mut self, index: usize, edits: &[(&'static Setting, &str)]) -> bool {
+    pub(super) fn apply_batch(&mut self, index: usize, edits: &[(&'static Setting, &str)]) -> bool {
         if self.locked || self.settings.read_error.is_some() {
             return false;
         }
@@ -1527,6 +1770,12 @@ impl App {
         let turn = engine.files_turn();
         self.finish_write();
         if engine.config().servers.get(index).is_none_or(|server| server.endpoint != endpoint) {
+            return false;
+        }
+        if FILES
+            .iter()
+            .any(|file| edits.iter().any(|(s, _)| s.file == *file) && self.guarded_edit(index, file))
+        {
             return false;
         }
         for &(setting, value) in edits {
@@ -1559,9 +1808,53 @@ impl App {
             return;
         }
         let Some((group, _)) = GROUPS.get(group) else { return };
+        let server = self.engine.server(index);
+        if !self.on_client()
+            && FILES
+                .iter()
+                .any(|file| catalog::all().iter().any(|s| s.group == *group && s.file == *file) && self.guarded_edit(index, file))
+        {
+            return;
+        }
+        // Reset implicit limits by removing their overrides in one file revision.
+        // Writing a blank or zero would silently select a different game behaviour.
+        for file in FILES {
+            let waiting = server
+                .as_ref()
+                .filter(|_| !self.on_client())
+                .and_then(|s| launch::queued_over(s, file, self.settings.source(file)));
+            let mut replacement = None;
+            for row in catalog::all()
+                .iter()
+                .filter(|s| s.group == *group && s.file == file && s.implicit_default())
+            {
+                let text = replacement
+                    .as_deref()
+                    .or(waiting.as_deref())
+                    .unwrap_or_else(|| self.settings.source(file));
+                let (new, removed) = ini::remove_key(text, row.section, row.key);
+                let queued = server.as_ref().is_some_and(|s| {
+                    s.pending_ini
+                        .iter()
+                        .any(|p| p[0] == file && p[1].eq_ignore_ascii_case(row.section) && p[2].eq_ignore_ascii_case(row.key))
+                });
+                if removed != 0 || queued {
+                    self.settings.drafts.remove(row.key);
+                    self.forget_row(index, file, row.section, row.key);
+                    replacement = Some(new);
+                }
+            }
+            if let Some(new) = replacement {
+                if self.on_client() {
+                    self.settings.replace_file(file, new);
+                } else if !self.save_replacement(index, file, new, false) {
+                    return;
+                }
+            }
+        }
         let changed: Vec<(&'static Setting, &str)> = catalog::all()
             .iter()
-            .filter(|s| s.group == *group && !same_as_default(s, &self.settings.value(s)))
+            .filter(|s| s.group == *group && !s.implicit_default() && !same_as_default(s, &self.settings.value(s)))
             .map(|s| (s, s.default))
             .collect();
         if self.apply_batch(index, &changed) {
@@ -1571,12 +1864,19 @@ impl App {
     }
 
     fn settings_buttons(&mut self, ui: &mut Ui, index: usize) {
+        let raw = self.settings.raw_unsaved();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if shows_one_group(&self.settings.filter, self.settings.only_changed, self.settings.play) {
                 let stopped = self.engine.state_of(index) == Some(State::Stopped);
-                let why = if stopped { self.greyed_reason() } else { "Stop the server first" };
+                let why = if raw {
+                    "Save or discard the Raw files drafts first"
+                } else if stopped {
+                    self.greyed_reason()
+                } else {
+                    "Stop the server first"
+                };
                 let reset = ui
-                    .add_enabled(stopped && !self.locked, egui::Button::new("Reset this page"))
+                    .add_enabled(stopped && !self.locked && !raw, egui::Button::new("Reset this page"))
                     .on_disabled_hover_text(why);
                 if reset.clicked() {
                     self.dialog = Some(Dialog::ResetPage {
@@ -1585,7 +1885,7 @@ impl App {
                     });
                 }
             }
-            ui.add_enabled_ui(!self.locked, |ui| self.presets(ui, index));
+            ui.add_enabled_ui(!self.locked && !raw, |ui| self.presets(ui, index));
         });
     }
 
@@ -1649,11 +1949,24 @@ impl App {
 
     /// Saving the raw file writes all of it, so a change here would be lost. One place at a time.
     fn settings_tab(&mut self, ui: &mut Ui, index: usize) {
-        if self.settings.raw_dirty || self.settings.read_error.is_some() {
-            if self.settings.raw_dirty {
-                banner(ui, WARN, RAW_EDITS_WARNING, None);
+        for (at, file) in FILES.iter().enumerate() {
+            if self.settings.dirty_file(at) {
+                let joined = self.settings.work.joined[at];
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(WARN, format!("{file}   Autosave paused for this draft"));
+                    if !joined && ui.button("Join draft").clicked() {
+                        self.settings.work.joined[at] = true;
+                        self.settings.text_changed();
+                    }
+                    if ui.button("Return to draft").clicked() {
+                        self.settings.select_file(at);
+                        self.tab = 1;
+                    }
+                });
             }
-            // Locked rather than turned off, so the list still scrolls and searches.
+        }
+        if self.settings.read_error.is_some() {
+            // Keep search and scroll available.
             let was = std::mem::replace(&mut self.locked, true);
             self.settings.greyed_by_page = !was;
             self.settings_list(ui, index);
@@ -1674,13 +1987,20 @@ impl App {
             } else {
                 (ui.available_width() - 195.0).clamp(100.0, 280.0)
             };
-            reset_scroll |= ui
-                .add(
+            let focus = self.raw_shortcuts_allowed() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+            let search = spoken(
+                ui.add(
                     search_field(&mut self.settings.filter)
-                        .hint_text("Search all settings")
+                        .hint_text("Search settings or effects")
                         .desired_width(room),
-                )
-                .changed();
+                ),
+                "Search all settings",
+            )
+            .on_hover_text("Ctrl+F   Search by name, effect, file or section.");
+            if focus {
+                search.request_focus();
+            }
+            reset_scroll |= search.changed();
             reset_scroll |= tick(ui, &mut self.settings.only_changed, "Only what I changed").changed();
             if one_row {
                 self.settings_buttons(ui, index);
@@ -1689,6 +2009,8 @@ impl App {
         if !one_row {
             ui.horizontal(|ui| self.settings_buttons(ui, index));
         }
+        let compact_dlc = ui.available_width() < 1070.;
+        let previous_group = self.settings.group;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("Show settings for").color(MUTED));
@@ -1710,20 +2032,50 @@ impl App {
                 self.settings.play = None;
                 reset_scroll = true;
             }
+            if compact_dlc && shows_one_group(&self.settings.filter, self.settings.only_changed, self.settings.play) {
+                ui.separator();
+                ui.colored_label(MUTED, "DLCs");
+                let selected = if self.settings.group >= catalog::DLC_START {
+                    RichText::new(GROUPS[self.settings.group].1).color(ACCENT)
+                } else {
+                    RichText::new("Choose expansion")
+                };
+                let menu = egui::ComboBox::from_id_salt("dlc-groups")
+                    .selected_text(selected)
+                    .width(190.)
+                    .height(360.)
+                    .show_ui(ui, |ui| {
+                        for (i, &(_, name)) in GROUPS.iter().enumerate().skip(catalog::DLC_START) {
+                            ui.selectable_value(&mut self.settings.group, i, name);
+                        }
+                    });
+                spoken(menu.response, "Choose DLC settings");
+            }
         });
         let term = self.settings.filter.trim().to_lowercase();
         let play = self.settings.play;
         let searching = !term.is_empty() || self.settings.only_changed || play.is_some();
         if !searching {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (i, (_, name)) in GROUPS.iter().enumerate() {
-                    if chip(ui, self.settings.group == i, name) && self.settings.group != i {
-                        self.settings.group = i;
-                        self.settings.drafts.clear();
-                    }
+            for groups in [0..catalog::DLC_START, catalog::DLC_START..GROUPS.len()] {
+                if compact_dlc && groups.start == catalog::DLC_START {
+                    break;
                 }
-            });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    if groups.start == catalog::DLC_START {
+                        ui.colored_label(MUTED, "DLCs");
+                    }
+                    for i in groups {
+                        if chip(ui, self.settings.group == i, GROUPS[i].1) && self.settings.group != i {
+                            self.settings.group = i;
+                        }
+                    }
+                });
+            }
+        }
+        if previous_group != self.settings.group {
+            self.settings.drafts.clear();
+            reset_scroll = true;
         }
         let group = GROUPS[self.settings.group].0;
         if !searching && group == "creatures" {
@@ -1743,10 +2095,7 @@ impl App {
         self.settings.check_stored();
         // Matching reads every setting's name, so it is worked out again only when the words change.
         if !term.is_empty() && self.settings.search_cache.as_ref().is_none_or(|(words, _)| *words != term) {
-            let hits = catalog::all()
-                .iter()
-                .map(|setting| catalog::pretty(setting.key).to_lowercase().contains(&term) || setting.key.to_lowercase().contains(&term))
-                .collect();
+            let hits = catalog::all().iter().map(|setting| setting.matches_search(&term)).collect();
             self.settings.search_cache = Some((term.clone(), hits));
         }
         let mut scroll = egui::ScrollArea::vertical()
@@ -1784,6 +2133,31 @@ impl App {
             for block in found.chunk_by(|a, b| a.title == b.title) {
                 card(ui, |ui| {
                     card_title(ui, block[0].title);
+                    if block[0].group == "dragontopia" {
+                        let note = match block[0].key {
+                            "ElementalIslandShutdownDurationMultiplier" | "ElementalIslandShutdownFrequencyMultiplier" => {
+                                "GameUserSettings.ini    1 keeps the normal schedule."
+                            }
+                            "LimitSkyPlatformGeneratorsPerTribe" => "Game.ini    Leave unset to use the game’s limit.",
+                            _ => "Game.ini    Set how many can be active at once. Leave unset to use the game’s limits.",
+                        };
+                        ui.colored_label(MUTED, note);
+                    } else if catalog::is_dlc(block[0].group) {
+                        let first = block[0];
+                        let (_, name) = GROUPS.iter().find(|(id, _)| *id == first.group).unwrap();
+                        let note = match first.key {
+                            "ValgueroMemorialEntries" => "Separate names with semicolons, like Ada;Sam;",
+                            "WorldBossKingKaijuSpawnTime" => "Use a 24-hour time, like 19:00:00.",
+                            "HexagonRewardMultiplier" | "MaxHexagonsToAward" | "MaxHexagonsPerCharacter" | "bDisableGenesisMissions" => {
+                                "From the DevKit. Verify support on your ASA server before relying on these values."
+                            }
+                            "NumGachasPerTribeForPenalty" => "Use -1 for the Gacha count to turn off the penalty.",
+                            "MaxActiveOutposts" => "Leave counts unset to use the server’s limits.",
+                            "LimitReplicatorsPerSaddle" => "Use -1 for unlimited counts.",
+                            _ => name,
+                        };
+                        ui.colored_label(MUTED, format!("{}    {note}", first.file));
+                    }
                     ui.spacing_mut().item_spacing.y = 0.0;
                     // Only rows inside the scroll viewport are laid out; off-screen rows reserve their fixed
                     // height so scrolling skips widget construction and per-row string allocations.
@@ -1804,12 +2178,14 @@ impl App {
                 });
             }
             if found.is_empty() {
-                ui.colored_label(MUTED, "No settings match. Try another name or clear the filters above.");
+                ui.colored_label(MUTED, "No settings match. Try a name, effect or file, or clear the filters above.");
             }
         });
     }
 
     fn raw_find(&mut self, ui: &mut Ui) {
+        let reverse = ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3));
+        let forward = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3));
         ui.horizontal_wrapped(|ui| {
             let state = &mut self.settings;
             let focus = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
@@ -1835,8 +2211,8 @@ impl App {
                 .add_enabled(ready, egui::Button::new("Next"))
                 .on_hover_text("Enter")
                 .on_disabled_hover_text("Enter text to find");
-            if ready && (previous.clicked() || next.clicked() || enter) {
-                state.find_match(previous.clicked() || (enter && ui.input(|i| i.modifiers.shift)));
+            if ready && (previous.clicked() || next.clicked() || enter || reverse || forward) {
+                state.find_match(previous.clicked() || reverse || (enter && ui.input(|i| i.modifiers.shift)));
                 state.refocus_find = true;
             }
             if let Some(starts) = &state.matches {
@@ -1873,136 +2249,195 @@ impl App {
         }
     }
 
+    fn raw_shortcuts_allowed(&self) -> bool {
+        self.dialog.is_none()
+            && self.quick_nav.is_none()
+            && self.wizard.is_none()
+            && self.backups.pending_for.is_none()
+            && self.backups.pending_open.is_none()
+            && !self.popup_open
+    }
+
     fn raw_tab(&mut self, ui: &mut Ui, index: usize, server: &Server) {
-        let before = self.settings.raw_file;
+        let running = self.engine.state_of(index) != Some(State::Stopped);
         let has_folder = !server.folder.trim().is_empty();
         let folder_hint = "Choose an install folder on Overview first";
         // A file that couldn't be read can't be saved, so typing there could only be thrown away.
         let locked = self.locked || self.settings.read_error.is_some();
-        ui.horizontal_wrapped(|ui| {
-            for (i, file) in FILES.iter().enumerate() {
-                if chip(ui, self.settings.raw_file == i, file) {
-                    self.settings.raw_file = i;
-                }
-            }
-            if icon_button_if(ui, has_folder, icon::FOLDER, "Open folder", Look::Plain).on_disabled_hover_text(folder_hint).clicked() {
-                self.open_folder(&server.ini_dir().to_string_lossy());
-            }
-            let mut lock = server.lock_ini;
-            let hint = "Makes both files read-only while the server runs, so the game can't wipe settings it doesn't know. They unlock when it stops. Changes apply at the next start.";
-            if tick_if(ui, !locked, &mut lock, "Lock files while running").on_hover_text(hint).changed() {
-                self.edit(index, |s| {
-                    s.lock_ini = lock;
-                    true
-                });
-            }
-        });
-        if before != self.settings.raw_file {
-            if self.settings.raw_dirty {
-                self.settings.raw_file = before;
-                self.engine.toast("Save or discard your edits first");
-            } else {
-                self.settings.raw_text = self.settings.text[FILES[self.settings.raw_file]].clone();
-                self.settings.reset_find();
-            }
-        }
-        let file = FILES[self.settings.raw_file];
-        ui.horizontal_wrapped(|ui| {
-            let can_save = self.settings.raw_dirty && self.settings.read_error.is_none() && !locked;
-            let why_not = if !has_folder { folder_hint } else if self.settings.read_error.is_some() { "This file couldn't be read, so saving is off" } else if locked { "Unlock to change this" } else { "Nothing has changed yet" };
-            let edit_why = if !has_folder { folder_hint } else if self.settings.read_error.is_some() { "This file couldn't be read, so saving is off" } else { "Unlock to change this" };
-            // After an outside change the file on disk is not what this text was made from, so Save takes two
-            // clicks, and the other program's file is copied aside before it is written over.
-            let overwrite = can_save && self.settings.raw_outside;
-            let pressed = if overwrite { second_click(ui, "overwrite-raw", "Save", "Overwrite the file") } else { ui.add_enabled(can_save, styled("Save", Look::Primary)).on_disabled_hover_text(why_not).clicked() };
-            if pressed {
-                let kept = if overwrite { Some(keep_outside_copy(&server.ini_dir().join(file))) } else { None };
-                if let Some(Err(error)) = &kept {
-                    self.engine.toast(format!("{file} was not overwritten, as the other program's copy of it couldn't be kept: {error}"));
-                } else if self.save_file(index, file, self.settings.raw_text.clone()) {
-                    self.settings.raw_dirty = false;
-                    let newest = COPIES_KEPT;
-                    match kept {
-                        Some(Ok(Some(copy))) => self.engine.toast(format!("{file} saved. The other program's copy was kept as {} (it holds passwords as plain text; the newest {newest} are kept)", copy.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))),
-                        _ => self.engine.toast(format!("{file} saved")),
+        let compact = ui.available_width() < 920. && has_folder;
+        let (at, file, locked) = ui
+            .horizontal_wrapped(|ui| {
+                for (at, file) in FILES.iter().enumerate() {
+                    let label = if self.settings.dirty_file(at) {
+                        format!("{file}   Draft")
+                    } else if server.pending_files.iter().any(|p| p[0] == *file) || server.pending_ini.iter().any(|p| p[0] == *file) {
+                        format!("{file}   Waiting")
+                    } else {
+                        file.to_string()
+                    };
+                    if chip(ui, self.settings.raw_file == at, &label) {
+                        self.settings.select_file(at);
                     }
                 }
-            }
-            // Dropping unsaved edits changes no file, so it stays possible while locked.
-            if self.settings.raw_dirty && second_click(ui, "discard-raw", "Discard edits", "Discard them") {
-                self.settings.discard_raw_edits();
-            }
-            if ui.add_enabled(!locked, egui::Button::new("Remove duplicate lines")).on_hover_text("Keeps the last copy of a repeated setting, which is the one the game uses").on_disabled_hover_text(edit_why).clicked() {
-                let repeatable = self.engine.config().repeatable_settings.clone();
-                let (clean, removed) = ini::remove_duplicates(&self.settings.raw_text, &repeatable);
-                self.settings.raw_text = clean;
-                self.settings.reset_find();
-                self.settings.raw_dirty |= removed > 0;
-                self.engine.toast(if removed == 0 { "No duplicate lines found".to_string() } else { format!("Removed {} duplicate lines", removed) });
-            }
-            let running = self.engine.live().get(index).is_some_and(|l| l.state == State::Running);
-            let restart_ok = can_save && !self.settings.raw_outside;
-            let restart_why = if can_save { "The file was changed outside this app. Use Save to overwrite it first" } else { why_not };
-            if running && ui.add_enabled(restart_ok, egui::Button::new("Save and restart")).on_disabled_hover_text(restart_why).clicked() && self.save_file(index, file, self.settings.raw_text.clone()) {
-                self.settings.raw_dirty = false;
-                self.dialog = Some(Dialog::stop(Some(index), true));
-            }
-            if ActionIcon::Edit.button(ui, has_folder, "Open in my editor").on_hover_text("Choose your editor under App settings").on_disabled_hover_text(folder_hint).clicked() {
-                self.open_in_editor(&server.ini_dir().join(file));
-            }
-            if self.settings.raw_dirty {
-                ui.label(RichText::new("Unsaved changes").color(WARN));
-            }
-        });
+                let at = self.settings.raw_file;
+                let file = FILES[at];
+                let tools = |ui: &mut Ui| {
+                    if icon_button_if(ui, has_folder, icon::FOLDER, "Open folder", Look::Plain)
+                        .on_disabled_hover_text(folder_hint)
+                        .clicked()
+                    {
+                        self.open_folder(&server.ini_dir().to_string_lossy());
+                    }
+                    if ActionIcon::Edit
+                        .button(ui, has_folder && !self.settings.dirty_file(at), "Open in my editor")
+                        .on_hover_text("Choose your editor under App settings")
+                        .on_disabled_hover_text(if has_folder {
+                            "Save or discard this draft first"
+                        } else {
+                            folder_hint
+                        })
+                        .clicked()
+                    {
+                        self.open_in_editor(&server.ini_dir().join(file));
+                    }
+                };
+                if compact {
+                    ui.menu_button("File", tools);
+                } else {
+                    tools(ui);
+                }
+                let mut lock = server.lock_ini;
+                let hint = "Keep the game from replacing these files while running. They unlock on stop. Applies at next start.";
+                if tick_if(ui, !locked, &mut lock, "Lock files while running")
+                    .on_hover_text(hint)
+                    .changed()
+                {
+                    self.edit(index, |s| {
+                        s.lock_ini = lock;
+                        true
+                    });
+                }
+                let locked = locked || (file == "Game.ini" && self.settings.editors.dirty());
+                let shortcut = self.raw_shortcuts_allowed() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+                let can_save = self.settings.raw_dirty && !locked;
+                let overwrite = can_save && self.settings.raw_outside;
+                let empty = self.settings.raw_text.is_empty();
+                let save_label = if running { "Save for next start" } else { "Save" };
+                let pressed = if overwrite {
+                    second_click(ui, ("overwrite-raw", at), "Save", "Overwrite the file")
+                } else if can_save && empty {
+                    second_click(ui, ("empty-raw", at), "Save empty file", "Clear entire file")
+                } else {
+                    ui.add_enabled(can_save, styled(save_label, Look::Primary))
+                        .on_hover_text("Ctrl+S")
+                        .clicked()
+                        || (can_save && shortcut)
+                };
+                if pressed {
+                    self.save_raw(index, server, running);
+                }
+                if self.settings.work.other.is_some()
+                    && can_save
+                    && !overwrite
+                    && !empty
+                    && !self.settings.work.other.as_ref().is_some_and(|d| d.outside || d.text.is_empty())
+                    && !self.settings.editors.dirty()
+                    && ui.button("Save all").clicked()
+                    && self.save_raw(index, server, running)
+                {
+                    self.settings.select_file(1 - at);
+                    if !self.settings.raw_outside && self.save_raw(index, server, running) {
+                        self.settings.select_file(at);
+                    }
+                }
+                if self.settings.raw_dirty && second_click(ui, ("discard-raw", at), "Discard edits", "Discard them") {
+                    self.settings.discard_raw_edits();
+                }
+                if running
+                    && ui
+                        .add_enabled(
+                            can_save && !overwrite && !empty && self.settings.work.other.is_none(),
+                            egui::Button::new("Save and restart"),
+                        )
+                        .clicked()
+                    && self.save_raw(index, server, true)
+                {
+                    self.dialog = Some(Dialog::stop(Some(index), true));
+                }
+                if locked {
+                    ui.colored_label(
+                        WARN,
+                        if file == "Game.ini" && self.settings.editors.dirty() {
+                            "Read-only   Finish Game data edits first"
+                        } else {
+                            "Read-only"
+                        },
+                    );
+                } else if self.settings.raw_outside {
+                    ui.colored_label(BAD, "Conflict   File changed on disk");
+                } else if self.settings.raw_dirty {
+                    ui.colored_label(WARN, "Unsaved changes   Memory only");
+                } else if let Some(status) = self.settings.work.status[at] {
+                    ui.colored_label(GOOD, status);
+                }
+                (at, file, locked)
+            })
+            .inner;
         if !has_folder && self.settings.raw_text.is_empty() {
             ui.colored_label(MUTED, "Set up the server folder to read this file.");
-        } else if self.raw_editor(ui, file, locked) {
-            self.settings.raw_dirty = true;
+        } else if self.raw_editor(ui, index, file, locked, Some(server)) {
+            self.settings.raw_dirty = self.settings.text.get(file) != Some(&self.settings.raw_text)
+                || self.settings.raw_outside
+                || self.settings.staged[at].is_some();
+            if !self.settings.raw_dirty {
+                self.settings.work.joined[at] = false;
+            }
+            self.settings.text_changed();
         }
     }
 
-    /// Give each file its own scroll position, cursor and undo history, locally and on a host.
-    fn raw_editor(&mut self, ui: &mut Ui, file: &'static str, locked: bool) -> bool {
-        self.raw_find(ui);
-        let area = egui::ScrollArea::vertical().id_salt(("raw", file)).auto_shrink(false);
-        area.show(ui, |ui| {
-            // Locked: read-only text can still be selected, scrolled and copied.
-            let id = ui.make_persistent_id(("raw-editor", file));
-            let mut output = if locked {
-                egui::TextEdit::multiline(&mut self.settings.raw_text.as_str())
-                    .id(id)
-                    .hint_text("This file is empty.")
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(30)
-                    .show(ui)
-            } else {
-                egui::TextEdit::multiline(&mut self.settings.raw_text)
-                    .id(id)
-                    .hint_text("This file is empty. Type or paste INI settings here, then choose Save.")
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(30)
-                    .show(ui)
-            };
-            // Typing into read-only text still counts as a change to egui, though nothing changed.
-            if !locked && output.response.changed() {
-                self.settings.reset_find();
-                return true;
+    fn save_raw(&mut self, index: usize, server: &Server, running: bool) -> bool {
+        let at = self.settings.raw_file;
+        let file = FILES[at];
+        if !self.settings.raw_dirty {
+            return true;
+        }
+        if !self.settings.raw_text.is_empty() {
+            if let Err(why) = crate::settings_file::check_ini(file, &self.settings.raw_text) {
+                self.engine.toast_error(why);
+                return false;
             }
-            if let Some((start, end)) = self.settings.found.take() {
-                let range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
-                output.state.cursor.set_char_range(Some(range));
-                output.state.clone().store(ui.ctx(), output.response.id);
-                let line = output
-                    .galley
-                    .pos_from_cursor(CCursor::new(start))
-                    .translate(output.galley_pos.to_vec2());
-                ui.scroll_to_rect(line, Some(egui::Align::Center));
+        }
+        let kept = if self.settings.raw_outside {
+            Some(keep_outside_copy(&server.ini_dir().join(file)))
+        } else {
+            None
+        };
+        if let Some(Err(error)) = &kept {
+            self.engine
+                .toast_error(format!("{file} was not overwritten. The outside copy could not be kept: {error}"));
+            return false;
+        }
+        let previous = self.settings.text.get(file).cloned();
+        if !self.save_file(index, file, self.settings.raw_text.clone()) {
+            if let Some(base) = previous {
+                self.settings.text.insert(file, base);
+                self.settings.text_changed();
             }
-            false
-        })
-        .inner
+            self.settings.work.status[at] = Some("Save failed");
+            return false;
+        }
+        self.settings.raw_dirty = false;
+        self.settings.work.joined[at] = false;
+        let message = if running { "Waiting for next start" } else { "Saved to disk" };
+        self.settings.work.status[at] = Some(message);
+        let note = if matches!(kept, Some(Ok(Some(_)))) {
+            format!("   Outside copy kept locally and may contain passwords ({} retained)", COPIES_KEPT)
+        } else {
+            String::new()
+        };
+        self.engine.toast(format!("{file}   {message}{note}"));
+        true
     }
 
     /// Writes only the picked settings into the other servers' copy of the same file, as a
@@ -2038,6 +2473,18 @@ impl App {
                 // Servers running from the same install read this file too.
                 // Given back when dropped, even if the copy panics.
                 let sharing = engine.hold_sharing_until_dropped(to)?;
+                {
+                    let config = engine.config();
+                    for index in std::iter::once(to).chain(sharing.iter().copied()) {
+                        let server = config.servers.get(index).ok_or("The list of servers changed. Try again.")?;
+                        if server.ini_guards.contains_key(file) {
+                            return Err(format!(
+                                "Apply or discard the waiting {file} edit on {} before copying settings.",
+                                server.name
+                            ));
+                        }
+                    }
+                }
                 let written = ini::read_text(&path).and_then(|text| write_like_original(&path, &ini::copy_into(&text, &picked)));
                 // Something saved while one of them ran could still be waiting, and would undo this at its next start.
                 let mut changed = false;
@@ -2242,10 +2689,10 @@ impl App {
     fn advanced_tab(&mut self, ui: &mut Ui, index: usize, server: &Server) {
         // Engine::has_folder also sends a toast. Painting this tab must never enqueue one per frame.
         let has_folder = !server.folder.trim().is_empty();
-        if self.settings.raw_dirty {
+        if self.settings.raw_unsaved() {
             banner(ui, WARN, RAW_EDITS_WARNING, None);
         }
-        let usable = has_folder && !self.settings.raw_dirty && self.settings.read_error.is_none();
+        let usable = has_folder && !self.settings.raw_unsaved() && self.settings.read_error.is_none();
         let locked = self.locked;
         let file = FILES[self.settings.add_file.min(1)];
         if !self.settings.add_started {
@@ -2526,7 +2973,7 @@ impl App {
     }
 
     pub(super) fn replace_reviewed(&mut self, index: usize, file: &'static str, text: String, review: &IniReview, approvals: [bool; 2]) {
-        if self.locked || !review.approved(approvals) {
+        if self.settings.drafts_unsaved() || self.locked || !review.approved(approvals) {
             return;
         }
         let Some(server) = self.engine.server(index) else { return };
@@ -2572,8 +3019,15 @@ impl App {
             if replaced {
                 self.settings.left_out.remove(&server.endpoint);
             }
-            self.settings.changed = [false; 2];
-            self.settings.reload();
+            if self.settings.raw_unsaved() && self.settings.loaded_endpoint.as_deref() == Some(&server.endpoint) {
+                // Keep the revision that the manual draft started from. The guarded writer
+                // resolves the external change before accepting a replacement.
+                self.settings.conflict_reload = true;
+                self.engine.toast("Files changed on disk. Your unsaved drafts were kept.");
+            } else {
+                self.settings.changed = [false; 2];
+                self.settings.reload();
+            }
         }
         if self.settings.loaded_for != Some(index) || self.settings.loaded_endpoint.as_deref() != Some(&server.endpoint) {
             let waiting = self.engine.ini_edit_waiting(&server.endpoint);
@@ -2588,7 +3042,7 @@ impl App {
         // Someone edited the files outside this app, so show what's really there. Their times are
         // fetched off this thread, and a save of our own that is still writing would look like that.
         if let Some(stamps) = self.settings.poll_stamps(&server, ui.ctx()) {
-            if !self.settings.unsaved() && !self.settings.raw_dirty && stamps != self.settings.stamps {
+            if !self.settings.unsaved() && !self.settings.raw_unsaved() && stamps != self.settings.stamps {
                 let state = self.engine.live().get(index).map_or(State::Stopped, |live| live.state);
                 match state {
                     // Wait for the writer to finish. Only acknowledge these stamps after rereading the
@@ -2615,12 +3069,16 @@ impl App {
             .as_ref()
             .is_some_and(|error| banner(ui, BAD, error, Some("Read again")))
         {
-            if self.settings.raw_dirty {
+            if self.settings.raw_unsaved() {
                 self.engine.toast("Discard your edits on the Raw files tab first");
             } else {
                 self.settings.reload();
             }
         }
+        ui.horizontal_wrapped(|ui| {
+            self.operations_compare(ui, index);
+            self.breeding_calculator(ui, index);
+        });
         // Keyed by endpoint, so the answer reaches the server it was asked for.
         if let Some(path) = finished_pick(ui.ctx(), ("settings-import", server.endpoint.clone())) {
             // A selected path may live on a slow network share. A newer selection supersedes it.
@@ -2744,15 +3202,40 @@ impl App {
                 }
             }
         }
+        let active = FILES[self.settings.raw_file];
+        let old = self.settings.host_files.iter().find(|f| f.name == active);
+        let current = files.iter().find(|f| f.name == active);
+        let changed_base = old.map(|f| (&f.revision, &f.content)) != current.map(|f| (&f.revision, &f.content));
         self.settings.host_files = Arc::clone(&files);
-        let shown: Vec<String> = files.iter().map(|file| self.client_ini_text(&id, file)).collect();
-        let moved = files
-            .iter()
-            .zip(&shown)
-            .any(|(file, text)| self.settings.text.get(file.name).is_none_or(|now| now != text));
-        if fresh || moved {
-            self.settings
-                .show_host_files(index, &id, files.iter().map(|file| file.name).zip(shown.iter().cloned()));
+        if fresh
+            || current.is_none_or(|file| {
+                self.settings
+                    .text
+                    .get(active)
+                    .is_none_or(|now| !self.client_ini_matches(&id, file, now))
+            })
+        {
+            let shown: Vec<_> = files.iter().map(|file| (file.name, self.client_ini_text(&id, file))).collect();
+            self.settings.show_host_files(index, &id, shown);
+        } else {
+            if changed_base {
+                self.settings.work.invalidate();
+            }
+            for file in files.iter().filter(|f| f.name != active) {
+                if self
+                    .settings
+                    .text
+                    .get(file.name)
+                    .is_none_or(|now| !self.client_ini_matches(&id, file, now))
+                {
+                    let text = self.client_ini_text(&id, file);
+                    self.settings.text.insert(file.name, text);
+                    self.settings.text_changed();
+                    self.settings
+                        .drafts
+                        .retain(|key, _| !catalog::all().iter().any(|row| row.file == file.name && row.key == *key));
+                }
+            }
         }
         let running = self.engine.state_of(index) == Some(State::Running);
         if running {
@@ -2765,6 +3248,10 @@ impl App {
         } else if files.iter().any(|file| file.waiting) {
             banner(ui, WARN, &format!("Changes wait on {host} for the server's next start."), None);
         }
+        ui.horizontal_wrapped(|ui| {
+            self.operations_connected(ui, index);
+            self.host_breeding_calculator(ui, index, &server, &files);
+        });
         self.left_out_banner(ui, index, &id);
         if self.tab > 2 {
             self.tab = 0;
@@ -2784,9 +3271,13 @@ impl App {
             1 => self.host_raw_tab(ui, index, &files),
             _ => self.game_data_tab(ui, index, &id),
         }
-        // What the page changed becomes a draft for the host, compared with what it showed at the start.
-        for (file, before) in files.iter().zip(&shown) {
-            if let Some(now) = self.settings.text.get(file.name).filter(|now| *now != before).cloned() {
+        // Persist only edited files. A host reply received during this frame must never be reflected back as a local edit.
+        for file in files
+            .iter()
+            .filter(|file| self.settings.changed[slot(file.name)])
+            .collect::<Vec<_>>()
+        {
+            if let Some(now) = self.settings.text.get(file.name).cloned() {
                 self.client_ini_edited(&id, file, &now);
             }
         }
@@ -2835,6 +3326,7 @@ impl App {
         if before != self.settings.raw_file {
             self.settings.raw_text = self.settings.text.get(FILES[self.settings.raw_file]).cloned().unwrap_or_default();
             self.settings.reset_find();
+            self.settings.work.invalidate();
         }
         let file = FILES[self.settings.raw_file];
         let Some(host_file) = files.iter().find(|f| f.name == file) else {
@@ -2852,34 +3344,19 @@ impl App {
                 self.client_why("iniEdit")
             };
             let label = format!("Save to {host}");
-            save = super::client::explained(ui.add_enabled(why.is_none(), styled(&label, Look::Primary)), why.as_deref()).clicked();
+            save = super::client::explained(ui.add_enabled(why.is_none(), styled(&label, Look::Primary)), why.as_deref()).clicked()
+                || (why.is_none()
+                    && self.raw_shortcuts_allowed()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)));
             if drafted && second_click(ui, ("discard-host-raw", file), "Discard edits", "Discard them") {
                 discard = true;
-            }
-            if ui
-                .add_enabled(!locked, egui::Button::new("Remove duplicate lines"))
-                .on_hover_text("Keeps the last copy of a repeated setting, which is the one the game uses")
-                .on_disabled_hover_text("Unlock to change this")
-                .clicked()
-            {
-                let repeatable = self.engine.config().repeatable_settings.clone();
-                let (clean, removed) = ini::remove_duplicates(&self.settings.raw_text, &repeatable);
-                if removed > 0 {
-                    self.settings.raw_text = clean;
-                    self.settings.replace_file(file, self.settings.raw_text.clone());
-                }
-                self.engine.toast(if removed == 0 {
-                    "No duplicate lines found".to_string()
-                } else {
-                    format!("Removed {removed} duplicate lines")
-                });
             }
             if drafted {
                 ui.label(RichText::new(format!("Not saved to {host} yet")).color(WARN));
             }
         });
-        if self.raw_editor(ui, file, locked) {
-            self.settings.replace_file(file, self.settings.raw_text.clone());
+        if self.raw_editor(ui, index, file, locked, None) {
+            self.settings.record_file_edit(file, self.settings.raw_text.clone());
         }
         if discard {
             self.client_ini_discard(&id, file);
@@ -2994,6 +3471,74 @@ mod tests {
     }
 
     #[test]
+    fn raw_workspace_keeps_the_status_visible_and_paste_stays_in_its_tab() {
+        use crate::ui::tests::{click_pos, draw_headless};
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let (mut app, _root, dir) = app_with_files(&ctx, "ini-workspace");
+        let server = app.engine.server(0).unwrap();
+        let original = std::fs::read(dir.join("Game.ini")).unwrap();
+        let size = egui::vec2(1144., 760.);
+        let mut draw = |ui: &mut Ui| app.raw_tab(ui, 0, &server);
+        let frame = draw_headless(&ctx, size, vec![], &mut draw);
+        let bottom = frame.named("Back").and_then(|node| node.3).expect("footer");
+        assert!(bottom.bottom() <= size.y, "status clipped at {bottom:?}");
+        click_pos(&ctx, size, egui::pos2(650., 320.), &mut draw);
+        draw_headless(&ctx, size, vec![egui::Event::Paste("PasteDelta=Δ\n".into())], &mut draw);
+        assert!(app.settings.raw_dirty && app.settings.raw_text.contains("PasteDelta=Δ"));
+        app.settings.select_file(1);
+        assert!(!app.settings.raw_dirty && app.settings.raw_unsaved());
+        app.settings.select_file(0);
+        assert!(app.settings.raw_text.contains("PasteDelta=Δ"));
+        assert_eq!(std::fs::read(dir.join("Game.ini")).unwrap(), original);
+    }
+
+    #[test]
+    fn search_is_disclosed_on_demand_and_escape_returns_to_source() {
+        use crate::ui::tests::draw_headless;
+        let ctx = egui::Context::default();
+        let (mut app, _root, _) = app_with_files(&ctx, "ini-keys");
+        let server = app.engine.server(0).unwrap();
+        let size = egui::vec2(1100., 760.);
+        let mut draw = |ui: &mut Ui| app.raw_tab(ui, 0, &server);
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        assert!(!draw_headless(&ctx, size, vec![], &mut draw).text.contains("Whole word"));
+        let open = draw_headless(&ctx, size, vec![key(egui::Key::F, egui::Modifiers::COMMAND)], &mut draw);
+        assert!(open.text.contains("Whole word"));
+        let closed = draw_headless(&ctx, size, vec![key(egui::Key::Escape, egui::Modifiers::NONE)], &mut draw);
+        assert!(!closed.text.contains("Whole word"));
+        draw_headless(&ctx, size, vec![egui::Event::Paste("OnlySource=1\n".into())], &mut draw);
+        assert!(app.settings.raw_text.contains("OnlySource=1"));
+        assert!(app.settings.find.is_empty());
+    }
+
+    #[test]
+    fn guided_join_updates_only_the_value_span_in_a_parked_draft() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, dir) = app_with_files(&ctx, "ini-join");
+        let rate = catalog::all().iter().find(|s| s.key == "HarvestAmountMultiplier").unwrap();
+        let base = std::fs::read(dir.join(rate.file)).unwrap();
+        app.settings.change_manual(
+            rate.file,
+            "[ServerSettings]\r\n  HarvestAmountMultiplier = 2  ; rate\n+Mod=X".into(),
+        );
+        app.settings.work.joined[slot(rate.file)] = true;
+        app.change(0, rate, "3");
+        assert_eq!(
+            app.settings.source(rate.file),
+            "[ServerSettings]\r\n  HarvestAmountMultiplier = 3  ; rate\n+Mod=X"
+        );
+        assert!(!app.settings.unsaved());
+        assert_eq!(std::fs::read(dir.join(rate.file)).unwrap(), base);
+    }
+
+    #[test]
     fn a_typed_section_loses_its_brackets_and_each_file_has_a_usual_one() {
         assert_eq!(tidy_section(" [ServerSettings] "), "ServerSettings");
         assert_eq!(
@@ -3048,6 +3593,270 @@ mod tests {
     }
 
     #[test]
+    fn dlc_controls_round_trip_and_reset_only_the_selected_expansion() {
+        use catalog::Domain;
+        let (mut app, _root, dir) = app_with_files(&egui::Context::default(), "dlc-round-trip");
+        let mut edits = Vec::new();
+        for row in catalog::all()
+            .iter()
+            .filter(|s| catalog::is_dlc(s.group) && s.group != "dragontopia")
+        {
+            let value = match row.domain {
+                Domain::Clock => "03:42:15",
+                Domain::Names => "Ada;Émile;",
+                Domain::CountOrMinusOne if row.default != "-1" => "-1",
+                Domain::CountOrMinusOne | Domain::Count => "27",
+                Domain::Standard if row.default == "True" => "False",
+                Domain::Standard => "True",
+                _ => "0.75",
+            };
+            assert!(row.implicit_default() || document::valid(row, row.default), "{}", row.key);
+            assert!(document::valid(row, value) && !same_as_default(row, value), "{}", row.key);
+            assert!(row.help.reference.is_some());
+            assert!(line(&dir.join(row.file), row).is_none());
+            app.change(0, row, value);
+            edits.push((row, value));
+        }
+        assert_eq!(edits.len(), 52);
+        assert!(app.flush_settings());
+        let server = app.engine.server(0).unwrap();
+        app.settings.apply(read_files(&server), 0, &server.endpoint);
+        for &(row, value) in &edits {
+            assert_eq!(app.settings.value(row), value, "{}", row.key);
+            assert_eq!(line(&dir.join(row.file), row).as_deref(), Some(value), "{}", row.key);
+            assert!(!app.settings.source(FILES[1 - slot(row.file)]).contains(row.key), "{}", row.key);
+        }
+        for (index, &(group, _)) in GROUPS.iter().enumerate().skip(catalog::DLC_START + 1) {
+            app.reset_page(0, index);
+            assert!(app.flush_settings());
+            for &(row, value) in &edits {
+                let expected = if GROUPS[..=index].iter().any(|(id, _)| *id == row.group) {
+                    (!row.implicit_default()).then_some(row.default)
+                } else {
+                    Some(value)
+                };
+                assert_eq!(
+                    line(&dir.join(row.file), row).as_deref(),
+                    expected,
+                    "{} after resetting {group}",
+                    row.key
+                );
+            }
+        }
+        assert!(std::fs::read_to_string(dir.join("Game.ini")).unwrap().contains("A=1"));
+        assert!(std::fs::read_to_string(dir.join("GameUserSettings.ini")).unwrap().contains("B=1"));
+    }
+
+    #[test]
+    fn dlc_raw_and_guided_validation_agree_and_keep_memorial_comments() {
+        for (key, good, bad) in [
+            (
+                "ValgueroMemorialEntries",
+                "Ada;Sam;",
+                vec!["", ";", "Ada;;Bob;", "Ada; Bob;", "Ada\nInjected=1"],
+            ),
+            (
+                "WorldBossKingKaijuSpawnTime",
+                "23:59:59",
+                vec!["24:00:00", "00:60:00", "01:01:60", "01:01", "+1:00:00"],
+            ),
+            ("MaxActiveOutposts", "0", vec!["-1", "1.5", "2147483648", ""]),
+            ("LimitReplicatorsPerSaddle", "-1", vec!["-2", "-1.5", "2147483648"]),
+            ("MaxCosmoWeaponAmmo", "-1", vec!["-2", "-0.5", "NaN"]),
+            ("ArmadoggoDeathCooldown", "0.1", vec!["0", "-1", "inf"]),
+            ("YoungIceFoxDeathCooldown", "3600", vec!["0", "-1", "1e99"]),
+            ("EnemyAccessBunkerHPThreshold", "1", vec!["-1", "1.1", "25"]),
+            ("HexagonCostMultiplier", "0", vec!["-1", "NaN", "1e99"]),
+        ] {
+            let row = catalog::all().iter().find(|s| s.key == key).unwrap();
+            let text = format!("[{}]\r\n{key}={good} ; keep\r\n", row.section);
+            assert_eq!(waiting_values(row.file, &text)[&(row.section, row.key)], good);
+            for (raw, expected) in [
+                (" ; note", ""),
+                ("  # note", ""),
+                ("#fragment", "#fragment"),
+                (" Ada;Sam; ; note", "Ada;Sam;"),
+            ] {
+                let sample = format!("{text}{key}={raw}\r\n");
+                assert_eq!(document::stored_value(&sample, row).as_deref(), Some(expected));
+                assert_eq!(waiting_values(row.file, &sample)[&(row.section, row.key)], expected);
+            }
+            let doc = document::Document::build(row.file, &text, &text, &[]);
+            assert!(document::valid(row, good) && doc.lines[1].issue.is_none(), "{key}");
+            assert_eq!(doc.lines[1].setting.unwrap().key, key);
+            assert_eq!(
+                document::set_scalar(&text, row, "new"),
+                format!("[{}]\r\n{key}=new ; keep\r\n", row.section)
+            );
+            for value in bad {
+                assert!(!document::valid(row, value), "{key}={value}");
+                // A pasted newline is forbidden in a guided field. In raw text it starts another key.
+                if value.contains('\n') {
+                    continue;
+                }
+                let text = format!("[{}]\n{key}={value}", row.section);
+                assert!(
+                    document::Document::build(row.file, &text, &text, &[]).lines[1].issue.is_some(),
+                    "{key}={value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dlc_chips_open_the_correct_settings_at_both_widths_without_writing() {
+        use crate::ui::tests::click_named;
+        for width in [720., 1150.] {
+            let ctx = egui::Context::default();
+            super::super::theme::apply(&ctx);
+            let (mut app, _root, dir) = app_with_files(&ctx, "dlc-nav");
+            for &(id, name) in &GROUPS[catalog::DLC_START..] {
+                if width < 1070. {
+                    click_named(&ctx, egui::vec2(width, 660.), "Choose DLC settings", &mut |ui| {
+                        app.settings_list(ui, 0)
+                    });
+                }
+                let frame = click_named(&ctx, egui::vec2(width, 660.), name, &mut |ui| app.settings_list(ui, 0));
+                let row = catalog::all().iter().find(|s| s.group == id).unwrap();
+                assert_eq!(GROUPS[app.settings.group].0, id);
+                assert!(frame.text.contains(row.title), "{name} at {width}: {}", frame.text);
+                assert!(line(&dir.join(row.file), row).is_none());
+                assert!(!app.settings.unsaved());
+            }
+        }
+    }
+
+    #[test]
+    fn dragontopia_round_trips_both_files_and_reset_removes_only_overrides() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, dir) = app_with_files(&ctx, "dt-round-trip");
+        let group = GROUPS.iter().position(|(id, _)| *id == "dragontopia").unwrap();
+        let rows = catalog::all().iter().filter(|s| s.group == "dragontopia").collect::<Vec<_>>();
+        assert_eq!(rows.len(), 8);
+        for &row in &rows {
+            let multiplier = row.key.starts_with("ElementalIslandShutdown");
+            assert!(row.matches_search("dragontopia") && row.matches_search(&row.key.to_ascii_lowercase()));
+            assert!(!row.help.description.is_empty());
+            assert!(catalog::suits(row, Play::Pve) && catalog::suits(row, Play::Pvp));
+            assert!(line(&dir.join(row.file), row).is_none());
+            if multiplier {
+                assert_eq!(
+                    (row.file, row.section, row.default),
+                    ("GameUserSettings.ini", "ServerSettings", "1")
+                );
+                assert!(row.kind == Kind::Float && document::valid(row, "0.75"));
+                assert!(!document::valid(row, "1e99"));
+            } else {
+                assert_eq!((row.file, row.section), ("Game.ini", "/script/shootergame.shootergamemode"));
+                assert!(row.implicit_default() && row.kind == Kind::Int);
+                assert!(!document::valid(row, "1.2") && !document::valid(row, "2147483648"));
+            }
+            for invalid in ["", "NaN", "-1", "junk"] {
+                assert!(!document::valid(row, invalid));
+            }
+            app.change(0, row, if multiplier { "0.75" } else { "3" });
+        }
+        assert!(app.flush_settings());
+        let server = app.engine.server(0).unwrap();
+        app.settings.apply(read_files(&server), 0, &server.endpoint);
+        for &row in &rows {
+            let expected = if row.implicit_default() { "3" } else { "0.75" };
+            assert_eq!(app.settings.value(row), expected);
+            assert_eq!(line(&dir.join(row.file), row).as_deref(), Some(expected));
+            assert!(ini::get(app.settings.source(FILES[1 - slot(row.file)]), row.section, row.key).is_none());
+        }
+        app.reset_page(0, group);
+        assert!(app.flush_settings());
+        for row in rows {
+            assert_eq!(line(&dir.join(row.file), row).as_deref(), (!row.implicit_default()).then_some("1"));
+        }
+        assert!(std::fs::read_to_string(dir.join("Game.ini")).unwrap().contains("A=1"));
+        assert!(std::fs::read_to_string(dir.join("GameUserSettings.ini")).unwrap().contains("B=1"));
+    }
+
+    #[test]
+    fn dragontopia_reset_drops_pending_limits_and_preserves_unrelated_waiting_values() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, dir) = saving_app(&ctx, "dt-pending");
+        let group = GROUPS.iter().position(|(id, _)| *id == "dragontopia").unwrap();
+        let row = catalog::all()
+            .iter()
+            .find(|r| r.group == "dragontopia" && r.implicit_default())
+            .unwrap();
+        app.engine.config().servers[0].pending_ini = vec![
+            [row.file, row.section, row.key, "7"].map(str::to_owned),
+            [row.file, row.section, "AnotherSetting", "45"].map(str::to_owned),
+        ];
+        app.reset_page(0, group);
+        assert!(app.flush_settings());
+        let server = app.engine.server(0).unwrap();
+        let disk = std::fs::read_to_string(dir.join(row.file)).unwrap();
+        let next = launch::queued_over(&server, row.file, &disk).unwrap_or(disk);
+        assert!(ini::get(&next, row.section, row.key).is_none());
+        assert_eq!(ini::get(&next, row.section, "AnotherSetting").as_deref(), Some("45"));
+    }
+
+    #[test]
+    fn guided_help_opens_without_toggling_or_writing_a_setting() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, dir) = app_with_files(&ctx, "about-switch");
+        let row = catalog::all().iter().find(|s| s.key == "ShowFloatingDamageText").unwrap();
+        let before = line(&dir.join(row.file), row);
+        let size = egui::vec2(630., 550.);
+        let mut draw = |ui: &mut Ui| app.setting_row(ui, 0, row);
+        click_named(&ctx, size, &format!("About {}", catalog::pretty(row.key)), &mut draw);
+        let frame = draw_headless(&ctx, size, Vec::new(), &mut draw);
+        assert!(frame.text.contains(row.help.description), "{}", frame.text);
+        assert!(frame.text.contains(row.input_label()));
+        assert!(frame.text.contains("Open setting reference"));
+        assert!(!app.settings.unsaved());
+        assert_eq!(line(&dir.join(row.file), row), before);
+    }
+
+    #[test]
+    fn guided_search_shortcut_finds_effects_across_groups_without_editing() {
+        use crate::ui::tests::draw_headless;
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, _dir) = app_with_files(&ctx, "guided-search-focus");
+        let size = egui::vec2(880., 640.);
+        let mut draw = |ui: &mut Ui| app.settings_list(ui, 0);
+        let find = egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        draw_headless(&ctx, size, vec![find], &mut draw);
+        let frame = draw_headless(&ctx, size, vec![egui::Event::Text("wood trees".into())], &mut draw);
+        assert!(frame.text.contains("Harvest Amount Multiplier"), "{}", frame.text);
+        assert_eq!(app.settings.filter, "wood trees");
+        assert!(!app.settings.unsaved());
+    }
+
+    #[test]
+    fn dragontopia_guided_search_does_not_create_implicit_values() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, dir) = app_with_files(&ctx, "dt-search");
+        app.settings.filter = "Dragontopia".into();
+        let frame = crate::ui::tests::draw_headless(&ctx, egui::vec2(980., 1100.), Vec::new(), &mut |ui| app.settings_list(ui, 0));
+        for row in catalog::all().iter().filter(|row| row.group == "dragontopia") {
+            assert!(frame.text.contains(&catalog::pretty(row.key)), "{}", row.key);
+            assert!(line(&dir.join(row.file), row).is_none());
+        }
+        assert!(!app.settings.unsaved());
+        let text = "[/Script/ShooterGame.ShooterGameMode]\r\nmaxactivedtgoldislands=4 ; keep\r\nMaxActiveDTAttackOutposts=3.5\r\n";
+        let doc = document::Document::build("Game.ini", text, text, &[]);
+        assert!(doc.lines[1].issue.is_none() && doc.lines[2].issue.is_some());
+        let setting = doc.lines[1].setting.unwrap();
+        assert_eq!(document::set_scalar(text, setting, "5"), text.replace("=4", "=5"));
+    }
+
+    #[test]
     fn picked_settings_survive_a_refresh_but_do_not_follow_another_server() {
         let (mut app, _root, _) = app_with_files(&egui::Context::default(), "picked-refresh");
         let server = app.engine.server(0).unwrap();
@@ -3082,11 +3891,12 @@ mod tests {
     }
 
     #[test]
-    fn a_page_save_of_a_file_a_tool_is_editing_waits_for_the_edit_and_lands_after_it() {
+    fn a_page_save_waits_for_a_tool_and_refuses_a_stale_or_undurable_queue() {
         let ctx = egui::Context::default();
-        let (mut app, _clean, dir) = saving_app(&ctx, "tool-turns");
-        app.engine.live()[0].state = State::Running;
         for fail in [false, true] {
+            let (mut app, _root, dir) = saving_app(&ctx, "tool-turns");
+            app.engine.live()[0].state = State::Running;
+            let original = std::fs::read_to_string(dir.join("Game.ini")).unwrap();
             app.engine.fail_saves.store(fail, std::sync::atomic::Ordering::SeqCst);
             let (written, on_disk) = std::sync::mpsc::channel();
             let (engine, server, path) = (app.engine.clone(), app.engine.server(0).unwrap(), dir.join("Game.ini"));
@@ -3102,29 +3912,26 @@ mod tests {
             *crate::engine::lock(&app.engine.before_turn) = Some(Box::new(move || {
                 let _ = go.send(());
             }));
-            // When the edit fails, the same text as the tool's, so undoing the tool's change can't take the page's for its own.
-            let saved = if fail {
-                edited
-            } else {
-                "[/script/shootergame.shootergamemode]\nA=5\n".to_string()
-            };
+            let draft = "[/script/shootergame.shootergamemode]\nA=5\n".to_owned();
             assert!(
-                app.save_file(0, "Game.ini", saved.clone()),
-                "the page waits for the tool's turn, then saves"
+                !app.save_file(0, "Game.ini", draft),
+                "the stale base or failed durable save must refuse the page edit"
             );
             *crate::engine::lock(&app.engine.before_turn) = None;
             let result = tool.join().unwrap();
             assert_eq!(result.is_ok(), !fail, "{result:?}");
             assert_eq!(
                 std::fs::read_to_string(dir.join("Game.ini")).unwrap(),
-                saved,
-                "the page's save is on disk"
+                if fail { original } else { edited }
             );
-            assert_eq!(
-                app.engine.server(0).unwrap().pending_files,
-                [["Game.ini".to_string(), saved]],
-                "and waits for the next start"
-            );
+            let waiting = app.engine.server(0).unwrap().pending_files;
+            if fail {
+                assert!(waiting.is_empty());
+            } else {
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(waiting[0][0], "Game.ini");
+                assert!(waiting[0][1].contains("B=2") && !waiting[0][1].contains("A=5"));
+            }
         }
     }
 
@@ -4042,7 +4849,7 @@ mod tests {
     #[test]
     fn a_whole_file_save_that_does_not_happen_keeps_the_waiting_edits() {
         let ctx = egui::Context::default();
-        let (mut app, _root, dir) = app_with_files(&ctx, "queue-kept");
+        let (mut app, _root, dir) = saving_app(&ctx, "queue-kept");
         let section = "/script/shootergame.shootergamemode";
         let waiting = [["Game.ini".to_string(), section.to_string(), "A".to_string(), "9".to_string()]];
         app.engine.config().servers[0].pending_ini = waiting.to_vec();
@@ -4065,7 +4872,7 @@ mod tests {
     #[test]
     fn a_file_that_was_written_drops_its_waiting_edits_even_if_the_other_file_failed() {
         let ctx = egui::Context::default();
-        let (mut app, _root, dir) = app_with_files(&ctx, "queue-per-file");
+        let (mut app, _root, dir) = saving_app(&ctx, "queue-per-file");
         let section = "/script/shootergame.shootergamemode";
         let mine = ["Game.ini".to_string(), section.to_string(), "A".to_string(), "9".to_string()];
         let other = [
@@ -4092,7 +4899,7 @@ mod tests {
     #[test]
     fn a_retry_that_lands_a_whole_file_clears_what_waited_for_it() {
         let ctx = egui::Context::default();
-        let (mut app, root, dir) = app_with_files(&ctx, "queue-retry");
+        let (mut app, root, dir) = saving_app(&ctx, "queue-retry");
         let section = "/script/shootergame.shootergamemode";
         let waiting = [["Game.ini".to_string(), section.to_string(), "A".to_string(), "9".to_string()]];
         app.engine.config().servers[0].pending_ini = waiting.to_vec();
@@ -4138,7 +4945,7 @@ mod tests {
     #[test]
     fn an_older_autosave_finishing_does_not_clear_a_newer_whole_file_saves_queue() {
         let ctx = egui::Context::default();
-        let (mut app, _root, _) = app_with_files(&ctx, "queue-generation");
+        let (mut app, _root, _) = saving_app(&ctx, "queue-generation");
         let waiting = [[
             "Game.ini".to_string(),
             "/script/shootergame.shootergamemode".to_string(),
@@ -4168,9 +4975,9 @@ mod tests {
     }
 
     #[test]
-    fn a_running_servers_whole_file_waits_for_its_next_start_even_if_the_write_fails() {
+    fn a_running_servers_whole_file_waits_for_its_next_start_only_after_a_checked_read() {
         let ctx = egui::Context::default();
-        let (mut app, root, _) = app_with_files(&ctx, "queue-running");
+        let (mut app, root, _) = saving_app(&ctx, "queue-running");
         app.engine.live()[0].state = State::Running;
         // The folder can't be written while a file stands where it should be.
         let (game, aside) = (root.join("ShooterGame"), root.join("aside"));
@@ -4178,16 +4985,91 @@ mod tests {
         std::fs::write(&game, "").unwrap();
         let text = ini::set(app.settings.game_ini(), "/script/shootergame.shootergamemode", "A", "2");
         assert!(!app.save_file(0, "Game.ini", text.clone()));
-        assert_eq!(app.engine.config().servers[0].pending_files, [["Game.ini".to_string(), text]]);
+        assert!(app.engine.config().servers[0].pending_files.is_empty());
         app.engine.live()[0].state = State::Stopped;
         std::fs::remove_file(&game).unwrap();
         std::fs::rename(&aside, &game).unwrap();
     }
 
     #[test]
+    fn running_raw_save_queues_a_durable_copy_without_rewriting_disk() {
+        let ctx = egui::Context::default();
+        let (mut app, root, dir) = saving_app(&ctx, "queue-only");
+        app.engine.live()[0].state = State::Running;
+        let path = dir.join("Game.ini");
+        let before = std::fs::read(&path).unwrap();
+        let text = ini::set(app.settings.game_ini(), usual_section("Game.ini"), "A", "7");
+        assert!(app.save_file(0, "Game.ini", text.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let server = app.engine.server(0).unwrap();
+        assert_eq!(server.pending_files, [["Game.ini".to_string(), text.clone()]]);
+        assert_eq!(launch::queued_over(&server, "Game.ini", "stale"), Some(text));
+        assert!(root.join("settings.json").is_file());
+    }
+
+    #[test]
+    fn editor_reopens_a_waiting_file_with_shutdown_changes_and_rejects_conflicts() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, dir) = saving_app(&ctx, "reopen-guard");
+        let file = "Game.ini";
+        let path = dir.join(file);
+        let before = std::fs::read_to_string(&path).unwrap();
+        app.engine.live()[0].state = State::Running;
+        assert!(app.save_file(0, file, before.replace("A=1", "A=2")));
+        app.engine.live()[0].state = State::Stopped;
+        let server = app.engine.server(0).unwrap();
+        std::fs::write(&path, before.replace("A=1", "A=9")).unwrap();
+        assert!(read_editor_files(&server).error.is_some());
+        std::fs::write(&path, format!("{before}B=9\n")).unwrap();
+        let read = read_editor_files(&server);
+        assert_eq!(read.error, None);
+        app.settings.apply(read, 0, &server.endpoint);
+        let draft = app.settings.game_ini().to_owned();
+        assert!(draft.contains("A=2") && draft.contains("B=9"));
+        assert!(app.save_file(0, file, format!("{draft}C=7\n")));
+        let disk = std::fs::read_to_string(path).unwrap();
+        assert!(disk.contains("A=2") && disk.contains("B=9") && disk.contains("C=7"));
+    }
+
+    #[test]
+    fn guarded_file_survives_guided_batch_and_shared_copies() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, dir) = saving_app(&ctx, "guard-key");
+        let file = "Game.ini";
+        let path = dir.join(file);
+        let before = std::fs::read_to_string(&path).unwrap();
+        app.engine.live()[0].state = State::Running;
+        let draft = before.replace("A=1", "A=2");
+        assert!(app.save_file(0, file, draft.clone()));
+        app.engine.live()[0].state = State::Stopped;
+        let row = catalog::all().iter().find(|s| s.file == file).unwrap();
+        app.change(0, row, "7");
+        assert!(!app.apply_batch(0, &[(row, "7")]));
+        assert_eq!(app.settings.game_ini(), draft);
+        let shared = app.engine.server(0).unwrap().folder;
+        app.engine.config().servers[1].folder = shared;
+        for target in [0, 1] {
+            app.copy_picked(file, &ini::entries("[Other]\nC=7\n"), &[target]);
+            let waited = Instant::now();
+            while app.engine.state_of(target) != Some(State::Stopped) {
+                assert!(waited.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            assert_eq!(
+                crate::ini_guard::prepare(&app.engine.server(0).unwrap(), file)
+                    .unwrap()
+                    .unwrap()
+                    .text,
+                draft
+            );
+        }
+    }
+
+    #[test]
     fn a_broken_import_leaves_the_queue_raw_draft_and_destination_untouched() {
         let ctx = egui::Context::default();
-        let (mut app, root, dir) = app_with_files(&ctx, "reject-settings-import");
+        let (mut app, root, dir) = saving_app(&ctx, "reject-settings-import");
         let name = "Game.ini";
         let chosen = root.join(name);
         let path = dir.join(name);
@@ -4227,6 +5109,11 @@ mod tests {
         };
         assert_eq!(review.lines, 1);
         assert_eq!(text, "[CustomMod]\r\nLabel=Café\r\n");
+        app.replace_reviewed(0, name, text.clone(), &review, approvals);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(app.engine.config().servers[0].pending_files, queued);
+        assert!(app.settings.raw_dirty, "even a valid import may not discard unsaved work");
+        app.settings.discard_raw();
         app.replace_reviewed(0, name, text, &review, approvals);
         assert_eq!(
             ini::get(&ini::read_text(&path).unwrap(), "CustomMod", "Label").as_deref(),
@@ -4238,7 +5125,7 @@ mod tests {
     fn an_ini_replacement_reviews_access_and_preserves_it_through_two_starts() {
         let ctx = egui::Context::default();
         for state in [State::Stopped, State::Running] {
-            let (mut app, root, dir) = app_with_files(&ctx, "review-ini-access");
+            let (mut app, root, dir) = saving_app(&ctx, "review-ini-access");
             let file = "GameUserSettings.ini";
             let path = dir.join(file);
             let before = std::fs::read(&path).unwrap();
@@ -4283,10 +5170,17 @@ mod tests {
             assert_eq!(server.pending_files.is_empty(), state == State::Stopped);
             for pass in 0..=2 {
                 if pass > 0 {
-                    launch::apply_ini(&server, 0, 8765).unwrap();
-                    server.pending_files.clear();
+                    let applied = server.clone();
+                    launch::apply_ini(&applied, 0, 8765).unwrap();
+                    server.acknowledge_files(&applied);
+                    assert!(server.pending_files.is_empty() && server.ini_guards.is_empty());
                 }
-                let saved = ini::read_text(&path).unwrap();
+                let saved = if pass == 0 && state == State::Running {
+                    assert_eq!(std::fs::read(&path).unwrap(), before);
+                    launch::queued_over(&server, file, "").expect("reviewed import queued")
+                } else {
+                    ini::read_text(&path).unwrap()
+                };
                 let value = |key| ini::get(&saved, "ServerSettings", key);
                 assert!(value("ServerPassword").as_deref() == Some(""));
                 assert!(value("ServerAdminPassword").as_deref() == Some("local-fixture"));

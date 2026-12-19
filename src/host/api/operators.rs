@@ -116,6 +116,10 @@ impl Key {
         self.allows(Set::Operate)
     }
 
+    pub(crate) fn configures(&self) -> bool {
+        self.allows(Set::Configure)
+    }
+
     pub(super) fn reply(&self) -> Value {
         serde_json::json!({
             "id": self.id,

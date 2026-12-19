@@ -43,6 +43,15 @@ fn profile_path(profile: &str, rest: &str) -> String {
 }
 
 impl Built {
+    pub(in crate::ui) fn start_empty_once(profile: &str, server: &str, revision: &str) -> Self {
+        Self::new(
+            "emptyStartOnce",
+            format!("Start {server} once without active mods"),
+            profile_path(profile, "start"),
+            json!({"emptyStartRevision": revision}),
+        )
+    }
+
     fn new(operation: &'static str, what: String, path: String, body: Value) -> Self {
         Self {
             operation,
@@ -816,6 +825,16 @@ impl App {
                 })
                 .collect()
         }))
+    }
+
+    pub(in crate::ui) fn client_ini_matches(&self, id: &str, file: &HostIni, text: &str) -> bool {
+        self.link()
+            .and_then(|link| {
+                lock(&link.session.view)
+                    .ini_draft(id, file.name)
+                    .and_then(|d| d.value.as_str().map(|v| v == text))
+            })
+            .unwrap_or_else(|| file.content == text)
     }
 
     /// The text of `file` as this window shows it: its draft when it has one, else the host's.

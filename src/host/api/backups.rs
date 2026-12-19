@@ -2066,13 +2066,11 @@ mod tests {
             config.web_user = "user".into();
             config.web_password = "legacy-test-password".into();
         }
-        crate::web::serve(engine.clone());
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "loopback web server did not bind");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // Wait for this listener's first bind attempt without opening and
+        // immediately dropping a competing connection ahead of the real request.
+        let (ready, bound) = std::sync::mpsc::channel();
+        crate::web::serve_reporting(engine.clone(), Some(ready));
+        bound.recv_timeout(Duration::from_secs(5)).expect("loopback listener did not start");
 
         let http = |method: &str, path: &str, body: &str| -> (u16, Value) {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();

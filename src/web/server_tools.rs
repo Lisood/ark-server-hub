@@ -112,7 +112,7 @@ fn server_checks(engine: &Engine, target: Target, pipe: bool) -> Reply {
         let facts: Vec<_> = engine.live().iter().map(|l| checks::CheckLive::new(l, now)).collect();
         (config.clone(), facts)
     };
-    let checks: Vec<_> = checks::issues_with_facts(&snapshot, &facts)
+    let checks: Vec<_> = checks::issues_for_engine(engine, &snapshot, &facts)
         .into_iter()
         .filter(|issue| {
             issue.servers.contains(&target.index)
@@ -286,12 +286,7 @@ fn edit_mods(engine: &Arc<Engine>, target: Target, body: &str, pipe: bool) -> Re
         _ => false,
     };
     if !valid {
-        return Err(target.refuse(
-            BAD_REQUEST,
-            "invalid_mod_edit",
-            "mods",
-            "Send exactly one of add, remove or set with positive mod IDs.",
-        ));
+        return Err(target.refuse(BAD_REQUEST, "invalid_mod_edit", "mods", "Send one mod edit with positive IDs."));
     }
     if pipe {
         ipc::write_access(engine, target.server, "mods").map_err(|why| write_refusal(target, "mods", why))?;

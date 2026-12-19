@@ -87,6 +87,61 @@ const GUIDES: &[Guide] = &[
         targets: &[Target::General("Editor")],
     },
     Guide {
+        group: "Getting started",
+        title: "Editing Game.ini and GameUserSettings.ini",
+        lead: "Use Game settings for common changes. Open Raw files for custom keys, repeated entries or a closer look at what will change.",
+        steps: &[
+            "Choose the file. Use Outline to find a section or press Ctrl+F to search the text.",
+            "Select a setting to inspect its value. Apply the change to your draft, then check Problems and Changes.",
+            "Open Tools and check Next start for values the Hub manages. Save the file when you are ready.",
+        ],
+        note: "On the host, a save while the server runs waits for shutdown. Review any conflicting edits before starting again.",
+        keywords: "ini editor keyboard find replace undo history inspect draft",
+        targets: &[Target::Server(Page::GameSettings, 1), Target::Server(Page::Backups, 2)],
+    },
+    Guide {
+        group: "Getting started",
+        title: "Finding DLC settings",
+        lead: "Open Game settings and choose an expansion under DLCs. On smaller windows, open Choose expansion.",
+        steps: &[
+            "Clear filters to see the groups. Use Ctrl+F to search all expansions by name, key or effect.",
+            "For Scorched Earth, Aberration and Extinction equipment, check Bob’s Tall Tales. Find ships under Tides of Fortune and tokens under Genesis & Club ARK.",
+            "Open the information button for units, accepted input and a source. Game default leaves the key out of the file.",
+            "Reset this page affects the selected group only. Server-wide rules can apply across maps.",
+        ],
+        note: "The groups organize settings for the current server. Changing groups never switches your map or installs a DLC.",
+        keywords: "lost colony bunker outpost bloodforge cryo hospital gacha titan cosmo armadoggo astraeos teleport valguero memorial hexagons shared rules",
+        targets: &[Target::Server(Page::GameSettings, 0)],
+    },
+    Guide {
+        group: "Getting started",
+        title: "Configuring Dragontopia",
+        lead: "In Game settings, select Dragontopia or search for it by name.",
+        steps: &[
+            "Set the duration and frequency of elemental island shutdowns. A multiplier of 1 keeps the normal timing.",
+            "Enter whole numbers for the island, outpost and sky platform limits you want to change. Use Remove to restore a game limit.",
+            "To prevent purchases and access to the Hexagon Store, open Gameplay in Launch options and turn on Disable the Hexagon Store.",
+        ],
+        note: "Game default leaves the limit out of Game.ini. Restart the server to apply changes.",
+        keywords: "golden isles dragon trench nest attack defend generators shutdown DisableHexagonStore",
+        targets: &[Target::Server(Page::GameSettings, 0), Target::Server(Page::Launch, 0)],
+    },
+    Guide {
+        group: "Getting started",
+        title: "Managing server plugins",
+        lead: "On the Windows host, plugins belong to an installation. Check which maps share it before making changes.",
+        steps: &[
+            "Open Server plugins and pick an installed plugin. Review and adopt a local copy to let the Hub manage its files.",
+            "Edit values directly in Settings. Use Ctrl+F to find a setting and Only what I changed to check your edits.",
+            "In Updates you can compare ArkShop and Permissions with their public source on GitHub. Confirm the released version on the publisher’s page.",
+            "Back up external data and stop the affected maps. Use the switch beside Settings or choose Update from ZIP in Updates, then review the change.",
+            "To update several plugins, choose Update multiple ZIPs. Review each package and compare settings before accepting new defaults.",
+        ],
+        note: "After starting with ArkAPI, refresh Installed to check the startup log. An enabled plugin can still fail to load. Check Console for errors.",
+        keywords: "addon plugin dll config json arkapi install update disable enable rollback",
+        targets: &[Target::Server(Page::ServerApi, 0), Target::Server(Page::Console, 0)],
+    },
+    Guide {
         group: "Running a cluster",
         title: "Startup queue and load limits",
         lead: "Start all can load several maps together. The maximum is a ceiling. The Hub decides when the next map can start.",
@@ -235,8 +290,8 @@ const GUIDES: &[Guide] = &[
         title: "ArkAPI download failures",
         lead: "On a Windows host, check whether a plugin download is blocking startup.",
         steps: &[
-            "Check Console for repeated cache failures. If it is safe to run without plugins, stop the map and open Server plugins.",
-            "Choose Start once without ArkAPI for a single session. A separate Version.dll loader can still load plugins.",
+            "Check Console for repeated cache failures. If it is safe to run without plugins, stop the map and open ArkAPI under Server plugins.",
+            "Choose Start once without ArkAPI for a single session. A separate Version.dll loader blocks this option.",
             "To keep ArkAPI off, disable Use ArkAPI on normal starts. Check Console and start manually if recovery fails.",
         ],
         note: "Automatically retry once without ArkAPI can stop a stalled start and retry without plugins. Leave it off if your server relies on plugin protections.",
@@ -465,6 +520,15 @@ mod tests {
 
     #[test]
     fn search_finds_controls_and_limits_host_only_links() {
+        assert!(matches("dragontopia trench")
+            .iter()
+            .any(|&i| matches!(GUIDES[i].targets[0], Target::Server(Page::GameSettings, 0))));
+        assert!(matches("GameUserSettings.ini")
+            .iter()
+            .any(|&i| GUIDES[i].targets[0].name() == "Raw files"));
+        assert!(matches("plugin rollback")
+            .iter()
+            .any(|&i| GUIDES[i].targets[0].name() == "Server plugins"));
         let found = matches("  maximum   QUEUE  ");
         assert_eq!(found.len(), 1);
         assert_eq!(GUIDES[found[0]].targets[0].name(), "Starting servers");

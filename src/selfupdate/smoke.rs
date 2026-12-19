@@ -83,11 +83,12 @@ fn exercise_upgrade(temp: &Path, published: &Path, binaries: &Path, keys: &[Rele
         folder: &folder,
         release: &release,
         current: "0.0.0",
+        revert_to: None,
         keys,
         cancel: &AtomicBool::new(false),
         to_verify: &|| true,
     };
-    let mut prepared = install(
+    let prepared = install(
         &job,
         &|asset, path, _| fs::copy(published.join(&asset.name), path).map(drop).map_err(|e| e.to_string()),
         &probe,
@@ -95,6 +96,56 @@ fn exercise_upgrade(temp: &Path, published: &Path, binaries: &Path, keys: &[Rele
         &|_| {},
     )
     .unwrap();
+    apply_prepared(&folder, prepared, pid, version);
+    for (installed, built) in [(PROGRAM, PROGRAM), (CLI, "ark-server-hubctl.exe")] {
+        assert_eq!(
+            release_sig::sha256_file(&folder.join(installed)).unwrap(),
+            release_sig::sha256_file(&binaries.join(built)).unwrap()
+        );
+    }
+    assert!(crate::appupdate::find(&releases, version, true, project).is_none());
+}
+
+#[test]
+#[ignore = "Downloads and installs the signed Beta 2 Windows package into a disposable directory"]
+fn github_windows_revert() {
+    let target = crate::appupdate::FIRST_SWITCHABLE;
+    let row = crate::appupdate::versions()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.release.version == target)
+        .unwrap();
+    let temp = TestDir::new("github-revert");
+    let folder = temp.join("Installed Hub");
+    fs::create_dir_all(&folder).unwrap();
+    let binaries = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_owned();
+    for name in SHIPPED {
+        if name == PROGRAM || name == CLI {
+            let built = if name == CLI { "ark-server-hubctl.exe" } else { name };
+            fs::copy(binaries.join(built), folder.join(name)).unwrap();
+        } else {
+            fs::write(folder.join(name), "previous").unwrap();
+        }
+    }
+    fs::write(folder.join("keep.txt"), "untouched").unwrap();
+    let keys = release_sig::embedded_keys();
+    assert!(keys.iter().all(|k| !k.test));
+    let job = Job {
+        folder: &folder,
+        release: &row.release,
+        current: env!("CARGO_PKG_VERSION"),
+        revert_to: Some(target),
+        keys: &keys,
+        cancel: &AtomicBool::new(false),
+        to_verify: &|| true,
+    };
+    let prepared = install(&job, &download, &probe, &|| Ok(()), &|_| {}).unwrap();
+    let mut previous = Command::new(folder.join(PROGRAM)).arg("--version").spawn().unwrap();
+    assert!(previous.wait().unwrap().success());
+    apply_prepared(&folder, prepared, previous.id(), target);
+}
+
+fn apply_prepared(folder: &Path, mut prepared: Prepared, pid: u32, version: &str) {
     let staging = folder.join(STAGING);
     // A terminated process stands in for the closed Hub.
     let mut command = Command::new(staging.join(UPDATER));
@@ -111,7 +162,7 @@ fn exercise_upgrade(temp: &Path, published: &Path, binaries: &Path, keys: &[Rele
         for name in ["Local\\ArkServerHub", "Global\\ArkServerHubOnAnySession"] {
             assert!(!crate::process::lock_held(name), "Close the running Hub before the GUI smoke test");
         }
-        let state = temp.join("Desktop settings");
+        let state = folder.parent().unwrap().join("Desktop settings");
         fs::create_dir(&state).unwrap();
         fs::write(state.join("config.json"), b"{}").unwrap();
         command
@@ -129,7 +180,7 @@ fn exercise_upgrade(temp: &Path, published: &Path, binaries: &Path, keys: &[Rele
     let child = command.spawn().unwrap();
     drop(prepared);
     if gui {
-        check_desktop(child, &folder, &staging);
+        check_desktop(child, folder, &staging);
     } else {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
@@ -138,17 +189,10 @@ fn exercise_upgrade(temp: &Path, published: &Path, binaries: &Path, keys: &[Rele
             "{:?}",
             fs::read_to_string(staging.join("failed.txt"))
         );
-        assert_eq!(crate::updater::settle(&folder, &staging), Found::Finished(None));
+        assert_eq!(crate::updater::settle(folder, &staging), Found::Finished(None));
     }
     assert!(!staging.exists());
     assert_eq!(fs::read_to_string(folder.join("keep.txt")).unwrap(), "untouched");
-    for (installed, built) in [(PROGRAM, PROGRAM), (CLI, "ark-server-hubctl.exe")] {
-        assert_eq!(
-            release_sig::sha256_file(&folder.join(installed)).unwrap(),
-            release_sig::sha256_file(&binaries.join(built)).unwrap()
-        );
-    }
-    assert!(crate::appupdate::find(&releases, version, true, project).is_none());
 }
 
 /// The updater launches the desktop itself. Even on a failed assertion only stop processes running

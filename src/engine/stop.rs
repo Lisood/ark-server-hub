@@ -515,7 +515,8 @@ impl Engine {
                 return false;
             }
             // It couldn't be started again, so it's left running. After `allowed`, which uses up the plan for this stop.
-            if let Some(hold) = current.start_hold().filter(|_| !matches!(after, After::Nothing | After::Update)) {
+            let restarting = !matches!(after, After::Nothing | After::Update);
+            if let Some(hold) = self.launch_hold(current).filter(|_| restarting) {
                 drop(live);
                 drop(config);
                 self.tell_held(
@@ -525,6 +526,9 @@ impl Engine {
                     !after.planned() && after != After::ApiUpdateRestart,
                 );
                 return false;
+            }
+            if restarting && self.empty_mod_risk(current) {
+                entry.note_logged(&current.name, "Warning: the last successful start had active mods. This restart has none. Check Mods and your backup before the countdown ends.");
             }
             if let Some(auth) = auth {
                 if matches!(
@@ -1113,7 +1117,7 @@ impl Engine {
             .err()
             .and_then(|_| self.place_of(plan.index, &plan.id))
             .and_then(|index| self.server(index))
-            .and_then(|server| server.start_hold());
+            .and_then(|server| self.launch_hold(&server));
         let error = {
             let mut live = self.live();
             // Found by its token, as a removal during the try shifts the ones after it.
@@ -1944,7 +1948,9 @@ impl Engine {
                 }
             }
         }
-        self.wait_for_world(run, before, began, wait, allowed).map_err(Some)
+        self.wait_for_world(run, before, began, wait, allowed).map_err(Some)?;
+        self.history.mark(&run.key.endpoint, crate::history::Kind::Save);
+        Ok(())
     }
 
     pub(super) fn wait_for_world(
@@ -2121,6 +2127,33 @@ impl StopRun {
             let ready = self.engine.close_countdown(&self.run.key, &self.cancel, counted);
             if ready && !self.still_authorized() {
                 return;
+            }
+            if ready && !matches!(self.after, After::Nothing | After::Update) {
+                let hold = {
+                    let config = self.engine.config();
+                    let live = self.engine.live();
+                    let group = live
+                        .get(self.index)
+                        .filter(|entry| Arc::ptr_eq(&entry.cancel, &self.cancel))
+                        .and_then(|entry| entry.stop_group);
+                    let why = config.servers.iter().zip(live.iter()).find_map(|(s, entry)| {
+                        let member = s.endpoint == self.server.endpoint || (group.is_some() && group == entry.stop_group);
+                        if member {
+                            self.engine.mod_start_hold(s)
+                        } else {
+                            None
+                        }
+                    });
+                    if why.is_some() {
+                        call_off_group(&live, group);
+                    }
+                    why
+                };
+                if let Some(why) = hold {
+                    self.leave_running(&why);
+                    self.drop_pending();
+                    return;
+                }
             }
             if !ready {
                 if !self.crashed_in_countdown() || self.after == After::Nothing {

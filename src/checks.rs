@@ -674,6 +674,39 @@ fn web_password_issue(config: &Config, operators: bool) -> Option<Issue> {
     }
 }
 
+/// Run on an immutable snapshot after releasing the configuration and live locks.
+pub(crate) fn issues_for_engine(engine: &crate::engine::Engine, config: &Config, facts: &[CheckLive]) -> Vec<Issue> {
+    let mut issues = issues_with_facts(config, facts);
+    for (index, server) in config.servers.iter().enumerate() {
+        if !engine.empty_mod_risk(server) {
+            continue;
+        }
+        let mut issue = if server.hold_empty_mods {
+            problem(
+                "empty-mods",
+                format!(
+                    "{} will be held because all active mods disappeared. Review Mods before restarting.",
+                    server.name
+                ),
+                None,
+            )
+        } else {
+            advice(
+                "empty-mods",
+                format!(
+                    "{} last started with active mods. Its next start has none and will proceed. Review Mods and back up the world first.",
+                    server.name
+                ),
+                None,
+            )
+        };
+        issue.servers.push(index);
+        add_endpoints(&mut issue.id, std::iter::once(server));
+        issues.push(issue);
+    }
+    issues
+}
+
 pub(crate) fn issues_with_facts(config: &Config, facts: &[CheckLive]) -> Vec<Issue> {
     let mut out = Vec::new();
     // ArkASM restarts, updates and backs up its servers by itself, so the two would fight over the same ones.

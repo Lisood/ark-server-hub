@@ -14,6 +14,13 @@ pub(super) struct StatsState {
     observed: Option<State>,
     live: Slot<ServerStats>,
     history: Slot<Chart>,
+    startup: Slot<StartupReview>,
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(in crate::ui) struct StartupReview {
+    pub lines: Vec<String>,
+    pub revision: Option<String>,
 }
 
 #[derive(Default)]
@@ -40,7 +47,11 @@ impl<T: serde::de::DeserializeOwned> Slot<T> {
             let host = view.host_id.as_deref()?;
             if self.key.is_empty() || self.host != host {
                 self.host = host.to_owned();
-                self.key = format!("server-stats:{}:{host}", if kind == "live" { "live" } else { "chart" });
+                let source = match kind {
+                    "live" | "startup" => kind,
+                    _ => "chart",
+                };
+                self.key = format!("server-stats:{source}:{host}");
                 self.pending = None;
                 self.cached = None;
             }
@@ -55,7 +66,10 @@ impl<T: serde::de::DeserializeOwned> Slot<T> {
                     if body["profileId"].as_str() != Some(endpoint) {
                         return Err(invalid());
                     }
-                    let data = body.get_mut("data").ok_or_else(invalid)?.take();
+                    let mut data = body.get_mut("data").ok_or_else(invalid)?.take();
+                    if kind == "startup" {
+                        data = serde_json::json!({"lines": data, "revision": body["emptyStartRevision"]});
+                    }
                     let value = serde_json::from_value(data).map_err(|_| invalid())?;
                     valid(&value).then(|| Arc::new(value)).ok_or_else(invalid)
                 });
@@ -101,6 +115,25 @@ pub(in crate::ui) fn refresh_interval(state: State) -> Duration {
 }
 
 impl App {
+    pub(in crate::ui) fn remote_startup_review(&mut self, endpoint: &str) -> Option<Answer<StartupReview>> {
+        let link = self.client.as_mut()?;
+        if let Some(reason) = link.refusal("startupReview") {
+            return Some(Err(reason));
+        }
+        link.stats
+            .startup
+            .read(&link.session, endpoint, "startup", Duration::from_secs(10), |view| {
+                view.revision
+                    .as_ref()
+                    .is_none_or(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && view.lines.len() <= 512
+                    && view
+                        .lines
+                        .iter()
+                        .all(|line| line.len() <= 1024 && !line.chars().any(char::is_control))
+            })
+    }
+
     pub(in crate::ui) fn remote_stats(&mut self, endpoint: &str, state: State) -> Option<Answer<ServerStats>> {
         let link = self.client.as_mut()?;
         if let Some(reason) = link.refusal(OPERATION) {

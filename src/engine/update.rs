@@ -581,7 +581,7 @@ impl Engine {
             && current.folder == server.folder
             && current.steam_auto_branch == server.steam_auto_branch
             && current.rollback_manifest.is_empty()
-            && current.start_hold().is_none()
+            && self.launch_hold(current).is_none()
             && !launch::alt_save_unusable(&current.extra_args)
             && self.peek_restart_auth(&current.endpoint).is_none()
             && lock(&self.queue).iter().any(|job| matches!(job, Queued::Start(i) if *i == index))
@@ -793,7 +793,7 @@ impl Engine {
         // The other profiles on this install run the files the update replaces, so they go down with it,
         // counted down together. One that doesn't update itself keeps the update waiting instead.
         // One whose starts are held isn't stopped for it either, and holds it back for itself the same way.
-        if let Some(hold) = self.server(index).and_then(|s| s.start_hold()) {
+        if let Some(hold) = self.server(index).and_then(|s| self.launch_hold(&s)) {
             return self.tell_held(
                 index,
                 &format!("It was left running, as it couldn't be started again: {hold}"),
@@ -813,7 +813,7 @@ impl Engine {
                         .filter(|s| s.endpoint == peer.endpoint && s.folder == peer.folder)?;
                     (current.clone(), self.state_of(i))
                 };
-                let auto = peer.auto_update && self.automatic_steam_allowed(&peer, &branch, latest) && peer.start_hold().is_none();
+                let auto = peer.auto_update && self.automatic_steam_allowed(&peer, &branch, latest) && self.launch_hold(&peer).is_none();
                 Some((i, peer, auto, state))
             })
             .collect::<Option<Vec<_>>>()
@@ -963,7 +963,7 @@ impl Engine {
             if live.get(index).map(|entry| entry.state) != Some(State::Running) {
                 return Err("The server isn't running".into());
             }
-            if let Some(hold) = target.start_hold() {
+            if let Some(hold) = self.launch_hold(target) {
                 return Err(format!("It wasn't updated, as it couldn't be started again: {hold}"));
             }
             for (i, peer) in along {
@@ -973,7 +973,7 @@ impl Engine {
                 }
                 match live.get(*i).map(|entry| entry.state) {
                     Some(State::Running) => {
-                        if let Some(hold) = current.start_hold() {
+                        if let Some(hold) = self.launch_hold(current) {
                             return Err(format!(
                                 "{} runs from the same install and couldn't be started again: {hold}",
                                 current.name
@@ -1011,6 +1011,9 @@ impl Engine {
             let mut reserved = Vec::new();
             for (i, s) in std::iter::once((index, server)).chain(along.iter().map(|(i, s)| (*i, s))) {
                 let current = now(i, s)?;
+                if self.empty_mod_risk(current) {
+                    live[i].note_logged(&current.name, "Warning: this update will restart without the active mods used at the last successful start. Check Mods and backups.");
+                }
                 let cancel = Arc::new(AtomicBool::new(false));
                 let stop = super::stop::reserve_stop(i, current, &mut live[i], &plan, after, &cancel, group);
                 reserved.push((i, current.clone(), stop));
@@ -1053,7 +1056,7 @@ impl Engine {
     ) -> Result<(u32, Vec<String>), String> {
         self.refuse_on_client_copy()?;
         let server = self.server(index).filter(|s| s.endpoint == expected).ok_or(LIST_MOVED)?;
-        if let Some(hold) = server.start_hold() {
+        if let Some(hold) = self.launch_hold(&server) {
             return Err(format!("It wasn't updated, as it couldn't be started again: {hold}"));
         }
         // Folders are compared here, outside the locks; `stop_for_update` checks all of it again as it stops them.
@@ -1062,7 +1065,7 @@ impl Engine {
             if tool && !crate::ipc::controls(peer) {
                 return Err(crate::ipc::AFFECTS_HIDDEN_SERVER.into());
             }
-            if let Some(hold) = peer.start_hold() {
+            if let Some(hold) = self.launch_hold(peer) {
                 return Err(format!(
                     "{} runs from the same install and couldn't be started again: {hold}",
                     peer.name

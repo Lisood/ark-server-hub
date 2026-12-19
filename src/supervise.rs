@@ -1069,6 +1069,14 @@ impl Engine {
             let real_line = crate::linux::game::adopted_line(&server.endpoint, &process).or(real_line);
             let guessed = real_line.is_none();
             let applied_line = real_line.unwrap_or_else(|| launch::arguments(server));
+            let adopted_mode = records[index]
+                .as_ref()
+                .filter(|((id, when), _, _)| *id == process.pid() && Some(*when) == created)
+                .map(|(_, _, mode)| *mode)
+                .unwrap_or_default();
+            let reattached = created
+                .filter(|_| !guessed && adopted_mode != crate::engine::ApiMode::Unknown)
+                .and_then(|when| self.reattach_review(server, (process.pid(), when), &applied_line, adopted_mode));
             #[cfg(target_os = "linux")]
             {
                 let use_cpu = self.config().use_cpu_settings;
@@ -1145,18 +1153,14 @@ impl Engine {
                 }) else {
                     continue;
                 };
-                let adopted_pid = process.pid();
                 entry.process = Some(process);
                 #[cfg(target_os = "linux")]
                 {
                     entry.exit_asked = stop_noted;
                 }
                 entry.run_generation += 1;
-                entry.api_mode = records[index]
-                    .as_ref()
-                    .filter(|((id, when), _, _)| *id == adopted_pid && Some(*when) == created)
-                    .map(|(_, _, mode)| *mode)
-                    .unwrap_or_default();
+                entry.api_mode = adopted_mode;
+                entry.review_attempt = reattached;
                 entry.api_watch = Default::default();
                 entry.api_warning = None;
                 let up = ready || length == 0 || !run_binds.rcon_enabled;
@@ -2570,7 +2574,7 @@ impl Engine {
             });
             return;
         }
-        if let Some(hold) = server.start_hold().filter(|_| installed) {
+        if let Some(hold) = self.launch_hold(server).filter(|_| installed) {
             if self.with_profile_live(index, server, |entry| !std::mem::replace(&mut entry.hold_told[0], true)) == Some(true) {
                 self.profile_failure(index, server, &hold);
             }
@@ -3033,8 +3037,8 @@ impl Engine {
         let detail = |u: &ModUpdate| format!("{} {}→{} (file of {})", u.name, u.have, u.latest, u.date);
         match action {
             // It couldn't be started again, so it's left running and the update keeps waiting, without taking a turn.
-            ModAction::Restart(_) if server.start_hold().is_some() => {
-                let hold = server.start_hold().unwrap_or_default();
+            ModAction::Restart(_) if self.launch_hold(server).is_some() => {
+                let hold = self.launch_hold(server).unwrap_or_default();
                 if self.with_profile_live(index, server, |entry| std::mem::replace(&mut entry.hold_told[1], true)) == Some(false) {
                     self.profile_failure(
                         index,
@@ -3355,6 +3359,7 @@ impl Engine {
         // Resolved now, as the check below runs under the lock and the disk can be slow.
         let real = real_log(&log);
         let mut learning = None;
+        let review_attempt;
         {
             let config = self.config();
             if config
@@ -3410,6 +3415,7 @@ impl Engine {
             for (line, event, tagged) in lines {
                 news.take(entry, line, event, tagged, ready_stamps);
             }
+            review_attempt = entry.review_attempt.filter(|_| news.fresh_ready);
             if let Some(elapsed) = news.startup_elapsed {
                 let last = !live.iter().any(|e| e.state == State::Starting);
                 learning = self.finish_learning(&mut live[index], elapsed, &config.servers[index], config.one_start_at_a_time, last);
@@ -3420,10 +3426,18 @@ impl Engine {
             profiles,
             alerts,
             startup_elapsed,
+            fresh_ready,
             batch_progress,
         } = news;
         if let Some(progress) = batch_progress {
             self.profile_note(index, server, progress);
+        }
+        if let Some(id) = review_attempt {
+            self.record_ready_inputs(server, id);
+        }
+        if fresh_ready {
+            self.history
+                .mark_launch(&server.endpoint, crate::history::Kind::Ready, review_attempt);
         }
         if let Some(elapsed) = startup_elapsed {
             let seconds = elapsed.as_secs();
@@ -3624,7 +3638,7 @@ impl Engine {
             let followed = game.is_some();
             let record = game_run
                 .filter(|_| followed)
-                .map(|run| (run, entry.applied_line.clone(), entry.api_mode));
+                .map(|run| (run, entry.applied_line.clone(), entry.api_mode, entry.review_attempt));
             if let Some(game) = game {
                 entry.process = Some(game);
                 entry.on_loader = false;
@@ -3657,7 +3671,10 @@ impl Engine {
             crate::engine::write_app_log(&server.name, &memory);
         }
         // Disk work, so after letting go of `live`.
-        if let Some((run, line, mode)) = record.filter(|(_, line, _)| !line.is_empty()) {
+        if let Some((run, line, mode, attempt)) = record.filter(|(_, line, _, _)| !line.is_empty()) {
+            if let Some(id) = attempt {
+                self.review_followed_game(server, id, run);
+            }
             self.one_shots_passed_by(&server.endpoint, run);
             if let Err(error) = launch::record_launch_mode(server, run, &line, mode) {
                 self.profile_note(
@@ -3759,6 +3776,12 @@ impl Engine {
         #[cfg(not(target_os = "linux"))]
         let not_saved = false;
         // One post for one end: the failure's own, or "stopped" when that one isn't sent.
+        let kind = if matches!(failure, Some(CRASHED | EARLY_EXIT)) {
+            crate::history::Kind::UnexpectedExit
+        } else {
+            crate::history::Kind::Stopped
+        };
+        self.history.mark(&server.endpoint, kind);
         let told = failure.is_some_and(|failure| {
             // One that keeps dying was told of when Keep running slowed down.
             if quick.is_some_and(|(deaths, _)| deaths > QUICK_DEATHS_MOST) {
@@ -3836,6 +3859,7 @@ impl Engine {
         });
         let applied = (reply.is_ok() && starting == Some(true)).then(|| launch::ini_stamps(server));
         let mut went_silent = false;
+        let mut answered_attempt = None;
         // A reply from a process that has since stopped or been replaced says nothing about the new one.
         self.with_profile_live(index, server, |live| {
             if launch_of(live) != launched {
@@ -3845,6 +3869,9 @@ impl Engine {
             live.console_down = console && reply.is_err();
             match reply {
                 Ok(reply) => {
+                    if console && live.run_binds.as_ref().is_some_and(|b| !b.guessed) {
+                        answered_attempt = live.review_attempt;
+                    }
                     // An answer not known to be whole would drop players from the roster, so the last full one stays.
                     live.roster_partial = !reply.complete;
                     let fresh = logwatch::players(&reply.text);
@@ -3886,6 +3913,9 @@ impl Engine {
                 }
             }
         });
+        if let Some(id) = answered_attempt {
+            self.record_console_answer(server, id);
+        }
         if went_silent {
             self.alert(server, Alert::NotResponding, None, Tone::Info);
         }
@@ -4374,6 +4404,7 @@ struct LogNews {
     profiles: Vec<(String, String)>,
     alerts: Vec<(Alert, Option<String>, Tone)>,
     startup_elapsed: Option<Duration>,
+    fresh_ready: bool,
     batch_progress: Option<String>,
 }
 
@@ -4395,6 +4426,8 @@ impl LogNews {
         }
         match event {
             Some(Event::Ready) => {
+                // An RCON reply can have advanced the displayed state before the game log.
+                self.fresh_ready = matches!(entry.state, State::Starting | State::Running) && entry.event_counts[Event::Ready.slot()] == 1;
                 if let Some(stamps) = ready_stamps {
                     entry.applied_ini = stamps;
                 }

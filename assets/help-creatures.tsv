@@ -1,0 +1,52 @@
+TamingSpeedMultiplier	Raise this to tame creatures faster. Hunger also affects how often a creature eats during taming.	1 = normal taming speed	https://ark.wiki.gg/wiki/Server_configuration
+MaxPersonalTamedDinos	Limits the tame slots each tribe can use. The server-wide cap still applies.	Tame slots per tribe. ARK defaults to 0 for no tribe cap.	https://ark.wiki.gg/wiki/Server_configuration
+MaxTamedDinos	Limits the combined number of tames across all tribes on this server.	Whole creatures per server	https://ark.wiki.gg/wiki/Server_configuration
+bDisableDinoRiding	Prevents players from riding their tames.	-	https://ark.wiki.gg/wiki/Server_configuration
+bAllowFlyerSpeedLeveling	Lets players spend level points on flyer movement speed. ASA also requires bAllowSpeedLeveling=True.	-	https://ark.wiki.gg/wiki/Server_configuration
+ForceAllowCaveFlyers	Allows cave flight. ARK documents the launch flag -ForceAllowCaveFlyers. This INI key may have no effect.	-	https://ark.wiki.gg/wiki/Server_configuration
+AllowFlyerCarryPvE	Lets mounted flyers pick up wild creatures on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
+DinoCharacterFoodDrainMultiplier	Raise this to make creatures get hungry faster. This also changes feeding intervals during taming.	1 = normal food drain	https://ark.wiki.gg/wiki/Server_configuration
+TamedDinoCharacterFoodDrainMultiplier	Raise this to make tames consume food faster. Lower it to make food supplies last longer.	1 = normal food drain	https://ark.wiki.gg/wiki/Server_configuration
+TamedDinoTorporDrainMultiplier	Raise this to make tamed creatures lose torpor and wake up sooner.	1 = normal torpor drain	https://ark.wiki.gg/wiki/Server_configuration
+AllowRaidDinoFeeding	Lets players force-feed raid tames such as the Titanosaur to keep them alive.	-	https://ark.wiki.gg/wiki/Titanosaur
+RaidDinoCharacterFoodDrainMultiplier	Lower this to make raid tames such as the Titanosaur go longer before starving.	1 = normal food drain	https://ark.wiki.gg/wiki/Server_configuration
+DinoResistanceMultiplier	Scales the damage wild creatures take. Lower values make them tougher.	0.5 = half damage taken	https://ark.wiki.gg/wiki/Server_configuration
+DinoDamageMultiplier	Scales the damage wild creatures deal. Raise this to make their attacks stronger.	2 = double damage dealt	https://ark.wiki.gg/wiki/Server_configuration
+DinoTurretDamageMultiplier	Scales the damage turrets deal to creatures. Raise it to make turret defences stronger.	1 = normal turret damage	https://ark.wiki.gg/wiki/Server_configuration
+DisableCryopodFridgeRequirement	Lets players release a stored creature outside the range of a powered Cryofridge.	-	https://ark.wiki.gg/wiki/ARK%3A_Survival_Ascended/Patch/33.11
+DisableCryopodEnemyCheck	Allows Cryopod releases near enemy players, tames and structures.	-	https://ark.wiki.gg/wiki/ARK%3A_Survival_Ascended/Patch/33.11
+EnableCryoSicknessPVE	Enables a cooldown after releasing a creature in PvE. Releasing another too soon can knock it out.	-	https://ark.wiki.gg/wiki/Server_configuration
+AllowCryoFridgeOnSaddle	Allows players to place Cryofridges on rafts and platform saddles.	-	https://ark.wiki.gg/wiki/ARK%3A_Survival_Ascended/Patch/33.11
+EnableCryopodNerf	Applies a temporary combat penalty after release. Configure its duration and both damage settings together.	-	https://ark.wiki.gg/wiki/Server_configuration
+CryopodNerfDuration	Sets how long the combat penalty lasts after a Cryopod release. EnableCryopodNerf must be on.	Seconds. ARK defaults to 0. Official servers use 10.	https://ark.wiki.gg/wiki/Server_configuration
+CryopodNerfIncomingDamageMultPercent	Adds extra damage taken by a released tame during the Cryopod penalty.	0.25 = 25% extra damage. ARK defaults to 0.	https://ark.wiki.gg/wiki/Server_configuration
+CryopodNerfDamageMult	Sets the fraction of normal attack damage a tame deals during the Cryopod penalty.	0.01 = 1% of normal damage	https://ark.wiki.gg/wiki/Server_configuration
+DisableDinoDecayPvE	Stops abandoned tames from decaying on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
+DisableDinoDecayPvP	Unverified INI key. ARK documents PvPDinoDecay=True to enable PvP tame decay with offline raid protection.	-	https://ark.wiki.gg/wiki/Server_configuration
+PvEDinoDecayPeriodMultiplier	Raise this to give tribes longer before abandoned tames decay. Requires DisableDinoDecayPvE=False.	1 = normal decay time	https://ark.wiki.gg/wiki/Server_configuration
+AutoDestroyDecayedDinos	Deletes decayed, claimable tames when they load. Other players lose the chance to claim them.	-	https://ark.wiki.gg/wiki/Server_configuration
+bDisableDinoDecayClaiming	Prevents players from claiming another tribe's tames when their decay timers expire.	-	https://usebeacon.app/history
+MatingIntervalMultiplier	Lower this to shorten the cooldown before a creature can mate again.	0.5 = half the wait	https://ark.wiki.gg/wiki/Server_configuration
+MatingSpeedMultiplier	Raise this to finish mating faster. The cooldown between matings is separate.	2 = half the mating time	https://ark.wiki.gg/wiki/Server_configuration
+LayEggIntervalMultiplier	Lower this to shorten the time between unfertilised eggs.	1 = normal laying interval	https://ark.wiki.gg/wiki/Server_configuration
+EggHatchSpeedMultiplier	Raise this to hatch fertilised eggs sooner.	2 = half the incubation time	https://ark.wiki.gg/wiki/Server_configuration
+BabyFoodConsumptionSpeedMultiplier	Lower this to make growing creatures eat less food per hour.	1 = normal feeding rate	https://ark.wiki.gg/wiki/Server_configuration
+BabyMatureSpeedMultiplier	Raise this to reach adulthood sooner. Check that babies still have time for imprint care.	2 = half the growth time	https://ark.wiki.gg/wiki/Server_configuration
+AllowAnyoneBabyImprintCuddle	Lets other players complete care requests for a baby someone else imprinted.	-	https://ark.wiki.gg/wiki/Server_configuration
+BabyCuddleIntervalMultiplier	Lower this to request imprint care more often. Shorter intervals help when babies grow quickly.	1 = 8 hours at standard rates	https://ark.wiki.gg/wiki/Server_configuration
+BabyCuddleGracePeriodMultiplier	Raise this to allow more time after a missed care request before imprint quality starts to fall.	1 = normal grace period	https://ark.wiki.gg/wiki/Server_configuration
+BabyCuddleLoseImprintQualitySpeedMultiplier	Raise this to make imprint quality drop faster after the grace period ends.	1 = normal loss rate	https://ark.wiki.gg/wiki/Server_configuration
+BabyImprintAmountMultiplier	Raise this to earn more imprint progress from each completed care request across all species.	2 = double progress per care	https://ark.wiki.gg/wiki/Server_configuration
+BabyImprintingStatScaleMultiplier	Scales the stat bonuses a creature gains from imprinting. Raise it for stronger bonuses.	1 = normal stat bonus	https://ark.wiki.gg/wiki/Server_configuration
+HarvestAmountMultiplier	Raise this to collect more resources from each harvest, such as wood from trees or stone from rocks.	2 = double base yield	https://ark.wiki.gg/wiki/Server_configuration
+ItemStackSizeMultiplier	Scales how many items fit in a stack. Items that normally stack to one are excluded.	2 = double stack size	https://ark.wiki.gg/wiki/Server_configuration
+HarvestHealthMultiplier	Raise this to make resource nodes withstand more hits before they break.	1 = normal node health	https://ark.wiki.gg/wiki/Server_configuration
+UseOptimizedHarvestingHealth	Reduces server work at high harvest rates. Rare resources may drop less often.	-	https://ark.wiki.gg/wiki/Server_configuration
+ClampResourceHarvestDamage	Caps a tame's harvesting damage at the resource's remaining health, limiting extra yield from powerful hits.	-	https://ark.wiki.gg/wiki/Server_configuration
+DinoHarvestingDamageMultiplier	Raise this to let tames break resource nodes in fewer hits.	Multiplier on tame harvesting damage	https://ark.wiki.gg/wiki/Server_configuration
+PlayerHarvestingDamageMultiplier	Raise this to let players break resource nodes in fewer hits.	1 = normal player harvesting damage	https://ark.wiki.gg/wiki/Server_configuration
+ResourcesRespawnPeriodMultiplier	Lower this to make depleted resources return sooner.	0.5 = half the respawn wait	https://ark.wiki.gg/wiki/Server_configuration
+ResourceNoReplenishRadiusStructures	Lower this to let resources regrow closer to buildings. StructurePreventResourceRadiusMultiplier can also affect the distance.	1 = normal exclusion radius	https://ark.wiki.gg/wiki/Server_configuration
+ResourceNoReplenishRadiusPlayers	Lower this to let resources regrow closer to players.	1 = normal exclusion radius	https://ark.wiki.gg/wiki/Server_configuration
+CropGrowthSpeedMultiplier	Raise this to make crops mature sooner in crop plots.	1 = normal growth speed	https://ark.wiki.gg/wiki/Server_configuration
+CropDecaySpeedMultiplier	Raise this to slow crop decay in plots and keep crops alive longer.	1 = normal crop decay	https://ark.wiki.gg/wiki/Server_configuration

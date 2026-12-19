@@ -742,6 +742,31 @@ impl Engine {
         )
     }
 
+    /// Keep the queue available for retry if recording the completed write fails.
+    pub(crate) fn acknowledge_ini_write(&self, index: usize, applied: &Server) -> io::Result<()> {
+        self.commit_queues_by(
+            &[index],
+            Default::default(),
+            |cfg| {
+                if !cfg
+                    .servers
+                    .get(index)
+                    .is_some_and(|s| s.endpoint == applied.endpoint && s.folder == applied.folder)
+                {
+                    return Err(io::Error::other(super::LIST_MOVED));
+                }
+                Ok(())
+            },
+            |s| {
+                s.retain_pending_ini(|row| !applied.pending_ini.contains(row));
+                s.acknowledge_files(applied);
+            },
+            |turn| self.save_in_turn(turn)?.require_persisted(),
+        )?;
+        crate::ini_guard::forget_receipts(applied);
+        Ok(())
+    }
+
     fn commit_queues_by(
         &self,
         indexes: &[usize],
@@ -768,6 +793,7 @@ impl Engine {
                     profile.pending_ini.clone(),
                     profile.foreign_pending.clone(),
                     profile.missing_secrets.clone(),
+                    profile.ini_guards.clone(),
                 ))
             })
             .collect::<io::Result<_>>()?;
@@ -789,6 +815,7 @@ impl Engine {
                 restored.extend(crate::config::QueuedEdits {
                     ini: std::mem::take(&mut earlier.ini),
                     files: std::mem::take(&mut earlier.files),
+                    ini_guards: std::mem::take(&mut earlier.ini_guards),
                     foreign: std::mem::take(&mut earlier.foreign),
                     ..Default::default()
                 });
@@ -796,9 +823,10 @@ impl Engine {
             stored.put_queued_back(restored);
         }
         if !restoring_note
-            && before.iter().all(|(i, _, whole, entries, foreign, missing)| {
+            && before.iter().all(|(i, _, whole, entries, foreign, missing, guards)| {
                 let server = &config.servers[*i];
-                &server.pending_files == whole
+                &server.ini_guards == guards
+                    && &server.pending_files == whole
                     && &server.pending_ini == entries
                     && &server.foreign_pending == foreign
                     && &server.missing_secrets == missing
@@ -815,6 +843,7 @@ impl Engine {
                     server.pending_ini.clone(),
                     server.foreign_pending.clone(),
                     server.missing_secrets.clone(),
+                    server.ini_guards.clone(),
                 )
             })
             .collect();
@@ -822,11 +851,18 @@ impl Engine {
         if let Err(error) = persist(&turn) {
             // Only this change is undone, as the app may have queued more while it was being saved.
             let mut config = self.config();
-            for ((i, endpoint, whole, entries, held, missing), (files, ini, foreign, restored_missing)) in before.into_iter().zip(after) {
+            for ((i, endpoint, whole, entries, held, missing, guards), (files, ini, foreign, restored_missing, after_guards)) in
+                before.into_iter().zip(after)
+            {
                 if let Some(stored) = config.servers.get_mut(i).filter(|s| s.endpoint == endpoint) {
                     stored.missing_secrets = without(&stored.missing_secrets, &without(&restored_missing, &missing));
-                    if stored.pending_files == files && stored.pending_ini.starts_with(&ini) && stored.foreign_pending == foreign {
+                    if stored.ini_guards == after_guards
+                        && stored.pending_files == files
+                        && stored.pending_ini.starts_with(&ini)
+                        && stored.foreign_pending == foreign
+                    {
                         // Restore the original interleaving and keep any single edits appended during the save.
+                        stored.ini_guards = guards;
                         stored.pending_files = whole;
                         stored.pending_ini.splice(..ini.len(), entries);
                         stored.foreign_pending = held;
@@ -836,11 +872,25 @@ impl Engine {
                     let added_foreign = without_by(&foreign, &held, same_row);
                     stored.foreign_pending = without_by(&stored.foreign_pending, &added_foreign, same_row);
                     let mut added_files = without(&files, &whole);
+                    // A replacement can have byte-identical text but a new base and
+                    // generation. Roll back that guard unless a newer edit owns it.
+                    for name in crate::settings_file::FILES {
+                        if stored.ini_guards.get(name) == after_guards.get(name)
+                            && files.iter().any(|row| row[0] == name && whole.contains(row))
+                        {
+                            if let Some(previous) = guards.get(name) {
+                                stored.ini_guards.insert(name.into(), previous.clone());
+                            } else {
+                                stored.ini_guards.remove(name);
+                            }
+                        }
+                    }
                     let mut added_ini = without(&ini, &entries);
                     stored.retain_pending_files(|row| !remove_one(&mut added_files, |other| other == row));
                     stored.retain_pending_ini(|row| !remove_one(&mut added_ini, |other| other == row));
                     stored.put_queued_back(crate::config::QueuedEdits {
                         files: without(&whole, &files),
+                        ini_guards: guards,
                         ini: without(&entries, &ini),
                         foreign: without_by(&held, &foreign, same_row),
                         ..Default::default()
@@ -1026,6 +1076,7 @@ impl Engine {
                     );
                 }
                 if !made.failed.is_empty() {
+                    self.history.mark(&server.endpoint, crate::history::Kind::BackupIncomplete);
                     // An incomplete backup mustn't push out older ones, whole or not.
                     self.backup_problem(
                         index,
@@ -1045,6 +1096,11 @@ impl Engine {
                     return None;
                 }
                 let path = made.path.clone();
+                self.history.mark(&server.endpoint, crate::history::Kind::Backup);
+                #[cfg(feature = "desktop")]
+                if !everything {
+                    self.offsite.after_world(server, &path);
+                }
                 good = Some(made);
                 // Never prune a folder another server's backups share, as its archives would go too.
                 let shared = self.shares_backups(index, server);
@@ -1119,11 +1175,10 @@ impl Engine {
 /// Why a tool's edit of `file`, read from `seen`, would be undone at the next start: a whole file the app queued for
 /// the profile since, or anything waiting for `peers` on the same file.
 fn edit_conflict(config: &crate::config::Config, index: usize, file: &str, seen: &Server, peers: &[usize]) -> io::Result<()> {
-    if config
-        .servers
-        .get(index)
-        .is_some_and(|s| s.pending_files.iter().any(|p| p[0] == file && !seen.pending_files.contains(p)))
-    {
+    if config.servers.get(index).is_some_and(|s| {
+        s.ini_guards.get(file) != seen.ini_guards.get(file)
+            || s.pending_files.iter().any(|p| p[0] == file && !seen.pending_files.contains(p))
+    }) {
         return Err(io::Error::other(crate::settings_file::PENDING_MEANWHILE));
     }
     if peers

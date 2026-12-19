@@ -220,7 +220,9 @@ pub(super) fn files_a_copy_replaces(source: &Path, folder: &Path, skip: &[PathBu
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             let (source, target) = (entry.path(), to.join(entry.file_name()));
-            if steam::excluded_from_copy(&source, entry.file_type()?.is_file(), leave_out) {
+            if steam::excluded_from_copy(&source, entry.file_type()?.is_file(), leave_out)
+                || steam::managed_copy_target(&target, entry.file_type()?.is_file())?
+            {
                 continue;
             }
             if entry.file_type()?.is_dir() {

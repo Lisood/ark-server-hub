@@ -167,6 +167,7 @@ fn run_with(
         folder,
         release,
         current: OLD_VERSION,
+        revert_to: None,
         keys,
         cancel,
         to_verify: &to_verify,
@@ -249,7 +250,7 @@ fn reg_f4_start_up_runs_with_the_installer_unavailable_and_gates_the_install() {
     let signer = Signer::new("k");
     let published = Published::shipped(&signer);
     let on = Installer::with_keys(vec![signer.key.clone()]);
-    let start = || on.start(published.release.clone(), || Ok(()), |_| {}, || {});
+    let start = || on.start(published.release.clone(), None, || Ok(()), |_| {}, || {});
     if cfg!(windows) {
         assert!(start().unwrap_err().contains("still checking"));
         let busy = installed();
@@ -435,6 +436,48 @@ fn reg_f4_an_unverified_or_tampered_download_changes_nothing() {
 }
 
 #[test]
+fn reverting_requires_the_exact_official_target_and_a_valid_signature() {
+    let signer = Signer::new("k");
+    let published = Published::shipped(&signer);
+    let folder = installed();
+    let calls = Cell::new(0);
+    let fetch = published.fetch(&calls);
+    let mut official = published.release.clone();
+    let package = official.package.as_mut().unwrap();
+    for asset in [&mut package.archive, &mut package.sums, &mut package.signature] {
+        asset.url = asset.url.replace("me/hub", crate::config::UPDATE_PROJECT);
+    }
+    let mut job = Job {
+        folder: &folder.0,
+        release: &published.release,
+        current: "0.3.0",
+        revert_to: Some(NEXT),
+        keys: &[],
+        cancel: &AtomicBool::new(false),
+        to_verify: &|| true,
+    };
+    let stage = |job: &Job| install(job, &fetch, &answers, &|| Ok(()), &|_| {});
+    assert!(stage(&job).unwrap_err().contains("trusts"));
+    job.release = &official;
+    for selection in [None, Some("0.2.1"), Some("0.2.0+different")] {
+        job.revert_to = selection;
+        assert!(stage(&job).is_err());
+    }
+    job.revert_to = Some("0.1.0-beta.1");
+    assert!(!job.accepts("0.1.0-beta.1"));
+    job.revert_to = Some(NEXT);
+    job.current = NEXT;
+    assert!(stage(&job).is_err());
+    assert_eq!(calls.get(), 0);
+    job.current = "0.3.0";
+    assert!(stage(&job).is_err());
+    assert_eq!(calls.get(), 3);
+    job.keys = std::slice::from_ref(&signer.key);
+    stage(&job).unwrap();
+    assert_eq!(calls.get(), 6);
+}
+
+#[test]
 fn reg_f4_only_a_newer_github_release_is_downloaded_at_all() {
     let signer = Signer::new("k");
     let published = Published::shipped(&signer);
@@ -448,6 +491,7 @@ fn reg_f4_only_a_newer_github_release_is_downloaded_at_all() {
             folder: &folder.0,
             release: &published.release,
             current,
+            revert_to: None,
             keys,
             cancel: &cancel,
             to_verify: &|| true,
@@ -556,11 +600,13 @@ fn reg_f4_the_probe_needs_the_right_version_and_a_clean_end() {
 
 #[test]
 fn reg_f4_running_servers_do_not_hold_the_restart_but_busy_ones_do() {
-    assert_eq!(settled([State::Running, State::Stopped, State::Running], 0), Ok(()));
+    assert_eq!(settled([State::Running, State::Stopped, State::Running], 0, false), Ok(()));
+    assert!(settled([State::Stopped, State::Running], 0, true).is_err());
+    assert!(settled([State::Stopped], 0, true).is_ok());
     for busy in [State::Starting, State::Stopping, State::Updating, State::Installing, State::Busy] {
-        assert!(settled([State::Running, busy], 0).is_err(), "{busy:?}");
+        assert!(settled([State::Running, busy], 0, false).is_err(), "{busy:?}");
     }
-    assert!(settled([State::Running], 1).unwrap_err().contains("queue"));
+    assert!(settled([State::Running], 1, false).unwrap_err().contains("queue"));
 
     // Asked again before the update is made ready: a server that began updating meanwhile stops it.
     let signer = Signer::new("k");
@@ -568,7 +614,7 @@ fn reg_f4_running_servers_do_not_hold_the_restart_but_busy_ones_do() {
     let folder = installed();
     let before = contents(&folder.0);
     let calls = Cell::new(0);
-    let busy = || settled([State::Updating], 0);
+    let busy = || settled([State::Updating], 0, false);
     let keys = std::slice::from_ref(&signer.key);
     let error = run_with(
         &folder.0,
@@ -839,7 +885,9 @@ fn reg_f4_only_a_release_key_switches_the_install_on() {
     assert!(!installer.available());
     let signer = Signer::new("k");
     let published = Published::shipped(&signer);
-    let error = installer.start(published.release.clone(), || Ok(()), |_| {}, || {}).unwrap_err();
+    let error = installer
+        .start(published.release.clone(), None, || Ok(()), |_| {}, || {})
+        .unwrap_err();
     assert!(error.contains("release page"), "{error}");
     assert_eq!(installer.progress().stage, Stage::Idle, "nothing started");
     // A key marked as a test key is dropped however the installer is made.
@@ -1074,6 +1122,7 @@ fn reg_f4_staging_is_protected_until_the_restart_handoff() {
             folder: &folder.0,
             release: &published.release,
             current: OLD_VERSION,
+            revert_to: None,
             keys: std::slice::from_ref(&signer.key),
             cancel: &AtomicBool::new(false),
             to_verify: &|| true,

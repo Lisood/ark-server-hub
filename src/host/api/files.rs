@@ -122,19 +122,19 @@ fn read_ini_raw(server: &Server, file: &'static str) -> Result<(Vec<u8>, bool)> 
 /// What an INI read serves, and so what its revision hashes: when edits wait for `file`, the text the next
 /// start will write, so a whole file saved from it keeps them; otherwise the bytes on disk as they are. Also
 /// whether the file is on disk, and whether edits wait for it.
-fn served_ini(server: &Server, file: &'static str) -> Result<(Vec<u8>, bool, bool)> {
+fn served_ini(server: &Server, file: &'static str) -> Result<(Vec<u8>, bool, Option<Vec<u8>>)> {
     let (bytes, exists) = read_ini_raw(server, file)?;
-    if !settings_file::waiting_for(server, file) {
-        return Ok((bytes, exists, false));
+    let disk = ini::decode_checked(&bytes).map_err(|why| error(ErrorCode::OperationRefused, why.to_string()))?;
+    if disk.contains('\0') || disk.len() as u64 > settings_file::MAX_INI_BYTES {
+        return Err(error(ErrorCode::OperationRefused, "Invalid or oversized settings text"));
     }
-    let waiting = crate::launch::text_with_waiting_within(server, file, settings_file::MAX_INI_BYTES).map_err(|why| {
-        if why.kind() == std::io::ErrorKind::FileTooLarge {
-            error(ErrorCode::OperationRefused, settings_file::TOO_LARGE)
-        } else {
-            error(ErrorCode::OperationRefused, format!("Could not read {file}: {why}"))
+    if let Some(waiting) = crate::launch::queued_over(server, file, &disk) {
+        if waiting.contains('\0') || waiting.len() as u64 > settings_file::MAX_INI_BYTES {
+            return Err(error(ErrorCode::OperationRefused, settings_file::TOO_LARGE));
         }
-    })?;
-    Ok((waiting.into_bytes(), exists, true))
+        return Ok((waiting.into_bytes(), exists, Some(bytes)));
+    }
+    Ok((bytes, exists, None))
 }
 
 fn parse_ini_keys(redacted: &str) -> Vec<Value> {
@@ -169,11 +169,38 @@ fn ini_revision(key: &ring::hmac::Key, bytes: &[u8], hidden: bool) -> String {
     super::super::hex(signature.sign().as_ref())
 }
 
-#[cfg(target_os = "linux")]
-fn protected_values(text: &str) -> impl Iterator<Item = ((Option<String>, String), &str)> {
-    settings_file::ini_values(text)
-        .into_iter()
-        .filter_map(|(_, setting, value)| settings_file::is_secret(&setting.1, value).then_some((setting, value)))
+fn protected_values(text: &str) -> impl Iterator<Item = (usize, (Option<String>, String), &str)> {
+    let mut counts = std::collections::BTreeMap::new();
+    settings_file::ini_values(text).into_iter().filter_map(move |(_, setting, value)| {
+        let occurrence = counts.entry(setting.clone()).or_insert(0);
+        *occurrence += 1;
+        settings_file::is_secret(&setting.1, value).then_some((*occurrence, setting, value))
+    })
+}
+
+fn overlay_revision(key: &ring::hmac::Key, caller: &Caller, s: &Server, file: &str, exists: bool, disk: &[u8], served: &[u8]) -> String {
+    let mut mac = ring::hmac::Context::with_key(key);
+    mac.update(b"waiting-ini-v1");
+    mac.update(&[u8::from(exists)]);
+    for part in [
+        caller.id.as_bytes(),
+        s.endpoint.as_bytes(),
+        s.folder.as_bytes(),
+        file.as_bytes(),
+        s.ini_guards.get(file).map_or(&[][..], |v| v.as_bytes()),
+        disk,
+        served,
+    ] {
+        mac.update(&(part.len() as u64).to_le_bytes());
+        mac.update(part);
+    }
+    for row in s.pending_ini.iter().filter(|r| r[0] == file) {
+        for value in row {
+            mac.update(&(value.len() as u64).to_le_bytes());
+            mac.update(value.as_bytes());
+        }
+    }
+    super::super::hex(mac.sign().as_ref())
 }
 
 fn ini_view(key: &ring::hmac::Key, file: &'static str, bytes: &[u8], exists: bool, waiting: bool, last_change: Option<&Change>) -> Value {
@@ -376,7 +403,7 @@ impl HostApi<'_> {
         Ok(job_reply(started, job_id.as_deref(), unrecorded))
     }
 
-    pub(super) fn ini_read(&self, engine: &Engine, id: &str, query: &str) -> Result<(u16, Value)> {
+    pub(super) fn ini_read(&self, engine: &Engine, id: &str, query: &str, caller: &Caller) -> Result<(u16, Value)> {
         let selected = if query.is_empty() {
             None
         } else if let Some((key, value)) = query.split_once('=') {
@@ -396,7 +423,7 @@ impl HostApi<'_> {
             None => &settings_file::FILES,
         };
 
-        let raw_files: Vec<(&'static str, Vec<u8>, bool, bool)> = {
+        let raw_files = {
             let _turn = engine.files_turn();
             targets
                 .iter()
@@ -418,7 +445,10 @@ impl HostApi<'_> {
         let mut files_map = Map::new();
         let mut single_view = None;
         for ((name, bytes, exists, waiting), change) in raw_files.into_iter().zip(changes) {
-            let view = ini_view(&self.revision_key, name, &bytes, exists, waiting, change.as_ref());
+            let mut view = ini_view(&self.revision_key, name, &bytes, exists, waiting.is_some(), change.as_ref());
+            if let Some(raw) = waiting {
+                view["revision"] = json!(overlay_revision(&self.revision_key, caller, &server, name, exists, &raw, &bytes));
+            }
             if selected == Some(name) {
                 single_view = Some(view.clone());
             }
@@ -503,12 +533,26 @@ impl HostApi<'_> {
         let stored = settings_file::edit_file_with(engine, index, &server, file, force, false, &|| {}, &|| {}, |old, written| {
             // Hashed as `served_ini` does, so a whole file read with edits waiting replaces the text that
             // holds them, and one read before they were queued is refused rather than dropping them.
-            let waiting = engine
+            let current = engine
                 .server(index)
-                .is_some_and(|current| settings_file::waiting_for(&current, file));
-            let old = old.unwrap_or_else(|_| ini::decode(written));
+                .filter(|s| s.endpoint == server.endpoint && s.folder == server.folder)
+                .ok_or_else(|| "The selected server changed. Reopen the file.".to_owned())?;
+            let waiting = settings_file::waiting_for(&current, file);
+            let old = old.map_err(|why| why.to_string())?;
             let redacted = settings_file::without_passwords(&old);
-            let current_revision = ini_revision(&self.revision_key, if waiting { old.as_bytes() } else { written }, redacted != old);
+            let current_revision = if waiting {
+                overlay_revision(
+                    &self.revision_key,
+                    caller,
+                    &current,
+                    file,
+                    !written.is_empty() || server.ini_dir().join(file).is_file(),
+                    written,
+                    old.as_bytes(),
+                )
+            } else {
+                ini_revision(&self.revision_key, written, redacted != old)
+            };
             let unchanged = current_revision == base_revision;
             let refuse = |conflicts: Option<Vec<Value>>| {
                 let mut entry = json!({
@@ -531,20 +575,29 @@ impl HostApi<'_> {
                 }));
                 Err(format!("{file} changed since editing began"))
             };
+            if waiting && !unchanged {
+                return refuse(None);
+            }
             let next = match change {
                 ParsedIniBody::WholeFile(content) => {
                     if !unchanged {
                         return refuse(None);
                     }
                     let next = settings_file::keep_passwords(&content, &old).map_err(|why| format!("{file} was not replaced: {why}"))?;
+                    let changed_secrets = protected_values(&old).ne(protected_values(&next));
                     // Accept blank placeholders. Reject explicit secret values even if guessed correctly,
                     // and reject removing or moving a protected setting by omission.
                     #[cfg(target_os = "linux")]
                     if !caller.allows(operators::Set::Credentials)
-                        && (settings_file::without_passwords(&content) != content || protected_values(&old).ne(protected_values(&next)))
+                        && (settings_file::without_passwords(&content) != content || changed_secrets)
                     {
                         denied = true;
                         return Err("Editing private settings requires the credentials permission".into());
+                    }
+                    if changed_secrets {
+                        return Err(
+                            "Keep hidden settings in their original section and order. Use the credential controls to change them.".into(),
+                        );
                     }
                     next
                 }
@@ -577,6 +630,9 @@ impl HostApi<'_> {
                 }
             };
             settings_file::check_ini(file, &next)?;
+            if ini::encode_like(written, &next).len() as u64 > settings_file::MAX_INI_BYTES {
+                return Err(settings_file::TOO_LARGE.into());
+            }
             Ok(next)
         });
         if let Err(why) = stored {
@@ -595,7 +651,10 @@ impl HostApi<'_> {
             operator: caller.id.clone(),
             at_ms: self.clock.now_ms(),
         };
-        let view = ini_view(&self.revision_key, file, &bytes, exists, waiting, Some(&change));
+        let mut view = ini_view(&self.revision_key, file, &bytes, exists, waiting.is_some(), Some(&change));
+        if let Some(raw) = waiting {
+            view["revision"] = json!(overlay_revision(&self.revision_key, caller, &current, file, exists, &raw, &bytes));
+        }
         let revision = view["revision"].as_str().expect("INI revision is a string").to_owned();
         lock(&self.state)
             .ini_changes
@@ -1255,6 +1314,22 @@ mod tests {
     }
 
     #[test]
+    fn protected_occurrences_follow_the_setting_not_unrelated_lines() {
+        use super::protected_values;
+        use crate::settings_file;
+        let old = "[ServerSettings]\nServerPassword=hidden\nRate=1\n";
+        let next = settings_file::keep_passwords("[ServerSettings]\n; note\nRate=2\nServerPassword=\n", old).unwrap();
+        assert!(protected_values(old).eq(protected_values(&next)));
+        for altered in [
+            "[Other]\nServerPassword=hidden",
+            "[ServerSettings]\nServerPassword=other",
+            "[ServerSettings]\nRate=2",
+        ] {
+            assert!(protected_values(old).ne(protected_values(altered)));
+        }
+    }
+
+    #[test]
     fn host_files_ini_read_reports_revisions_and_hides_passwords() {
         with_fixture("files-ini-read", |api, engine, _, _| {
             fs::write(
@@ -1723,10 +1798,10 @@ mod tests {
             let served = read["content"].as_str().unwrap().to_owned();
             assert!(served.contains("Rate=5"), "the read serves the waiting text: {served}");
             let served_revision = read["revision"].as_str().unwrap().to_owned();
-            assert_eq!(
+            assert_ne!(
                 served_revision,
                 crate::host::sha256_hex(served.as_bytes()),
-                "the revision hashes what was served"
+                "a waiting revision also authenticates the underlying disk and queue"
             );
             assert_ne!(served_revision, disk);
 
@@ -1748,6 +1823,14 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), GAME, "nothing was written");
 
             // Changed from what the read served, it saves, and the queued value is kept.
+            fs::write(&path, GAME.replace("Rate=1", "Rate=77")).unwrap();
+            assert_ne!(revision(api, engine, "alpha", "gus"), served_revision);
+            expect_error(
+                save("stale-underlay", &served_revision, &served),
+                "409 Conflict",
+                "revision_conflict",
+            );
+            fs::write(&path, GAME).unwrap();
             let saved = expect(
                 save("whole-from-read", &served_revision, &served.replace("Speed=2", "Speed=3")),
                 "202 Accepted",

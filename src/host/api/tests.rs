@@ -12,6 +12,71 @@ const OTHER: &str = "Bearer synthetic-test-two";
 const HOST_ID: &str = "fixture-host";
 const BASE: &str = "/api/host/1";
 
+#[test]
+fn remote_mod_review_keeps_unknown_baselines_and_files_explicit() {
+    fixture(|api, engine, _| {
+        engine.config().servers[0].tool_access = crate::config::WATCH_ONLY;
+        let path = "/api/host/1/profiles/test-id/stats/mod-review";
+        let (_, body) = api.dispatch_authenticated(engine, "GET", path, "", Authentication::Legacy("test"), None);
+        assert_eq!(body["profileId"], "test-id");
+        assert_eq!(body["holdEmptyMods"], false);
+        assert_eq!(body["emptyModRisk"], false);
+        assert!(body["readyMods"].is_null());
+        assert!(body["installedFiles"].is_null());
+        assert!(body["notes"][0].as_str().unwrap().contains("No successful start"));
+    });
+}
+
+#[test]
+fn legacy_history_and_statistics_obey_per_server_visibility() {
+    fixture(|api, engine, _| {
+        for route in [
+            "stats/startup",
+            "stats/mod-review",
+            "stats/mod-requirements",
+            "stats/live",
+            "stats/1h",
+            "players/history",
+        ] {
+            let path = format!("{BASE}/profiles/test-id/{route}");
+            engine.config().servers[0].tool_access = 0;
+            let get = || api.dispatch_authenticated(engine, "GET", &path, "", Authentication::Legacy("test"), None);
+            assert_eq!(get().0, "404 Not Found", "{route}");
+            engine.config().servers[0].tool_access = crate::config::WATCH_ONLY;
+            assert_eq!(get().0, "200 OK", "{route}");
+        }
+    });
+}
+
+#[test]
+fn calendar_metadata_respects_visibility_and_keeps_profile_shape() {
+    fixture(|api, engine, _| {
+        let legacy = || {
+            api.dispatch_authenticated(engine, "GET", "/api/host/1/profiles", "", Authentication::Legacy("test"), None)
+                .1
+        };
+        engine.config().servers[0].tool_access = 0;
+        assert!(legacy()["schedules"].get("test-id").is_none());
+        {
+            let mut config = engine.config();
+            let server = &mut config.servers[0];
+            server.tool_access = crate::config::WATCH_ONLY;
+            server.cluster_id = "cluster-one".into();
+            server.restart_enabled = true;
+            server.restart_days = crate::schedule::ALL_DAYS;
+            server.next_wipe = Some("2027-01-01".into());
+        }
+        let list = legacy();
+        assert_eq!(list["scheduleVersion"], 1);
+        assert!(list["profiles"][0].get("schedule").is_none());
+        assert_eq!(list["schedules"]["test-id"]["canEdit"], false);
+        assert_eq!(list["schedules"]["test-id"]["clusterId"], "cluster-one");
+        assert_eq!(list["schedules"]["test-id"]["nextWipe"], "2027-01-01");
+        assert_eq!(list["schedules"]["test-id"]["deliveredRates"], json!({}));
+        assert!(list["hostTimeUtc"].is_string() && list["utcOffsetSeconds"].is_i64());
+    });
+}
+
 fn engine() -> Arc<Engine> {
     Engine::new(
         Config {

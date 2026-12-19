@@ -63,7 +63,7 @@ def cargo_checks(network, exe, env, args, *, image=RUST, platform=None):
                  "-e", "HUB_TEST_RCON_PASSWORD", "-e", "HUB_TEST_RCON_ADDR",
                  image, "cargo", "test", "--offline", "--locked", "--manifest-path",
                  "/work/tools/asa-compat/Cargo.toml", "--target-dir", "/tmp/target",
-                 "--quiet", "--", *args, env=env, timeout=420)  # the live test's own 180s wait, its two commands and a build
+                 "--quiet", "--", *args, env=env, timeout=540)  # includes up to 300s for the first roster plus the build
     print(output, flush=True)
     if not re.search(rf"test result: ok\. {'1' if '--exact' in args else '[1-9][0-9]*'} passed;", output):
         raise RuntimeError("Cargo did not run the requested tests")

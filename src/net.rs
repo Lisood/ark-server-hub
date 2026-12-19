@@ -35,7 +35,7 @@ impl Drop for IpProbe<'_> {
 
 /// Use the same trust as the Discord gateway for every outgoing HTTPS connection: Windows' own store
 /// through native-tls, and on Linux rustls with the bundled web roots, the only TLS built there (see Cargo.toml).
-fn platform_tls() -> ureq::tls::TlsConfig {
+pub(crate) fn platform_tls() -> ureq::tls::TlsConfig {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     #[cfg(windows)]
     let (provider, roots) = (TlsProvider::NativeTls, RootCerts::PlatformVerifier);
@@ -78,6 +78,21 @@ pub(crate) fn asset_get(
     allowed: impl Fn(&str) -> bool,
     timeout: Duration,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
+    asset_get_with(initial, allowed, timeout, AssetRequest::Normal)
+}
+
+pub(crate) enum AssetRequest<'a> {
+    Normal,
+    Project(Option<&'a str>),
+    ReleaseAsset,
+}
+
+pub(crate) fn asset_get_with(
+    initial: &str,
+    allowed: impl Fn(&str) -> bool,
+    timeout: Duration,
+    kind: AssetRequest<'_>,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
     let mut url = initial.to_owned();
     let start = Instant::now();
     for _ in 0..=3 {
@@ -85,9 +100,15 @@ pub(crate) fn asset_get(
             return Err("The download link isn't on a supported secure server.".into());
         }
         let left = timeout.checked_sub(start.elapsed()).ok_or("The download timed out.")?;
-        let response = direct_link_agent()
-            .get(&url)
-            .header("User-Agent", "ark-server-hub")
+        let mut request = direct_link_agent().get(&url).header("User-Agent", "ark-server-hub");
+        if url == initial {
+            request = match kind {
+                AssetRequest::Project(Some(tag)) => request.header("If-None-Match", tag),
+                AssetRequest::ReleaseAsset => request.header("Accept", "application/octet-stream"),
+                _ => request,
+            };
+        }
+        let response = request
             .config()
             .https_only(true)
             .timeout_global(Some(left))
@@ -97,6 +118,7 @@ pub(crate) fn asset_get(
             .map_err(|e| plain_error(&e))?;
         match response.status().as_u16() {
             200 => return Ok(response),
+            304 if matches!(kind, AssetRequest::Project(Some(_))) && url == initial => return Ok(response),
             301 | 302 | 303 | 307 | 308 => {
                 let location = response
                     .headers()

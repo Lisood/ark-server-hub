@@ -1,0 +1,53 @@
+DifficultyOffset	Raise this to increase wild creature levels and loot quality when no difficulty override is active.	Nitrado suggests 0.01 to 1.0. Defaults vary by configuration.	https://server.nitrado.net/en-US/guides/ark-survival-ascended-server-configuration-guide
+OverrideOfficialDifficulty	Sets difficulty directly. At 5, most wild creatures can spawn up to level 150.	0 turns off the override	https://nodemesh.app/guides/ark-server-settings
+MaxDifficulty	Requests difficulty 5 on supported maps. For a dedicated server, check OverrideOfficialDifficulty if wild levels stay low.	-	https://ark.wiki.gg/wiki/Difficulty
+DinoCountMultiplier	Raise this to populate the map with more wild creatures. Larger populations can add server load.	1 = normal population	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+DayCycleSpeedScale	Speeds up both day and night. Lower this to make the whole cycle last longer.	2 = half the cycle time	https://nodemesh.app/guides/ark-server-settings
+NightTimeSpeedScale	Raise this to shorten nights while keeping the daytime speed unchanged.	1 = normal night speed	https://ark.wiki.gg/wiki/Server_configuration
+DayTimeSpeedScale	Lower this to stretch out daylight while keeping the night speed unchanged.	1 = normal daylight speed	https://ark.wiki.gg/wiki/Server_configuration
+ShowFloatingDamageText	Shows damage numbers above targets when an attack lands.	-	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+EnablePvPGamma	Lets players use the gamma console command to adjust brightness in PvP.	-	https://ark.wiki.gg/wiki/Server_configuration
+DisablePvEGamma	Blocks the gamma console command in PvE. Leave this off to allow brightness adjustments.	-	https://ark.wiki.gg/wiki/Server_configuration
+SupplyCrateLootQualityMultiplier	Raise this to improve supply drop items that have quality tiers. Difficulty also affects the result.	Community guide suggests 1 to 5	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/Game.ini
+AllowCrateSpawnsOnTopOfStructures	Lets incoming supply crates land on buildings that would otherwise block the drop.	-	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+PvEAllowStructuresAtSupplyDrops	Lets players build near supply drop locations in PvE. Crates landing on buildings is a separate option.	-	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+GlobalItemDecompositionTimeMultiplier	Increase this to give players more time to recover dropped items and loot bags before they disappear.	1 = normal lifetime	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/Game.ini
+GlobalCorpseDecompositionTimeMultiplier	Increase this to keep dead survivors and creatures in the world longer.	1 = normal lifetime	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/Game.ini
+UseCorpseLifeSpanMultiplier	Scales how long corpses and dropped boxes remain. Check the effect on your ASA build before relying on it.	1 = normal lifetime	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/Game.ini
+GlobalSpoilingTimeMultiplier	Increase this to slow spoilage and keep perishable items usable longer.	2 = twice the time before spoilage	https://nodemesh.app/guides/ark-server-settings
+ClampItemSpoilingTimes	Caps spoil timers at each item's normal maximum. Check mods that extend freshness before enabling this.	-	https://ark.wiki.gg/wiki/Server_configuration
+XPMultiplier	Scales experience earned by survivors, tribes and tames. To change just one activity, adjust its own XP setting.	2 = twice the experience	https://nodemesh.app/guides/ark-server-settings
+KillXPMultiplier	Raise this to reward kills with more experience without increasing crafting or harvesting XP.	1 = unchanged kill XP	https://nodemesh.app/guides/ark-server-settings
+HarvestXPMultiplier	Adjusts experience earned from gathering resources. Harvest Amount controls the yield separately.	1 = unchanged harvesting XP	https://nodemesh.app/guides/ark-server-settings
+CraftXPMultiplier	Raise this to award more experience when players craft items.	1 = unchanged crafting XP	https://nodemesh.app/guides/ark-server-settings
+SpecialXPMultiplier	Scales experience from rewards the game classifies as special events.	1 = unchanged special XP	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/Game.ini
+GenericXPMultiplier	Raise this to increase passive experience earned over time, even between activities.	1 = unchanged passive XP	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/Game.ini
+PlayerCharacterHealthRecoveryMultiplier	Raise this to help injured survivors regain health faster.	1 = normal healing rate	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+PlayerCharacterStaminaDrainMultiplier	Lower this so survivors can keep sprinting or working longer before exhausting their stamina.	1 = normal stamina use	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+PlayerCharacterWaterDrainMultiplier	Lower this to make survivors thirsty less often.	1 = normal water use	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+PlayerCharacterFoodDrainMultiplier	Raise this for more frequent hunger, or lower it to make meals last longer.	1 = normal food use	https://nodemesh.app/guides/ark-server-settings
+PreventDiseases	Stops survivors from contracting diseases such as Swamp Fever.	-	https://ark.wiki.gg/wiki/Server_configuration
+NonPermanentDiseases	Clears persistent diseases when a survivor respawns. Survivors can still catch them again.	-	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+PlayerDamageMultiplier	Scales the damage survivors deal with their attacks. Raise it to make players hit harder.	1 = normal damage dealt	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+PlayerResistanceMultiplier	Lower values make players tougher. Higher values make them take more damage from attacks.	0.5 = half the damage taken	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+bUseCorpseLocator	Marks a survivor's last body with a green beam to help them find their gear after respawning.	-	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/Game.ini
+PreventSpawnAnimations	Skips the wake-up animation when survivors spawn or respawn.	-	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/GameUserSettings.ini
+bAllowUnlimitedRespecs	Lets survivors use Mindwipe Tonic again without waiting through its usual 24-hour cooldown.	-	https://github.com/Arkobat/ArkServerSettings/blob/master/SurvivalAscended/Default/Game.ini
+bAllowSpeedLeveling	Lets survivors and non-flying creatures spend level-up points on movement speed. Flyers also need flyer speed leveling enabled.	-	https://ark.wiki.gg/wiki/Server_configuration
+PlayerBaseStatMultipliers[0]	Scales the starting health of new survivors.	1 = normal starting value	https://server.nitrado.net/en-US/guides/ark-survival-ascended-player-stats-per-level-guide
+PlayerBaseStatMultipliers[1]	Scales the starting stamina of new survivors.	1 = normal starting value	https://server.nitrado.net/en-US/guides/ark-survival-ascended-player-stats-per-level-guide
+PlayerBaseStatMultipliers[2]	Scales how much torpor a new survivor can take before passing out.	1 = normal starting value	https://server.nitrado.net/en-US/guides/ark-survival-ascended-player-stats-per-level-guide
+PlayerBaseStatMultipliers[3]	Scales the starting oxygen capacity of new survivors.	1 = normal starting value	https://server.nitrado.net/en-US/guides/ark-survival-ascended-player-stats-per-level-guide
+PlayerBaseStatMultipliers[4]	Scales the starting food capacity of new survivors.	1 = normal starting value	https://server.nitrado.net/en-US/guides/ark-survival-ascended-player-stats-per-level-guide
+PlayerBaseStatMultipliers[5]	Scales the starting water capacity of new survivors.	1 = normal starting value	https://server.nitrado.net/en-US/guides/ark-survival-ascended-player-stats-per-level-guide
+PlayerBaseStatMultipliers[7]	Scales the starting carrying capacity of new survivors.	1 = normal starting value	https://server.nitrado.net/en-US/guides/ark-survival-ascended-player-stats-per-level-guide
+PerLevelStatsMultiplier_Player[0]	Scales how much maximum health a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[1]	Scales how much maximum stamina a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[3]	Scales how much oxygen a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[4]	Scales how much food capacity a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[5]	Scales how much water capacity a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[7]	Scales how much carrying capacity a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[8]	Scales how much melee damage a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[9]	Scales how much movement speed a survivor gains for each point spent on that stat. Enable speed leveling first.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[10]	Scales how much fortitude a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+PerLevelStatsMultiplier_Player[11]	Scales how much crafting skill a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration

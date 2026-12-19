@@ -46,7 +46,18 @@ unsafe extern "system" {
 }
 
 pub(super) fn create(path: &Path) -> io::Result<File> {
+    create_with(path, false)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn temporary(path: &Path) -> io::Result<File> {
+    create_with(path, true)
+}
+
+fn create_with(path: &Path, temporary: bool) -> io::Result<File> {
     const GENERIC_READ_WRITE: u32 = 0xc000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
     const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     let name = crate::paths::wide_path(&crate::paths::resolved_name(path)?)?;
@@ -67,11 +78,11 @@ pub(super) fn create(path: &Path) -> io::Result<File> {
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
-            GENERIC_READ_WRITE,
+            GENERIC_READ_WRITE | if temporary { DELETE } else { 0 },
             0,
             std::ptr::from_ref(&security).cast(),
             CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
+            if temporary { DELETE_ON_CLOSE } else { FILE_ATTRIBUTE_NORMAL },
             null_mut(),
         )
     };
@@ -85,7 +96,7 @@ pub(super) fn create(path: &Path) -> io::Result<File> {
 }
 
 /// Some filesystems accept the descriptor on creation without storing permissions.
-pub(super) fn verify(file: &File) -> io::Result<()> {
+pub(crate) fn verify(file: &File) -> io::Result<()> {
     const SE_FILE_OBJECT: i32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 4;
     const SE_DACL_PROTECTED: u16 = 0x1000;

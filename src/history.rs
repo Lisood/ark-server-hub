@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+mod markers;
+pub(crate) use markers::{Kind, Marker};
 
 /// How often a running server is sampled.
 pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(60);
@@ -132,6 +134,8 @@ pub(crate) struct Point {
 /// A server's history over one range, in Unix seconds.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Chart {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     pub from: i64,
     pub to: i64,
     /// The seconds each point stands for.
@@ -156,6 +160,14 @@ impl Chart {
             && self.to >= seconds
             && self.to <= i64::MAX - step
             && self.from == (self.to - seconds) / step * step
+            && self.markers.len() <= 501
+            && self.markers.iter().all(|m| {
+                (self.to - seconds..=self.to).contains(&m.at)
+                    && m.burst
+                        .is_none_or(|(first, count)| (2..=12000).contains(&count) && (self.to - seconds..=m.at).contains(&first))
+                    && m.duration.is_none_or(|s| m.kind == Kind::Ready && s <= KEEP_FOR as u64)
+            })
+            && self.markers.windows(2).all(|pair| pair[0].at >= pair[1].at)
             && self.points.len() <= CHART_POINTS + 1
             && self.points.len() as u64 <= self.samples
             && self.points.is_empty() == (self.samples == 0)
@@ -222,6 +234,7 @@ pub(crate) struct History {
     path: Mutex<Option<PathBuf>>,
     /// Removed servers whose rows are still to go. Its own lock, as removal holds the settings and live locks.
     forget: Mutex<Vec<String>>,
+    pending: Mutex<std::collections::VecDeque<(String, Marker)>>,
     next: Mutex<Option<Instant>>,
     #[cfg(test)]
     pub(crate) before_write: Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -280,7 +293,9 @@ impl History {
     pub(crate) fn record(&self, at: i64, samples: &[(String, Sample)]) {
         let forget = std::mem::take(&mut *lock(&self.forget));
         let samples: Vec<_> = samples.iter().filter(|(id, _)| !forget.contains(id)).collect();
-        if samples.is_empty() && forget.is_empty() {
+        let mut pending = std::mem::take(&mut *lock(&self.pending));
+        pending.retain(|(endpoint, _)| !forget.contains(endpoint));
+        if samples.is_empty() && forget.is_empty() && pending.is_empty() {
             return;
         }
         #[cfg(test)]
@@ -296,6 +311,7 @@ impl History {
                     .query_row("SELECT id FROM servers WHERE endpoint = ?1", [endpoint], |row| row.get(0))
                     .optional()?;
                 let Some(id) = id else { continue };
+                tx.execute("DELETE FROM markers WHERE server = ?1", [id])?;
                 if delete_oldest(&tx, id, i64::MAX, STEP)? == STEP as usize {
                     unfinished.push(endpoint.clone());
                 } else {
@@ -325,6 +341,7 @@ impl History {
                     ],
                 )?;
             }
+            markers::write(&tx, &pending)?;
             tx.commit()?;
             Ok((unfinished, made_room))
         });
@@ -346,6 +363,10 @@ impl History {
             Err(error) => {
                 // Tried again with the next sample, with what was removed meanwhile.
                 lock(&self.forget).extend(forget);
+                let mut newer = lock(&self.pending);
+                pending.append(&mut newer);
+                *newer = pending.split_off(pending.len().saturating_sub(markers::MAX_PENDING));
+                drop(newer);
                 if !self.failing.swap(true, Ordering::AcqRel) {
                     crate::engine::write_app_log_as(
                         crate::engine::LogLevel::Warning,
@@ -397,6 +418,7 @@ impl History {
                     .query_row("SELECT id FROM servers WHERE endpoint = ?1", [endpoint], |row| row.get(0))
                     .optional()?;
                 let Some(id) = id else { return Ok(()) };
+                chart.markers = markers::read(&tx, id, since, now)?;
                 let mut buckets = tx.prepare_cached(
                     "SELECT (at - ?2) / ?3, count(*), max(players), total(players), max(cpu_tenths), total(cpu_tenths),
                             max(memory), total(memory)
@@ -454,6 +476,7 @@ fn delete_oldest(tx: &Connection, id: i64, before: i64, most: i64) -> rusqlite::
 /// Trims every server's samples, those of servers removed some other way included: older than `KEEP_FOR`,
 /// more than a day ahead of `now` (a clock that was wrong), and past `MAX_ROWS`. A server left with none goes.
 fn prune(tx: &Connection, now: i64) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM markers WHERE at < ?1 OR at > ?2", params![now - KEEP_FOR, now + DAY])?;
     let ids: Vec<i64> = tx
         .prepare_cached("SELECT id FROM servers")?
         .query_map([], |row| row.get(0))?
@@ -470,7 +493,10 @@ fn prune(tx: &Connection, now: i64) -> rusqlite::Result<()> {
         if rows >= MAX_ROWS {
             delete_oldest(tx, id, i64::MAX, (rows + 1 - MAX_ROWS).min(STEP))?;
         } else if rows == 0 {
-            tx.execute("DELETE FROM servers WHERE id = ?1", [id])?;
+            tx.execute(
+                "DELETE FROM servers WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM markers WHERE server = ?1)",
+                [id],
+            )?;
         }
     }
     Ok(())
@@ -482,6 +508,13 @@ fn make_room(tx: &Connection) -> rusqlite::Result<bool> {
     let pages = |name: &str| tx.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
     let (used, most) = (pages("page_count")? - pages("freelist_count")?, pages("max_page_count")?);
     if used * 10 < most * 9 {
+        return Ok(false);
+    }
+    tx.execute(
+        "DELETE FROM markers WHERE rowid IN (SELECT rowid FROM markers ORDER BY at LIMIT ?1)",
+        [STEP],
+    )?;
+    if (pages("page_count")? - pages("freelist_count")?) * 10 < most * 9 {
         return Ok(false);
     }
     let ids: Vec<i64> = tx
@@ -573,6 +606,8 @@ fn connect(path: &Path, max_bytes: i64) -> rusqlite::Result<Connection> {
             ))
         }
     }
+    // Additive v1 extension. Older Hub builds discard databases with an unknown version.
+    markers::migrate(&db)?;
     Ok(db)
 }
 

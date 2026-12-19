@@ -10,6 +10,9 @@ use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) mod breeding;
+pub(crate) mod calendar;
+mod recovery;
 mod server_tools;
 
 const MAX_HEADER_LINES: usize = 64;
@@ -64,6 +67,10 @@ const HELP: &[(&str, &str, &str)] = &[
     ("GET", "/api/v1/servers", "List the servers with their state, players, installed and latest build. Each id is permanent and stays with its server when others are removed; positions are never ids"),
     ("GET", "/api/v1/servers/{id}", "Describe one server, with its installed build, the latest build and whether an update is available. {id} is the id from the list, exactly; folder names and positions are not accepted"),
     ("GET", "/api/v1/servers/{id}/backups", "List a server's backups"),
+    ("POST", "/api/v1/servers/{id}/backups/{file}/test", "Test a local backup without restoring it. Repeat with ?job= and the returned job ID to read progress."),
+    ("GET", "/api/v1/servers/{id}/breeding", "Preview breeding times using the server's rates or hypothetical hatch, growth, interval and amount values."),
+    ("GET", "/api/v1/servers/{id}/calendar", "Review upcoming events and public guide data on the host clock."),
+    ("GET", "/api/v1/servers/{id}/startup", "Review startup changes, resolved mod order and the optional empty-list hold."),
     ("POST", "/api/v1/servers/{id}/backups/{file}/restore", "Restore this server's world while stopped. For another server's or a legacy backup, explicitly send {\"allowOtherServer\":true}."),
     ("POST", "/api/v1/servers/{id}/start", "Start a server"),
     ("POST", "/api/v1/servers/{id}/stop", "Stop a server. Optional minutes and reason. Set confirmManualCountdown to true to require minutes to match the current manualCountdownMinutes"),
@@ -111,7 +118,21 @@ const LOCKOUT: Duration = Duration::from_secs(5 * 60);
 pub const MIN_LAN_PASSWORD: usize = 12;
 /// Far longer than anyone types, and far inside the request size limit, so a password always fits.
 const MAX_PASSWORD: usize = 1024;
-const PAGE: &str = include_str!("../assets/web.html");
+// Fold the dashboard modules into the single script covered by the existing CSP hash.
+static PAGE: LazyLock<String> = LazyLock::new(|| {
+    include_str!("../assets/web.html").replace(
+        "/* HUB_OPERATIONS */",
+        concat!(
+            include_str!("../assets/operations.js"),
+            "\n",
+            include_str!("../assets/breeding.js"),
+            "\n",
+            include_str!("../assets/calendar.js"),
+            "\n",
+            include_str!("../assets/recovery.js")
+        ),
+    )
+});
 
 /// Why the web page couldn't log in with this password, if it can't. The page sends it in a header,
 /// and a browser only puts printable ASCII there and drops spaces at either end, so anything else
@@ -1528,7 +1549,7 @@ fn exchange_kept(
                 crate::hashing::to_base64(digest.as_ref())
             )
         });
-        respond_page(stream, head, &KIND, PAGE)?;
+        respond_page(stream, head, &KIND, &PAGE)?;
         return Ok(false);
     }
     // Every loopback address is one client, so a local process can't get a new lockout counter by changing its own address.
@@ -1669,7 +1690,10 @@ fn exchange_kept(
     let auth = operator.as_ref().map(|key| key.dashboard_auth());
     #[cfg(not(target_os = "linux"))]
     let auth = None;
-    match route_access(&request, engine, false, false, auth) {
+    let may_approve = !watch_only;
+    #[cfg(target_os = "linux")]
+    let may_approve = may_approve && operator.as_ref().is_none_or(|key| key.configures());
+    match route_access(&request, engine, false, false, may_approve, auth) {
         Some(Ok(json)) => {
             // A pending action hasn't finished or been confirmed yet.
             let status = if json["status"].as_str().is_some_and(pending_status) {
@@ -2650,6 +2674,7 @@ fn dashboard_post(path: &str) -> bool {
             _,
             "start" | "stop" | "restart" | "update" | "kill" | "cancel"
         ] | ["api", "v1", "servers", _, "players", _, "kick"]
+            | ["api", "v1", "servers", _, "backups", _, "test"]
     )
 }
 
@@ -2686,7 +2711,7 @@ pub(crate) fn dispatch(engine: &Arc<Engine>, method: &str, path: &str, body: &st
         body: body.into(),
         keep_alive: false,
     };
-    match route_access(&request, engine, !administrator, administrator, None) {
+    match route_access(&request, engine, !administrator, administrator, administrator, None) {
         Some(Ok(body)) => (
             if body["status"].as_str().is_some_and(pending_status) {
                 202
@@ -2702,7 +2727,7 @@ pub(crate) fn dispatch(engine: &Arc<Engine>, method: &str, path: &str, body: &st
 
 #[cfg(test)]
 fn route_with(request: &Request, engine: &Arc<Engine>, pipe: bool) -> Option<Reply> {
-    route_access(request, engine, pipe, false, None)
+    route_access(request, engine, pipe, false, false, None)
 }
 
 fn route_access(
@@ -2710,6 +2735,7 @@ fn route_access(
     engine: &Arc<Engine>,
     pipe: bool,
     administrator: bool,
+    may_approve: bool,
     auth: Option<crate::engine::RestartAuth>,
 ) -> Option<Reply> {
     let (parts, query) = path_parts(&request.path);
@@ -2806,6 +2832,52 @@ fn route_access(
     }
     match (method, rest) {
         ("GET", []) => Some(server_details(engine, target, pipe)),
+        ("GET", ["startup"]) if !pipe => {
+            let changes: Vec<_> = engine.startup_comparison(&server).into_iter().take(512).collect();
+            let next_mods = crate::launch::resolved_mods(&crate::launch::arguments(&server));
+            let ready_mods = engine.last_ready_mods(&server);
+            let empty_mod_risk = engine.empty_mod_risk(&server);
+            let Some((_, current, _)) = server_index(engine, id)
+                .filter(|(_, s, _)| s.endpoint == server.endpoint && s.map == server.map && s.folder == server.folder)
+            else {
+                return Some(Err(no_server(id)));
+            };
+            let empty_start_revision = (may_approve && (administrator || auth.is_some() || crate::ipc::controls(&current)))
+                .then(|| engine.empty_start_revision(&current))
+                .flatten();
+            Some(Ok(json!({
+                "id": target.id,
+                "changes": changes,
+                "nextMods": next_mods,
+                "readyMods": ready_mods,
+                "holdEmptyMods": server.hold_empty_mods,
+                "emptyModRisk": empty_mod_risk,
+                "emptyStartRevision": empty_start_revision,
+            })))
+        }
+        ("GET", [action @ ("breeding" | "calendar")]) if !pipe => {
+            let result = if *action == "breeding" {
+                breeding::preview(&server, query)
+            } else {
+                calendar::preview(engine, index, &server)
+            };
+            if server_index(engine, id)
+                .is_none_or(|(_, s, _)| s.endpoint != server.endpoint || s.map != server.map || s.folder != server.folder)
+            {
+                return Some(Err(no_server(id)));
+            }
+            Some(
+                result
+                    .map(|mut value| {
+                        value["id"] = target.id.into();
+                        value
+                    })
+                    .map_err(|why| target.refuse(BAD_REQUEST, "preview_unavailable", action, why)),
+            )
+        }
+        ("POST", ["backups", file, "test"]) if !pipe && request.body.is_empty() => {
+            Some(recovery::test(engine, index, &server, &decoded(file), query))
+        }
         ("GET", [action @ ("log" | "health")]) if pipe || administrator => Some(
             crate::ipc::server_read(engine, index, &server, &name, action, query, administrator)
                 .ok_or_else(|| target.refuse(CONFLICT, "server_changed", action, "The server changed. Refresh the server list.")),
@@ -2864,6 +2936,9 @@ fn history(engine: &Engine, target: Target, asked: &str, query: &str, pipe: bool
         )
     })?;
     let mut reply = chart.to_json(range);
+    if !pipe && crate::ipc::query_value(query, "events") == Some("1") {
+        reply["events"] = chart.markers.iter().map(|m| json!({"at":m.at, "label":m.description()})).collect();
+    }
     reply["id"] = target.id.into();
     Ok(reply)
 }
@@ -3412,7 +3487,10 @@ mod tests {
             "GET /? HTTP/1.1\r\n\r\n",
         ] {
             let reply = page_reply(wire, true);
-            assert!(reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with(PAGE), "{wire:?}");
+            assert!(
+                reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with(PAGE.as_str()),
+                "{wire:?}"
+            );
             assert!(reply.contains("\r\nCache-Control: no-store\r\n"));
         }
         let head = page_reply("HEAD / HTTP/1.1\r\n\r\n", true);
@@ -4749,6 +4827,25 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
     }
 
     #[test]
+    fn startup_read_is_bound_to_the_server_and_legacy_edits_cannot_change_the_hold() {
+        let engine = engine();
+        let id = api_id(&engine.config().servers, 0);
+        let path = format!("/api/v1/servers/{id}");
+        let get = || route(&request("GET", &format!("{path}/startup"), ""), &engine).unwrap().unwrap();
+        let before = get();
+        assert_eq!(before["id"], id);
+        assert_eq!(before["holdEmptyMods"], false);
+        assert!(before["readyMods"].is_null());
+        assert_eq!(before["emptyModRisk"], false);
+        let set = |body: &str| route(&request("POST", &format!("{path}/mods"), body), &engine).unwrap();
+        assert!(set(r#"{"holdEmptyMods":true,"add":[9]}"#).is_err());
+        assert!(set(r#"{"holdEmptyMods":true,"force":true}"#).is_err());
+        assert!(set(r#"{"holdEmptyMods":true}"#).is_err());
+        assert!(engine.server(0).unwrap().mods.is_empty());
+        assert_eq!(get()["holdEmptyMods"], false);
+    }
+
+    #[test]
     fn a_tool_schedule_edit_is_checked_against_the_schedule_it_changes() {
         let control = (crate::config::TOOL_ACCESS.len() - 1) as u8;
         let folder = std::env::temp_dir().join(crate::config::new_id()).to_string_lossy().into_owned();
@@ -6044,6 +6141,8 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
         );
         assert_eq!(body["latest"], json!({ "players": 3.0, "cpu": 12.5, "memory": 4096.0 }));
         assert_eq!(body_of(&get("/api/v1/servers/north/history"))["range"], "24h", "a day unless asked");
+        let extended = body_of(&get("/api/v1/servers/north/history?range=1h&events=1"));
+        assert!(extended["events"].as_array().is_some_and(|events| events.len() <= 501));
         for bad in ["2h", "1H", "", "24h%20", "-1h"] {
             let reply = get(&format!("/api/v1/servers/north/history?range={bad}"));
             assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad}: {reply}");
@@ -6237,5 +6336,346 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
         assert!(reply.contains("X-Content-Type-Options: nosniff\r\n"), "{reply}");
         assert!(reply.contains("Cache-Control: no-store\r\n"), "{reply}");
         lock(&FAILURES).remove(&"198.51.100.70".parse().unwrap());
+    }
+
+    fn https_exchange(
+        engine: &Arc<Engine>,
+        tls: &Arc<rustls::ServerConfig>,
+        certificate: &[u8],
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> String {
+        let (address, server) = one_connection(engine.clone(), Some(tls.clone()), REQUEST_LIMIT);
+        let auth = token.map_or_else(String::new, |token| format!("Authorization: Bearer {token}\r\n"));
+        let length = if method == "POST" || !body.is_empty() {
+            format!("Content-Length: {}\r\n", body.len())
+        } else {
+            String::new()
+        };
+        let wire = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}{length}Connection: close\r\n\r\n{body}");
+        let reply = https(address, "localhost", trusting(certificate), &wire).unwrap();
+        server.join().unwrap().unwrap();
+        reply
+    }
+
+    #[test]
+    fn o1_to_o10_web_endpoints_enforce_http_auth_watch_only_and_host_boundaries() {
+        let root = crate::paths::TestDir::new("hub-web-o1-o10-http");
+        let backups_dir = root.join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let (engine, watch, control) = keyed_engine();
+        {
+            let mut config = engine.config();
+            config.servers = vec![
+                Server {
+                    endpoint: "alpha".into(),
+                    name: "Alpha".into(),
+                    map: "Island_WP".into(),
+                    folder: root.to_string_lossy().into_owned(),
+                    backup_dir: backups_dir.to_string_lossy().into_owned(),
+                    mods: vec![111, 222],
+                    dev_mods: vec![222],
+                    tool_access: CONTROL,
+                    rcon_password: "synthetic-rcon-secret".into(),
+                    server_password: "synthetic-join-secret".into(),
+                    webhook_url: "https://example.invalid/hook-secret".into(),
+                    ..Server::default()
+                },
+                Server {
+                    endpoint: "hidden".into(),
+                    name: "Hidden".into(),
+                    map: "Island_WP".into(),
+                    folder: root.to_string_lossy().into_owned(),
+                    backup_dir: backups_dir.to_string_lossy().into_owned(),
+                    tool_access: 0,
+                    ..Server::default()
+                },
+            ];
+            let mut live = engine.live();
+            live.resize_with(config.servers.len(), Live::default);
+        }
+        let ini_dir = engine.server(0).unwrap().ini_dir();
+        std::fs::create_dir_all(&ini_dir).unwrap();
+        std::fs::write(
+            ini_dir.join("Game.ini"),
+            "[/Script/ShooterGame.ShooterGameMode]\nBabyMatureSpeedMultiplier=4\nPrivateKey=synthetic-ini-secret\n",
+        )
+        .unwrap();
+        let backups_dir = engine.config().servers[0].backups_dir();
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let alpha_zip = "Island_WP_25.11.2026_13.04.00_Manual.zip";
+        let hidden_zip = "Island_WP_25.11.2026_13.05.00_Manual.zip";
+        backup::zip_of(
+            &backups_dir.join(alpha_zip),
+            [("Island_WP.ark", "save")],
+            Some("ArkServerHub backup v1 owner=alpha".into()),
+            zip::write::SimpleFileOptions::default(),
+        );
+        backup::zip_of(
+            &backups_dir.join(hidden_zip),
+            [("Island_WP.ark", "save")],
+            Some("ArkServerHub backup v1 owner=hidden".into()),
+            zip::write::SimpleFileOptions::default(),
+        );
+        engine.history.keep_at(root.join("history.db"));
+        engine.history.mark("alpha", crate::history::Kind::Start);
+        let sample = crate::history::Sample {
+            players: 2,
+            cpu: 10.0,
+            memory: 2048,
+        };
+        engine.history.record(
+            chrono::Utc::now().timestamp() - 60,
+            &[("alpha".into(), sample), ("hidden".into(), sample)],
+        );
+
+        let identity = crate::tls::tests::throwaway();
+        let tls = identity.server_config().unwrap();
+        let call = |method: &str, path: &str, token: Option<&str>, body: &str| {
+            https_exchange(&engine, &tls, &identity.certificate, method, path, token, body)
+        };
+
+        // Unauthenticated requests are rejected before reaching any new endpoint.
+        let unauth = call("GET", "/api/v1/servers/alpha/startup", None, "");
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{unauth}");
+
+        // Watch-only keys may read O1/O2/O3/O5/O7/O8/O9 /api/v1 projections without leaking secrets.
+        let original = engine.server(0).unwrap();
+        {
+            let mut config = engine.config();
+            let server = &mut config.servers[0];
+            server.mods.clear();
+            server.dev_mods.clear();
+            server.hold_empty_mods = true;
+            engine.seed_modded_ready_run(server);
+        }
+        let allowed = call("GET", "/api/v1/servers/alpha/startup", Some(&control), "");
+        assert!(body_of(&allowed)["emptyStartRevision"].is_string(), "{allowed}");
+        let startup = call("GET", "/api/v1/servers/alpha/startup", Some(&watch), "");
+        assert!(startup.starts_with("HTTP/1.1 200 OK\r\n"), "{startup}");
+        let startup_json = body_of(&startup);
+        assert_eq!(startup_json["id"], "alpha");
+        assert!(startup_json["emptyStartRevision"].is_null());
+        assert!(startup_json["nextMods"].is_array());
+        engine.config().servers[0].tool_access = WATCH_ONLY;
+        let restricted = call("GET", "/api/v1/servers/alpha/startup", Some(&control), "");
+        assert!(restricted.starts_with("HTTP/1.1 200 OK\r\n"), "{restricted}");
+        assert!(body_of(&restricted)["emptyStartRevision"].is_null());
+        engine.config().servers[0] = original;
+
+        let breeding = call("GET", "/api/v1/servers/alpha/breeding?growth=8&species=1", Some(&watch), "");
+        assert!(breeding.starts_with("HTTP/1.1 200 OK\r\n"), "{breeding}");
+        let breeding_json = body_of(&breeding);
+        assert_eq!(breeding_json["id"], "alpha");
+        assert_eq!(breeding_json["scenarios"][0]["rates"][1], 4.0);
+        assert_eq!(breeding_json["scenarios"][2]["rates"][1], 8.0);
+        assert!(!breeding.contains("synthetic-"));
+
+        let calendar = call("GET", "/api/v1/servers/alpha/calendar", Some(&watch), "");
+        assert!(calendar.starts_with("HTTP/1.1 200 OK\r\n"), "{calendar}");
+        let calendar_json = body_of(&calendar);
+        assert_eq!(calendar_json["id"], "alpha");
+        assert_eq!(calendar_json["map"], "Island_WP");
+        assert_eq!(calendar_json["mods"], json!(["111"]));
+        assert!(!calendar.contains("synthetic-"));
+
+        let history = call("GET", "/api/v1/servers/alpha/history?range=1h&events=1", Some(&watch), "");
+        assert!(history.starts_with("HTTP/1.1 200 OK\r\n"), "{history}");
+        let history_json = body_of(&history);
+        assert!(history_json["events"].as_array().is_some_and(|events| !events.is_empty()));
+
+        // Watch-only keys cannot POST to any new /api/v1 route or reach any O1-O10 /api/host/ route.
+        let test_path = format!("/api/v1/servers/alpha/backups/{alpha_zip}/test");
+        for path in [
+            "/api/v1/servers/alpha/startup".to_string(),
+            "/api/v1/servers/alpha/breeding".into(),
+            "/api/v1/servers/alpha/calendar".into(),
+            test_path.clone(),
+            format!("{test_path}?job=0123456789abcdef"),
+            format!("{test_path}?cancel=0123456789abcdef"),
+        ] {
+            let reply = call("POST", &path, Some(&watch), "");
+            assert!(watch_refused(&reply), "POST {path}: {reply}");
+        }
+        for (method, path, body) in [
+            ("GET", "/api/host/1/profiles", ""),
+            ("GET", "/api/host/1/profiles/alpha/stats/startup", ""),
+            ("GET", "/api/host/1/profiles/alpha/stats/mod-review", ""),
+            ("GET", "/api/host/1/profiles/alpha/stats/mod-requirements", ""),
+            ("GET", "/api/host/1/profiles/alpha/players/history", ""),
+            ("GET", "/api/host/1/profiles/alpha/ini?file=game", ""),
+            ("POST", "/api/host/1/players/investigate", "{}"),
+            ("POST", "/api/host/1/profiles/alpha/mods/copy", "{}"),
+            ("POST", "/api/host/1/profiles/alpha/mods/update", "{}"),
+            ("POST", "/api/host/1/profiles/alpha/start", "{}"),
+            ("POST", "/api/host/1/profiles/alpha/ini", "{}"),
+        ] {
+            let reply = call(method, path, Some(&watch), body);
+            assert!(
+                watch_refused(&reply) && reply.contains("needs a key set to Control"),
+                "{method} {path}: {reply}"
+            );
+        }
+
+        // O4 web backup test rejects GET and non-empty POST bodies, runs with Control, and rejects other owners.
+        assert!(call("GET", &test_path, Some(&control), "").starts_with("HTTP/1.1 404 "));
+        assert!(call("POST", &test_path, Some(&control), "{}").starts_with("HTTP/1.1 404 "));
+        let start_job = |path: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let reply = call("POST", path, Some(&control), "");
+                if reply.starts_with("HTTP/1.1 409 ") && reply.contains("\"error\":\"test_busy\"") && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                assert!(reply.starts_with("HTTP/1.1 202 Accepted\r\n"), "{path}: {reply}");
+                return body_of(&reply)["jobId"].as_str().unwrap().to_owned();
+            }
+        };
+        let wait_job = |path: &str, job_id: &str| {
+            let poll = format!("{path}?job={job_id}");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let reply = call("POST", &poll, Some(&control), "");
+                assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{poll}: {reply}");
+                let json = body_of(&reply);
+                if json["status"] != "running" {
+                    return json;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let job_id = start_job(&test_path);
+        // A Watch-only key cannot poll or cancel an active Control job; another server cannot poll it either.
+        assert!(watch_refused(&call("POST", &format!("{test_path}?job={job_id}"), Some(&watch), "")));
+        assert!(watch_refused(&call(
+            "POST",
+            &format!("{test_path}?cancel={job_id}"),
+            Some(&watch),
+            ""
+        )));
+        let wrong_server = call(
+            "POST",
+            &format!("/api/v1/servers/hidden/backups/{alpha_zip}/test?job={job_id}"),
+            Some(&control),
+            "",
+        );
+        assert!(wrong_server.starts_with("HTTP/1.1 404 Not Found\r\n"), "{wrong_server}");
+        let done = wait_job(&test_path, &job_id);
+        assert_eq!(
+            (&done["status"], &done["verified"], &done["files"]),
+            (&json!("completed"), &json!(true), &json!(1))
+        );
+        assert!(!done.to_string().contains(alpha_zip));
+
+        // Testing a backup tagged for a different (hidden) profile in the shared backup directory fails ownership.
+        let hidden_test_path = format!("/api/v1/servers/alpha/backups/{hidden_zip}/test");
+        let foreign_job = start_job(&hidden_test_path);
+        let foreign = wait_job(&hidden_test_path, &foreign_job);
+        assert_eq!((&foreign["status"], &foreign["verified"]), (&json!("failed"), &json!(false)));
+
+        // Downgrading the Control key to Watch-only takes effect immediately on the next request.
+        engine.config().api_keys[1].access = WATCH_ONLY;
+        assert!(watch_refused(&call(
+            "POST",
+            &format!("{test_path}?job={job_id}"),
+            Some(&control),
+            "",
+        )));
+    }
+
+    #[test]
+    fn o1_to_o10_pipe_and_startup_recheck_hide_restricted_or_removed_profiles() {
+        let root = crate::paths::TestDir::new("hub-web-o1-o10-pipe");
+        let backups_dir = root.join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let make = |endpoint: &str, tool_access: u8| Server {
+            endpoint: endpoint.into(),
+            name: endpoint.into(),
+            map: "Island_WP".into(),
+            folder: root.to_string_lossy().into_owned(),
+            backup_dir: backups_dir.to_string_lossy().into_owned(),
+            tool_access,
+            ..Server::default()
+        };
+        let engine = Engine::new(
+            crate::config::Config {
+                servers: vec![make("hidden", 0), make("watch", WATCH_ONLY), make("control", CONTROL)],
+                no_save: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let backups_dir = engine.config().servers[2].backups_dir();
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let alpha_zip = "Island_WP_25.11.2026_13.04.00_Manual.zip";
+        let hidden_zip = "Island_WP_25.11.2026_13.05.00_Manual.zip";
+        backup::zip_of(
+            &backups_dir.join(alpha_zip),
+            [("Island_WP.ark", "save")],
+            Some("ArkServerHub backup v1 owner=control".into()),
+            zip::write::SimpleFileOptions::default(),
+        );
+        backup::zip_of(
+            &backups_dir.join(hidden_zip),
+            [("Island_WP.ark", "save")],
+            Some("ArkServerHub backup v1 owner=hidden".into()),
+            zip::write::SimpleFileOptions::default(),
+        );
+        engine.history.keep_at(root.join("history.db"));
+        engine.history.mark("hidden", crate::history::Kind::Start);
+        engine.history.mark("watch", crate::history::Kind::Start);
+        let sample = crate::history::Sample {
+            players: 1,
+            cpu: 5.0,
+            memory: 1024,
+        };
+        engine.history.record(
+            chrono::Utc::now().timestamp() - 60,
+            &[("hidden".into(), sample), ("watch".into(), sample)],
+        );
+
+        let missing = dispatch(&engine, "GET", "/api/v1/servers/hidden", "", false);
+        assert_eq!((missing.0, missing.1["error"].as_str()), (404, Some("server_not_found")));
+        let hidden_test = format!("/api/v1/servers/hidden/backups/{hidden_zip}/test");
+        for (method, path) in [
+            ("GET", "/api/v1/servers/hidden/startup"),
+            ("GET", "/api/v1/servers/hidden/breeding"),
+            ("GET", "/api/v1/servers/hidden/calendar"),
+            ("GET", "/api/v1/servers/hidden/history?range=1h&events=1"),
+            ("GET", "/api/v1/servers/hidden/checks"),
+            ("POST", hidden_test.as_str()),
+        ] {
+            assert_eq!(dispatch(&engine, method, path, "", false), missing, "{method} {path}");
+        }
+
+        // Watch-only tool server cannot POST backup tests and gets no web-only history events overlay.
+        let (status, body) = dispatch(
+            &engine,
+            "POST",
+            &format!("/api/v1/servers/watch/backups/{alpha_zip}/test"),
+            "",
+            false,
+        );
+        assert_eq!((status, body["error"].as_str()), (403, Some("watch_only")), "{body}");
+        let (status, body) = dispatch(&engine, "GET", "/api/v1/servers/watch/history?range=1h&events=1", "", false);
+        assert_eq!(status, 200);
+        assert!(body.get("events").is_none(), "pipe omits web-only events overlay: {body}");
+
+        // A visible tool server listing a shared backup directory never learns about a hidden server's archive.
+        let (status, list) = dispatch(&engine, "GET", "/api/v1/servers/control/backups", "", false);
+        assert_eq!(status, 200);
+        let listed = list.to_string();
+        assert!(listed.contains(alpha_zip) && !listed.contains(hidden_zip), "{listed}");
+
+        // Removing a profile makes startup return 404 server_not_found instead of stale data.
+        assert_eq!(dispatch(&engine, "GET", "/api/v1/servers/control/startup", "", true).0, 200);
+        engine.remove_server(2).unwrap();
+        let removed = dispatch(&engine, "GET", "/api/v1/servers/control/startup", "", true);
+        assert_eq!((removed.0, removed.1["error"].as_str()), (404, Some("server_not_found")));
     }
 }

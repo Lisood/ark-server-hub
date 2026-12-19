@@ -56,7 +56,7 @@ impl Engine {
             if expected.is_some_and(|id| id != server.endpoint) {
                 return Err(LIST_CHANGED.into());
             }
-            if let Some(hold) = server.start_hold() {
+            if let Some(hold) = self.launch_hold(server) {
                 return Err(hold);
             }
             let live = self.live();
@@ -249,15 +249,43 @@ impl Engine {
         token: Option<u64>,
         bypass: Option<(&Server, bool)>,
     ) -> Result<(), String> {
+        self.start_reviewed(index, expected, run, token, bypass, None)
+    }
+
+    /// A manual approval belongs only to this immediate call. It cannot enter
+    /// the update queue, override a second hold, or be claimed by automation.
+    pub(crate) fn start_empty_once(&self, index: usize, endpoint: &str, revision: &str) -> Result<Outcome, String> {
+        self.refuse_on_client_copy()?;
+        let generation = {
+            let config = self.config();
+            let server = config.servers.get(index).filter(|s| s.endpoint == endpoint).ok_or(LIST_CHANGED)?;
+            let live = self.live();
+            let entry = live.get(index).ok_or(LIST_CHANGED)?;
+            if entry.state != State::Stopped || entry.start_retry.is_some() || (server.auto_update && entry.update_available) {
+                return Err("Finish pending work and stop this server before approving a single start.".into());
+            }
+            entry.run_generation
+        };
+        self.start_reviewed(index, Some(endpoint), Some(generation), None, None, Some(revision))?;
+        Ok(Outcome::Started)
+    }
+
+    fn start_reviewed(
+        &self,
+        index: usize,
+        expected: Option<&str>,
+        run: Option<u64>,
+        token: Option<u64>,
+        bypass: Option<(&Server, bool)>,
+        approval: Option<&str>,
+    ) -> Result<(), String> {
         let server = self.server(index).ok_or("No such server")?;
         if expected.is_some_and(|id| id != server.endpoint)
             || bypass.is_some_and(|(original, automatic)| !api_recovery::permitted(&server, original, automatic))
         {
             return Err(LIST_CHANGED.into());
         }
-        if let Some(hold) = server.start_hold() {
-            return Err(hold);
-        }
+        self.check_start_review(&server, approval)?;
         let program = if bypass.is_some() { server.server_exe() } else { server.program() };
         if !program.is_file() {
             return Err(format!("{} isn't installed yet. Press Install first.", server.name));
@@ -332,7 +360,7 @@ impl Engine {
         let respawn = self.live().get(index).is_some_and(|l| l.respawn_next_start);
         // A panic would otherwise leave the server Starting and launching for good, with its log never read.
         let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.launch_selected(index, &server, respawn, bypass.map(|(_, automatic)| automatic))
+            self.launch_selected(index, &server, respawn, bypass.map(|(_, automatic)| automatic), approval)
         })) else {
             // Not attached yet, so nothing of this start is running to be watched.
             self.unreserve(index);
@@ -535,9 +563,14 @@ impl Engine {
         entry.launching = true;
         entry.api_mode = ApiMode::configured(server);
         entry.api_watch = Default::default();
+        #[cfg(feature = "desktop")]
+        {
+            entry.plugin_launch = None;
+        }
         entry.api_warning = None;
         entry.recovery_run = run_files;
         entry.run_generation += 1;
+        entry.review_attempt = None;
         BatchMember::reserve(entry, token);
         entry.run_binds = Some(proposed);
         entry.run_password = None;
@@ -613,12 +646,30 @@ impl Engine {
     /// File and firewall work happens here, outside the lock, so the window keeps drawing.
     #[cfg(test)]
     pub(super) fn launch(&self, index: usize, server: &Server, respawn: bool) -> Result<(), String> {
-        self.launch_selected(index, server, respawn, None)
+        self.launch_selected(index, server, respawn, None, None)
     }
 
-    fn launch_selected(&self, index: usize, server: &Server, respawn: bool, bypass: Option<bool>) -> Result<(), String> {
+    fn launch_selected(
+        &self,
+        index: usize,
+        server: &Server,
+        respawn: bool,
+        bypass: Option<bool>,
+        approval: Option<&str>,
+    ) -> Result<(), String> {
         #[cfg(test)]
         assert!(!tests::PANIC_IN_LAUNCH.get(), "a start that panics");
+        if let Some(revision) = approval {
+            let current = self.server(index).ok_or(LIST_CHANGED)?;
+            self.check_start_review(&current, Some(revision))?;
+            self.note(
+                index,
+                "Starting once without active mods after explicit approval. The empty-list hold stays enabled.",
+            );
+        } else if let Some(hold) = self.mod_start_hold(server) {
+            return Err(hold);
+        }
+        let review_id = self.begin_start_review(index, server, respawn, bypass.is_some(), approval.is_some());
         let released;
         let mut config_changed = false;
         let server = if launch::admin_list_moved(server) {
@@ -647,11 +698,35 @@ impl Engine {
         for name in launch::ansi_files(server) {
             self.note(index, format!("{name} isn't saved as UTF-8, so it was read in the old Windows encoding and is saved as UTF-8 now. Check it if its letters look wrong."));
         }
-        if server.use_server_api {
+        let win64 = server.win64();
+        let side_loader = || win64.join("Version.dll").try_exists().map_err(|e| e.to_string());
+        // A vanilla server can have read-only binaries or a network install.
+        // Only an API launch or a side loader needs plugin recovery and a writable claim.
+        let needs_api = server.use_server_api || (cfg!(windows) && side_loader()?);
+        let plugin_lock = if cfg!(windows) && needs_api && win64.is_dir() {
+            Some(crate::plugins::start_lock(&win64)?)
+        } else {
+            None
+        };
+        if needs_api {
             steam::recover_server_api(&server.win64()).map_err(|error| {
                 format!("An install of the Server API was cut off and couldn't be put right, so it wasn't started: {error}")
             })?;
         }
+        // Core recovery may have restored a loader since the initial bypass check.
+        let loader_possible = (server.use_server_api && bypass.is_none()) || (cfg!(windows) && side_loader()?);
+        if bypass.is_some() && loader_possible {
+            return Err("Version.dll can load plugins. Review the restored ArkAPI installation before starting without ArkAPI.".into());
+        }
+        if cfg!(windows) && loader_possible && plugin_lock.is_none() {
+            return Err("The ArkAPI installation changed during startup. Review it and retry.".into());
+        }
+        let managed_plugins = if loader_possible && plugin_lock.is_some() {
+            crate::plugins::recover(&win64)?;
+            Some(crate::plugins::check_start(&win64)?)
+        } else {
+            None
+        };
         let port = self.config().dynamic_port;
         let linked = |name: &&str| crate::paths::is_linked_file(&server.ini_dir().join(name)).unwrap_or(false);
         let links: Vec<&str> = crate::ini::LOCKED_FILES.into_iter().filter(linked).collect();
@@ -668,6 +743,11 @@ impl Engine {
                         format!("Removed {removed} stray console port lines from GameUserSettings.ini"),
                     );
                 }
+                if !server.ini_guards.is_empty() {
+                    self.acknowledge_ini_write(index, server).map_err(|error| {
+                        format!("INI files written. Could not clear the waiting changes. Retry after fixing settings storage. {error}")
+                    })?;
+                }
                 if let Some(stored) = self.config().servers.get_mut(index) {
                     let before_ini = stored.pending_ini.len();
                     let before_files = stored.pending_files.len();
@@ -675,8 +755,10 @@ impl Engine {
                     let before_missing = stored.missing_secrets.clone();
                     let before_list = stored.admin_list_written.clone();
                     // Only what was written: an edit saved since the copy was taken still waits.
-                    stored.retain_pending_ini(|entry| !server.pending_ini.contains(entry));
-                    stored.retain_pending_files(|entry| !server.pending_files.contains(entry));
+                    if server.ini_guards.is_empty() {
+                        stored.retain_pending_ini(|entry| !server.pending_ini.contains(entry));
+                        stored.acknowledge_files(server);
+                    }
                     stored.admin_link_written = server.manage_admins;
                     // Set, or given up, so a password emptied later is a choice.
                     stored.give_up_missing();
@@ -758,6 +840,13 @@ impl Engine {
         if let Some(automatic) = bypass {
             self.check_direct_start(index, server, automatic)?;
         }
+        if cfg!(windows) && !loader_possible && side_loader()? {
+            return Err("Version.dll appeared during startup. Review ArkAPI and retry.".into());
+        }
+        if loader_possible && plugin_lock.is_some() {
+            crate::plugins::mark_started(&win64)?;
+        }
+        let review = review_id.map(|_| startup_review::Inputs::capture(server, &line, mode, managed_plugins));
         let launch_time = std::time::SystemTime::now();
         #[cfg(not(target_os = "linux"))]
         let process = conpty::spawn(&command, &server.win64(), show).map_err(|e| format!("Could not start the server: {e}"))?;
@@ -777,6 +866,9 @@ impl Engine {
             _ => crate::linux::game::start(server, &line, use_cpu),
         }
         .map_err(|error| format!("Could not start the server: {error}"))?;
+        if let (Some(id), Some(inputs)) = (review_id, review) {
+            self.startup_review.spawned(id, inputs, (process.pid(), process.created()));
+        }
         #[cfg(not(target_os = "linux"))]
         if let Some(created) = process.created() {
             self.one_shots_passed_by(&server.endpoint, (process.pid(), created));
@@ -873,8 +965,13 @@ impl Engine {
         }
         entry.launching = false;
         entry.api_mode = mode;
+        entry.review_attempt = review_id;
         entry.api_watch.owned = true;
         if mode == ApiMode::Loader && cfg!(windows) {
+            #[cfg(feature = "desktop")]
+            {
+                entry.plugin_launch = Some(launch_time);
+            }
             entry.api_watch.begin(launch_time, process.clone());
         }
         if mode == ApiMode::Bypassed {
@@ -905,6 +1002,7 @@ impl Engine {
         write_app_log(&server.name, "Starting");
         drop(live);
         let warning = (mode == ApiMode::Bypassed).then_some("Starting without ArkAPI. Server plugins are unavailable.");
+        self.history.mark_launch(&server.endpoint, crate::history::Kind::Start, review_id);
         self.alert(server, Alert::Starting, warning, Tone::Info);
         Ok(())
     }
@@ -949,6 +1047,34 @@ fn end_cancelled_launch(_server: &Server, process: &Process) {
 #[cfg(test)]
 mod start_persist_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn vanilla_start_does_not_require_plugin_storage_but_a_side_loader_does() {
+        let root = crate::paths::own_dir("vanilla-no-plugin-storage");
+        let server = Server {
+            endpoint: "vanilla".into(),
+            folder: root.to_string_lossy().into_owned(),
+            use_server_api: false,
+            ..Server::default()
+        };
+        let win64 = server.win64();
+        std::fs::create_dir_all(win64.join(".hub-plugins.lock")).unwrap();
+        let engine = Engine::new(
+            Config {
+                servers: vec![server.clone()],
+                no_save: true,
+                ..Default::default()
+            },
+            false,
+        );
+        std::fs::write(win64.join("Version.dll"), "fixture").unwrap();
+        let denied = engine.launch(0, &server, false).unwrap_err();
+        assert!(!server.ini_dir().join("GameUserSettings.ini").exists(), "{denied}");
+        std::fs::remove_file(win64.join("Version.dll")).unwrap();
+        let missing_program = engine.launch(0, &server, false).unwrap_err();
+        assert!(server.ini_dir().join("GameUserSettings.ini").exists(), "{missing_program}");
+    }
 
     #[test]
     fn launch_persists_cleared_pending_ini_and_files_to_disk() {
