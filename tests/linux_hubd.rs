@@ -160,7 +160,7 @@ impl Fixture {
                 .with_no_client_auth(),
         );
         let address = (Ipv4Addr::LOCALHOST, port);
-        until(|| TcpStream::connect(address).is_ok());
+        self.listening(port);
         move |method, path, token| {
             let tcp = TcpStream::connect(address).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -171,7 +171,12 @@ impl Fixture {
 
     /// Waits for the listener a newly active key opens, which also writes its certificate.
     fn listening(&self, port: u16) {
-        until(|| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
+        // The fixture releases its port before hubd can bind it. Allow the listener's
+        // 30-second retry if the port was briefly busy during startup.
+        let cert = self.state().join("web-certificate.json");
+        wait_for(&format!("TLS listener on port {port}"), || {
+            cert.is_file() && TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+        });
     }
 
     /// One TLS connection to the listener that trusts its certificate, for several requests.
@@ -226,6 +231,7 @@ fn random_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[track_caller]
 fn until(mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {
@@ -880,7 +886,7 @@ fn hubctl_mcp_serves_tools_over_the_socket_and_over_pinned_tls() {
     );
     assert_eq!(minted["status"], 202, "{minted}");
     let token = minted["body"]["token"].as_str().unwrap().to_owned();
-    until(|| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
+    fixture.listening(port);
     let remote = |config: &str, trust: &str| {
         let mut command = client(config);
         command.env("ARK_HUB_TOKEN", &token).args(["--host", &address, "--trust", trust]);
