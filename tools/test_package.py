@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import random
+import re
 import tarfile
 import tempfile
 import threading
@@ -22,6 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import minisign_lite  # noqa: E402
 import package  # noqa: E402
+import release_docs
 
 VERSION = "9.9.9"
 NOTICES = b"Third-party notices\nfor the test\n"
@@ -44,17 +46,76 @@ class ImportReferences(unittest.TestCase):
                 package.check_import_references([(path, data)])
 
 
-class PackageTests(unittest.TestCase):
+class DocumentationTests(unittest.TestCase):
+    def test_refresh_only_replaces_the_marked_section(self):
+        original = "intro\n<!-- release -->old<!-- /release -->\nend"
+        changes = "# Releases\n\n## v2.0.0\n\nNew settings.\n\n## v1.0.0\n\nOld notes."
+        updated, notes = release_docs.render(original, changes, "2.0.0")
+        self.assertEqual(notes, "New settings.")
+        self.assertEqual(updated, original.replace("old", "\n## Changes in v2.0.0\n\nNew settings.\n"))
+        self.assertEqual(release_docs.render(updated, changes, "2.0.0"), (updated, notes))
+        for page, log in [(original, changes.replace("2.0.0", "3.0.0")), (original, changes + "\n## v2.0.0"),
+                          (original, changes.replace(notes, "")), (original * 2, changes), ("no markers", changes)]:
+            with self.subTest(page=page, log=log), self.assertRaises(SystemExit):
+                release_docs.render(page, log, "2.0.0")
+
+    def test_stale_notes_block_release(self):
+        read = lambda name: (package.APP / name).read_bytes()
+        release_docs.check(read)
+        with self.assertRaisesRegex(SystemExit, "Stale README"):
+            release_docs.check(lambda name: read(name).replace(b"## Changes in v", b"## Old v"))
+        with self.assertRaisesRegex(SystemExit, "manifest"):
+            release_docs.check(read, "wrong")
+
+    def test_documentation_links(self):
+        docs = ("README.md", "GUIDE.md", "SECURITY.md", "CONTRIBUTING.md", "packaging/RELEASING.md")
+        package.check_import_references([(name, (package.APP / name).read_bytes()) for name in docs])
+        for name in docs:
+            path = package.APP / name
+            text = path.read_text("utf-8")
+            for link in re.findall(r"\]\((?!https?://)([^)]+)\)", text):
+                relative, _, anchor = link.partition("#")
+                target = path.parent / relative if relative else path
+                with self.subTest(name=name, link=link):
+                    self.assertTrue(target.is_file(), link)
+                    if anchor:
+                        headings = re.findall(r"^#+ (.+)$", target.read_text("utf-8"), re.M)
+                        self.assertIn(anchor, [h.lower().replace(" ", "-") for h in headings])
+        readme = (package.APP / "README.md").read_text("utf-8")
+        self.assertTrue((package.APP / "assets/icon.png").is_file())
+        for image in ("stats-running", "restore", "game-settings", "mod-updates"):
+            self.assertRegex(readme, rf"!\[[^\]]+\]\(assets/screenshots/{image}\.png\)")
+        self.assertIn("## Explore the desktop\n", readme)
+        self.assertIn("[Full feature list](#full-feature-list)", readme)
+
     def test_program_readme_links_to_gallery_and_preserves_instructions(self):
         source = (package.APP / "README.md").read_bytes()
-        output = package.program_readme(source, "a" * 40)
+        guide = (package.APP / "GUIDE.md").read_bytes()
+        output = package.program_readme(source, "a" * 40, guide)
         self.assertIn(b"#explore-the-desktop", output)
         self.assertNotIn(b"assets/screenshots/", output)
+        self.assertNotIn(b"assets/icon.png", output)
+        self.assertTrue(output.startswith(b"# Ark Server Hub\n"))
+        features = output.split(b"## Full feature list\n", 1)[1].split(b"\n## ", 1)[0]
+        for label in (b"Dedicated server setup", b"CurseForge mods", b"Selective restore", b"Player history"):
+            self.assertIn(b"| **" + label + b"** |", features)
         base = b"https://github.com/Lisood/ark-server-hub/blob/" + b"a" * 40 + b"/"
         for path in (b"packaging/release-keys/ark-server-hub-release.pub", b"packaging/release-keys/ark-server-hub-backup.pub",
                      b"packaging/RELEASING.md", b"SECURITY.md#report-a-vulnerability-privately"):
             self.assertIn(base + path, output)
-        self.assertEqual(output[output.index(b"## Beta highlights"):].replace(base, b""), source[source.index(b"## Beta highlights"):])
+        self.assertIn(base + b"src/engine/startup.rs", output)
+        self.assertIn(base + b"CONTRIBUTING.md#building", output)
+        self.assertIn(b"](#choosing-an-import-source)", output)
+        self.assertNotIn(b"](GUIDE.md", output)
+        self.assertIn(b"### Choosing an import source", output)
+        self.assertIn(b"## Privacy and network connections", output)
+        start = b"<!-- release -->"
+        expected = source[source.index(start):].rstrip() + b"\n\n---\n\n" + guide
+        expected = expected.replace(b"](GUIDE.md#", b"](#").replace(b"](README.md#", b"](#")
+        self.assertEqual(output[output.index(start):].replace(base, b""), expected)
+
+
+class PackageTests(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

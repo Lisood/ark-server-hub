@@ -19,7 +19,7 @@ def fixture(root, binaries=None):
     signing.check_keys()
     lane = root / "lane"
     lane.mkdir()
-    files = [(name, (package.APP / name).read_bytes()) for name in ("README.md", "LICENSE", "Cargo.toml", "Cargo.lock")]
+    files = [(name, (package.APP / name).read_bytes()) for name in ("README.md", "CHANGELOG.md", "GUIDE.md", "LICENSE", "Cargo.toml", "Cargo.lock")]
     files += [("packaging/release-keys/" + p.name, p.read_bytes()) for p in signing.PUBLIC.iterdir()]
     version = package.package_version(files)
     revision = package.git(package.APP, "rev-parse", "HEAD").decode().strip()
@@ -97,6 +97,11 @@ class Publisher(unittest.TestCase):
                     signing.draft(folder, role)
                     command = gh.call_args.args[0]
                     self.assertIn("--draft", command)
+                    self.assertIn("--notes-file", command)
+                    self.assertNotIn("--generate-notes", command)
+                    expected = signing.release_docs.check(lambda name: (package.APP / name).read_bytes())
+                    self.assertTrue(gh.call_args.kwargs["input"].startswith(expected.encode("utf-8") + b"\n\n"))
+                    self.assertIn(f"/blob/v{version}/README.md#install-or-upgrade-on-windows".encode(), gh.call_args.kwargs["input"])
                     self.assertEqual("--prerelease" in command, "-" in version.partition("+")[0])
                     self.assertEqual({Path(p).name for p in command[-5:]},
                                      {*package.archive_names(version), package.RELEASE_MANIFEST, package.SUMS, package.SIGNATURE})

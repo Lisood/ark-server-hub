@@ -175,7 +175,7 @@ def excluded(parts):
 def check_import_references(files):
     """Review any new manager references outside the migration surface before shipping."""
     migration = {
-        "README.md", "release-ledger.tsv", "tools/test-gates.tsv", "tools/inventory.py",
+        "README.md", "GUIDE.md", "CONTRIBUTING.md", "release-ledger.tsv", "tools/test-gates.tsv", "tools/inventory.py",
         "src/arkasm_db.rs", "src/import.rs", "src/import/source.rs", "src/asadm.rs",
         "src/engine/imports.rs", "src/host/api/imports.rs", "src/engine/tests.rs",
         "src/lib.rs", "src/config.rs", "src/bin/hubctl.rs", "src/checks.rs",
@@ -700,13 +700,19 @@ def revision_notices(files, role=None):
         return third_party_notices(folder, linked=linked, role=role)
 
 
-def program_readme(data, revision):
+def program_readme(data, revision, guide=b""):
     """Link to the same source revision for files omitted from the binary archive."""
     repo = b"https://github.com/Lisood/ark-server-hub"
     rev = revision.encode("ascii")
+    data = re.sub(rb'<img src="assets/icon.png" [^>]+> ', b"", data)
+    data = re.sub(rb"(?s)<!-- desktop-hero -->.*?<!-- /desktop-hero -->\s*", b"", data)
     data = re.sub(rb"(?s)<!-- desktop-gallery -->.*?<!-- /desktop-gallery -->",
                   b"[Explore the desktop on GitHub](" + repo + b"/tree/" + rev + b"#explore-the-desktop)", data)
-    return re.sub(rb"\]\(((?:packaging/|SECURITY\.md)[^)]*)\)",
+    if guide:
+        data = data.rstrip() + b"\n\n---\n\n" + guide
+        data = data.replace(b"](GUIDE.md)", b"](#ark-server-hub-operator-guide)")
+        data = data.replace(b"](GUIDE.md#", b"](#").replace(b"](README.md#", b"](#")
+    return re.sub(rb"\]\((?!https?://|#|LICENSE\))([^)]+)\)",
                   lambda m: b"](" + repo + b"/blob/" + rev + b"/" + m[1] + b")", data)
 
 
@@ -716,7 +722,7 @@ def write_program_zip(path, revision, exe_bytes, files, notices, cli_bytes):
         z.writestr(f"ark-server-hub/{CLI_NAME}", cli_bytes)
         z.writestr("ark-server-hub/MANIFEST.json", manifest(revision, exe_bytes, files, path.name, cli_bytes))
         by_name = dict(files)
-        z.writestr("ark-server-hub/README.md", program_readme(by_name["README.md"], revision))
+        z.writestr("ark-server-hub/README.md", program_readme(by_name["README.md"], revision, by_name.get("GUIDE.md", b"")))
         z.writestr("ark-server-hub/LICENSE", by_name["LICENSE"])
         z.writestr(f"ark-server-hub/{NOTICES}", notices)
 
@@ -770,7 +776,7 @@ def verify(path, revision, exe_bytes, files, prefix, with_exe, which=None, notic
     if with_exe:
         check_download_size(which, path.stat().st_size)
         by_name = dict(files)
-        expected = [("ark-server-hub.exe", exe_bytes), (CLI_NAME, cli_bytes), ("README.md", program_readme(by_name["README.md"], revision)), ("LICENSE", by_name["LICENSE"]),
+        expected = [("ark-server-hub.exe", exe_bytes), (CLI_NAME, cli_bytes), ("README.md", program_readme(by_name["README.md"], revision, by_name.get("GUIDE.md", b""))), ("LICENSE", by_name["LICENSE"]),
                     (NOTICES, notices)]
     else:
         expected = list(files)
@@ -861,7 +867,7 @@ def linux_members(name, version, revision, role, files, programs, notices):
     if role.kind == "desktop":
         members += desktop_files(by_name)
     members += [
-        ("README.md", program_readme(by_name["README.md"], revision), 0o644),
+        ("README.md", program_readme(by_name["README.md"], revision, by_name.get("GUIDE.md", b"")), 0o644),
         ("LICENSE", by_name["LICENSE"], 0o644),
         (NOTICES, notices, 0o644),
         ("release-key.pub", by_name[RELEASE_KEY], 0o644),
@@ -1454,6 +1460,10 @@ def main():
         version = check_assets_folder(args.check_assets, args.tag, args.draft, args.key)
         print(f"The assets in {args.check_assets} are a valid {version} release" + (" draft" if args.draft else ""))
         return
+    sys.path.insert(0, str(APP / "tools"))
+    import release_docs
+    revision = git(APP, "rev-parse", "--verify", args.rev + "^{commit}").decode().strip()
+    release_docs.check(lambda name: git(APP, "show", f"{revision}:{name}"))
     roles = chosen_roles(args.role or ["windows"])
     windows = any(role.name == "windows" for role in roles)
     linux = [role for role in roles if role.archive == "tar.gz"]
@@ -1470,7 +1480,7 @@ def main():
         if not args.skip_tests:
             clis = [None] * windows + [(bin_dir or APP / "target" / "current" / "release") / "ark-server-hubctl"] * bool(linux)
             run_tests(clis=clis)
-        for path in package(revision=args.rev, allow_dirty=args.allow_dirty, roles=[role.name for role in roles], bin_dir=bin_dir):
+        for path in package(revision=revision, allow_dirty=args.allow_dirty, roles=[role.name for role in roles], bin_dir=bin_dir):
             print(path, path.stat().st_size)
     finally:
         if build_folder:

@@ -18,9 +18,17 @@ The two public keys live in `packaging/release-keys`. The signer reads the encry
 
 `python -P tools/sign_release.py check-keys` signs a random challenge with each key. Use `init` only to bootstrap a new project without keys. It refuses to overwrite either pair. Use `--key backup` with both prepare and draft for an intentional switch. To rotate keys, ship the replacement public key in a build signed with a key existing clients already trust. Remove the retired key after users have upgraded. If both keys are lost or compromised, distribute a fresh trusted build manually.
 
+## Update the documentation
+
+1. Add a section at the top of [CHANGELOG.md](../CHANGELOG.md) headed `## vVERSION`, using the exact package version from Cargo.toml. Describe the visible change, who needs it and any upgrade steps. Use absolute links in release notes so they work on the GitHub release page.
+2. Check the [full feature list](../README.md#full-feature-list) against the build. Add new features, remove retired ones and note any platform limits. Review the [screenshots](../README.md#explore-the-desktop) and replace changed screens with sample data. Check the operator guide, permissions, network connections and in-app help for changes to defaults or behaviour.
+3. Run `python -I tools/release_docs.py --write` and review the diff. Commit the notes, README and any updated guides or screenshots together. Run `python -I tools/release_docs.py` to check them.
+
+The README shows the first entry. The publisher takes the same text from the signed source archive for the GitHub draft. If a change is needed, update the source and rebuild before signing.
+
 ## Before a release
 
-Use a fresh version greater than any public release in its channel. Match `Cargo.toml`, `Cargo.lock` and the display strings in `assets/app.rc`. The fixed Windows version fields and `assets/app.manifest` use the three core numbers followed by zero. Use file flags `0x2` for prereleases and `0x0` for stable builds. The tag is `v` plus the exact Cargo version. A prerelease suffix such as `-beta.1` keeps the release off the stable channel. Commit the reviewed files and check that the checkout is clean. Run the normal CI checks in the README and these commands from the repository root.
+Use a fresh version greater than any public release in its channel. Match `Cargo.toml`, `Cargo.lock` and the display strings in `assets/app.rc`. The fixed Windows version fields and `assets/app.manifest` use the three core numbers followed by zero. Use file flags `0x2` for prereleases and `0x0` for stable builds. The tag is `v` plus the exact Cargo version. A prerelease suffix such as `-beta.1` keeps the release off the stable channel. Commit the reviewed files and check that the checkout is clean. Run the [build and test checks](../CONTRIBUTING.md#building) and these commands from the repository root.
 
 ```powershell
 cargo build --locked
@@ -51,8 +59,9 @@ When ready, push the release commit and its matching tag. Run `python -P tools/s
 Review the draft notes and prerelease setting. To verify the uploaded bytes, download the draft assets into a new directory and check them before publishing. Substitute the intended tag and the backup public key if appropriate.
 
 ```powershell
-gh release download v0.1.0-beta.2 --repo Lisood/ark-server-hub --dir dist/review
-python tools/package.py --check-assets dist/review --tag v0.1.0-beta.2 --key packaging/release-keys/ark-server-hub-release.pub
+$tag = "v" + (cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json).packages[0].version
+gh release download $tag --repo Lisood/ark-server-hub --dir dist/review
+python tools/package.py --check-assets dist/review --tag $tag --key packaging/release-keys/ark-server-hub-release.pub
 $env:ARK_HUB_SIGNED_ASSETS = (Resolve-Path dist/review).Path
 try {
     cargo test --locked --config .github/ci.toml --lib selfupdate::smoke::github_windows_upgrade -- --ignored
