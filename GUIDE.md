@@ -71,6 +71,10 @@ Before saving anything else, the Hub keeps the original settings in `config.unre
 
 Use the Windows account that protected the settings or recover a readable history copy. **Forget unreadable secrets** in App settings clears inaccessible app keys and links. Restore passwords before opening settings with an older Hub that might start a server without them.
 
+## Remote backups
+
+**Backups → Remote copies** on the local desktop uploads worlds, Hub settings and encrypted recovery snapshots to S3, compatible storage or a network folder. See [setup and upload limits](REMOTE_BACKUP_UX.md) and [how to recover a backup](DISASTER_RECOVERY.md).
+
 ## Shared Steam downloads and cluster storage
 
 On the computer running the servers, open **App settings → General → Storage locations**. Choose either folder independently, check the paths shown and select **Apply storage changes**. The local desktop checks the folders in the background. Remote clients cannot change these two host paths.
@@ -133,9 +137,85 @@ After two healthy groups at the learned limit, the Hub tries one extra slot. If 
 
 If a server stays in **Starting**, check its console and log or stop it to let the queue continue. The host won't assume a slow map has finished just because time has passed.
 
+## Check a cluster before a restart
+
+1. Select the map you want to use as a reference. Open **Game settings → Compare servers and check mods**. Review the next-start settings, mod order and available installed file IDs. On a connected desktop, check for warnings about an older host or missing file information.
+2. Review each proposed change before applying it. Maps that share an installation can share the same files. Refresh the comparison if someone else edits those files. Accepted differences and saved cluster standards stay on the computer where you reviewed them.
+3. Open **Server stats → Since last successful start** to compare launches. Use the event markers on the performance graph to check when a launch reached game readiness. RCON can answer at a different time.
+
+By default, the Hub warns if the previous successful start used active mods and the next start has none. Scheduled restarts can still run. To prevent this on a particular map, open **Mods** and enable **Hold starts and restarts if all active mods disappear**.
+
+**Starting without required mods can permanently remove structures, items and creatures.** Restore the mod list and check your backups first. If removing every active mod is intentional, stop the server and review **Start once without active mods** under **Since last successful start**. That exception covers one immediate attempt. The hold stays enabled for later restarts. If the Hub cannot verify the installation or startup history, investigate that warning before proceeding.
+
+In a browser, open the server's **Server tools** and choose **Startup and mods** or **Compare**. The browser supports selected settings and configured mod lists. Available controls depend on the host version and your access.
+
+## Investigate a missing survivor
+
+1. In **Players → All servers**, search by name or EOS ID. Match the account ID before choosing **Find survivor**. Two players can share a name. An incomplete live roster leaves their online status uncertain.
+2. Enter the expected source, destination and transfer time if you know them. In a browser, use **Server tools → Find player** and expand **Transfer details**. Check the timeline, transfer clues and archive ownership. A possible match is a lead until verified.
+3. Resolve missing folders, active transfers, unreadable archives or conflicting live copies. Stop affected maps before recovery and scan again. Investigation never restores files or deletes transfer data.
+4. Test the chosen backup. On a connected desktop, download the archive to a local drive and open **Backups → Test a download**. The browser's **Test backup** checks supported unencrypted archives on the host. A readable archive can still contain a world that fails to load in ASA.
+5. Confirm the map, account and backup time before following [Restore one survivor](README.md#restore-one-survivor). Keep a current backup and verify the survivor in game.
+
+## Plan events and share server rules
+
+Use **Restarts & Events → Calendar** to check upcoming restarts, wipes and events. Check the host time and any conditional entries before announcing downtime. In **Game settings → Breeding calculator**, compare estimated timings before reviewing rate changes. Confirm timing and imprint results in game before promising players an exact window.
+
+Open **Restarts & Events → Export guide** and check the public preview, especially any notes you added. In a browser, open **Server tools → Calendar and guide** to download Markdown or HTML. Review the file before sharing it with players.
+
+## Edit an INI file
+
+Open **Game settings** for common rates and rules. For a custom setting, open **Raw files**, select **Game.ini** or **GameUserSettings.ini**, and find the key in **Outline**. Use **Inspect** to change a known value or type directly in the file. **Ctrl+F** finds text, **Ctrl+H** opens replacement, **Ctrl+G** jumps to a line and **Ctrl+Space** opens insertion.
+
+Review **Problems**, **Changes** and **Tools → Next start** before saving. The Hub applies managed values such as passwords at startup. A local raw save while the server runs waits for shutdown. If the game changes the same value, review the waiting edits before retrying. **Tools → History** lets you review earlier local versions. Keep a separate backup before making large changes.
+
+Search by what you want to change, such as **wood** or **hatching**. Select the information icon beside a setting for its effect, accepted input, default and reference where available. In **Raw files**, place the cursor on a setting and press **Ctrl+I**. The editor identifies settings by file, section and key.
+
+**Hub default** is the value Reset writes. Remove an override to use the game’s own default, which can vary by server version. Input limits describe what the editor accepts. Examples and recommended ranges are guidance. The built-in help works offline. Opening a reference uses your browser.
+
+## Configure maps and DLCs
+
+Open **Game settings → Settings** and clear any filters. Pick a name in **DLCs**, or use **Choose expansion** in a narrow window. **Ctrl+F** searches every group by name, effect, INI key or file. These controls edit the selected server. Choosing a group leaves its map and installed content unchanged.
+
+| To change | Open |
+| --- | --- |
+| Outposts, caches, sigils, Tek bunkers, Cryo Hospital, Bloodforge or Veilwyn | Lost Colony |
+| King Titan schedule or Gacha feeding | Extinction |
+| Trains and treasure on Scorched Earth, Cosmo and Tesla coils on Aberration, Armadoggo on Extinction | Bob’s Tall Tales |
+| Missions, Hexagons, Club ARK tokens and prices | Genesis & Club ARK |
+| Anchored ships and powered aquatic compartments | Tides of Fortune |
+| Names on the memorial, such as `Ada;Sam;` | Valguero |
+| Biome teleport | Astraeos |
+| Burrowbuck decay, mixed packs, mounted weapons, platform saddles, cloning chambers or Tribe Tower buffs | Shared rules |
+
+**Reset this page** applies to the selected group only. Shared settings still apply on The Island, The Center and Ragnarok. Aberration creature imports remain under **Transfers**.
+
+The **Genesis mission controls** card lists four options from the DevKit. Check their effects on your ASA version before relying on them. An INI value can be saved even when a server ignores it.
+
+### Configure Dragontopia
+
+Open **Game settings → Settings → Dragontopia**, or search for **Dragontopia**. The two shutdown multipliers use 1 for the normal schedule. Leave a limit at **Game default** to let ARK decide. Enter a whole number to override it, or choose **Remove** to return to the game default. **Reset this page** clears the six limits and resets changed multipliers to 1. For the store, open **Launch options → Gameplay** and turn on **Disable the Hexagon Store**. Restart the server to apply changes.
+
+## Manage an ArkAPI plugin
+
+On the Windows host, open **Server plugins** and check the affected profiles. Maps sharing an installation share its plugins and settings. Choose **Review and adopt** beside a local plugin to record an existing installation. For a new plugin, choose **Install from ZIP**.
+
+* Choose **Settings** in the plugin’s row. Type directly in the list, or use **Ctrl+F**, the arrow keys and **Enter** to reach a field. Use **Edited in draft** to check edits together. The **Raw files** and **Structure** tabs are available for advanced edits. After editing, choose **Stage for maintenance** to save a proposal for later. Open **Settings** again when the maps are stopped to review and apply it.
+* Back up external databases and stop every map using the installation before applying changes. Click the switch beside **Settings** and check which dependencies would change before confirming.
+* To update, choose **Update from ZIP** on the **Updates** tab or in the plugin’s **•••** menu. Obtain the ZIP from a publisher you trust. Check the version, compatibility, settings changes and recovery options before confirming. This build has no independently verified online plugin packages.
+* With two or more eligible plugins, choose **Update multiple ZIPs** and select one archive per plugin, up to 16. Review each package. Disabled plugins stay off. Where previous defaults are available, use **Reveal and compare** to review a JSON file and opt into safe changes. Conflicting values stay local.
+* For ArkShop and Permissions, **Updates** offers an optional comparison with the public source on GitHub. The hourly option runs while Server plugins is open. GitHub can see your IP and the projects checked. The source version can be ahead of or behind the downloadable ZIP. Check the publisher page before downloading. Use the row menu to pin the installed version or skip a source version.
+* The switch controls the next ArkAPI start. Each row can show what ArkAPI 2.11 reported during this run’s startup. Choose **Refresh** after launch. Missing, ambiguous, oversized or custom-path logs can leave the result unverified. Check the console for later errors and the publisher’s data migration instructions before rolling back a plugin that has run.
+
+### Local privacy and recovery
+
+The Windows desktop protects queued INI originals and local INI history with the current Windows account. Each file keeps up to 20 revisions. History previews have a 24 MiB text budget. Passwords and private values can appear in raw text and earlier versions, so check your screen before sharing it.
+
+The plugin manager stores its manifest, disabled plugins, recovery copies and staged settings in `ShooterGame/Binaries/Win64/.hub-plugins`. Preserve this folder with the installation. Do not copy it to a different server or share it with a support report. Plugin files and older import or removal backups may contain credentials and databases.
+
 ## When ArkAPI cannot start
 
-On a Windows host with ArkAPI 2.11, open **Server plugins → ArkAPI CDN health → Check now**. The Hub checks the exact installed game build, validates both local cache files and tries to verify one complete archive from the configured public mirrors. Expand **Mirror details** for each result. A missing archive can mean a new build has not been published yet. Check again after a game update, since the result for the previous build no longer applies.
+On a Windows host with ArkAPI 2.11, open **Server plugins → ArkAPI → ArkAPI CDN health → Check now**. The Hub checks the exact installed game build, validates both local cache files and tries to verify one complete archive from the configured public mirrors. Expand **Mirror details** for each result. A missing archive can mean a new build has not been published yet. Check again after a game update, since the result for the previous build no longer applies.
 
 Windows hosts check public mirrors in the background for enabled ArkAPI 2.11 installations even when automatic recovery is off. Background checks usually read only ZIP headers. Healthy results last five minutes. During an outage the Hub retries every minute and posts a notification when downloads return. Custom mirror addresses are skipped. These checks never install files, stop a server or authorize a bypass. Restoring a server backup keeps the destination profile's recovery choice.
 
@@ -156,6 +236,10 @@ Look beside the bell at the top of the window. **App update available** opens th
 New desktop installs check `Lisood/ark-server-hub` at startup and every hour. If a temporary network or service problem interrupts a scheduled check, the Hub tries once more after five minutes. You choose when to download and restart. The Hub never closes itself just because it found an update.
 
 For a manual check, choose **Home** > **More** > **Tools** > **Check for app updates**, or **Check now** in **App settings** > **General** > **App updates**. With automatic checks off, **Check now** checks the official project once.
+
+On Windows, select **Choose version** to see compatible official Hub packages from Beta 2 onward, including betas. Beta 1 lacks the startup check used for rollback. The list includes the installed version even if it is unpublished. Choosing a version leaves your automatic checks unchanged.
+
+Before reverting, stop local servers and make a separate copy of the Hub settings and data. An older Hub can drop unfamiliar settings and may lack recent security fixes. Choose **Review downgrade**, check the version, then download it. The Hub verifies the signature and package before offering **Restart now**. This changes the Hub program files only. It does not restore settings, worlds, plugins or game versions. To return from Beta 2, enable **Include test releases** and check for updates once the newer beta is public, or use your saved matching program and data.
 
 **Include test releases** includes GitHub prereleases and versions with a suffix such as `-beta.1`. Fresh beta installations enable it. Your choice stays in effect after an upgrade, including a move to stable. Clear it to receive only stable releases. The Hub skips drafts and versions you already have. On Windows it prefers the newest eligible official release with the program ZIP, checksums and signature. GitHub must make the project and its releases public. Signing into a browser does not grant the Hub access.
 

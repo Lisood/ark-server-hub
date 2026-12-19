@@ -9,6 +9,59 @@ pub enum Kind {
     Bool,
 }
 
+/// Special input formats shared by the guided controls, raw inspector and diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Domain {
+    Standard,
+    Count,
+    CountOrMinusOne,
+    Scale,
+    Positive,
+    Fraction,
+    Ammo,
+    Clock,
+    Names,
+}
+
+impl Domain {
+    fn for_setting(group: &str, key: &str, kind: Kind) -> Self {
+        match key {
+            "WorldBossKingKaijuSpawnTime" => Self::Clock,
+            "ValgueroMemorialEntries" => Self::Names,
+            "YoungIceFoxDeathCooldown" | "ArmadoggoDeathCooldown" => Self::Positive,
+            "EnemyAccessBunkerHPThreshold" => Self::Fraction,
+            "MaxCosmoWeaponAmmo" => Self::Ammo,
+            "LimitReplicatorsPerSaddle"
+            | "LimitCloningChambersInRangeNum"
+            | "LimitCloningChambersInTribeNum"
+            | "NumGachasPerTribeForPenalty"
+            | "MaxHexagonsToAward" => Self::CountOrMinusOne,
+            _ if is_dlc(group) && kind == Kind::Int => Self::Count,
+            _ if is_dlc(group) && kind == Kind::Float => Self::Scale,
+            _ => Self::Standard,
+        }
+    }
+
+    fn guidance(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::Count => ("Whole number · 0–2,147,483,647", "Enter a whole number from 0 to 2,147,483,647."),
+            Self::CountOrMinusOne => (
+                "Whole number · −1 to 2,147,483,647",
+                "Enter -1 or a whole number from 0 to 2,147,483,647.",
+            ),
+            Self::Positive => ("Seconds > 0", "Enter a duration greater than zero in seconds."),
+            Self::Fraction => ("Fraction · 0–1", "Enter a number from 0 to 1, such as 0.25 for 25%."),
+            Self::Ammo => ("Number ≥ 0 or −1", "Enter -1 for level scaling or a nonnegative capacity."),
+            Self::Clock => ("Time · HH:MM:SS", "Use a 24-hour time from 00:00:00 to 23:59:59."),
+            Self::Names => (
+                "Names · Ada;Sam;",
+                "Separate names with semicolons and leave out spaces, as in Ada;Sam;",
+            ),
+            Self::Standard | Self::Scale => return None,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Setting {
     pub group: &'static str,
@@ -17,8 +70,54 @@ pub struct Setting {
     pub section: &'static str,
     pub key: &'static str,
     pub kind: Kind,
+    pub domain: Domain,
     pub default: &'static str,
+    pub help: Guidance,
+    pub label: String,
+    default_text: String,
+    search: String,
     mode: Option<Play>,
+}
+
+impl Setting {
+    /// No value was published for these limits or the memorial. Absence delegates to ARK.
+    /// Empty text (for example an admin list URL) remains a valid explicit value.
+    pub fn implicit_default(&self) -> bool {
+        self.default.is_empty() && (self.kind == Kind::Int || self.domain == Domain::Names)
+    }
+
+    pub fn default_label(&self) -> &str {
+        &self.default_text
+    }
+
+    /// The editor's input domain, separate from game or provider recommendations.
+    pub fn input_label(&self) -> &'static str {
+        if let Some((label, _)) = self.domain.guidance() {
+            return label;
+        }
+        match self.kind {
+            Kind::Int => "Whole number",
+            Kind::Float => "Number ≥ 0",
+            Kind::Bool => "Switch · True / False",
+            Kind::Text => "Single line of text",
+        }
+    }
+
+    pub fn input_error(&self) -> &'static str {
+        if let Some((_, error)) = self.domain.guidance() {
+            return error;
+        }
+        match self.kind {
+            Kind::Int => "Enter a whole number.",
+            Kind::Float => "Enter a finite number of 0 or more, such as 1.5.",
+            Kind::Bool => "Use True or False.",
+            Kind::Text => "Enter a single line of text.",
+        }
+    }
+
+    pub fn matches_search(&self, lower: &str) -> bool {
+        lower.split_whitespace().all(|word| self.search.contains(word))
+    }
 }
 
 /// Each supported INI section belongs to a single game file.
@@ -26,6 +125,7 @@ pub struct Setting {
 pub fn all() -> &'static [Setting] {
     static LIST: OnceLock<Vec<Setting>> = OnceLock::new();
     LIST.get_or_init(|| {
+        let guidance = guidance();
         include_str!("../assets/settings.tsv")
             .lines()
             .skip(1)
@@ -55,7 +155,40 @@ pub fn all() -> &'static [Setting] {
                 };
                 let default = fields.next().unwrap_or_default();
                 assert!(fields.next().is_none(), "Extra columns for {key}");
+                let help = guidance[key];
+                // Build the index once. Insert and Outline both search on every visible frame.
+                let label = pretty(key);
+                let domain = Domain::for_setting(group, key, kind);
+                let default_text = match default {
+                    "" if kind == Kind::Int || domain == Domain::Names => "Game default".into(),
+                    "" => "Hub default · blank".into(),
+                    _ => format!("Hub default · {default}"),
+                };
+                let search = [
+                    group,
+                    GROUPS.iter().find(|(id, _)| *id == group).expect("known group").1,
+                    match group {
+                        "bobs" => "dlc bob's tall tales",
+                        "genesis" => "dlc clubark",
+                        _ if is_dlc(group) => "dlc",
+                        _ => "",
+                    },
+                    key,
+                    title,
+                    &label,
+                    file,
+                    section,
+                    help.description,
+                    help.values.unwrap_or(""),
+                ]
+                .join("\n")
+                .to_ascii_lowercase();
                 Setting {
+                    domain,
+                    label,
+                    default_text,
+                    help,
+                    search,
                     group,
                     title,
                     file,
@@ -124,7 +257,7 @@ pub fn label(key: &str) -> String {
 }
 
 /// The page tabs, in order, with the catalogue's group name for each.
-pub const GROUPS: [(&str, &str); 8] = [
+pub const GROUPS: [(&str, &str); 17] = [
     ("world", "World"),
     ("survivors", "Survivors"),
     ("creatures", "Creatures"),
@@ -133,7 +266,22 @@ pub const GROUPS: [(&str, &str); 8] = [
     ("building", "Building"),
     ("community", "Community"),
     ("transfers", "Transfers"),
+    ("dragontopia", "Dragontopia"),
+    ("lostcolony", "Lost Colony"),
+    ("extinction", "Extinction"),
+    ("bobs", "Bob’s Tall Tales"),
+    ("genesis", "Genesis & Club ARK"),
+    ("tides", "Tides of Fortune"),
+    ("valguero", "Valguero"),
+    ("astraeos", "Astraeos"),
+    ("shared_dlc", "Shared rules"),
 ];
+
+pub const DLC_START: usize = 8;
+
+pub fn is_dlc(group: &str) -> bool {
+    GROUPS[DLC_START..].iter().any(|(id, _)| *id == group)
+}
 
 pub const STATS: [&str; 12] = [
     "Health",
@@ -152,6 +300,69 @@ pub const STATS: [&str; 12] = [
 
 /// Readable name for a setting, including the numbered per-stat ones.
 pub fn pretty(key: &str) -> String {
+    match key {
+        "ElementalIslandShutdownDurationMultiplier" => return "Shutdown duration multiplier".into(),
+        "ElementalIslandShutdownFrequencyMultiplier" => return "Shutdown frequency multiplier".into(),
+        "MaxActiveDTGoldIslands" => return "Golden Isles".into(),
+        "MaxActiveDTDragonNestOutposts" => return "Dragon nest outposts".into(),
+        "MaxActiveDTTrenchDragonNestOutposts" => return "Trench dragon nest outposts".into(),
+        "MaxActiveDTAttackOutposts" => return "Attack outposts".into(),
+        "MaxActiveDTDefendOutposts" => return "Defend outposts".into(),
+        "LimitSkyPlatformGeneratorsPerTribe" => return "Sky platform generators per tribe".into(),
+        "MaxActiveOutposts" => return "Active outposts".into(),
+        "MaxActiveCityOutposts" => return "City outposts".into(),
+        "MaxActiveResourceCaches" => return "Resource caches".into(),
+        "OutpostSigilRewardMultiplier" => return "Sigil rewards".into(),
+        "LimitBunkersPerTribe" => return "Limit bunkers per tribe".into(),
+        "LimitBunkersPerTribeNum" => return "Bunkers per tribe".into(),
+        "MinDistanceBetweenBunkers" => return "Minimum spacing".into(),
+        "AllowBunkersInPreventionZones" => return "Allow bunkers in restricted zones".into(),
+        "AllowBunkerModulesInPreventionZones" => return "Allow modules in restricted zones".into(),
+        "AllowBunkerModulesAboveGround" => return "Allow modules above ground".into(),
+        "AllowRidingDinosInsideBunkers" => return "Allow riding inside bunkers".into(),
+        "AllowDinoAIInsideBunkers" => return "Allow creature AI inside bunkers".into(),
+        "EnemyAccessBunkerHPThreshold" => return "Enemy access at remaining health".into(),
+        "BunkerUnderHPThresholdDmgMultiplier" => return "Damage below the health threshold".into(),
+        "CryoHospitalHoursToRegenHP" => return "Health recovery (hours)".into(),
+        "CryoHospitalHoursToRegenFood" => return "Food recovery (hours)".into(),
+        "CryoHospitalHoursToDrainTorpor" => return "Torpor drain (hours)".into(),
+        "CryoHospitalMatingCooldownReduction" => return "Mating cooldown reduction".into(),
+        "BloodforgeReinforceExtraDurability" => return "Added durability".into(),
+        "BloodforgeReinforceResourceCostMultiplier" => return "Resource cost multiplier".into(),
+        "BloodforgeReinforceSpeedMultiplier" => return "Reinforcement speed".into(),
+        "YoungIceFoxDeathCooldown" => return "Return delay (seconds)".into(),
+        "WorldBossKingKaijuSpawnTime" => return "Daily spawn time".into(),
+        "ForceGachaUnhappyInCaves" => return "Make Gachas unhappy in caves".into(),
+        "NumGachasPerTribeForPenalty" => return "Gachas before slowdown".into(),
+        "GachasOverTribeLimitPenalty" => return "Feeding interval multiplier".into(),
+        "MaxTrainCars" => return "Cars per train".into(),
+        "OverrideSecondsUntilBuriedTreasureAutoReveals" => return "Treasure reveal delay (seconds)".into(),
+        "AllowTeslaCoilCaveBuildingPVP" => return "Allow Tesla coils in PvP caves".into(),
+        "MaxCosmoWeaponAmmo" => return "Cosmo web ammo capacity".into(),
+        "CosmoWeaponAmmoReloadAmount" => return "Cosmo ammo per reload".into(),
+        "ArmadoggoDeathCooldown" => return "Armadoggo return delay (seconds)".into(),
+        "BaseHexagonRewardMultiplier" => return "Base mission rewards".into(),
+        "HexagonCostMultiplier" => return "Store prices".into(),
+        "HexagonRewardMultiplier" => return "Hexagon reward multiplier".into(),
+        "MaxHexagonsPerCharacter" => return "Hexagons per character".into(),
+        "MaxHexagonsToAward" => return "Hexagons per award".into(),
+        "bDisableGenesisMissions" => return "Disable Genesis missions".into(),
+        "MaxAnchoredVesselsInRange" => return "Anchored ships in range".into(),
+        "AnchoredVesselCheckRadius" => return "Anchor check radius".into(),
+        "NeedsPowerToActivateAquaticCompartments" => return "Require power to activate".into(),
+        "ValgueroMemorialEntries" => return "Names on the memorial".into(),
+        "UseAstraeosTraversalBuff" => return "Enable biome teleport".into(),
+        "DisableBurrowDecayTimers" => return "Prevent Burrowbuck burrow decay".into(),
+        "AllowVariantDinoPacks" => return "Allow mixed variant packs".into(),
+        "IgnorePVPMountedWeaponryRestrictions" => return "Allow mounted weapons in PvP".into(),
+        "PreventTemplateOnSaddle" => return "Block building templates on saddles".into(),
+        "LimitReplicatorsPerSaddle" => return "Tek replicators per saddle".into(),
+        "LimitCloningChambersRange" => return "Cloning chamber check radius".into(),
+        "LimitCloningChambersInRangeNum" => return "Cloning chambers in range".into(),
+        "LimitCloningChambersInTribeNum" => return "Cloning chambers per tribe".into(),
+        "TribeTowerBonusMultiplier" => return "PvP buff multiplier".into(),
+        _ => {}
+    }
     let Some((base, rest)) = key.split_once('[') else {
         return label(key);
     };
@@ -168,35 +379,46 @@ pub fn pretty(key: &str) -> String {
     format!("{who}: {stat}")
 }
 
-/// Plain-English help for the settings people change most.
-pub fn hint(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "XPMultiplier" => "How fast players and dinos gain experience. 2 means twice as fast.",
-        "TamingSpeedMultiplier" => "How fast dinos tame. Higher is faster.",
-        "HarvestAmountMultiplier" => "How much each hit on a resource gives.",
-        "HarvestHealthMultiplier" => "How many hits a resource survives before it runs out.",
-        "BabyMatureSpeedMultiplier" => "How fast baby dinos grow up. Higher is faster.",
-        "EggHatchSpeedMultiplier" => "How fast eggs hatch. Higher is faster.",
-        "MatingIntervalMultiplier" => "Wait between breeding. Lower means less waiting.",
-        "BabyCuddleIntervalMultiplier" => "Time between imprint cuddles. Lower means more often.",
-        "BabyImprintAmountMultiplier" => "How much each cuddle counts towards imprinting.",
-        "DifficultyOffset" => "Scales the map's wild creature levels unless a difficulty override is active.",
-        "OverrideOfficialDifficulty" => "Sets the difficulty directly. A value of 5 usually allows wild creatures up to level 150.",
-        "MaxNumberOfPlayersInTribe" => "Largest tribe allowed. 0 means no limit.",
-        "ItemStackSizeMultiplier" => "How many items fit in one stack.",
-        "DayCycleSpeedScale" => "Speed of the whole day and night cycle.",
-        "DayTimeSpeedScale" => "Speed of daytime only.",
-        "NightTimeSpeedScale" => "Speed of night only.",
-        "AdminListURL" => "Web link to a list of admin IDs. Use the Players page to have this app manage it.",
-        "PlayerCharacterFoodDrainMultiplier" => "How fast players get hungry.",
-        "PlayerCharacterWaterDrainMultiplier" => "How fast players get thirsty.",
-        "DinoCharacterFoodDrainMultiplier" => "How fast dinos get hungry.",
-        "PlayerDamageMultiplier" => "Damage players deal.",
-        "PlayerResistanceMultiplier" => "Damage players take. Lower means tougher players.",
-        "DinoDamageMultiplier" => "Damage dinos deal.",
-        "DinoResistanceMultiplier" => "Damage dinos take. Lower means tougher dinos.",
-        _ => return None,
-    })
+/// Static help never incorporates an operator's values. Only the catalogue supplies links.
+#[derive(Clone, Copy)]
+pub struct Guidance {
+    pub description: &'static str,
+    pub values: Option<&'static str>,
+    pub reference: Option<&'static str>,
+}
+
+fn guidance() -> std::collections::HashMap<&'static str, Guidance> {
+    let mut entries = std::collections::HashMap::new();
+    for row in [
+        include_str!("../assets/help-players.tsv"),
+        include_str!("../assets/help-creatures.tsv"),
+        include_str!("../assets/help-server.tsv"),
+        include_str!("../assets/help-dlc.tsv"),
+    ]
+    .iter()
+    .flat_map(|table| table.lines())
+    {
+        let mut fields = row.split('\t');
+        let key = fields.next().expect("help key");
+        let description = fields.next().expect("setting description");
+        let values = fields.next().filter(|&s| s != "-");
+        let reference = fields.next().filter(|s| s.starts_with("https://"));
+        assert!(fields.next().is_none(), "Extra guidance columns for {key}");
+        assert!(
+            entries
+                .insert(
+                    key,
+                    Guidance {
+                        description,
+                        values,
+                        reference
+                    }
+                )
+                .is_none(),
+            "Duplicate help for {key}"
+        );
+    }
+    entries
 }
 
 type Preset = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
@@ -226,15 +448,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guidance_covers_the_catalogue_and_searches_effects_and_units() {
+        assert_eq!(guidance().len(), all().len());
+        for s in all() {
+            assert!(!s.help.description.is_empty(), "{}", s.key);
+            assert!(s.matches_search(&s.key.to_ascii_lowercase()));
+            assert!(!s.input_label().is_empty());
+            if let Some(link) = s.help.reference {
+                assert!(link.starts_with("https://") && !link.contains(char::is_whitespace), "{}", s.key);
+            }
+        }
+        let find = |key| all().iter().find(|s| s.key == key).unwrap();
+        assert!(find("HarvestAmountMultiplier").matches_search("wood from trees"));
+        assert!(find("FastDecayInterval").matches_search("12 hours"));
+        assert!(find("MaxActiveDTGoldIslands").matches_search("dragontopia limit game.ini"));
+        assert!(!find("MaxActiveDTGoldIslands").matches_search("dragontopia gameusersettings.ini"));
+        assert_eq!(find("AdminListURL").default_label(), "Hub default · blank");
+        assert_eq!(find("MaxActiveDTGoldIslands").default_label(), "Game default");
+        assert!(find("MaxActiveDTGoldIslands").input_label().contains("2,147,483,647"));
+        assert!(find("CryoHospitalHoursToRegenHP").matches_search("lost colony health"));
+        assert!(find("AllowTeslaCoilCaveBuildingPVP").matches_search("aberration tesla"));
+        assert!(find("MaxTrainCars").matches_search("scorched earth train"));
+        assert!(find("MaxTrainCars").matches_search("bob's tall tales"));
+        assert!(find("BaseHexagonRewardMultiplier").matches_search("club ark tokens"));
+        assert!(find("AnchoredVesselCheckRadius").matches_search("tides fortune radius"));
+        assert!(!suits(find("AllowTeslaCoilCaveBuildingPVP"), Play::Pve));
+        assert!(suits(find("AllowTeslaCoilCaveBuildingPVP"), Play::Pvp));
+    }
+
+    #[test]
     fn catalogue_has_unique_keys_and_typed_defaults() {
         let mut keys = std::collections::HashSet::new();
-        assert_eq!(all().len(), 149);
+        assert_eq!(all().len(), 209);
         for row in all() {
             assert!(!row.title.is_empty() && !row.key.is_empty());
             assert!(keys.insert(row.key.to_ascii_lowercase()), "duplicate {}", row.key);
             let valid = match row.kind {
                 Kind::Float => row.default.parse::<f64>().is_ok_and(f64::is_finite),
-                Kind::Int => row.default.parse::<i64>().is_ok(),
+                Kind::Int => {
+                    row.default.parse::<i64>().is_ok()
+                        || (row.group == "dragontopia" || row.group == "lostcolony") && row.implicit_default()
+                }
                 Kind::Bool => matches!(row.default.to_ascii_lowercase().as_str(), "true" | "false"),
                 Kind::Text => true,
             };
@@ -324,6 +578,27 @@ mod tests {
             ("StructureDamageRepairCooldown", GAME),
             ("bUseCorpseLocator", GAME),
             ("PreventTribeAlliances", USER),
+            ("MaxActiveOutposts", USER),
+            ("MaxActiveCityOutposts", USER),
+            ("MaxActiveResourceCaches", USER),
+            ("LimitBunkersPerTribeNum", USER),
+            ("YoungIceFoxDeathCooldown", USER),
+            ("WorldBossKingKaijuSpawnTime", USER),
+            ("ForceGachaUnhappyInCaves", USER),
+            ("NumGachasPerTribeForPenalty", GAME),
+            ("GachasOverTribeLimitPenalty", GAME),
+            ("AllowTeslaCoilCaveBuildingPVP", USER),
+            ("CosmoWeaponAmmoReloadAmount", USER),
+            ("MaxTrainCars", USER),
+            ("ValgueroMemorialEntries", GAME),
+            ("UseAstraeosTraversalBuff", USER),
+            ("MaxAnchoredVesselsInRange", USER),
+            ("NeedsPowerToActivateAquaticCompartments", USER),
+            ("HexagonCostMultiplier", GAME),
+            ("BaseHexagonRewardMultiplier", GAME),
+            ("LimitReplicatorsPerSaddle", GAME),
+            ("LimitCloningChambersInRangeNum", GAME),
+            ("TribeTowerBonusMultiplier", GAME),
         ] {
             let found: Vec<_> = all().iter().filter(|s| s.key == key).map(|s| (s.file, s.section)).collect();
             assert_eq!(found, [place], "{key}");

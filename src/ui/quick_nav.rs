@@ -32,14 +32,25 @@ pub(super) fn tasks(page: Page, remote: bool) -> &'static [(&'static str, &'stat
             ("Whitelist", "allow list allowlist"),
             ("Admins", "administrators"),
         ],
+        Page::Backups if remote => &[
+            ("World backups", "restore zip"),
+            ("Player profiles", "restore player"),
+            ("Settings files", "restore ini"),
+            ("Options", "backup frequency retention"),
+            ("Test a download", "verify downloaded backup offline recovery archive zip ashb"),
+        ],
         Page::Backups => &[
             ("World backups", "restore zip"),
             ("Player profiles", "restore player"),
             ("Settings files", "restore ini"),
             ("Options", "backup frequency retention"),
+            ("Remote copies", "s3 cloud bucket upload network folder bandwidth"),
         ],
         Page::GameSettings => &[
-            ("Settings", "rates taming breeding"),
+            (
+                "Settings",
+                "rates taming breeding dlc dragontopia elemental shutdown golden isles trench outposts sky platform lost colony bunkers cryo hospital bloodforge extinction titan gacha genesis hexagons club ark bobs tall tales cosmo armadoggo tides of fortune ships valguero memorial astraeos teleport",
+            ),
             ("Raw files", "game.ini gameusersettings.ini"),
             ("Game data", "editors"),
             ("Copy and import", "transfer"),
@@ -58,6 +69,15 @@ pub(super) fn tasks(page: Page, remote: bool) -> &'static [(&'static str, &'stat
             ("Mod updates", "restart when a mod updates download mods fresh"),
         ],
         Page::Mods => &[("Installed mods", "load order"), ("Browse CurseForge", "find mods")],
+        Page::ServerApi if !remote && crate::engine::Engine::API_BYPASS_SUPPORTED => &[
+            (
+                "Installed plugins",
+                "addon addons manage enable disable configure settings config json adopt",
+            ),
+            ("Plugin updates", "addon install zip download release"),
+            ("Plugin history", "addon activity changes"),
+            ("ArkAPI", "asaapi loader core recovery bypass direct start"),
+        ],
         _ => &[],
     }
 }
@@ -74,6 +94,7 @@ impl Picker {
 #[derive(Clone, Copy)]
 enum Target {
     Home,
+    HubCopies,
     Settings(usize),
     Page(Destination),
     Server(usize),
@@ -205,6 +226,7 @@ impl App {
                     Target::Page(dest) => ui.make_persistent_id(("page", dest.page as u8, dest.tab, active.map(|i| servers[i].1))),
                     Target::Settings(i) => ui.make_persistent_id(("app", i)),
                     Target::Home => ui.make_persistent_id("home"),
+                    Target::HubCopies => ui.make_persistent_id("hub-copies"),
                 };
                 rows.push((rank, target, label.to_owned(), group.to_owned(), id));
             };
@@ -218,7 +240,7 @@ impl App {
                     {
                         let extra = match page {
                             Page::Backups => "zip undo",
-                            Page::Launch => "rcon",
+                            Page::Launch => "rcon hexagon store DisableHexagonStore",
                             Page::Overview => "join address folder",
                             Page::Updates => "install automatically look for interval",
                             Page::Recovery => "auto start startup timeout",
@@ -236,7 +258,8 @@ impl App {
                             group,
                             &format!("{section} {} {} {extra}", page.also_known_as().unwrap_or_default(), page.help()),
                         );
-                        if !query.is_empty() && (page == Page::Schedule || !label.to_lowercase().contains(&query)) {
+                        if !query.is_empty() && (matches!(page, Page::Schedule | Page::ServerApi) || !label.to_lowercase().contains(&query))
+                        {
                             for (tab, &(name, hints)) in tasks(page, self.on_client()).iter().enumerate() {
                                 add(
                                     Target::Page(Destination {
@@ -262,6 +285,14 @@ impl App {
                         _ => "",
                     };
                     add(Target::Settings(i), tab, "App settings", &format!("app settings {extra}"));
+                }
+                if !self.on_client() && !query.is_empty() {
+                    add(
+                        Target::HubCopies,
+                        "Remote copies for Server Hub",
+                        "App settings",
+                        "tools upload backups s3 cloud network folder decrypt recovery",
+                    );
                 }
             }
             for (i, (name, _)) in servers.iter().enumerate() {
@@ -306,6 +337,7 @@ impl App {
                             let mark = match target {
                                 Target::Page(dest) => dest.mark,
                                 Target::Home => icon::HOME,
+                                Target::HubCopies => icon::TOOLS,
                                 Target::Settings(i) => app_settings::TAB_ICONS[*i],
                                 _ => icon::SETTINGS,
                             };
@@ -361,9 +393,15 @@ impl App {
         }
         match chosen {
             Some(Target::Home) => self.view = View::Home,
+            Some(Target::HubCopies) => {
+                self.view = View::AppSettings;
+                self.tab = 5;
+                self.offsite.open_tools();
+            }
             Some(Target::Settings(i)) => {
                 self.view = View::AppSettings;
                 self.tab = i;
+                self.offsite.tools_open = false;
             }
             Some(Target::Page(dest)) => match active {
                 Some(i) => self.open_destination(i, dest),

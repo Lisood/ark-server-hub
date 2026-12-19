@@ -11,6 +11,7 @@ mod mods;
 #[cfg(target_os = "linux")]
 pub(crate) mod operators;
 mod parity;
+mod player_ops;
 mod players;
 mod profile_edit;
 mod profiles;
@@ -368,6 +369,7 @@ enum Route<'a> {
     Checks(&'a str),
     CancelCountdown(&'a str),
     PlayerHistory(&'a str),
+    SurvivorInvestigate,
     ServerStats(&'a str, &'a str),
     ServerApi(&'a str),
     ServerApiInstall(&'a str),
@@ -410,6 +412,7 @@ impl<'a> Route<'a> {
             ("GET", ["profiles", id, "checks"]) => Self::Checks(id),
             ("POST", ["profiles", id, "countdown", "cancel"]) => Self::CancelCountdown(id),
             ("GET", ["profiles", id, "players", "history"]) => Self::PlayerHistory(id),
+            ("POST", ["players", "investigate"]) => Self::SurvivorInvestigate,
             ("GET", ["profiles", id, "stats", kind]) => Self::ServerStats(id, kind),
             ("GET", ["profiles", id, "server-api"]) => Self::ServerApi(id),
             ("POST", ["profiles", id, "server-api", "install"]) => Self::ServerApiInstall(id),
@@ -517,6 +520,7 @@ impl<'a> Route<'a> {
             | Self::AppSettings
             | Self::Checks(_)
             | Self::PlayerHistory(_)
+            | Self::SurvivorInvestigate
             | Self::ServerStats(_, _)
             | Self::ServerApi(_) => Set::Read,
             Self::ProfileEdit(_)
@@ -935,7 +939,19 @@ impl<'a> HostApi<'a> {
             Route::RotateOperator(id) => self.rotate_operator(engine, id, path, body, caller),
             Route::Capabilities => Ok((OK, self.capabilities()?)),
             Route::Profiles => {
-                let mut list = json!({"profiles": self.profile_views(engine)});
+                let profiles = self.profile_views(engine);
+                let local = chrono::Local.timestamp_millis_opt(self.clock.now_ms()).single();
+                let schedules = self.schedule_views(engine, caller, &profiles, local.and_then(crate::web::calendar::WeekClock::host));
+                let mut list = json!({"profiles": profiles, "scheduleVersion": 1, "schedules": schedules});
+                // The saved timetable uses the host's calendar. Keep the roster usable
+                // even when the operating system cannot identify the time zone.
+                if let Some(local) = local {
+                    list["hostTimeUtc"] = json!(local
+                        .with_timezone(&chrono::Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                    list["utcOffsetSeconds"] = json!(local.offset().local_minus_utc());
+                    list["zoneName"] = json!(identity::zone().ok());
+                }
                 if let Some(reason) = engine.start_wait_reason() {
                     list["startWaitReason"] = json!(reason);
                 }
@@ -1146,7 +1162,7 @@ impl<'a> HostApi<'a> {
             Route::AdminsEdit(id) => self.edit_admins(engine, id, path, body, caller),
             Route::Rcon(id) => self.run_rcon(engine, id, path, body, caller, unavailable.as_ref()),
             Route::Logs(id) => self.read_logs(engine, id, query),
-            Route::IniRead(id) => self.ini_read(engine, id, query),
+            Route::IniRead(id) => self.ini_read(engine, id, query, caller),
             Route::IniEdit(id) => self.ini_edit(engine, id, path, body, caller),
             Route::ProfileFolder(id) => self.profile_folder(engine, id, path, body, caller),
             Route::ProfileCopy(id) => self.profile_copy(engine, id, path, body, caller),
@@ -1168,8 +1184,9 @@ impl<'a> HostApi<'a> {
             Route::AppSettingsEdit => self.app_settings_edit(engine, path, body, caller),
             Route::Checks(id) => self.list_checks(engine, id, caller),
             Route::CancelCountdown(id) => self.cancel_countdown(engine, id, path, body, caller, unavailable.as_ref()),
-            Route::PlayerHistory(id) => self.player_history(engine, id),
-            Route::ServerStats(id, kind) => self.server_stats(engine, id, kind, query),
+            Route::PlayerHistory(id) => self.player_history(engine, id, caller),
+            Route::SurvivorInvestigate => self.investigate_survivor(engine, body, caller),
+            Route::ServerStats(id, kind) => self.server_stats(engine, id, kind, query, caller),
             Route::ServerApi(id) => self.server_api_status(engine, id),
             Route::ServerApiInstall(id) => self.server_api_install(engine, id, path, body, caller),
             Route::PreviewServerApiRemove(id) => self.server_api_remove_preview(engine, id, body, caller),
@@ -1367,7 +1384,13 @@ impl<'a> HostApi<'a> {
                 "checks",
                 "cancelCountdown",
                 "playerHistory",
+                "survivorInvestigate",
                 "serverStats",
+                "statsEvents",
+                "holdEmptyMods",
+                "emptyStartOnce",
+                "startupReview",
+                "modReview",
                 "serverApi",
                 "serverApiInstall",
                 "serverApiRemove",
@@ -1428,6 +1451,51 @@ impl<'a> HostApi<'a> {
                 view
             })
             .collect()
+    }
+
+    /// Only the authenticated profiles read gets this projection. Event-stream snapshots
+    /// have no caller context. Never send the published INI, mod names or command text.
+    fn schedule_views(
+        &self,
+        engine: &Engine,
+        caller: &Caller,
+        profiles: &[Value],
+        week_clock: Option<crate::web::calendar::WeekClock>,
+    ) -> Map<String, Value> {
+        let mut schedules = Map::new();
+        let config = engine.config();
+        let live = engine.live();
+        let can_edit = caller.allows_check_permission(crate::checks::Permission::Configure);
+        for (profile, (server, state)) in profiles
+            .iter()
+            .zip(config.servers.iter().zip(live.iter()).filter(|(s, _)| !s.endpoint.is_empty()))
+        {
+            // The list and live snapshot are taken separately. A concurrent move
+            // must never attach rates or permissions to a different profile.
+            if profile["id"] != server.endpoint || (caller.tool_controls && !crate::config::usable_access(server.tool_access)) {
+                continue;
+            }
+            let mut schedule = json!({
+                "clusterId": server.cluster_id,
+                "canEdit": can_edit && (!caller.tool_controls || server.tool_access == crate::config::CONTROL),
+                "canEditShared": can_edit && !caller.tool_controls,
+                "canEditCommands": can_edit && caller.allows_check_permission(crate::checks::Permission::Operate),
+                "nextWipe": crate::schedule::wipe_that_will_run(server.next_wipe.as_deref(), server.restart_enabled, server.restart_days).map(|date| date.to_string()),
+                "backupMinutes": server.backup_period(),
+                "weekClock": week_clock,
+                "publicMap": crate::web::calendar::public_map(server),
+                "publicMods": crate::web::calendar::public_mods(server),
+            });
+            let mut rates = Map::new();
+            for (_, key) in crate::web::calendar::RATES {
+                if let Some(rate) = crate::web::calendar::delivered(Some(state), key) {
+                    rates.insert(key.into(), json!(rate));
+                }
+            }
+            schedule["deliveredRates"] = Value::Object(rates);
+            schedules.insert(server.endpoint.clone(), schedule);
+        }
+        schedules
     }
 
     fn read_events(&self, engine: &Engine, query: &str) -> Result<Value> {

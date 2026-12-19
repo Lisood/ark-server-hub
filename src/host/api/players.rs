@@ -655,7 +655,7 @@ impl HostApi<'_> {
             }
         }
 
-        let (state, partial, players) = {
+        let (state, partial, players, running_map) = {
             let config = engine.config();
             let secrets = config.secret_values();
             let live = engine.live();
@@ -666,7 +666,9 @@ impl HostApi<'_> {
                 .find(|(server, _)| !id.is_empty() && server.endpoint == id)
                 .ok_or_else(profiles::no_server)?;
             let clean = crate::ipc::Redactor::with_live_secrets(secrets, &live);
-            let partial = entry.is_roster_partial();
+            // A previously complete list stops proving absence after a disconnect,
+            // a restart or a missed poll. Keep known names but flag the gap.
+            let partial = !entry.has_fresh_roster();
             let players: Vec<Value> = entry
                 .players
                 .iter()
@@ -678,7 +680,7 @@ impl HostApi<'_> {
                     })
                 })
                 .collect();
-            (entry.state, partial, players)
+            (entry.state, partial, players, entry.roster_map().map(|map| clean.text(map, 256)))
         };
         let can_authorize_empty_maintenance = players.is_empty() && !partial;
         Ok((
@@ -686,6 +688,7 @@ impl HostApi<'_> {
             json!({
                 "profileId": id,
                 "state": state_name(state),
+                "runningMap": running_map,
                 "partial": partial,
                 "canAuthorizeEmptyMaintenance": can_authorize_empty_maintenance,
                 "players": players,
@@ -1565,8 +1568,10 @@ mod tests {
         fixture_with(vec![srv], |api, engine, _, _| {
             // Seed two known players and a partial RCON roster answer containing only one player.
             {
+                let run = crate::engine::RunFiles::capture(&engine.config().servers[0], "Ragnarok_WP?listen");
                 let mut live = engine.live();
                 live[0].state = State::Running;
+                live[0].recovery_run = run;
                 live[0].players = vec![
                     Player {
                         name: "Rex".into(),
@@ -1589,6 +1594,7 @@ mod tests {
             }
 
             let reply = expect(call(api, engine, "/profiles/srv-a/players", Value::Null), "200 OK");
+            assert_eq!(reply["runningMap"], "Ragnarok_WP");
             assert_eq!(reply["partial"], true);
             assert_eq!(reply["canAuthorizeEmptyMaintenance"], false);
             let players = reply["players"].as_array().unwrap();
@@ -1664,6 +1670,19 @@ mod tests {
             let confirmed_empty = expect(call(api, engine, "/profiles/srv-a/players", Value::Null), "200 OK");
             assert_eq!(confirmed_empty["partial"], false);
             assert_eq!(confirmed_empty["canAuthorizeEmptyMaintenance"], true);
+
+            engine.live()[0].console_down = true;
+            let disconnected = expect(call(api, engine, "/profiles/srv-a/players", Value::Null), "200 OK");
+            assert_eq!(disconnected["partial"], true);
+            assert_eq!(disconnected["canAuthorizeEmptyMaintenance"], false);
+            {
+                let mut live = engine.live();
+                live[0].console_down = false;
+                live[0].roster_at = None;
+            }
+            let unobserved = expect(call(api, engine, "/profiles/srv-a/players", Value::Null), "200 OK");
+            assert_eq!(unobserved["partial"], true);
+            assert_eq!(unobserved["canAuthorizeEmptyMaintenance"], false);
         });
     }
 

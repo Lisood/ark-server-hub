@@ -513,6 +513,46 @@ pub struct Fetched {
     pub result: Result<Value, String>,
 }
 
+/// Optional metadata from the last successful list, replaced as a unit on every poll.
+/// A new response without this extension must not inherit an earlier clock or grants.
+#[derive(Default)]
+pub(crate) struct ScheduleFeed {
+    pub(crate) access_since: Option<Instant>,
+    pub(crate) clock: Option<(chrono::NaiveDateTime, String)>,
+    pub(crate) version: Option<u64>,
+    pub(crate) profiles: BTreeMap<String, (Value, Value)>,
+}
+
+impl ScheduleFeed {
+    pub(crate) fn from_list(body: &Value) -> Self {
+        let clock = (|| {
+            let utc = chrono::DateTime::parse_from_rfc3339(body["hostTimeUtc"].as_str()?).ok()?;
+            let offset = body["utcOffsetSeconds"].as_i64().filter(|v| (-50_400..=50_400).contains(v))?;
+            let local = utc.naive_utc().checked_add_signed(chrono::TimeDelta::seconds(offset))?;
+            let zone = body["zoneName"]
+                .as_str()
+                .filter(|zone| !zone.is_empty())
+                .unwrap_or("zone unavailable");
+            Some((local, zone.to_string()))
+        })();
+        let profiles = body["profiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let id = p["id"].as_str()?;
+                Some((id.to_owned(), (p["revisions"].clone(), body["schedules"][id].clone())))
+            })
+            .collect();
+        Self {
+            access_since: Some(Instant::now()),
+            clock,
+            version: body.get("scheduleVersion").map(|v| v.as_u64().unwrap_or(0)),
+            profiles,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     pub machine: Machine,
@@ -523,6 +563,7 @@ pub struct View {
     pub features: Value,
     pub operations: Value,
     pub servers: Vec<RemoteServer>,
+    pub(crate) schedule: ScheduleFeed,
     /// Each loaded profile with its settings and revisions, by profile id.
     pub settings: BTreeMap<String, Value>,
     /// Reading app settings can fail independently of saving a draft or polling the server list.
@@ -996,6 +1037,12 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// and what it waits in line to do.
 type Listed = (RemoteServer, Value, Option<u64>, Option<crate::engine::Waiting>);
 
+struct Listing {
+    listed: Vec<Listed>,
+    reason: Option<String>,
+    schedule: ScheduleFeed,
+}
+
 /// One host's connection. Its worker runs apart from the window's frames.
 pub struct Session {
     pub host: HostRef,
@@ -1271,8 +1318,17 @@ fn reply_message(reply: &host_client::Reply) -> String {
 impl Worker {
     fn run(mut self, commands: mpsc::Receiver<Command>) {
         let mut due = Some(Instant::now());
+        let mut draft_due: Option<Instant> = None;
         loop {
-            let received = match due {
+            if draft_due.is_some_and(|at| Instant::now() >= at) {
+                let failed = lock(&self.view).draft_write_failed;
+                self.persist_drafts();
+                if lock(&self.view).draft_write_failed != failed {
+                    (self.wake)();
+                }
+                draft_due = None;
+            }
+            let received = match due.into_iter().chain(draft_due).min() {
                 Some(at) => commands.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => commands.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
@@ -1281,7 +1337,12 @@ impl Worker {
             let passive_read = received.as_ref().is_ok_and(Command::is_passive_read);
             let mut changed = true;
             match received {
-                Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if draft_due.is_some() {
+                        self.persist_drafts()
+                    }
+                    return;
+                }
                 Ok(Command::Retry) => {
                     self.poll();
                 }
@@ -1312,8 +1373,13 @@ impl Worker {
                 }
                 Ok(Command::SaveSwitch(switch)) => self.save(&switch.draft.profile_id, Some(&switch), &[]),
                 Ok(Command::CheckOutcome(request)) => self.check_outcome(&request),
-                Ok(Command::PersistDrafts) => self.persist_drafts(),
+                Ok(Command::PersistDrafts) => {
+                    // Coalesce keystrokes without resetting the host polling deadline.
+                    draft_due.get_or_insert_with(|| Instant::now() + Duration::from_millis(500));
+                    continue;
+                }
                 Ok(Command::DiscardDrafts) => {
+                    draft_due = None;
                     {
                         let mut view = lock(&self.view);
                         view.drafts.clear();
@@ -1322,6 +1388,7 @@ impl Worker {
                     }
                     self.persist_drafts();
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) if due.is_none_or(|at| Instant::now() < at) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => changed = self.poll(),
             }
             if !timed_out && !passive_read {
@@ -1332,7 +1399,14 @@ impl Worker {
             if changed {
                 (self.wake)();
             }
-            if !passive_read || self.link.is_none() {
+            // A continuously populated read queue never makes recv_timeout
+            // time out, even at zero. Keep profile state and grants current.
+            if passive_read && self.link.is_some() && due.is_some_and(|at| Instant::now() >= at) {
+                if self.poll() {
+                    (self.wake)();
+                }
+                due = lock(&self.view).machine.next_poll(Instant::now());
+            } else if !passive_read || self.link.is_none() {
                 due = lock(&self.view).machine.next_poll(Instant::now());
             }
         }
@@ -1434,10 +1508,34 @@ impl Worker {
         let before = shown(&lock(&self.view));
         let result = self.read_servers();
         let now = Instant::now();
+        let mut calendar_changed = false;
         let stale: Vec<String> = {
             let mut view = lock(&self.view);
             match result {
-                Ok((listed, reason)) => {
+                Ok(Listing {
+                    listed,
+                    reason,
+                    mut schedule,
+                }) => {
+                    let previous = &view.schedule;
+                    let same_access = view.machine.conn.is_live()
+                        && previous.version == schedule.version
+                        && previous.profiles.len() == schedule.profiles.len()
+                        && schedule.profiles.iter().all(|(id, (_, grant))| {
+                            previous.profiles.get(id).is_some_and(|(_, old)| {
+                                old["canEdit"] == grant["canEdit"]
+                                    && old["canEditShared"] == grant["canEditShared"]
+                                    && old["canEditCommands"] == grant["canEditCommands"]
+                            })
+                        });
+                    if same_access {
+                        schedule.access_since = previous.access_since;
+                    }
+                    calendar_changed = !same_access
+                        || previous.profiles != schedule.profiles
+                        || previous.clock.as_ref().map(|(at, zone)| (at.date(), zone))
+                            != schedule.clock.as_ref().map(|(at, zone)| (at.date(), zone));
+                    view.schedule = schedule;
                     view.start_wait_reason = reason;
                     let servers: Vec<RemoteServer> = listed.iter().map(|(server, ..)| server.clone()).collect();
                     if view.servers != servers {
@@ -1486,14 +1584,14 @@ impl Worker {
             loaded_changed |= self.load(&profile);
         }
         let mut view = lock(&self.view);
-        let changed = shown(&view) != before || loaded_changed;
+        let changed = shown(&view) != before || loaded_changed || calendar_changed;
         let busy = !view.countdowns.is_empty() || !view.waiting.is_empty();
         view.machine.quiet = if changed || busy { 0 } else { view.machine.quiet.saturating_add(1) };
         changed
     }
 
     /// Each listed server with the revisions the list gave, which say when its settings changed.
-    fn read_servers(&mut self) -> Result<(Vec<Listed>, Option<String>), Failure> {
+    fn read_servers(&mut self) -> Result<Listing, Failure> {
         if self.link.is_none() {
             self.connect()?;
         }
@@ -1529,7 +1627,11 @@ impl Worker {
                 )
             })
             .collect();
-        Ok((listed, reply.body["startWaitReason"].as_str().map(str::to_owned)))
+        Ok(Listing {
+            listed,
+            reason: reply.body["startWaitReason"].as_str().map(str::to_owned),
+            schedule: ScheduleFeed::from_list(&reply.body),
+        })
     }
 
     /// Return the original body and any conflict so checking an unanswered save offers

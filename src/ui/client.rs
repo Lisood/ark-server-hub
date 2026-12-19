@@ -14,6 +14,7 @@ use crate::host::api::mirror;
 use crate::remote_host::{self, lock, segment, Call, Command, Conn, Outcome, SaveState, Session};
 
 pub(super) mod pages;
+pub(super) mod player_ops;
 pub(super) mod stats;
 pub(super) use pages::{Ask, Built, HostIni};
 
@@ -232,6 +233,7 @@ pub(super) struct ClientLink {
     pub(super) pages: pages::PagesState,
     /// The folder browser, fixes, previews, imports and app-wide settings of `host_admin`.
     admin: host_admin::AdminState,
+    pub(super) player_ops: player_ops::PlayerOpsState,
     stats: stats::StatsState,
 }
 
@@ -252,6 +254,7 @@ impl ClientLink {
             copy_admin_revisions: HashMap::new(),
             pages: pages::PagesState::default(),
             admin: host_admin::AdminState::default(),
+            player_ops: player_ops::PlayerOpsState::default(),
             stats: stats::StatsState::default(),
         }
     }
@@ -264,6 +267,21 @@ impl ClientLink {
     pub(super) fn salt(&self) -> egui::Id {
         let host_id = lock(&self.session.view).host_id.clone();
         egui::Id::unique(("host-screens", host_id.unwrap_or_else(|| self.session.host.name())))
+    }
+
+    /// Use only the live host's authorized list. The local mirror may also contain unsaved map edits.
+    pub(super) fn recovery_profile(&self, endpoint: &str) -> Option<(String, remote_host::RemoteServer)> {
+        let view = lock(&self.session.view);
+        let host = view.host_id.as_ref().filter(|id| !id.is_empty())?;
+        if !matches!(view.machine.conn, Conn::Live) || !view.has_operation("backups") || !view.settings.contains_key(endpoint) {
+            return None;
+        }
+        let mut matching = view.servers.iter().filter(|server| server.id == endpoint);
+        let profile = matching.next()?;
+        if matching.next().is_some() || profile.id.trim().is_empty() || profile.map.trim().is_empty() {
+            return None;
+        }
+        Some((host.clone(), profile.clone()))
     }
 
     /// Why a changing control is off: the connection's state, or a capability the host doesn't advertise.
@@ -763,6 +781,15 @@ impl App {
             if online { GOOD } else { MUTED },
         );
         menu_line(ui);
+        let inv_why = if !crate::banlist::valid_id(id) {
+            Some(crate::banlist::ID_HELP.to_owned())
+        } else {
+            self.client_why("survivorInvestigate")
+        };
+        if menu_item_if(ui, inv_why.is_none(), "Find survivor...", inv_why.as_deref().unwrap_or_default()) {
+            let ep = self.engine.config().servers.get(index).map(|s| s.endpoint.clone());
+            self.start_survivor_investigation(id, vec![name.to_string()], ep, None);
+        }
         if menu_item(ui, "Copy player ID") {
             ui.ctx().copy_text(id.to_string());
         }
@@ -1211,6 +1238,7 @@ impl App {
         redraw::showing(self.on_screen());
         name_edits::begin_frame(&mut self.name_edits);
         self.draw_this_pc(ui, ctx);
+        self.offsite.finish_frame();
         self.finish_name_edits(Some(ctx), false);
         self.client_dialog(ctx);
         self.client_ask(ctx);

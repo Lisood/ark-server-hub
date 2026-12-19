@@ -77,6 +77,15 @@ pub fn decode(bytes: &[u8]) -> String {
 }
 
 /// A rewrite must not discard bytes from an encoding we can't interpret.
+pub(crate) fn encoding(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [0xff, 0xfe, ..] => "UTF-16 LE",
+        [0xfe, 0xff, ..] => "UTF-16 BE",
+        [0xef, 0xbb, 0xbf, ..] => "UTF-8 BOM",
+        _ => "UTF-8",
+    }
+}
+
 pub(crate) fn decode_checked(bytes: &[u8]) -> io::Result<String> {
     let invalid = || {
         io::Error::new(io::ErrorKind::InvalidData, "The text encoding cannot be read without losing characters; the file was not changed. Convert it to UTF-8 in a text editor first.")
@@ -434,7 +443,7 @@ fn section_of(line: &str) -> &str {
 }
 
 /// The trimmed lines inside every matching section, excluding headers.
-fn in_section<'a>(text: &'a str, section: &'a str) -> impl Iterator<Item = &'a str> {
+pub(crate) fn in_section<'a>(text: &'a str, section: &'a str) -> impl Iterator<Item = &'a str> {
     let mut inside = false;
     lines_of(text).map(str::trim).filter(move |line| {
         if line.starts_with('[') {
@@ -891,6 +900,7 @@ fn indexed_stat(name: &str) -> bool {
 }
 
 /// Removes repeated keys within a section, keeping the last one, which is what the game uses.
+#[cfg(test)]
 pub fn remove_duplicates(text: &str, repeatable: &[String]) -> (String, usize) {
     let lines: Vec<&str> = lines_of(text).collect();
     let mut seen = std::collections::HashSet::new();

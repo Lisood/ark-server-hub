@@ -73,7 +73,11 @@ enum Act {
 /// Remembered in the window's own memory: the notes window is open.
 const NOTES_OPEN: &str = "release-notes-open";
 /// The version matters even if GitHub supplied only the repository's shared releases page.
-type InstallChoice = Option<(String, String)>;
+#[derive(Clone)]
+enum InstallChoice {
+    Automatic(Option<(String, String)>),
+    Manual(std::sync::Arc<crate::appupdate::Release>),
+}
 const INSTALL_OPEN: &str = "app-install-open";
 /// Remembered in the window's own memory: why the restart can't happen now, as of the last time it was asked.
 const INSTALL_BLOCKED: &str = "app-install-blocked";
@@ -224,6 +228,10 @@ impl App {
         self.release_notes_window(&ctx);
         self.install_update_window(&ctx);
         self.app_updates_window(&ctx);
+        if let Some(release) = self.version_picker.show(&ctx) {
+            self.app_install.dismiss();
+            self.review_version(&ctx, InstallChoice::Manual(std::sync::Arc::new(release)));
+        }
     }
 
     /// Stops every running server the usual way, with the countdown set in Stop options, and has the app
@@ -242,7 +250,10 @@ impl App {
     /// Whether a backup is being written: a server's, which runs on its own thread even for a stopped
     /// server, or a settings zip. Closing would cut the archive short.
     pub(super) fn backups_running(&self) -> bool {
-        self.engine.live().iter().any(|live| live.backing_up) || self.backups.settings_zip_running() || self.engine.settings_zip_running()
+        self.engine.live().iter().any(|live| live.backing_up)
+            || self.backups.settings_zip_running()
+            || self.engine.settings_zip_running()
+            || self.engine.offsite.busy()
     }
 
     /// Used both for a graceful close and for restarting the renderer.
@@ -391,7 +402,7 @@ impl App {
     /// Why the app can't close for an update right now, if it can't: anything a close would cut off but running
     /// servers, which keep running and are picked up again. Asks nothing of the drive: a settings write still under
     /// way counts as unsaved, and "Check again" asks once it has landed.
-    fn install_blocked(&self) -> Option<String> {
+    fn install_blocked(&self, reverting: bool) -> Option<String> {
         let settings = &self.settings;
         let unsaved = settings.drafts_unsaved()
             || settings.unsaved()
@@ -399,21 +410,29 @@ impl App {
         if unsaved && !self.on_client() {
             return Some("game settings have edits that aren't saved yet".into());
         }
+        if self.engine.offsite.queue_save_failed() {
+            return Some("the remote backup queue could not be saved. Check free space and folder permissions".into());
+        }
         if self.file_work_running() {
             return Some("a backup, restore or other file task is still in progress".into());
         }
         let states: Vec<_> = self.engine.live().iter().map(|l| l.state).collect();
-        crate::selfupdate::settled(states, self.engine.queued())
+        crate::selfupdate::settled(states, self.engine.queued(), reverting)
             .err()
             .or_else(|| self.app_install.file_in_use())
     }
 
     /// Opens the install window, with what holds the restart back as of now, asked again on each click.
     pub(super) fn ask_install(&mut self, ctx: &egui::Context) {
-        let blocked = self.install_blocked();
         let choice = crate::engine::lock(&self.engine.app_update)
             .as_ref()
             .map(|release| (release.page.clone(), release.version.clone()));
+        self.review_version(ctx, InstallChoice::Automatic(choice));
+    }
+
+    fn review_version(&self, ctx: &egui::Context, choice: InstallChoice) {
+        let reverting = matches!(&choice, InstallChoice::Manual(r) if crate::appupdate::newer(env!("CARGO_PKG_VERSION"), &r.version));
+        let blocked = self.install_blocked(reverting);
         ctx.data_mut(|data| {
             data.insert_temp(egui::Id::unique(INSTALL_OPEN), choice);
             data.insert_temp(egui::Id::unique(INSTALL_BLOCKED), blocked);
@@ -421,15 +440,20 @@ impl App {
     }
 
     /// Starts the install of the release the window showed, on its worker.
-    fn start_install(&mut self, ctx: &egui::Context, release: crate::appupdate::Release) {
+    fn start_install(&mut self, ctx: &egui::Context, release: crate::appupdate::Release, revert_to: Option<String>) {
         let (engine, told, ctx) = (self.engine.clone(), self.engine.clone(), ctx.clone());
+        let reverting = revert_to.is_some();
         let settled = move || {
             let states: Vec<_> = engine.live().iter().map(|l| l.state).collect();
-            crate::selfupdate::settled(states, engine.queued())
+            crate::selfupdate::settled(states, engine.queued(), reverting)
         };
-        let started = self
-            .app_install
-            .start(release, settled, move |text| told.toast_error(text), move || ctx.request_repaint());
+        let started = self.app_install.start(
+            release,
+            revert_to,
+            settled,
+            move |text| told.toast_error(text),
+            move || ctx.request_repaint(),
+        );
         if let Err(error) = started {
             self.engine.toast_error(error);
         }
@@ -447,7 +471,8 @@ impl App {
             return;
         }
         // A file the updater couldn't replace would only close the app to fail and open it again.
-        if let Some(why) = self.install_blocked() {
+        let reverting = crate::appupdate::newer(env!("CARGO_PKG_VERSION"), &self.app_install.progress().version);
+        if let Some(why) = self.install_blocked(reverting) {
             self.engine.toast_only_with(
                 crate::notices::Tone::Bad,
                 format!("It can't restart right now: {why}. Choose Restart now from the bell when you're ready."),
@@ -482,25 +507,23 @@ impl App {
         };
         let progress = self.app_install.progress();
         let offer = if matches!(progress.stage, Stage::Idle | Stage::Failed(_)) {
-            crate::engine::lock(&self.engine.app_update)
-                .clone()
-                .filter(|release| self.installable(release))
+            match &selected {
+                InstallChoice::Manual(r) => Some((**r).clone()),
+                InstallChoice::Automatic(expected) => crate::engine::lock(&self.engine.app_update).clone().filter(|r| {
+                    !matches!(progress.stage, Stage::Idle) || expected.as_ref().is_some_and(|(page, v)| *page == r.page && *v == r.version)
+                }),
+            }
+            .filter(|release| self.installable(release))
         } else {
             None
         };
         // The page is always that of the release this window is about, whatever is offered by now.
         let (version, size, release_page) = match (&progress.stage, &offer) {
-            (Stage::Idle, Some(release))
-                if selected
-                    .as_ref()
-                    .is_some_and(|(page, version)| *page == release.page && *version == release.version) =>
-            {
-                (
-                    release.version.clone(),
-                    release.package.as_ref().map(|p| p.archive.size),
-                    release.page.clone(),
-                )
-            }
+            (Stage::Idle, Some(release)) => (
+                release.version.clone(),
+                release.package.as_ref().map(|p| p.archive.size),
+                release.page.clone(),
+            ),
             (Stage::Idle, _) => {
                 ctx.data_mut(|data| data.remove::<InstallChoice>(id));
                 self.engine
@@ -510,6 +533,7 @@ impl App {
             _ => (progress.version.clone(), None, progress.page.clone()),
         };
         let blocked_id = egui::Id::unique(INSTALL_BLOCKED);
+        let reverting = crate::appupdate::newer(env!("CARGO_PKG_VERSION"), &version);
         let blocked = ctx.data(|data| data.get_temp::<Option<String>>(blocked_id)).flatten();
         let (mut close, mut install, mut page, mut restart, mut dismiss) = (false, false, false, false, false);
         let (mut check, mut cancel, mut retry) = (false, false, false);
@@ -520,6 +544,7 @@ impl App {
                 ui.add(egui::Label::new(text).wrap());
             };
             let title = match &progress.stage {
+                Stage::Idle if reverting => format!("Revert to version {version}?"),
                 Stage::Idle => format!("Prepare version {version}?"),
                 Stage::Installed => format!("Version {version} is ready"),
                 Stage::Failed(_) => format!("Couldn't install version {version}"),
@@ -549,7 +574,11 @@ impl App {
                             }
                             let size = size.map_or_else(String::new, |size| format!(" ({})", process::format_bytes(size)));
                             say(ui, format!("The Hub downloads version {version}{size} from GitHub, checks its signature and prepares the files. You choose when to restart and install it."), None);
-                            say(ui, "Running servers keep running while the app restarts. The Hub reconnects when it opens. Schedules, crash recovery, alerts and the Discord bot pause during the restart.".into(), Some(MUTED));
+                            if reverting {
+                                say(ui, "Back up settings and data first. Older versions may discard newer settings or lack security fixes. Only the app files change. Keep local servers stopped until the restart finishes.".into(), Some(WARN));
+                            } else {
+                                say(ui, "Running servers keep running while the app restarts. The Hub reconnects when it opens. Schedules, crash recovery, alerts and the Discord bot pause during the restart.".into(), Some(MUTED));
+                            }
                             if let Some(why) = &blocked {
                                 say(ui, format!("It can't restart right now: {why}. Try again once that is done."), Some(WARN));
                             }
@@ -576,7 +605,7 @@ impl App {
                             &[
                                 ("Cancel", Look::Plain),
                                 ("Open release page", Look::Plain),
-                                ("Download update", Look::Primary),
+                                (if reverting { "Download version" } else { "Download update" }, Look::Primary),
                             ],
                         );
                         (close, page, install) = (buttons[0].clicked(), buttons[1].clicked(), buttons[2].clicked());
@@ -585,7 +614,12 @@ impl App {
                 Stage::Installed => {
                     say(
                         ui,
-                        "Restart now to install the update. Running servers keep running. Choose Later to keep working, then select Ready to install at the top before closing the Hub.".into(),
+                        if reverting {
+                            "Keep servers stopped. Restart now to switch to the earlier Hub version, or choose Later to keep working."
+                                .into()
+                        } else {
+                            "Restart now to install the update. Running servers keep running. Choose Later to keep working, then select Ready to install at the top before closing the Hub.".into()
+                        },
                         None,
                     );
                     if self.elevate_after_close {
@@ -659,11 +693,15 @@ impl App {
         });
         if install || check {
             // Asked again, as something may have started or finished since the window opened.
-            let why = self.install_blocked();
+            let why = self.install_blocked(reverting);
             let go = why.is_none();
             ctx.data_mut(|data| data.insert_temp(blocked_id, why));
             if let Some(release) = offer.filter(|_| install && go) {
-                self.start_install(ctx, release);
+                let revert_to = match &selected {
+                    InstallChoice::Manual(r) if reverting => Some(r.version.clone()),
+                    _ => None,
+                };
+                self.start_install(ctx, release, revert_to);
             }
         }
         if cancel {
@@ -671,7 +709,10 @@ impl App {
         }
         if retry {
             self.app_install.dismiss();
-            self.ask_install(ctx);
+            match selected {
+                InstallChoice::Manual(_) => self.review_version(ctx, selected),
+                InstallChoice::Automatic(_) => self.ask_install(ctx),
+            }
         }
         if restart {
             self.app_install.ask_restart();

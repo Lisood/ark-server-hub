@@ -2,6 +2,14 @@
 src/steam.rs::tests::steamcmd_setup_live_windows_bootstrap	Opt-in live Valve ZIP download and Windows executable validation without execution.
 src/steam.rs::tests::steamcmd_setup_publishes_only_a_complete_windows_program	Windows SteamCMD ZIP and executable validation.
 src/steam.rs::tests::steamcmd_setup_preserves_the_install_on_failed_download_or_publish	Windows SteamCMD download and atomic publication failures.
+src/offsite/tests.rs::a_failed_queue_write_blocks_restart_until_the_pending_changes_are_saved	Desktop update restart safety while the protected queue cannot be saved.
+src/offsite/tests.rs::a_full_queue_sheds_only_waiting_automatic_jobs_whose_source_was_removed	Desktop automatic upload queue and local retention.
+src/offsite/tests.rs::a_lost_network_folder_fails_cleanly_and_the_same_job_succeeds_after_reconnect	Desktop backup destination interruption and reconnection.
+src/offsite/transfer.rs::tests::a_source_that_drops_ends_early_or_grows_leaves_no_partial_or_published_file	Desktop folder uploads reject partial copies and size changes.
+src/ui/versions.rs::tests::installed_is_disabled_and_the_picker_only_returns_the_reviewed_version	Desktop version picker selection and confirmation.
+src/appupdate.rs::tests::manual_history_only_offers_compatible_official_packages_in_version_order	Desktop release history and signed Windows package selection.
+src/selfupdate/tests.rs::reverting_requires_the_exact_official_target_and_a_valid_signature	Desktop manual downgrade authorization and signature checks.
+src/selfupdate/smoke.rs::github_windows_revert	Opt-in Windows desktop downgrade to a published signed package.
 src/selfupdate/smoke.rs::github_public_transport	Opt-in Windows desktop network check against GitHub releases and the asset CDN.
 src/selfupdate/smoke.rs::github_windows_upgrade	Opt-in exercise of the Windows executable swap with DPAPI-protected fixture keys.
 src/ui/window_tests.rs::title_bar_update_shortcut_opens_the_right_step_without_restarting	Desktop title bar update notification, compact layout and restart confirmation.
@@ -634,12 +642,12 @@ src/ui/game_settings.rs::tests::a_change_kept_for_the_next_start_waits_out_a_too
 src/ui/game_settings.rs::tests::a_chosen_file_that_vanished_is_never_offered_as_an_empty_replacement	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_file_that_was_written_drops_its_waiting_edits_even_if_the_other_file_failed	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_negative_multiplier_is_refused_and_a_search_with_a_space_is_still_a_search	Exercises the desktop UI compiled by the desktop feature.
-src/ui/game_settings.rs::tests::a_page_save_of_a_file_a_tool_is_editing_waits_for_the_edit_and_lands_after_it	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::a_page_save_waits_for_a_tool_and_refuses_a_stale_or_undurable_queue	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_pending_reload_does_not_offer_put_back_on_the_stale_page	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_retry_that_lands_a_whole_file_clears_what_waited_for_it	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_rewrite_seen_while_stopping_is_reloaded_once_stopped	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_row_says_what_waits_for_the_next_start	Exercises the desktop UI compiled by the desktop feature.
-src/ui/game_settings.rs::tests::a_running_servers_whole_file_waits_for_its_next_start_even_if_the_write_fails	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::a_running_servers_whole_file_waits_for_its_next_start_only_after_a_checked_read	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_switch_reads_the_way_the_game_does	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_switch_row_and_reset_page_read_the_way_the_game_does	Exercises the desktop UI compiled by the desktop feature.
 src/ui/game_settings.rs::tests::a_typed_section_loses_its_brackets_and_each_file_has_a_usual_one	Exercises the desktop UI compiled by the desktop feature.
@@ -1063,7 +1071,7 @@ src/pipe_client.rs::linux::tests::socket_group_writable_directory_is_rejected	Us
 src/pipe_client.rs::linux::tests::socket_missing_is_not_running	Uses a Linux Unix domain socket and its peer credentials.
 src/pipe_client.rs::linux::tests::socket_oversized_reply_is_rejected	Uses a Linux Unix domain socket and its peer credentials.
 src/pipe_client.rs::linux::tests::socket_oversized_request_is_rejected_before_connect	Uses a Linux Unix domain socket and its peer credentials.
-src/pipe_client.rs::linux::tests::socket_owner_must_match_peer_before_writing	Uses a Linux Unix domain socket and its peer credentials.
+src/pipe_client.rs::linux::tests::untrusted_socket_owner_is_rejected_before_connecting	Checks Linux Unix domain socket ownership before connecting.
 src/pipe_client.rs::linux::tests::socket_permission_denied_names_path_and_group	Uses a Linux Unix domain socket and its peer credentials.
 src/pipe_client.rs::linux::tests::socket_refused_is_not_running	Uses a Linux Unix domain socket and its peer credentials.
 src/pipe_client.rs::linux::tests::socket_round_trip_and_framing	Uses a Linux Unix domain socket and its peer credentials.
@@ -1466,3 +1474,288 @@ src/ui/wizard.rs::tests::setup_labels_the_inputs_and_keeps_actions_visible_after
 src/ui/wizard.rs::tests::switching_setup_paths_forgets_the_other_folder_and_trust	Exercises the desktop UI compiled by the desktop feature.
 src/updater/tests.rs::rejected_staging_never_reaches_backup_or_replacement	Windows desktop updater staging and rollback test compiled only by the desktop feature.
 src/updater/tests.rs::unexpected_files_are_preserved_even_on_backup_or_rollback_failure	Windows desktop updater staging and rollback test compiled only by the desktop feature.
+src/appupdate.rs::tests::incomplete_official_releases_do_not_hide_windows_updates_across_pages	Checks Windows release asset selection across GitHub pages.
+src/config.rs::tests::new_desktops_mask_addresses_and_keep_explicit_preferences	Tests the desktop address masking preference.
+src/config.rs::tests::restore_cannot_revive_a_sealed_credential_or_drop_a_current_one	Tests restoring credentials sealed by Windows DPAPI.
+src/desktop.rs::tests::background_without_a_tray_keeps_a_taskbar_button	Exercises the desktop tray and taskbar fallback.
+src/engine/api_recovery.rs::tests::plugin_logs::plugin_reports_bind_log_to_launch_and_refuse_reused_or_linked_files	Exercises the ArkAPI log reader compiled by the desktop feature.
+src/engine/api_recovery.rs::tests::plugin_logs::plugin_reports_match_211_loader_and_declared_dependencies	Exercises the ArkAPI log reader compiled by the desktop feature.
+src/engine/api_recovery.rs::tests::plugin_logs::plugin_reports_reject_ambiguity_reloads_and_foreign_lines	Exercises the ArkAPI log reader compiled by the desktop feature.
+src/engine/start.rs::start_persist_tests::vanilla_start_does_not_require_plugin_storage_but_a_side_loader_does	Checks Windows loader and Version.dll detection.
+src/engine/tests.rs::manual_and_api_countdowns_do_not_skip_a_missing_or_stale_roster	Uses the Windows process fixture to simulate a running server.
+src/ini_guard.rs::tests::guarded_batch_preflights_both_files_and_replays_utf16_without_losing_shutdown_changes	Exercises the Windows waiting-file replay and UTF-16 disk fixture.
+src/plugins/rebind.rs::tests::reconnect_rejects_pending_recovery_and_program_drift	Tests the desktop plugin store reconnection workflow.
+src/plugins/rebind.rs::tests::reconnect_requires_a_matching_review_and_changes_only_the_manifest	Tests the desktop plugin store reconnection workflow.
+src/plugins/tests.rs::disabling_rechecks_child_permissions_even_when_the_parent_is_private	Checks Windows owner and DACL inheritance on the disabled folder and its children.
+src/plugins/tests.rs::proposals_are_encrypted_and_are_never_applied_by_start	Checks Windows encryption of staged settings.
+src/plugins/tests.rs::stopped_recovery_requires_the_reviewed_journal_and_shared_installation	Exercises the Windows desktop recovery action against a shared installation.
+src/ui/app_settings.rs::tests::general_server_path_inputs_have_accessible_names	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/host_admin.rs::tests::remote_mod_checks_follow_the_host_even_when_the_desktop_has_a_different_connection	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::dragontopia_guided_search_does_not_create_implicit_values	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::dragontopia_reset_drops_pending_limits_and_preserves_unrelated_waiting_values	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::dragontopia_round_trips_both_files_and_reset_removes_only_overrides	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::editor_reopens_a_waiting_file_with_shutdown_changes_and_rejects_conflicts	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::guarded_file_survives_guided_batch_and_shared_copies	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::guided_join_updates_only_the_value_span_in_a_parked_draft	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::raw_workspace_keeps_the_status_visible_and_paste_stays_in_its_tab	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::running_raw_save_queues_a_durable_copy_without_rewriting_disk	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::search_is_disclosed_on_demand_and_escape_returns_to_source	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/document.rs::tests::deduplication_leaves_sensitive_groups_intact	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/document.rs::tests::every_hunk_can_be_reverted_without_reformatting	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/document.rs::tests::index_tracks_headers_unicode_tuples_and_eols	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/document.rs::tests::line_commands_keep_trailing_newline_policy	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/document.rs::tests::syntax_pairs_are_unicode_offsets_and_respect_strings	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::a_background_result_cannot_replace_a_newer_revision	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::catalogue_jump_selects_only_the_target_token_and_preserves_other_drafts	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::drafts_and_conflicts_follow_their_file	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::dragontopia_raw_insert_needs_a_valid_explicit_limit	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::excerpts_hide_both_commented_and_nested_credentials	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::ime_composition_commits_once_in_a_paged_draft	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::ini_one_mib_ten_thousand_lines	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::large_ini_release_probe	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::oversized_line_preview_keeps_unicode_boundaries_and_never_writes_a_partial_page	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::pages_fit_the_byte_budget_and_keep_whole_rows	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::reindexed_pages_do_not_repeat_or_skip_lines_after_a_multiline_paste	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::replacement_preserves_unicode_unticked_matches_and_mixed_endings	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::scoped_replacements_skip_earlier_and_sensitive_hits_before_limiting	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::stale_diff_ranges_do_not_panic_when_the_base_shrinks	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::hexagon_store_leaves_ambiguous_arguments_for_manual_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::hexagon_store_switch_edits_the_actual_launch_line_and_respects_manual_flags	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/compare.rs::tests::new_defaults_keep_literal_keys_lists_and_exact_numbers_distinct	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/compare.rs::tests::repeated_ini_keys_and_unknown_originals_need_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::diff_stays_on_utf8_boundaries_and_counts_unmodified_lines	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::outdated_proposals_are_detected_before_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::private_values_in_neighbouring_lines_do_not_leak_into_staged_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::private_values_never_enter_a_masked_frame	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::repeated_editor_sessions_hide_private_fields_without_changing_the_draft	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::windows_reassemble_without_losing_multibyte_boundaries	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::enter_from_search_edits_only_the_selected_nested_reward	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::guided_edits_batch_exact_tokens_across_categories_and_validate_before_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::inline_settings_offer_the_game_controls_and_a_single_review_path	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::invalid_sync_intervals_explain_the_limit_and_block_review_until_fixed	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::mysql_password_needs_a_second_reveal_and_is_hidden_in_guided_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::repeated_ini_options_remain_independent_and_keep_their_comments	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::reviewed_field_bindings_follow_real_parent_keys	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::section_search_scrolls_to_the_last_control_without_rendering_the_whole_file	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::settings_filter_also_shows_edits_that_came_from_raw_files	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/review.rs::tests::newer_source_is_advisory_only_and_zip_updates_respect_staging	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_group_change_needs_every_plugin_confirmed	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_report_never_survives_a_stopped_or_replaced_run	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_zip_needs_specific_trust_and_a_recovery_decision	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::active_draft_survives_usage_markers_but_not_a_new_proposal	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::batch_confirmation_requires_every_package_and_respects_version_holds	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::checks_are_opt_in_and_version_holds_are_specific	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::compact_library_drills_into_the_selection_and_back_without_mutations	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::essential_plugins_keep_their_enablement_and_no_feed_is_not_current	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::interrupted_worker_is_a_recoverable_error	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::keyboard_navigation_only_selects_and_focuses_search	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::loader_problems_and_crash_markers_are_visible_without_disabling_repairs	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::plugin_task_destinations_follow_the_profile_and_never_advertise_remote_writes	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::rechecking_a_long_edit_requires_the_original_installation_and_proposals	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::recovery_keeps_the_package_only_option_and_checks_publisher_evidence	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::reverse_search_wraps_to_the_last_visible_card_in_a_large_install	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::staged_shortcut_reopens_the_correct_plugin_and_blocks_switching	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::the_inventory_keeps_writes_out_of_selection_and_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/theme.rs::tests::system_theme_and_focus_changes_keep_controls_legible_on_dark_panels	Exercises the desktop UI compiled by the desktop feature.
+src/ui/wizard.rs::tests::new_install_stays_in_review_if_the_server_cannot_be_saved	Exercises the desktop UI compiled by the desktop feature.
+src/updater/tests.rs::an_exit_before_window_readiness_rolls_back_before_reopening	Windows desktop updater staging and rollback test compiled only by the desktop feature.
+src/updater/tests.rs::readiness_is_scoped_to_this_install_and_survives_launcher_handoff	Windows desktop updater staging and rollback test compiled only by the desktop feature.
+src/updater/tests.rs::startup_timeout_with_live_image_leaves_both_complete_sets_for_recovery	Windows desktop updater staging and rollback test compiled only by the desktop feature.
+src/backup/tests.rs::world_backup_verification_restore_and_undo_drill	Uses the desktop offsite recovery verifier for the restore drill.
+src/host/api/player_ops.rs::tests::survivor_investigate_requires_read_permission_on_linux	Checks Linux host read authorization for survivor investigations.
+src/offsite/browse.rs::tests::a_lost_share_is_not_reported_as_an_empty_folder	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/browse.rs::tests::folder_pages_ignore_non_backups_and_support_cancellation	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/browse.rs::tests::newest_across_provider_pages_and_repeated_tokens	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/browse.rs::tests::only_known_backup_keys_can_be_selected	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/browse.rs::tests::wrong_password_stops_a_large_download_early	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::ciphertext_tag_and_chunk_reordering_tamper_are_rejected	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::constants_match_ring_aes_256_gcm	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::decrypt_rejects_downgraded_iterations_and_untrusted_header_bounds	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::encrypt_rejects_source_length_mismatch	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::encrypted_size_matches_chunk_boundaries_and_rejects_overflow	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::fresh_salt_and_nonce_produce_distinct_ciphertexts	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::header_tamper_is_detected_for_every_byte_including_empty_file	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::roundtrip_empty_and_chunk_boundaries_with_default_kdf	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::streaming_handles_choppy_reads_and_eintr	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::truncation_and_trailing_bytes_are_rejected_including_empty_file	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/crypto.rs::tests::wrong_and_empty_passwords_fail	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/disaster.rs::tests::live_audit_snapshot_requires_a_complete_record	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/disaster.rs::tests::missing_config_linked_credentials_and_invalid_databases_fail_closed	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/disaster.rs::tests::recovery_snapshot_restores_committed_wal_data_and_only_known_hub_files	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::budget_exact_durations	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::budget_extreme_values_are_overflow_safe	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::budget_matches_exact_nanosecond_ceiling_invariant	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::budget_rounds_up_fractional_nanoseconds	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::budget_zero_bytes_or_disabled_cap_is_zero	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::delay_at_or_past_gap_is_zero	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::delay_large_gap_does_not_overflow	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::delay_returns_remaining_gap_including_subsecond	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::delay_when_now_precedes_last_finished_returns_full_gap	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::delay_with_zero_gap_is_zero	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/pacing.rs::tests::delay_without_previous_finish_is_zero	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::a_real_snapshot_of_an_active_wal_database_can_be_tested_without_touching_it	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::a_snapshot_made_beside_a_damaged_earlier_settings_copy_passes_its_own_check	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::archive_paths_and_stream_limits_fail_closed	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::authenticated_end_is_required_even_if_the_prefix_decodes	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::connected_verifier_checks_the_selected_copy_against_the_host_map_and_owner	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::encrypted_provider_download_requires_the_selected_map_and_complete_authentication	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::full_recovery_requires_matched_platform_config_and_consistent_database	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::local_settings_do_not_open_credentials_or_copy_names_to_receipts	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/recovery_test.rs::tests::world_checks_owner_map_optional_components_and_crc	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/restore.rs::tests::cancelled_after_writing_never_publishes_or_leaves_a_partial_copy	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/restore.rs::tests::import_never_writes_through_an_ancestor_link	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/restore.rs::tests::rejects_ambiguous_unsafe_foreign_or_corrupt_zips_without_leaving_a_copy	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/restore.rs::tests::settings_require_an_authenticated_history_copy_and_a_valid_schema	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/restore.rs::tests::staged_copy_cannot_replace_a_file_that_arrives_during_validation	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/restore.rs::tests::swapped_staging_name_is_neither_published_nor_removed	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/restore.rs::tests::world_becomes_a_manual_backup_without_replacing_an_existing_copy	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::completion_must_be_a_whole_success_document_even_on_http_200	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::exact_download_detects_size_change_and_propagates_writer_failure	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::http_200_embedded_failure_aborts_only_this_multipart_upload	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::list_rejects_malformed_pages_and_filters_unsafe_keys	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::only_transient_part_errors_repeat_the_same_numbered_put	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::part_count_memory_and_feed_are_bounded	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::probe_requires_matching_head_metadata	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::range_download_stops_before_writing_a_different_version	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::rejects_confused_authorities_and_invalid_bucket_or_region	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::sends_two_signed_parts_then_commits	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::signature_matches_aws_lifecycle_vector	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::signed_bucket_pages_escape_token_and_scope_prefix	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::signs_exact_origin_and_percent_encodes_untrusted_query_data	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/s3.rs::tests::uncertain_completions_require_review_and_are_not_aborted	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/source.rs::tests::history_rejects_an_ancestor_link	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/source.rs::tests::hub_only_reads_a_dated_history_copy_and_returns_original_bytes	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/source.rs::tests::world_requires_the_owning_profile_and_a_complete_current_map_in_the_right_folder	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::a_manual_request_promotes_pending_work_and_keeps_its_id	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::an_unreadable_store_cannot_be_replaced_by_a_queue_action	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::encrypted_world_upload_and_private_recovery_leave_original_untouched	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::nas_probe_creates_once_and_never_overwrites	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::protected_queue_roundtrips_and_refuses_tampering	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::provider_disconnect_truncation_and_cancelled_recovery_leave_no_partial_files	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::recovery_passphrase_limits_count_characters_and_bound_untrimmed_bytes	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::restricted_paths_secrets_and_disaster_consent	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/tests.rs::windows_wrap_and_manual_uploads_still_respect_quiet_hours	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/worker.rs::tests::daily_requires_an_open_window_and_never_duplicates_a_date_or_queued_copy	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/worker.rs::tests::interrupted_part_resends_only_that_part_and_does_not_double_count	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/worker.rs::tests::pause_cancel_and_metadata_never_advance_payload_progress	Remote backup and recovery support is compiled with the desktop feature.
+src/offsite/worker.rs::tests::suspended_transfer_releases_on_cancel_or_when_editing_without_losing_the_job	Remote backup and recovery support is compiled with the desktop feature.
+src/plugins/tests.rs::manual_update_allows_discarding_a_stale_proposal_before_readoption	Exercises Windows protection of pending plugin settings.
+src/ui/breeding.rs::tests::base_schedules_and_classes	Exercises the desktop UI compiled by the desktop feature.
+src/ui/breeding.rs::tests::calculator_can_be_opened_and_closed_without_leaving_settings	Exercises the desktop UI compiled by the desktop feature.
+src/ui/breeding.rs::tests::connected_approval_is_a_revision_bound_draft_and_never_saves_itself	Exercises the desktop UI compiled by the desktop feature.
+src/ui/breeding.rs::tests::host_uses_only_the_served_overlay_and_explicit_profiles	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/player_ops.rs::tests::global_search_marks_expired_rosters_incomplete_and_prioritizes_unread_profiles	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/player_ops.rs::tests::o10_parser_honors_blocked_timed_out_truncated_and_unreadable_without_blockers	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/player_ops.rs::tests::o10_remote_investigation_sends_logical_ids_only_validates_reply_and_respects_cancel	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/player_ops.rs::tests::o6_reads_use_unique_keys_and_reject_stale_replies_across_refresh_timeout_and_sent_at	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/player_ops.rs::tests::o6_remote_reads_validate_profile_ids_handle_partial_rosters_and_clear_on_host_switch	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/player_ops.rs::tests::older_host_without_capabilities_receives_no_o6_or_o10_requests	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/player_ops.rs::tests::permission_revocation_and_profile_removal_clear_caches_and_reject_late_replies	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare.rs::tests::a_close_with_changes_in_the_review_waits_for_an_answer	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare.rs::tests::a_file_changed_since_the_review_is_left_alone	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare.rs::tests::a_locked_running_server_is_refused_and_an_unlocked_one_gets_it_at_its_next_start	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare.rs::tests::a_reviewed_setting_reaches_only_the_target_and_only_that_line	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare.rs::tests::narrow_windows_keep_the_names_the_reference_and_one_more	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare.rs::tests::servers_on_one_install_are_written_once	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare.rs::tests::the_window_draws_each_view_from_a_comparison	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::a_review_is_dropped_once_the_difference_it_was_made_from_is_gone	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::a_reviewed_change_is_sent_once_as_the_hosts_key_edit_with_what_was_reviewed	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::a_revoked_key_clears_what_was_read_and_a_lost_connection_or_permission_sends_nothing	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::a_value_the_host_may_hide_is_never_shown_or_copied	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::an_accepted_difference_is_kept_for_its_host_only_and_reopens_when_a_value_changes	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::an_answer_that_is_late_or_for_another_server_is_never_shown	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::an_empty_next_list_is_an_answer_and_a_missing_one_is_flagged	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::every_view_draws_and_the_checks_ask_only_for_the_server_on_screen	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::installed_files_are_compared_and_an_old_mod_review_goes_with_its_list	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::mod_checks_name_the_difference_and_never_take_an_incomplete_backup_list_for_none	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::servers_on_one_install_are_written_once_and_an_unsaved_edit_here_stops_it	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::switching_install_paths_discards_even_identical_reviewed_files	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/connected.rs::tests::the_hosts_own_next_mods_decide_event_mods_and_order	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::a_list_that_became_empty_is_a_problem_and_an_ended_event_is_not	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::a_reviewed_change_is_refused_once_the_value_moved_on	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::a_setting_the_reference_leaves_out_is_removed_and_lists_are_not_copied_here	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::an_accepted_difference_reopens_when_a_value_changes_and_goes_with_its_server	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::an_unreadable_file_is_unknown_and_never_a_difference_to_copy	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::credentials_never_reach_a_row_even_when_only_one_server_has_one	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::maps_with_other_files_and_old_backups_are_pointed_out	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::missing_files_are_a_problem_only_when_the_start_will_not_fetch_them	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::mods_differ_by_use_order_and_installed_file	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::requirements_come_only_from_the_exact_installed_file	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::the_launch_line_decides_the_mods_and_their_order	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::the_next_start_is_compared_and_a_waiting_change_is_told_from_the_disk	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/model.rs::tests::values_are_matched_by_kind_and_a_written_default_is_not_the_same_as_none	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/standard.rs::tests::only_selected_safe_fields_and_opted_in_order_are_kept	Exercises the desktop UI compiled by the desktop feature.
+src/ui/compare/standard.rs::tests::stale_reference_revision_and_invalid_record_leave_last_standard_untouched	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::dlc_chips_open_the_correct_settings_at_both_widths_without_writing	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::dlc_controls_round_trip_and_reset_only_the_selected_expansion	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::dlc_raw_and_guided_validation_agree_and_keep_memorial_comments	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::guided_help_opens_without_toggling_or_writing_a_setting	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings.rs::tests::guided_search_shortcut_finds_effects_across_groups_without_editing	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/document.rs::tests::empty_scalar_preserves_the_space_and_comment_on_replacement	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::inspector_explains_known_settings_without_echoing_secrets_or_guessing_custom_keys	Exercises the desktop UI compiled by the desktop feature.
+src/ui/game_settings/workbench.rs::tests::inspector_repairs_unknown_switch_and_trims_numeric_edits_without_touching_comments	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::a_sensitive_action_waits_for_explicit_confirmation_and_can_be_cancelled	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::changing_provider_cannot_reuse_keys_or_bypass_encryption_warning	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::connected_test_is_isolated_from_providers_and_forgets_the_file_when_authority_changes	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::offline_test_can_open_without_a_server_or_destination_and_discards_its_password	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::overlapping_hours_must_leave_room_for_automatic_work	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::recovery_only_suggests_known_archive_and_settings_names	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::remote_copies_are_only_in_local_navigation	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::setup_labels_are_accessible_at_narrow_width_and_leaving_discards_credentials	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite.rs::tests::tools_can_open_recovery_without_a_server_or_destination	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite/browser.rs::tests::browsing_is_explicit_and_details_do_not_start_downloads	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite/browser.rs::tests::changing_type_returns_to_first_page_and_selection_resets_quiet_consent	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite/browser.rs::tests::picker_only_suggests_a_safe_filename_of_the_expected_type	Exercises the desktop UI compiled by the desktop feature.
+src/ui/offsite/browser.rs::tests::verified_receipt_distinguishes_the_remote_key_and_local_destination	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players.rs::tests::o10_hands_off_from_o6_runs_worker_read_only_and_finds_verified_backup	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players.rs::tests::o10_local_handoff_runs_o4_verification_and_rechecks_running_state_before_opening_backups	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players.rs::tests::o6_and_o10_clear_cached_ui_state_when_host_permissions_are_revoked	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players.rs::tests::o6_and_o10_clear_local_state_on_remote_switch_and_handle_missing_capabilities_safely	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players.rs::tests::o6_and_o10_work_remotely_using_authorized_host_reads_and_investigate_route	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players.rs::tests::o6_global_player_search_groups_across_servers_and_opens_target_players_page	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::cancellation_stops_investigation_early_and_marks_report_cancelled	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::cancelled_scan_blocks_readiness_and_o4_verification_runs_read_only	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::conflicting_live_copies_and_running_servers_block_restore_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::corrupt_crc_duplicate_names_symlinks_and_bounds_stay_uncertain_never_verified	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::destination_picks_active_cluster_and_unscanned_claims_keep_untagged_backups_uncertain	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::incident_time_parser_validates_format	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::investigates_real_saves_cluster_player_and_world_backups_read_only	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::investigation_state_invalidates_report_on_new_scan_cancel_and_changed_inputs	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::o4_verification_preserves_failure_across_candidates_and_distinguishes_unc_start_error	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::oversized_names_and_excess_archive_leads_never_produce_a_complete_scan	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::ranking_prefers_expected_source_and_pre_incident_backups_then_recency	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/investigate.rs::tests::readiness_requires_complete_evidence_and_all_candidate_servers_stopped	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::cross_sighting_filters_require_matching_sighting_for_cluster_map_and_recency	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::filters_by_cluster_map_status_and_last_seen_window	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::groups_only_by_verified_eos_id_and_keeps_same_name_and_unresolved_separate	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::incomplete_console_reading_prevents_proving_offline	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::local_search_only_reports_current_complete_rosters_as_live	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::parses_remote_rfc3339_utc_timestamps_for_recency_sorting_and_filters	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::per_endpoint_generation_rebuilds_only_changed_server	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::ranks_exact_id_then_exact_name_then_prefix_then_partial	Exercises the desktop UI compiled by the desktop feature.
+src/ui/players/search.rs::tests::workload_12000_entries_filters_pages_and_drops_revoked_profiles_with_exact_totals	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::removed_plugins_can_be_unpinned_before_reinstalling	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::stale_proposal_can_be_discarded_while_manual_changes_block_applying_it	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule.rs::tests::calendar_and_guide_require_profiles_and_start_with_masked_addresses	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/connected.rs::tests::an_armed_wipe_uses_the_next_restart_after_a_missed_slot	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/connected.rs::tests::connected_calendar_preserves_disabled_permissions_wipes_narrow_layout_and_clockless_rules	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/connected.rs::tests::connected_tabs_use_authorized_names_and_mask_addresses	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/connected.rs::tests::connected_uses_host_dates_and_saved_fields_without_local_fallback	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/connected.rs::tests::edit_denial_matches_may_edit_and_explains_each_restriction	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/connected.rs::tests::host_transition_applies_to_countdown_and_wipe_and_never_replays_a_fold	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/connected.rs::tests::missing_or_revoked_calendar_read_never_reuses_saved_profiles	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/guide.rs::tests::changed_sources_invalidate_file_selection_and_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/guide.rs::tests::connected_guide_rechecks_grants_and_rates_before_export	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/guide.rs::tests::discord_chunks_prefer_sections_and_keep_unicode_intact	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/guide.rs::tests::masked_hosts_and_suspect_text_cannot_enter_the_guide	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/guide.rs::tests::public_fields_only_in_every_format	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/guide.rs::tests::public_map_heading_uses_one_readable_name_in_each_format	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/guide.rs::tests::reject_synthetic_credentials_in_prose_and_join_hosts	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/planner.rs::tests::action_styles_flag_dangerous_wipes_and_cover_every_action	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/planner.rs::tests::active_season_crosses_new_year_and_leap_day_is_real	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/planner.rs::tests::calendar_uses_scheduler_instants_through_local_clock_changes	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/planner.rs::tests::clamp_page_and_text_matching_support_friendly_map_names	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/planner.rs::tests::format_local_range_preserves_timezone_and_handles_multiday_and_selected_day	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/planner.rs::tests::planner_calendar_renders_horizon_groups_wipes_narrow_paging_and_edit_navigation	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/planner.rs::tests::profile_winner_matches_live_precedence_then_returns_to_baseline	Exercises the desktop UI compiled by the desktop feature.
+src/ui/schedule/planner.rs::tests::shared_commands_and_world_wipes_follow_fixed_restart_eligibility	Exercises the desktop UI compiled by the desktop feature.

@@ -349,6 +349,11 @@ fn write_held_ini(
 ) -> Result<String, String> {
     // Read again now that it's held, as its folder can't change any more.
     let current = engine.server(index).ok_or("That server is gone")?;
+    if current.ini_guards.contains_key(file) {
+        return Err(format!(
+            "{file} has a protected edit waiting. Apply or discard it in the desktop app first."
+        ));
+    }
     let dir = install_ini_dir(&current)?;
     // A server that has no such file yet takes the upload as it is.
     let path = dir.join(file);
@@ -597,6 +602,7 @@ fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// What reading a server's two settings files found.
 pub(crate) struct Read {
+    pub(crate) encodings: [&'static str; 2],
     pub(crate) texts: Vec<(&'static str, String)>,
     pub(crate) error: Option<String>,
     pub(crate) stamps: Stamps,
@@ -608,13 +614,23 @@ pub(crate) fn read_files(server: &Server) -> Read {
     let dir = server.ini_dir();
     let mut error = None;
     let mut revisions = Revisions::default();
+    let mut encodings = ["New · UTF-8"; 2];
     let texts = FILES
         .iter()
         .map(|file| {
             let text = match read_bytes(&dir.join(file)) {
                 Ok(Some(bytes)) => {
                     revisions[slot(file)] = Some(sha256_hex(&bytes));
-                    ini::decode(&bytes)
+                    encodings[slot(file)] = ini::encoding(&bytes);
+                    match ini::decode_checked(&bytes) {
+                        Ok(text) if !text.contains('\0') => text,
+                        _ => {
+                            error = Some(format!(
+                                "{file} contains invalid text or unsupported encoding. Saving is off to prevent data loss."
+                            ));
+                            String::new()
+                        }
+                    }
                 }
                 Ok(None) => String::new(),
                 Err(e) => {
@@ -626,6 +642,7 @@ pub(crate) fn read_files(server: &Server) -> Read {
         })
         .collect();
     Read {
+        encodings,
         texts,
         error,
         stamps: launch::ini_stamps(server),
@@ -716,6 +733,12 @@ fn write_file(path: &Path, text: &str, base: Option<Option<&str>>) -> io::Result
         return Ok(FileWrite::Changed(revision));
     }
     let bytes = ini::encode_like(old.as_deref().unwrap_or_default(), text);
+    if text.contains('\0') || bytes.len() as u64 > ini::MAX_LOCAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The edited settings exceed the size limit or contain a NUL character",
+        ));
+    }
     if old.as_deref() == Some(bytes.as_slice()) {
         return Ok(FileWrite::Saved(revision.unwrap()));
     }
@@ -758,7 +781,10 @@ fn write_file(path: &Path, text: &str, base: Option<Option<&str>>) -> io::Result
         return Ok(FileWrite::Changed(latest));
     }
     match result {
-        Ok(()) => Ok(FileWrite::Saved(sha256_hex(&bytes))),
+        Ok(()) if read_bytes(path)?.as_deref() == Some(bytes.as_slice()) => Ok(FileWrite::Saved(sha256_hex(&bytes))),
+        Ok(()) => Err(io::Error::other(
+            "The saved settings could not be verified. Refresh before retrying.",
+        )),
         Err(_) if held => Ok(FileWrite::Held),
         Err(error) if publishing.get() && old.is_none() && error.kind() == io::ErrorKind::AlreadyExists => {
             Ok(FileWrite::Changed(read_bytes(path)?.as_deref().map(sha256_hex)))
@@ -768,7 +794,7 @@ fn write_file(path: &Path, text: &str, base: Option<Option<&str>>) -> io::Result
 }
 
 #[cfg(windows)]
-fn held_open(path: &Path, error: &io::Error, publishing: bool) -> bool {
+pub(crate) fn held_open(path: &Path, error: &io::Error, publishing: bool) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     const ACCESS_DENIED: i32 = 5;
     const SHARING_VIOLATION: i32 = 32;
@@ -791,7 +817,7 @@ fn held_open(path: &Path, error: &io::Error, publishing: bool) -> bool {
 // Spec "Open files are not protected on Linux": a reader's open file does not stop a replacement. On
 // Linux the lease in `write_file` names a writer's as "file in use" instead of an OS sharing error.
 #[cfg(not(windows))]
-fn held_open(_path: &Path, _error: &io::Error, _publishing: bool) -> bool {
+pub(crate) fn held_open(_path: &Path, _error: &io::Error, _publishing: bool) -> bool {
     false
 }
 

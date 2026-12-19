@@ -361,7 +361,7 @@ struct Snapshot {
 fn bounded(path: &Path) -> Option<(SystemTime, String)> {
     const LIMIT: u64 = 256 * 1024;
     let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !meta.is_file() || meta.len() > LIMIT || crate::paths::is_reparse(&meta) || crate::paths::is_linked_file(path).ok()? {
         return None;
     }
     let mut text = String::new();
@@ -373,7 +373,11 @@ fn bounded(path: &Path) -> Option<(SystemTime, String)> {
 }
 
 fn snapshot(server: &Server, pid: u32, since: SystemTime) -> Option<Arc<Snapshot>> {
-    let config = server.win64().join("config.json");
+    let win64 = server.win64();
+    crate::paths::reject_reparse_root(&win64).ok()?;
+    let config = win64.join("config.json");
+    crate::paths::reject_reparse_root(&config).ok()?;
+    crate::paths::reject_reparse_root(&win64.join("logs")).ok()?;
     if config.try_exists().ok()? {
         let value: serde_json::Value = serde_json::from_str(&bounded(&config)?.1).ok()?;
         if value
@@ -407,6 +411,209 @@ fn snapshot(server: &Server, pid: u32, since: SystemTime) -> Option<Arc<Snapshot
         found = Some(Arc::new(Snapshot { path, created, text }));
     }
     found
+}
+
+/// Read only an attributable, complete startup pass. Never return log text,
+/// which can include private plugin diagnostics or chat.
+#[cfg(feature = "desktop")]
+pub(crate) fn plugin_reports(
+    server: &Server,
+    pid: u32,
+    since: SystemTime,
+    plugins: &[crate::plugins::Plugin],
+) -> std::collections::BTreeMap<String, &'static str> {
+    if pid == 0 || plugins.is_empty() || server.folder.trim().is_empty() {
+        return Default::default();
+    }
+    snapshot(server, pid, since)
+        .and_then(|log| {
+            // A copied log can have a fresh creation time and a recycled PID.
+            let name = log.path.file_stem()?.to_str()?.strip_prefix(&format!("ArkApi_{pid}_"))?;
+            let stamp = chrono::NaiveDateTime::parse_from_str(name, "%Y-%m-%d_%H-%M").ok()?;
+            let earliest = DateTime::<Local>::from(since).naive_local() - chrono::Duration::minutes(1);
+            if stamp < earliest || stamp > Local::now().naive_local() || log.created > SystemTime::now() {
+                return None;
+            }
+            plugin_evidence(&log.text, plugins, stamp, &server.api_version)
+        })
+        .unwrap_or_default()
+}
+
+// AsaApi 2.11 PluginManager::LoadAllPlugins prints FullName, the streamed
+// float and description. Its catch block instead prints the folder name.
+#[cfg(feature = "desktop")]
+fn plugin_evidence(
+    log: &str,
+    plugins: &[crate::plugins::Plugin],
+    stamp: chrono::NaiveDateTime,
+    installed: &str,
+) -> Option<std::collections::BTreeMap<String, &'static str>> {
+    use std::collections::BTreeMap;
+    // Only the display report accepts a matching newer version. The automatic
+    // recovery detector below remains restricted to the qualified 2.11 loader.
+    let installed = installed.trim().trim_start_matches(['v', 'V']);
+    let expected = if installed.is_empty() { "2.11" } else { installed };
+    if !(2..=3).contains(&expected.split('.').count())
+        || expected
+            .split('.')
+            .any(|s| s.is_empty() || s.len() > 6 || !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut folders = HashMap::new();
+    let mut displays = HashMap::new();
+    let mut names = HashSet::new();
+    for p in plugins.iter().filter(|p| p.enabled && !p.removed) {
+        if !names.insert(p.name.to_ascii_lowercase()) {
+            return None;
+        }
+        let label = if p.full_name.is_empty() { &p.name } else { &p.full_name };
+        let usable = p.warnings.is_empty() && !p.name.is_empty() && p.version.parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.0);
+        displays
+            .entry(label.as_str())
+            .and_modify(|v| *v = None)
+            .or_insert(usable.then_some(p));
+        if usable {
+            folders.insert(p.name.as_str(), p);
+        }
+    }
+    let mut results = BTreeMap::new();
+    let mut ambiguous = HashSet::new();
+    let mut missing = HashSet::new();
+    let (mut banner, mut complete) = (false, false);
+    let mut last = stamp;
+    let mut lines = log.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some((date, record)) = line.split_once(" [API][") else {
+            continue;
+        };
+        // Anchoring the timestamp excludes chat, plugin loggers and quoted messages.
+        let Ok(when) = chrono::NaiveDateTime::parse_from_str(date, "%m/%d/%y %H:%M") else {
+            continue;
+        };
+        let (level, msg) = record.split_once("] ")?;
+        if when < last {
+            return None;
+        }
+        last = when;
+        if msg.starts_with("ARK:SA Api V") {
+            if banner
+                || level != "info"
+                || msg.strip_prefix("ARK:SA Api V") != Some(expected)
+                || when < stamp
+                || when > stamp + chrono::Duration::minutes(1)
+            {
+                return None;
+            }
+            banner = true;
+            continue;
+        }
+        if msg == "Loaded all plugins" {
+            if !banner || complete || level != "info" {
+                return None;
+            }
+            complete = true;
+            continue;
+        }
+        if msg.starts_with("Reloaded plugin - ") || msg.starts_with("(API::PluginManager::DetectPluginChanges)") {
+            return None;
+        }
+        if let Some((folder, _)) = msg
+            .strip_prefix("Skipping plugin '")
+            .and_then(|s| s.split_once("' - crashed earlier on missing "))
+        {
+            // Quarantined is distinct from a failed load. Never infer either
+            // from a stale OffsetCrash.json or a contradictory success line.
+            ambiguous.insert(folder);
+            continue;
+        }
+        let (name, status) = if let Some(loaded) = msg.strip_prefix("Loaded plugin ") {
+            if level != "info" {
+                continue;
+            }
+            // Only split at a numeric V token. Plugin names can contain " VIP".
+            let Some((at, _)) = loaded
+                .match_indices(" V")
+                .find(|(i, _)| loaded.as_bytes().get(i + 2).is_some_and(u8::is_ascii_digit))
+            else {
+                continue;
+            };
+            let Some(&Some(p)) = displays.get(&loaded[..at]) else { continue };
+            let (version, description) = loaded[at + 2..].split_once(" (")?;
+            let description = description.strip_suffix(')')?;
+            if version != p.version.parse::<f32>().ok()?.to_string()
+                || !(description == p.description || (p.description.is_empty() && description == "No description"))
+            {
+                ambiguous.insert(p.name.as_str());
+                continue;
+            }
+            (p.name.as_str(), "Loaded")
+        } else if let Some(error) = msg.strip_prefix("(API::PluginManager::LoadAllPlugins) ") {
+            if !matches!(level, "warning" | "warn") {
+                continue;
+            }
+            let folder = if let Some(folder) = error.strip_prefix("Failed to load plugin - ") {
+                // LoadLibraryExW failure is one two-line loader message.
+                let Some(code) = lines.peek().and_then(|s| s.strip_prefix("Error code: ")) else {
+                    continue;
+                };
+                if code.parse::<u32>().is_err() {
+                    continue;
+                }
+                lines.next();
+                folder
+            } else if let Some(reason) = error.strip_prefix("Plugin ") {
+                let Some(folder) = reason
+                    .strip_suffix(" requires newer API version!")
+                    .or_else(|| reason.strip_suffix(" does not exist"))
+                    .or_else(|| reason.strip_suffix(" failed in Plugin_Init"))
+                    .or_else(|| reason.split_once(" failed in Plugin_Init - ").map(|(name, _)| name))
+                else {
+                    continue;
+                };
+                folder
+            } else {
+                continue;
+            };
+            if !folders.contains_key(folder) {
+                continue;
+            }
+            (folder, "Failed")
+        } else if level == "error" {
+            let Some((folder, dependency)) = msg
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix("'. The plugin may not function correctly"))
+                .and_then(|s| s.split_once("' is missing a required plugin dependency: '"))
+            else {
+                continue;
+            };
+            let Some(p) = folders.get(folder) else { continue };
+            if !p.dependencies.iter().any(|d| d == dependency)
+                || !missing.insert((folder, dependency))
+                || !matches!(results.get(folder), Some(&"Loaded") | Some(&"Dependency missing"))
+            {
+                ambiguous.insert(folder);
+                continue;
+            }
+            (folder, "Dependency missing")
+        } else {
+            continue;
+        };
+        if !banner || complete {
+            return None;
+        }
+        if results.insert(name.to_owned(), status).is_some() && status != "Dependency missing" {
+            ambiguous.insert(name);
+        }
+    }
+    for (folder, dependency) in missing {
+        if matches!(results.get(dependency), Some(&"Loaded") | Some(&"Dependency missing")) {
+            ambiguous.insert(folder);
+            ambiguous.insert(dependency);
+        }
+    }
+    results.retain(|key, _| !ambiguous.contains(key.as_str()));
+    (complete && log.ends_with('\n')).then_some(results)
 }
 
 // Count complete rounds only when the last record still says the API is sleeping between attempts.
@@ -482,6 +689,117 @@ mod tests {
     use super::*;
 
     const HEADER: &str = "11/10/26 15:50 [API][info] ARK:SA Api V2.11\n";
+    #[cfg(feature = "desktop")]
+    mod plugin_logs {
+        use super::*;
+        use crate::plugins::Plugin;
+
+        const END: &str = "11/10/26 15:50 [API][info] Loaded all plugins\n\n";
+        const LOADED: &str = "11/10/26 15:50 [API][info] Loaded plugin Ark:SA ArkShop V1.2 (Shop)\n";
+        const FAIL: &str =
+            "11/10/26 15:50 [API][warning] (API::PluginManager::LoadAllPlugins) Failed to load plugin - ArkShop\nError code: 126\n";
+        const DEP: &str = "11/10/26 15:50 [API][error] 'ArkShop' is missing a required plugin dependency: 'Permissions'. The plugin may not function correctly\n";
+        fn shop() -> Plugin {
+            Plugin {
+                name: "ArkShop".into(),
+                full_name: "Ark:SA ArkShop".into(),
+                description: "Shop".into(),
+                enabled: true,
+                version: "1.20".into(),
+                dependencies: vec!["Permissions".into()],
+                ..Default::default()
+            }
+        }
+        fn status(log: &str, list: &[Plugin]) -> Option<&'static str> {
+            let stamp = chrono::NaiveDateTime::parse_from_str("2026-11-10_15-50", "%Y-%m-%d_%H-%M").unwrap();
+            plugin_evidence(log, list, stamp, "2.11")?.get("ArkShop").copied()
+        }
+        #[test]
+        fn plugin_reports_match_211_loader_and_declared_dependencies() {
+            let plugins = [shop()];
+            let stamp = chrono::NaiveDateTime::parse_from_str("2026-11-10_15-50", "%Y-%m-%d_%H-%M").unwrap();
+            let next = format!("{HEADER}{LOADED}{END}").replace("V2.11", "V2.12");
+            assert_eq!(plugin_evidence(&next, &plugins, stamp, "v2.12").unwrap()["ArkShop"], "Loaded");
+            assert!(plugin_evidence(&next, &plugins, stamp, "").is_none());
+            assert_eq!(status(&format!("{HEADER}{LOADED}{END}"), &plugins), Some("Loaded"));
+            assert_eq!(status(&format!("{HEADER}{LOADED}{DEP}{END}"), &plugins), Some("Dependency missing"));
+            assert_eq!(status(&format!("{HEADER}{FAIL}{END}"), &plugins), Some("Failed"));
+            let newer = "11/10/26 15:50 [API][warning] (API::PluginManager::LoadAllPlugins) Plugin ArkShop requires newer API version!\n";
+            assert_eq!(status(&format!("{HEADER}{newer}{END}"), &plugins), Some("Failed"));
+            let mut unnamed = shop();
+            unnamed.full_name.clear();
+            unnamed.description.clear();
+            let msg = "11/10/26 15:50 [API][info] Loaded plugin ArkShop V1.2 (No description)\n";
+            assert_eq!(status(&format!("{HEADER}{msg}{END}"), &[unnamed]), Some("Loaded"));
+        }
+        #[test]
+        fn plugin_reports_reject_ambiguity_reloads_and_foreign_lines() {
+            let log = format!("{HEADER}{LOADED}{END}");
+            let mut another = shop();
+            another.name = "Other".into();
+            assert_eq!(status(&log, &[shop(), another]), None);
+            assert_eq!(status(&log, &[Plugin { enabled: false, ..shop() }]), None);
+            assert_eq!(
+                status(
+                    &log,
+                    &[Plugin {
+                        warnings: vec!["Unknown metadata".into()],
+                        ..shop()
+                    }]
+                ),
+                None
+            );
+            for bad in [
+                log.replace("V2.11", "V2.12"),
+                log.replace("15:50", "14:50"),
+                log.replace("V1.2 ", "V1.21 "),
+                log.replace("(Shop)", "(Old)"),
+                log.replace("Ark:SA ArkShop", "ArkShop"),
+                log.replace("[API][info] Loaded plugin", "[Chat] [API][info] Loaded plugin"),
+                format!("{HEADER}{HEADER}{LOADED}{END}"),
+                format!("{HEADER}{LOADED}{LOADED}{END}"),
+                format!("{HEADER}{LOADED}{FAIL}{END}"),
+                format!("{HEADER}{LOADED}"),
+                format!("{HEADER}{DEP}{END}"),
+                format!("{HEADER}{LOADED}{DEP}{DEP}{END}"),
+                format!("{HEADER}{LOADED}11/10/26 15:50 [API][error] Skipping plugin 'ArkShop' - crashed earlier on missing offset 'Example'\n{END}"),
+                format!("{HEADER}{LOADED}{DEP}{END}").replace("Permissions", "Foreign"),
+                format!("{HEADER}{FAIL}{END}").replace("Error code: 126\n", ""),
+                format!("{HEADER}{LOADED}{END}11/10/26 15:51 [API][info] Reloaded plugin - ArkShop\n"),
+            ] {
+                assert_eq!(status(&bad, &[shop()]), None, "{bad:?}");
+            }
+        }
+        #[test]
+        fn plugin_reports_bind_log_to_launch_and_refuse_reused_or_linked_files() {
+            let root = crate::paths::TestDir::new("plugin-log");
+            let server = Server {
+                folder: root.to_string_lossy().into_owned(),
+                ..Server::default()
+            };
+            let logs = server.win64().join("logs");
+            fs::create_dir_all(&logs).unwrap();
+            let now = Local::now();
+            let since = SystemTime::now() - Duration::from_secs(2);
+            let log = format!("{HEADER}{LOADED}{END}").replace("11/10/26 15:50", &now.format("%m/%d/%y %H:%M").to_string());
+            let file = logs.join(format!("ArkApi_123_{}.log", now.format("%Y-%m-%d_%H-%M")));
+            fs::write(&file, &log).unwrap();
+            let read = |pid, start| plugin_reports(&server, pid, start, &[shop()]);
+            assert_eq!(read(123, since).get("ArkShop"), Some(&"Loaded"));
+            assert!(read(124, since).is_empty());
+            assert!(read(123, since + Duration::from_secs(60)).is_empty());
+            let other = logs.join(format!(
+                "ArkApi_123_{}.log",
+                (now - chrono::Duration::minutes(1)).format("%Y-%m-%d_%H-%M")
+            ));
+            fs::write(&other, &log).unwrap();
+            assert!(read(123, since).is_empty());
+            fs::remove_file(other).unwrap();
+            fs::hard_link(file, root.join("copy.log")).unwrap();
+            assert!(read(123, since).is_empty());
+        }
+    }
+
     fn rounds(count: usize) -> String {
         let name = format!("{}.zip", "a".repeat(64));
         let round = format!(

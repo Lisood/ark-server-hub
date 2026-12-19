@@ -1422,7 +1422,7 @@ pub(crate) fn app_info_build(text: &str, branch: &str) -> Option<String> {
 pub(crate) struct BranchRelease {
     branch: String,
     pub(crate) build: String,
-    depot: String,
+    pub(crate) depot: String,
 }
 
 fn latest_release(steamcmd: &Path, branch: &str, retries: u32, cancel: &AtomicBool) -> io::Result<BranchRelease> {
@@ -1927,6 +1927,7 @@ fn unique_zip_name() -> String {
 /// A download kept for exactly one update, including its countdown. Recheck the
 /// pinned digest before shutdown and before writing to the server's installation.
 pub(crate) struct PreparedApi {
+    ownership: Option<String>,
     path: PathBuf,
     digest: String,
     pub(crate) version: String,
@@ -1991,6 +1992,7 @@ impl PreparedApi {
             .open(&path)
             .map_err(|e| e.to_string())?;
         let mut ready = Self {
+            ownership: None,
             path,
             version: release.version.clone(),
             digest: String::new(),
@@ -2013,9 +2015,25 @@ impl PreparedApi {
         check_download(&self.path, &self.digest).map(drop)
     }
 
+    pub(crate) fn bind(mut self, win64: &Path) -> Result<Self, String> {
+        let _lock = crate::plugins::lock(win64)?;
+        self.ownership = Some(plugin_ownership(win64)?);
+        Ok(self)
+    }
+
+    pub(crate) fn check_ownership(&self, win64: &Path) -> Result<(), String> {
+        let _lock = crate::plugins::lock(win64)?;
+        if let Some(expected) = &self.ownership {
+            if &plugin_ownership(win64)? != expected {
+                return Err("Plugin ownership changed during preparation. Check for updates again.".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn install(&self, win64: &Path) -> Result<String, String> {
         let verified = check_download(&self.path, &self.digest)?;
-        unpack_api_file(verified, win64).map_err(|e| e.to_string())?;
+        unpack_api_file(verified, win64, self.ownership.as_deref()).map_err(|e| e.to_string())?;
         Ok(self.version.clone())
     }
 }
@@ -2033,6 +2051,7 @@ fn validate_api_archive(file: std::fs::File) -> io::Result<()> {
         let mut entry = zip.by_index(i)?;
         let name = entry.name()?.replace('\\', "/").to_ascii_lowercase();
         if entry.enclosed_name().is_none()
+            || name.starts_with(".hub-")
             || name.contains(':')
             || entry.is_symlink()
             || name
@@ -2090,18 +2109,48 @@ const API_PLAN: &str = "plan.json";
 /// Puts a whole release in place or none of it. One cut off halfway is put back by `recover_server_api`.
 #[cfg(all(test, windows))]
 fn unpack_api(zip: &Path, win64: &Path) -> io::Result<()> {
-    unpack_api_file(std::fs::File::open(zip)?, win64)
+    unpack_api_file(std::fs::File::open(zip)?, win64, None)
 }
 
-fn unpack_api_file(zip: std::fs::File, win64: &Path) -> io::Result<()> {
+fn plugin_ownership(win64: &Path) -> Result<String, String> {
+    crate::plugins::managed_names(win64)?;
+    match crate::ini::read_local(&win64.join(".hub-plugins/manifest.json")) {
+        Ok(bytes) => Ok(crate::host::sha256_hex(&bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn reserved_api_path(name: &str, managed: &[String]) -> bool {
+    let mut parts = name.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".");
+    let Some(root) = parts.next() else { return true };
+    root.to_ascii_lowercase().starts_with(".hub-")
+        || (root.eq_ignore_ascii_case("ArkApi")
+            && parts.next().is_some_and(|p| p.eq_ignore_ascii_case("Plugins"))
+            && parts
+                .next()
+                .is_some_and(|p| managed.iter().any(|name| name.eq_ignore_ascii_case(p))))
+}
+
+fn unpack_api_file(zip: std::fs::File, win64: &Path, ownership: Option<&str>) -> io::Result<()> {
     crate::paths::reject_reparse_root(win64)?;
     std::fs::create_dir_all(win64)?;
     crate::paths::reject_reparse_root(win64)?;
+    let _lock = crate::plugins::lock(win64).map_err(io::Error::other)?;
     recover_server_api(win64)?;
+    crate::plugins::recover(win64).map_err(io::Error::other)?;
+    if let Some(expected) = ownership {
+        if plugin_ownership(win64).map_err(io::Error::other)? != expected {
+            return Err(io::Error::other("Plugin ownership changed after preparing this update"));
+        }
+    }
+    let managed = crate::plugins::managed_names(win64).map_err(io::Error::other)?;
     let stage = win64.join(format!("{API_STAGE}{}", crate::config::new_id()));
     std::fs::create_dir(&stage)?;
-    let swapped =
-        crate::backup::extract_file(zip, &stage.join("new"), |name| keeps_own_settings(win64, name)).and_then(|()| swap_api(&stage, win64));
+    let swapped = crate::backup::extract_file(zip, &stage.join("new"), |name| {
+        reserved_api_path(name, &managed) || keeps_own_settings(win64, name)
+    })
+    .and_then(|()| swap_api(&stage, win64));
     let Err(error) = swapped else {
         // What was replaced can still be in use, so a later install or start clears it.
         let _ = std::fs::remove_dir_all(&stage);
@@ -2344,7 +2393,7 @@ fn plan_folder(from: &Path, to: &Path, skip: &[PathBuf], smart: bool, cancel: &A
         let (source, target) = (entry.path(), to.join(&name));
         // Windows ignores case, so Saved in any case is still the server's saved data.
         let kind = entry.file_type()?;
-        if excluded_from_copy(&source, kind.is_file(), skip) {
+        if excluded_from_copy(&source, kind.is_file(), skip) || managed_copy_target(&target, kind.is_file())? {
             continue;
         }
         let metadata = entry.metadata()?;
@@ -2672,10 +2721,50 @@ fn switch_records(
     Ok(Vec::new())
 }
 
+/// Preserve the existing backup and copy path for unowned data files. A generic
+/// copy must never replace a managed subtree or introduce an executable plugin.
+pub(crate) fn managed_copy_target(path: &Path, regular: bool) -> io::Result<bool> {
+    if !path.is_absolute() {
+        return Ok(false);
+    }
+    let dir = |p: &Path, name: &str| p.file_name().is_some_and(|v| v.eq_ignore_ascii_case(name));
+    if !regular {
+        let bin = path
+            .parent()
+            .filter(|p| dir(p, "Plugins"))
+            .and_then(Path::parent)
+            .filter(|p| dir(p, "ArkApi"))
+            .and_then(Path::parent)
+            .filter(|p| dir(p, "Win64"));
+        if let Some(bin) = bin.filter(|p| p.is_dir()) {
+            let managed = crate::plugins::managed_names(bin).map_err(io::Error::other)?;
+            return Ok(managed.iter().any(|name| dir(path, name)));
+        }
+    }
+    if regular
+        && path
+            .extension()
+            .is_some_and(|v| ["dll", "exe", "pdb", "arkapi", "asi"].iter().any(|ext| v.eq_ignore_ascii_case(ext)))
+    {
+        return Ok(path
+            .ancestors()
+            .any(|p| dir(p, "Plugins") && p.parent().is_some_and(|a| dir(a, "ArkApi"))));
+    }
+    Ok(false)
+}
+
 /// A save can use any name directly below Saved. When save exclusion is active,
 /// keep unknown subtrees out, even for folders created during backup. Loose
 /// notes, third-party settings and other ordinary files can still come along.
 pub(crate) fn excluded_from_copy(path: &Path, regular: bool, skip: &[PathBuf]) -> bool {
+    // Core packages are extracted under a staging directory and use reserved_api_path.
+    // Generic game copies must never transfer plugin trust, journals or active DLLs.
+    if let (Some(name), Some(parent)) = (path.file_name(), path.parent()) {
+        let below = |p: &Path, s: &str| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(s));
+        if below(parent, "Win64") && name.to_string_lossy().to_ascii_lowercase().starts_with(".hub-") {
+            return true;
+        }
+    }
     skip.iter().any(|entry| {
         path.as_os_str().eq_ignore_ascii_case(entry)
             || (entry.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SavedArks"))
@@ -3539,6 +3628,31 @@ pub fn download_complete(folder: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn core_updates_and_folder_copies_preserve_managed_plugin_ownership() {
+        let managed = vec!["Enabled".to_string(), "Disabled".to_string()];
+        for name in [
+            "ArkApi/Plugins/ENABLED/PluginInfo.json",
+            r"arkapi\PLUGINS\disabled\Disabled.dll",
+            "./ArkApi/Plugins/Disabled/config.json",
+            ".hub-plugins/manifest.json",
+            ".HUB-plugins.lock",
+        ] {
+            assert!(super::reserved_api_path(name, &managed), "{name}");
+        }
+        for name in [
+            "ArkApi/Plugins/EnabledExtra/config.json",
+            "ArkApi/Plugins/New/New.dll",
+            "AsaApiLoader.exe",
+        ] {
+            assert!(!super::reserved_api_path(name, &managed), "{name}");
+        }
+        let root = crate::paths::TestDir::new("copy-plugin");
+        let dir = root.join("Win64/ArkApi/Plugins/Shop");
+        assert!(super::excluded_from_copy(&root.join("Win64/.hub-plugins"), false, &[]));
+        assert!(super::managed_copy_target(&dir.join("bin/Shop.DLL"), true).unwrap());
+        assert!(!super::managed_copy_target(&dir.join("local.sqlite"), true).unwrap());
+    }
     use super::*;
 
     #[cfg(target_os = "linux")]

@@ -26,7 +26,7 @@ const STAGED_FILE: &str = "config.restore.json";
 /// Beside the staged restore when it was called off but couldn't be deleted: the next start drops it unapplied.
 const CANCELLED_FILE: &str = "config.restore.cancelled";
 /// A settings file this big has gone wrong, and reading it could stall the app.
-const MAX_SETTINGS: u64 = 157_286_400;
+pub(crate) const MAX_SETTINGS: u64 = 157_286_400;
 /// Said of settings that big, which are never written.
 const TOO_LARGE: &str = "settings are too large to reopen; no settings files were replaced";
 
@@ -59,7 +59,7 @@ pub struct SavedSettings {
     pub size: u64,
 }
 
-fn stamped(name: &str, prefix: &str) -> Option<(chrono::NaiveDateTime, u32)> {
+pub(crate) fn stamped(name: &str, prefix: &str) -> Option<(chrono::NaiveDateTime, u32)> {
     let text = name.strip_prefix(prefix)?.strip_suffix(".json")?;
     let at = chrono::NaiveDateTime::parse_from_str(text.get(..15)?, COPY_STAMP).ok()?;
     let suffix = text.get(15..)?;
@@ -191,9 +191,13 @@ fn keep_copy(target: &Path, now: chrono::NaiveDateTime, always: bool) -> io::Res
     // A forced recovery point may be the only copy of a damaged or undecipherable file.
     // Ordinary history and spares never generate additional plaintext copies on migration.
     let bytes = if always { bytes } else { protect_snapshot(bytes)? };
-    unique_snapshot(&folder.join("config.json"), &format!("config-{}", now.format(COPY_STAMP)), |copy| {
+    let _published = unique_snapshot(&folder.join("config.json"), &format!("config-{}", now.format(COPY_STAMP)), |copy| {
         history.publish(copy, &bytes, false, None)
     })?;
+    #[cfg(feature = "desktop")]
+    if !always {
+        crate::offsite::after_history(&_published);
+    }
     for (old, _) in copies_in(&folder).iter().filter(|(_, at)| *at <= now).skip(COPIES_KEPT) {
         let _ = history.remove(old);
     }
@@ -1017,6 +1021,9 @@ pub struct Server {
     pub passive_mods: Vec<u64>,
     /// Clear out every downloaded mod folder before each start, so the game fetches clean copies.
     pub clean_mods_on_start: bool,
+    /// Keep a running map up if the next launch would drop all previously active mods.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_empty_mods: bool,
     pub reset_mods_on_restart: bool,
     /// Counts down and restarts when CurseForge has a newer file for a mod the server runs. Off,
     /// the game fetches it at its next start (-automanagedmods).
@@ -1165,6 +1172,9 @@ pub struct Server {
     /// Whole ini files saved while the server ran, written again at its next start.
     #[serde(serialize_with = "sealed_files", deserialize_with = "opened_files")]
     pub pending_files: Vec<[String; 2]>,
+    /// Sealed preimage and generation for checked whole-file edits. Never portable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) ini_guards: BTreeMap<String, String>,
     /// Edits made while running: file, section, key, value. Applied again at the next start.
     #[serde(serialize_with = "sealed_entries", deserialize_with = "opened_entries")]
     pub pending_ini: Vec<[String; 4]>,
@@ -1368,6 +1378,7 @@ impl Default for Server {
             disabled_mods: Vec::new(),
             passive_mods: Vec::new(),
             clean_mods_on_start: false,
+            hold_empty_mods: false,
             reset_mods_on_restart: false,
             restart_on_mod_update: false,
             platforms: vec!["PC".into()],
@@ -1479,6 +1490,7 @@ impl Default for Server {
             broadcast_mod_id: crate::launch::BROADCAST_MOD_ID,
             broadcast_command: crate::launch::BROADCAST_MOD_COMMAND.to_string(),
             pending_files: Vec::new(),
+            ini_guards: BTreeMap::new(),
             pending_ini: Vec::new(),
             foreign_pending: Vec::new(),
             lock_ini: true,
@@ -1513,6 +1525,8 @@ pub(crate) fn single_folder(name: &str) -> bool {
 /// Settings edits waiting for a server's next start, set aside by a restore so its Undo can bring them back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedEdits {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) ini_guards: BTreeMap<String, String>,
     #[serde(serialize_with = "note_entries", deserialize_with = "opened_note_entries")]
     pub ini: Vec<[String; 4]>,
     pub files: Vec<[String; 2]>,
@@ -1570,6 +1584,10 @@ impl QueuedEdits {
             row.move_after(self.files.len(), self.ini.len());
         }
         self.ini.extend(more.ini);
+        for row in &more.files {
+            self.ini_guards.remove(&row[0]);
+        }
+        self.ini_guards.extend(more.ini_guards);
         self.files.extend(more.files);
         self.foreign.extend(more.foreign);
         for (endpoint, edits) in more.profiles {
@@ -1583,6 +1601,7 @@ impl QueuedEdits {
         let ok = |file: &str| WaitingIni::parse(file).is_some();
         self.ini.iter().all(|p| ok(&p[0]))
             && self.files.iter().all(|p| ok(&p[0]))
+            && self.ini_guards.keys().all(|name| self.files.iter().any(|row| &row[0] == name))
             && self.foreign.iter().all(|row| row.file().is_some())
             && self
                 .profiles
@@ -1931,6 +1950,7 @@ impl Server {
 
     /// Takes a whole file just saved. Whatever waited for it is older and would undo it at the next start, and a
     /// server that isn't stopped rewrites its files on exit, so then it waits itself. Returns whether the queue changed.
+    #[cfg(test)]
     pub fn queue_file(&mut self, file: &str, text: String, running: bool) -> bool {
         let waiting = self.pending_ini.len() + self.pending_files.len();
         self.retain_pending_ini(|p| p[0] != file);
@@ -1947,11 +1967,29 @@ impl Server {
 
     pub(crate) fn retain_pending_files(&mut self, keep: impl FnMut(&[String; 2]) -> bool) {
         retain_waiting(&mut self.pending_files, &mut self.foreign_pending, keep, |_| false);
+        self.ini_guards
+            .retain(|name, _| self.pending_files.iter().any(|row| &row[0] == name));
+    }
+
+    pub(crate) fn acknowledge_files(&mut self, applied: &Self) {
+        let newer: Vec<_> = self
+            .ini_guards
+            .keys()
+            .chain(applied.ini_guards.keys())
+            .filter(|name| self.ini_guards.get(*name) != applied.ini_guards.get(*name))
+            .cloned()
+            .collect();
+        self.retain_pending_files(|row| newer.contains(&row[0]) || !applied.pending_files.contains(row));
     }
 
     /// Takes out what waits for the next start in these settings files, to be put back with `put_queued_back`.
     pub fn take_queued(&mut self, files: &[&str]) -> QueuedEdits {
         let mut taken = QueuedEdits::default();
+        for &file in files {
+            if let Some(guard) = self.ini_guards.remove(file) {
+                taken.ini_guards.insert(file.into(), guard);
+            }
+        }
         let waits = |row: &ForeignWaiting| row.file().is_some_and(|file| files.contains(&file));
         retain_waiting(
             &mut self.pending_ini,
@@ -2004,6 +2042,12 @@ impl Server {
             self.remember_waiting_hold(what);
         }
         self.pending_ini.splice(0..0, saved.ini);
+        self.ini_guards.extend(
+            saved
+                .ini_guards
+                .into_iter()
+                .filter(|(name, _)| saved.files.iter().any(|row| &row[0] == name)),
+        );
         self.pending_files.splice(0..0, saved.files);
         self.foreign_pending.splice(0..0, saved.foreign);
         changed
@@ -2213,6 +2257,7 @@ impl Server {
         saved.rollback_manifest.clear();
         saved.history = Arc::default();
         saved.pending_files.clear();
+        saved.ini_guards.clear();
         saved.pending_ini.clear();
         saved.missing_secrets.clear();
         saved.from_ini.clear();
@@ -2240,6 +2285,7 @@ impl Server {
         saved.admin_link_written = self.admin_link_written;
         saved.admin_list_written.clone_from(&self.admin_list_written);
         saved.pending_files.clone_from(&self.pending_files);
+        saved.ini_guards.clone_from(&self.ini_guards);
         saved.pending_ini.clone_from(&self.pending_ini);
         saved.foreign_pending.clone_from(&self.foreign_pending);
         saved.history = self.history.clone();
@@ -2591,6 +2637,15 @@ pub(crate) const MAX_START_MEMORY_GIB: u32 = 1024;
 pub(crate) const MAX_PARALLEL_STARTS: u32 = 12;
 pub(crate) const MAX_ROLLING_STOPS: u32 = 3;
 
+/// Per-install desktop preferences. This contains no executable URLs or credentials.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginChecks {
+    pub automatic: bool,
+    pub pinned: BTreeMap<String, String>,
+    pub skipped: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -2628,6 +2683,8 @@ pub struct Config {
     pub shutdown_reason: String,
     pub shared_cache: bool,
     pub smart_copy: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_checks: BTreeMap<String, PluginChecks>,
     pub update_on_start_all: bool,
     pub update_retries: u32,
     pub restart_countdown: u32,
@@ -2780,6 +2837,7 @@ impl Default for Config {
             shutdown_reason: crate::engine::DEFAULT_REASON.into(),
             shared_cache: true,
             smart_copy: true,
+            plugin_checks: BTreeMap::new(),
             update_on_start_all: false,
             update_retries: 5,
             restart_countdown: 15,
@@ -3037,10 +3095,25 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_with(target, |file| file.write_all(bytes))
 }
 
+/// The staged file keeps its ownership and permissions when published.
+pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_then(
+        target,
+        crate::backup::protected_file,
+        |file| file.write_all(bytes),
+        |source| publish_file(source, target, true, true),
+    )
+}
+
+fn create_scratch(path: &Path) -> io::Result<fs::File> {
+    fs::File::options().write(true).create_new(true).open(path)
+}
+
 /// Syncs the staged bytes, checks the destination, then attempts to publish once.
 pub(crate) fn atomic_write_once(target: &Path, bytes: &[u8], replace: bool, check: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     atomic_write_then(
         target,
+        create_scratch,
         |file| file.write_all(bytes),
         |source| {
             check()?;
@@ -3139,7 +3212,7 @@ fn atomic_write_checked(
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     verify: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    atomic_write_then(target, write, |source| {
+    atomic_write_then(target, create_scratch, write, |source| {
         verify(source)?;
         publish_file(source, target, replace, true)
     })
@@ -3147,6 +3220,7 @@ fn atomic_write_checked(
 
 fn atomic_write_then(
     target: &Path,
+    create: fn(&Path) -> io::Result<fs::File>,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -3157,6 +3231,7 @@ fn atomic_write_then(
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             target.with_file_name(format!(".arkhub-write-{}-{number}.tmp", std::process::id()))
         }),
+        create,
         write,
         publish,
     )
@@ -3164,6 +3239,7 @@ fn atomic_write_then(
 
 fn write_from_candidates(
     candidates: impl IntoIterator<Item = PathBuf>,
+    create: fn(&Path) -> io::Result<fs::File>,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -3177,7 +3253,7 @@ fn write_from_candidates(
     }
     for temp in candidates {
         let mut owned;
-        let mut file = match fs::File::options().write(true).create_new(true).open(&temp) {
+        let mut file = match create(&temp) {
             Ok(file) => file,
             Err(error)
                 if error.kind() == io::ErrorKind::AlreadyExists
@@ -4216,6 +4292,11 @@ impl Config {
                 }
                 // As they open now: one that failed a moment ago must not be missed by both looks.
                 (server.pending_files, server.pending_ini, server.foreign_pending) = (edits.files, edits.ini, edits.foreign);
+                // A sealed file that could not be opened is held separately. Do not
+                // leave a guard for a draft that cannot be applied or discarded.
+                server
+                    .ini_guards
+                    .retain(|file, _| server.pending_files.iter().any(|row| &row[0] == file));
             }
         }
         lost
@@ -5450,6 +5531,7 @@ mod tests {
         let names = || [occupied.clone(), candidate.clone()];
         assert!(write_from_candidates(
             names(),
+            create_scratch,
             |file| {
                 file.write_all(b"partial")?;
                 Err(io::Error::other("stopped"))
@@ -5461,6 +5543,7 @@ mod tests {
         assert!(!candidate.exists());
         write_from_candidates(
             names(),
+            create_scratch,
             |file| file.write_all(b"new"),
             |source| publish_file(source, &target, true, true),
         )

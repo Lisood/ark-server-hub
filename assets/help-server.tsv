@@ -1,0 +1,52 @@
+bDisableStructurePlacementCollision	Relax placement collision checks so pieces can overlap. Other building restrictions can still apply.	-	https://ark.wiki.gg/wiki/Server_configuration
+IgnoreLimitMaxStructuresInRangeTypeFlag	Lift the local cap on decorative pieces such as signs and flags. Dense builds can slow clients.	-	https://ark.wiki.gg/wiki/Server_configuration
+EnableExtraStructurePreventionVolumes	Protect additional resource areas from construction, including mountain regions on The Island.	-	https://ark.wiki.gg/wiki/Server_configuration
+bIgnoreStructuresPreventionVolumes	Allow construction in some normally restricted zones, such as areas around obelisks. Map rules still matter.	-	https://ark.wiki.gg/wiki/Server_configuration
+AllowCaveBuildingPvE	Allow players to build in caves on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
+AllowCaveBuildingPvP	Allow cave construction in PvP. The server reference lists True as the default.	-	https://ark.wiki.gg/wiki/Server_configuration
+ForceAllStructureLocking	Lock structures by default when players place them.	-	https://ark.wiki.gg/wiki/Server_configuration
+AlwaysAllowStructurePickup	Let players pick up eligible structures after the normal pickup window closes.	-	https://ark.wiki.gg/wiki/Server_configuration
+StructurePickupHoldDuration	Set how long to hold the pickup action.	Seconds. Use 0 for instant pickup.	https://ark.wiki.gg/wiki/Server_configuration
+PerPlatformMaxStructuresMultiplier	Scale how many pieces can be built on each platform saddle or raft.	1× keeps the usual count. Higher values allow more pieces.	https://ark.wiki.gg/wiki/Server_configuration
+MaxPlatformSaddleStructureLimit	Limit platform creatures and rafts with structures across the map. This is separate from the piece count per platform.	The server reference lists 75 platforms.	https://ark.wiki.gg/wiki/Server_configuration
+PlatformSaddleBuildAreaBoundsMultiplier	Scale how far a build can extend beyond a platform saddle.	1× keeps the usual footprint. Higher values extend it.	https://ark.wiki.gg/wiki/Server_configuration
+bAllowPlatformSaddleMultiFloors	Allow multiple floors on platform saddles.	-	https://ark.wiki.gg/wiki/Server_configuration
+StructureResistanceMultiplier	Scale incoming damage to structures. Lower values make buildings tougher.	1× means normal damage.	https://ark.wiki.gg/wiki/Server_configuration
+StructureDamageRepairCooldown	Set the wait after a structure takes damage before a player can repair it.	Measured in seconds. Set 0 to allow immediate repairs.	https://ark.wiki.gg/wiki/Server_configuration
+PvPZoneStructureDamageMultiplier	Scale damage to structures in designated PvP areas such as caves.	1× means normal damage. At 6× a hit does six times the damage.	https://ark.wiki.gg/wiki/Server_configuration
+DisableStructureDecayPvE	Stop structures from decaying due to inactivity on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
+DisableStructureDecayPvP	Unverified PvP decay key. The documented PvPStructureDecay enables decay with offline raid prevention and has the opposite meaning.	-	https://ark.wiki.gg/wiki/Server_configuration
+PvEStructureDecayPeriodMultiplier	Scale the time before abandoned PvE structures decay. Higher values give owners longer to return.	1× keeps the usual decay time.	https://ark.wiki.gg/wiki/Server_configuration
+OnlyDecayUnsnappedCoreStructures	Restrict decay to isolated core pieces such as lone pillars and foundations.	-	https://ark.wiki.gg/wiki/Server_configuration
+FastDecayUnsnappedCoreStructures	Use FastDecayInterval for isolated core pieces, such as foundations that do not snap to another piece.	-	https://ark.wiki.gg/wiki/Server_configuration
+FastDecayInterval	Set the lifetime of isolated core pieces when fast decay is enabled.	Seconds. 43,200 seconds equals 12 hours.	https://ark.wiki.gg/wiki/Server_configuration
+AutoDestroyStructures	Automatically remove expired structures. The server reference documents the launch flag -AutoDestroyStructures. Verify support for this INI key.	-	https://ark.wiki.gg/wiki/Server_configuration
+AutoDestroyOldStructuresMultiplier	Scale the abandonment period before automatic demolition. The server reference lists 0 as the default.	1× uses the standard claim period.	https://ark.wiki.gg/wiki/Server_configuration
+OnlyAutoDestroyCoreStructures	Target only core pieces for automatic demolition. Anything they support may still collapse.	-	https://ark.wiki.gg/wiki/Server_configuration
+MaxNumberOfPlayersInTribe	Cap the number of players who can belong to a single tribe.	Player count. Use 0 for no cap.	https://ark.wiki.gg/wiki/Server_configuration
+PreventTribeAlliances	Stop tribes from forming alliances.	-	https://ark.wiki.gg/wiki/Server_configuration
+MaxTribesPerAlliance	Cap the number of tribes in one alliance.	Tribe count. No numeric server default is listed.	https://ark.wiki.gg/wiki/Server_configuration
+MaxAlliancesPerTribe	Cap the number of alliances a single tribe can join.	Alliance count. No numeric server default is listed.	https://ark.wiki.gg/wiki/Server_configuration
+bDisableFriendlyFire	Prevent friendly damage to tribemates, tribe creatures and structures.	-	https://ark.wiki.gg/wiki/Server_configuration
+bPvEDisableFriendlyFire	Prevent friendly damage within a tribe on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
+bChatShowSteamName	Legacy option for showing Steam names in chat. Its effect on Ascended crossplay is unverified.	-	-
+AllowHideDamageSourceFromLogs	Allow damage sources to be hidden in tribe logs. False keeps sources visible. The server reference lists True as the default.	-	https://ark.wiki.gg/wiki/Server_configuration
+TribeLogDestroyedEnemyStructures	Show structure destruction by enemies in the defending tribe’s log.	-	https://ark.wiki.gg/wiki/Server_configuration
+AdminListURL	Read the administrator list from a remote file. Only use a source you control.	Enter a URL or leave blank to use local administration.	https://ark.wiki.gg/wiki/Server_configuration
+UpdateAllowedCheatersInterval	Set how often the server checks the remote administrator list for changes.	Seconds. 600 seconds equals 10 minutes.	https://ark.wiki.gg/wiki/Server_configuration
+noTributeDownloads	Block incoming CrossARK downloads of survivors, creatures and items together.	-	https://ark.wiki.gg/wiki/Server_configuration
+PreventDownloadSurvivors	Block survivors arriving from another server. This does not block departures.	-	https://ark.wiki.gg/wiki/Server_configuration
+PreventDownloadItems	Prevent players from downloading transferred items onto this server.	-	https://ark.wiki.gg/wiki/Server_configuration
+PreventDownloadDinos	Block incoming creature transfers to this server.	-	https://ark.wiki.gg/wiki/Server_configuration
+CrossARKAllowForeignDinoDownloads	Allow transfers of non-native creatures to Aberration, subject to other download restrictions.	-	https://ark.wiki.gg/wiki/Server_configuration
+PreventUploadSurvivors	Stop players from uploading their survivors for transfer out of this server.	-	https://ark.wiki.gg/wiki/Server_configuration
+PreventUploadItems	Block item uploads from this server to transfer storage.	-	https://ark.wiki.gg/wiki/Server_configuration
+PreventUploadDinos	Block creature uploads from this server to transfer storage.	-	https://ark.wiki.gg/wiki/Server_configuration
+ElementalIslandShutdownDurationMultiplier	Scale how long the elemental island stays shut down.	1× keeps the normal duration.	https://hypernatrema.com/ark/devkit/patches/101-4
+ElementalIslandShutdownFrequencyMultiplier	Scale how often the elemental island shuts down.	1× keeps the normal schedule.	https://hypernatrema.com/ark/devkit/patches/101-4
+MaxActiveDTGoldIslands	Limit how many Golden Isles can be active at once.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
+MaxActiveDTDragonNestOutposts	Limit active dragon nest outposts. Trench nests have a separate limit.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
+MaxActiveDTTrenchDragonNestOutposts	Limit active dragon nest outposts in the trench.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
+MaxActiveDTAttackOutposts	Limit the number of attack outposts active at once.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
+MaxActiveDTDefendOutposts	Limit the number of defend outposts active at once.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
+LimitSkyPlatformGeneratorsPerTribe	Limit how many sky platform generators one tribe can place.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4

@@ -228,6 +228,10 @@ pub(crate) fn find(releases: &serde_json::Value, current: &str, test_releases: b
             Some(((prefers_windows(project) && package.is_some(), candidate), r, package))
         })
         .max_by(|a, b| a.0.cmp(&b.0))?;
+    offer(release, project, package)
+}
+
+fn offer(release: &serde_json::Value, project: &str, package: Option<Package>) -> Option<Release> {
     let tag = release["tag_name"].as_str()?;
     let page = release["html_url"]
         .as_str()
@@ -313,30 +317,40 @@ fn transport_error(error: &ureq::Error, message: &str) -> CheckError {
 /// Asks GitHub for releases. `Ok(None)` means no newer release was found.
 pub fn check(source: &str, test_releases: bool) -> Result<Option<Release>, CheckError> {
     let project = project(source).ok_or("Enter a GitHub project as owner/repository.")?;
-    check_with(&project, test_releases, &RATE_LIMIT, |url, timeout| {
-        crate::net::http()
-            .get(url)
-            .config()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(timeout))
-            .build()
-            .header("User-Agent", "ark-server-hub")
-            .header("Accept", "application/vnd.github+json")
-            .call()
-    })
+    check_with(&project, test_releases, &RATE_LIMIT, send_page)
+}
+
+fn send_page(url: &str, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    crate::net::http()
+        .get(url)
+        .config()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .build()
+        .header("User-Agent", "ark-server-hub")
+        .header("Accept", "application/vnd.github+json")
+        .call()
 }
 
 fn check_with(
     project: &str,
     test_releases: bool,
     rate_limit: &Mutex<Option<Instant>>,
-    mut send: impl FnMut(&str, Duration) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    send: impl FnMut(&str, Duration) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<Option<Release>, CheckError> {
+    check_pages(project, test_releases, pages(project, rate_limit, send))
+}
+
+fn pages<'a>(
+    project: &'a str,
+    rate_limit: &'a Mutex<Option<Instant>>,
+    mut send: impl FnMut(&str, Duration) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> + 'a,
+) -> impl FnMut(u32) -> Result<serde_json::Value, CheckError> + 'a {
     // Share the budget and a single retry across every page, even on a slow connection.
     let deadline = Instant::now() + CHECK_TIMEOUT;
     let mut can_retry = true;
-    check_pages(project, test_releases, |page| {
+    move |page| {
         let url = format!("https://api.github.com/repos/{project}/releases?per_page={PER_PAGE}&page={page}");
         loop {
             let now = Instant::now();
@@ -383,6 +397,97 @@ fn check_with(
             }
             return read_page(response.into_body());
         }
+    }
+}
+
+/// Beta 2 introduced the desktop readiness handshake for automatic rollback on failed startup.
+#[cfg(feature = "desktop")]
+pub(crate) const FIRST_SWITCHABLE: &str = "0.1.0-beta.2";
+
+#[cfg(feature = "desktop")]
+pub(crate) struct VersionChoice {
+    pub release: Release,
+    pub date: Option<String>,
+    pub latest: bool,
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn versions() -> Result<Vec<VersionChoice>, CheckError> {
+    version_list(pages(crate::config::UPDATE_PROJECT, &RATE_LIMIT, send_page))
+}
+
+/// Separate from the automatic offer. Never follow a custom project's history for a rollback.
+#[cfg(feature = "desktop")]
+fn version_list(mut fetch: impl FnMut(u32) -> Result<serde_json::Value, CheckError>) -> Result<Vec<VersionChoice>, CheckError> {
+    use crate::config::UPDATE_PROJECT;
+    let mut choices = std::collections::BTreeMap::new();
+    let minimum = version(FIRST_SWITCHABLE).unwrap();
+    for page in 1..=MAX_PAGES {
+        let list = fetch(page)?;
+        let rows = list.as_array().ok_or(INVALID_LIST)?;
+        for row in rows {
+            let Some(key) = eligible_version(row, true).filter(|v| v >= &minimum) else {
+                continue;
+            };
+            let tag = row["tag_name"].as_str().unwrap();
+            let number = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+            let Some(files) = package(row, UPDATE_PROJECT, tag, number) else {
+                continue;
+            };
+            let Some(release) = offer(row, UPDATE_PROJECT, Some(files)) else {
+                continue;
+            };
+            let date = row["published_at"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.format("%b %-d, %Y").to_string());
+            // Equal-precedence tags cannot be distinguished as upgrades or downgrades.
+            choices
+                .entry(key)
+                .and_modify(|old: &mut Option<VersionChoice>| {
+                    if old.as_ref().is_some_and(|v| v.release != release) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(VersionChoice {
+                    release,
+                    date,
+                    latest: false,
+                }));
+        }
+        if rows.len() < PER_PAGE {
+            break;
+        }
+    }
+    if let Some(latest) = choices.values_mut().rev().flatten().next() {
+        latest.latest = true;
+    }
+    // Unpublished builds and builds differing only by metadata are never install targets.
+    let installed = env!("CARGO_PKG_VERSION");
+    let slot = choices.entry(version(installed).unwrap()).or_default();
+    if slot.as_ref().is_none_or(|v| v.release.version != installed) {
+        *slot = Some(VersionChoice {
+            release: Release {
+                version: installed.into(),
+                page: String::new(),
+                notes: None,
+                package: None,
+            },
+            date: None,
+            latest: false,
+        });
+    }
+    Ok(choices.into_values().rev().flatten().collect())
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn official_asset(asset: &Asset, number: &str) -> bool {
+    ["v", "V", ""].into_iter().any(|prefix| {
+        release_link(
+            &asset.url,
+            crate::config::UPDATE_PROJECT,
+            &format!("download/{prefix}{number}/{}", asset.name),
+        )
     })
 }
 
@@ -871,6 +976,57 @@ mod tests {
                 asset("release-manifest.json"),
             ],
         })
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn manual_history_only_offers_compatible_official_packages_in_version_order() {
+        let official = |v| {
+            let mut r: serde_json::Value = serde_json::from_str(
+                &release_json(v, "https://github.com")
+                    .to_string()
+                    .replace("me/hub", crate::config::UPDATE_PROJECT),
+            )
+            .unwrap();
+            r["published_at"] = json!("2026-12-09T18:00:00Z");
+            r
+        };
+        let mut draft = official("99.0.0");
+        draft["draft"] = json!(true);
+        let mut unsigned = official("98.0.0");
+        unsigned["assets"][4]["state"] = json!("pending");
+        let foreign = release_json("97.0.0", "https://github.com");
+        let list = version_list(|p| {
+            Ok(if p == 1 {
+                json!(vec![official(FIRST_SWITCHABLE); PER_PAGE])
+            } else {
+                json!([
+                    draft,
+                    unsigned,
+                    foreign,
+                    official("0.1.0-beta.1"),
+                    official("9.0.0-beta.2"),
+                    official("9.0.0-beta.10"),
+                    official("10.0.0+a"),
+                    official("10.0.0+b")
+                ])
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            list.iter().map(|v| v.release.version.as_str()).collect::<Vec<_>>(),
+            ["9.0.0-beta.10", "9.0.0-beta.2", env!("CARGO_PKG_VERSION"), FIRST_SWITCHABLE]
+        );
+        assert!(list[0].latest && list.iter().skip(1).all(|r| !r.latest));
+        assert_eq!(list[0].date.as_deref(), Some("Dec 9, 2026"));
+        assert!(list[2].release.package.is_none());
+        assert!(version_list(|_| Ok(json!({"message":"bad"}))).is_err());
+        assert!(version_list(|p| if p == 1 {
+            Ok(json!(vec![official(FIRST_SWITCHABLE); PER_PAGE]))
+        } else {
+            Err("rate limited".into())
+        })
+        .is_err());
     }
 
     #[test]

@@ -49,7 +49,7 @@ impl Engine {
     }
 
     pub(crate) fn prepare_api_restart(self: &Arc<Self>, index: usize, server: &Server, generation: u64, release: &steam::ApiRelease) {
-        let prepared = match steam::PreparedApi::download(release) {
+        let prepared = match steam::PreparedApi::download(release).and_then(|ready| ready.bind(&server.win64())) {
             Ok(ready) => Arc::new(ready),
             Err(error) => {
                 self.with_profile_live(index, server, |entry| {
@@ -104,6 +104,7 @@ impl Engine {
         let Some(ready) = pending() else { return false };
         // Hashing can take time. Recheck the same stop, release and consent after all disk work.
         ready.verify().is_ok()
+            && ready.check_ownership(&server.win64()).is_ok()
             && self.api_update_ready(index, server)
             && !self.session_ending()
             && pending().is_some_and(|still| Arc::ptr_eq(&ready, &still))
@@ -295,6 +296,146 @@ impl Engine {
         running: impl FnOnce(&Server) -> Option<u32>,
         remove: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<usize, String> {
+        let held = self.hold_api_install(index, server, running)?;
+        let win64 = server.win64();
+        let _lock = if win64.is_dir() {
+            let guard = crate::plugins::lock(&win64)?;
+            steam::recover_server_api(&win64).map_err(|e| e.to_string())?;
+            crate::plugins::recover(&win64)?;
+            for name in crate::plugins::managed_names(&win64)? {
+                if win64.join("ArkApi/Plugins").join(&name).try_exists().map_err(|e| e.to_string())? {
+                    return Err(format!(
+                        "Disable {name} in Server plugins before removing the API. This preserves its program, settings and data."
+                    ));
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        self.finish_api_removal(index, server, held, remove)
+    }
+
+    pub(crate) fn plugin_profiles(&self, win64: &Path) -> Result<Vec<String>, String> {
+        // Keep large pending INI documents out of the scan. Resolve paths after releasing the config lock.
+        let servers: Vec<_> = self
+            .config()
+            .servers
+            .iter()
+            .filter(|s| !s.folder.trim().is_empty())
+            .map(|s| (s.name.clone(), s.win64()))
+            .collect();
+        let root = crate::paths::Real::of(win64).map_err(|e| e.to_string())?;
+        let mut names = Vec::new();
+        for (name, path) in servers {
+            if crate::paths::Real::of(&path).map_err(|e| e.to_string())? == root {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn repair_plugins(
+        &self,
+        index: usize,
+        expected_win64: &Path,
+        profiles: &[String],
+        reviewed: &str,
+    ) -> Result<String, String> {
+        use crate::plugins;
+        let server = self.server(index).ok_or(LIST_MOVED)?;
+        if !cfg!(windows) || server.folder.trim().is_empty() || server.win64() != expected_win64 {
+            return Err(LIST_MOVED.into());
+        }
+        let _held = self.hold_api_install(index, &server, install_process)?;
+        let _lock = plugins::lock(expected_win64)?;
+        if self.plugin_profiles(expected_win64)? != profiles
+            || install_process(&server).is_some()
+            || plugins::pending_recovery(expected_win64)?.as_deref() != Some(reviewed)
+        {
+            return Err("The installation, running processes or recovery record changed. Refresh and check all affected profiles.".into());
+        }
+        steam::recover_server_api(expected_win64).map_err(|e| e.to_string())?;
+        plugins::recover(expected_win64)?;
+        Ok("Recovered the interrupted plugin change. Check the library and history before starting the server.".into())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn rebind_plugin_store(
+        &self,
+        index: usize,
+        endpoint: &str,
+        root: &Path,
+        reviewed: Option<&crate::plugins::rebind::Review>,
+    ) -> Result<crate::plugins::rebind::Review, String> {
+        use crate::plugins;
+        self.refuse_on_client_copy()?;
+        let server = self.server(index).ok_or(LIST_MOVED)?;
+        if !cfg!(windows) || server.endpoint != endpoint || server.folder.trim().is_empty() || server.win64() != root {
+            return Err(LIST_MOVED.into());
+        }
+        let held = self.hold_api_install(index, &server, install_process)?;
+        let _lock = plugins::lock(root)?;
+        let profiles = || {
+            let config = self.config();
+            held.iter()
+                .map(|&i| {
+                    let profile = config.servers.get(i).ok_or(LIST_MOVED)?;
+                    Ok((profile.endpoint.clone(), profile.name.clone(), profile.folder.clone()))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        let before = profiles()?;
+        let plan = plugins::rebind::inspect(root, before.clone())?;
+        if profiles()? != before || install_process(&server).is_some() {
+            return Err("The profiles or running processes changed. Stop all servers and review the restored installation again.".into());
+        }
+        plan.finish(root, reviewed)
+    }
+
+    pub(crate) fn commit_plugin(
+        &self,
+        index: usize,
+        expected_win64: &Path,
+        revision: &str,
+        action: &crate::plugins::Action,
+    ) -> Result<String, String> {
+        use crate::plugins::{self, Action};
+        if !cfg!(windows) {
+            return Err("Server plugins require a local Windows install".into());
+        }
+        let server = self.server(index).ok_or(LIST_MOVED)?;
+        if server.folder.trim().is_empty() || server.win64() != expected_win64 {
+            return Err(LIST_MOVED.into());
+        }
+        let stage = matches!(action, Action::StageConfig { .. } | Action::DiscardConfig { .. });
+        let _held = if stage {
+            None
+        } else {
+            Some(self.hold_api_install(index, &server, install_process)?)
+        };
+        let _lock = plugins::lock(expected_win64)?;
+        if !self
+            .server(index)
+            .is_some_and(|s| s.endpoint == server.endpoint && s.win64() == expected_win64 && s.api_version == server.api_version)
+        {
+            return Err(LIST_MOVED.into());
+        }
+        if !stage {
+            if install_process(&server).is_some() {
+                return Err("Stop the server and API loader first".into());
+            }
+            steam::recover_server_api(expected_win64).map_err(|e| e.to_string())?;
+            plugins::recover(expected_win64)?;
+        }
+        if let Action::Install { sha256, .. } = action {
+            crate::plugin_feed::allow_digest(sha256)?;
+        }
+        plugins::apply(expected_win64, &server.api_version, revision, action)
+    }
+
+    fn hold_api_install(&self, index: usize, server: &Server, running: impl FnOnce(&Server) -> Option<u32>) -> Result<Sharing<'_>, String> {
         if server.folder.trim().is_empty() {
             return Err("Choose an install folder first".into());
         }
@@ -341,7 +482,8 @@ impl Engine {
             }
             if !self.hold_all(&indexes) {
                 return Err(
-                    "Stop every profile on this install and wait for its current work to finish before removing the Server API".into(),
+                    "Stop every profile on this install and wait for its current work to finish before changing the Server API or plugins"
+                        .into(),
                 );
             }
             Sharing {
@@ -350,8 +492,20 @@ impl Engine {
             }
         };
         if running(server).is_some() {
-            return Err("An unmanaged server or loader on this install is still running. Stop it before removing the Server API".into());
+            return Err(
+                "An unmanaged server or loader on this install is still running. Stop it before changing the Server API or plugins".into(),
+            );
         }
+        Ok(held)
+    }
+
+    fn finish_api_removal(
+        &self,
+        index: usize,
+        server: &Server,
+        held: Sharing<'_>,
+        remove: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<usize, String> {
         // What the plugins keep there (settings, and databases such as shop points) goes with it, so it's backed up
         // first, or nothing is removed. Not pruned, as someone may want it back much later.
         let mut kept = Vec::new();

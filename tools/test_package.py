@@ -177,6 +177,7 @@ class PackageTests(unittest.TestCase):
 
     def test_tracked_review_notes_are_not_published_either(self):
         private_paths = (
+            "BETA_3_PLAN.md",
             "FINDINGS.md",
             "MECHANICS.md",
             "mechanics.json",

@@ -13,6 +13,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Lexical grouping for schedule previews. No file access or ownership checks.
+#[cfg(feature = "desktop")]
+pub(crate) fn install_label(folder: &str) -> String {
+    let label = folder.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        label.replace('/', "\\").to_lowercase()
+    } else {
+        label.into()
+    }
+}
+
 #[cfg(windows)]
 pub(crate) const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -35,6 +46,45 @@ pub(crate) fn is_reparse(meta: &fs::Metadata) -> bool {
 pub(crate) struct FileId {
     volume: u64,
     id: [u8; 16],
+}
+
+/// Bound recovery scans per physical volume without holding engine locks or
+/// delaying scheduled backups. Only offline tests and investigation workers
+/// participate. Open the file first so aliases of a volume share the same slot.
+pub(crate) struct ArchiveRead(u64);
+
+static SCANNING: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+
+impl ArchiveRead {
+    pub(crate) fn claim(file: &fs::File) -> io::Result<Self> {
+        let volume = FileId::of(file)?.volume;
+        // Parallel test fixtures share a CI disk, including slow encrypted scans.
+        // Keep the short interactive timeout for actual recovery requests.
+        let timeout = if cfg!(test) {
+            std::time::Duration::from_secs(30)
+        } else {
+            std::time::Duration::from_millis(500)
+        };
+        let held = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
+        let (mut held, _) = AVAILABLE
+            .wait_timeout_while(held, timeout, |busy| busy.contains(&volume))
+            .unwrap_or_else(|error| error.into_inner());
+        if !held.insert(volume) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Another backup scan is using this volume",
+            ));
+        }
+        Ok(Self(volume))
+    }
+}
+
+impl Drop for ArchiveRead {
+    fn drop(&mut self) {
+        SCANNING.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.0);
+        AVAILABLE.notify_all();
+    }
 }
 
 #[cfg(windows)]

@@ -1,7 +1,7 @@
 [package]
 name = "ark-server-hub"
 default-run = "ark-server-hub"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -12,7 +12,7 @@ autobins = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:rfd", "dep:wgpu"]
+desktop = ["dep:eframe", "dep:rfd", "dep:wgpu", "dep:argon2", "dep:zeroize", "dep:quick-xml", "rusqlite/backup", "rusqlite/serialize"]
 headless = []
 
 [[bin]]
@@ -48,6 +48,9 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = { version = "0.17", optional = true, default-features = false }
 rusqlite = { version = "0.42.0", features = ["bundled"] }
+quick-xml = { version = "0.41", optional = true }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"], optional = true }
+zeroize = { version = "1.9", optional = true }
 # Already pulled in by egui; a direct dependency only so its warnings can be sent to hub.log.
 log = "0.4"
 # Unpacks Mesa, which is only published as 7z, on a PC with no graphics card (see mesa.rs).

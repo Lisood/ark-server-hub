@@ -252,7 +252,7 @@ fn ago(seconds: u64) -> String {
 }
 
 /// A tight card for list rows, so a long mod list doesn't need endless scrolling.
-fn row_frame(ui: &mut Ui, dim: bool, add: impl FnOnce(&mut Ui)) {
+pub(super) fn row_frame(ui: &mut Ui, dim: bool, add: impl FnOnce(&mut Ui)) {
     framed_row(ui, dim, egui::Margin::symmetric(14, 10), add);
 }
 
@@ -1571,6 +1571,7 @@ impl App {
                 server.reset_mods_on_restart,
                 server.restart_on_mod_update,
                 server.clean_mods_on_start,
+                server.hold_empty_mods,
             ]
             .into_iter()
             .filter(|on| *on)
@@ -1589,6 +1590,28 @@ impl App {
 
     pub(super) fn mod_startup_options(&mut self, ui: &mut Ui, index: usize, server: &Server, fetches: bool) {
         let locked = self.locked || self.settings_locked(index);
+        if self.client.as_ref().is_none_or(|link| link.refusal("holdEmptyMods").is_none()) {
+            let mut hold = server.hold_empty_mods;
+            if ui
+                .add_enabled_ui(!locked, |ui| {
+                    tick(ui, &mut hold, "Hold starts and restarts if all active mods disappear")
+                })
+                .inner
+                .changed()
+            {
+                self.edit(index, |s| {
+                    if s.endpoint != server.endpoint {
+                        return false;
+                    }
+                    s.hold_empty_mods = hold;
+                    true
+                });
+            }
+            ui.label(RichText::new("Uses the last normal game-ready start on this map. Until then, no starts are held. Turn this off to approve an intentionally empty list.").small().color(MUTED));
+        } else if let Some(why) = self.client_why("holdEmptyMods") {
+            let text = format!("Holding starts when all active mods disappear isn't available now. {why}");
+            ui.label(RichText::new(text).small().color(MUTED));
+        }
         let mut reset = server.reset_mods_on_restart;
         let shown = ui
             .add_enabled_ui(!locked && (fetches || reset), |ui| {
@@ -3552,6 +3575,11 @@ impl App {
 
     pub(super) fn mods_page(&mut self, ui: &mut Ui, index: usize) {
         let Some(server) = self.view_of(index) else { return };
+        if self.on_client() {
+            self.operations_connected(ui, index);
+        } else {
+            self.operations_compare(ui, index);
+        }
         let key = self.engine.config().curseforge_key.trim().to_string();
         if self.mods.connection.as_deref() != Some(&key) {
             if self.mods.connection.is_some() {

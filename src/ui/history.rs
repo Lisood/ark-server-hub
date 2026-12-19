@@ -20,6 +20,7 @@ type Kept = Result<Arc<Chart>, String>;
 #[derive(Default)]
 pub(super) struct HistoryState {
     range: usize,
+    hide_markers: bool,
     /// The charts on hand: whose, for which range, when they were read, and what was found.
     shown: Option<(String, usize, Instant, Kept)>,
     /// A read under way, for whom and which range.
@@ -100,6 +101,14 @@ impl App {
             chart.latest = Some(values);
         }
         chart.average = chart.average.map(|sum| sum / chart.samples as f64);
+        // Preview only. Use the same marker types and timestamps as a real chart.
+        use crate::history::{Kind, Marker};
+        chart.markers.push(Marker::new(chart.from + 12 * 60, Kind::Save));
+        chart.markers.push(Marker::new(chart.from + 37 * 60, Kind::Backup));
+        if let Some(peak) = chart.points.iter().find(|p| p.values[0] == chart.peak[0]) {
+            chart.markers.push(Marker::new(peak.at, Kind::PlayerPeak));
+        }
+        chart.markers.sort_by_key(|event| std::cmp::Reverse(event.at));
         let [players, cpu, memory] = chart.latest.unwrap();
         self.history.shown = Some((endpoint, 0, Instant::now(), Ok(Arc::new(chart))));
         let mut live = self.engine.live();
@@ -154,7 +163,31 @@ impl App {
             } else {
                 self.history.charts(ui.ctx(), &self.engine, endpoint)
             };
-            match charts {
+            let markers = if dashboard && self.client.as_ref().is_none_or(|link| link.refusal("statsEvents").is_none()) {
+                let mut show = !self.history.hide_markers;
+                ui.horizontal_wrapped(|ui| {
+                    crate::ui::theme::tick(ui, &mut show, "Show events and sampled player peak");
+                    if let Some(Ok(chart)) = charts.as_ref().filter(|_| show) {
+                        if chart.markers.is_empty() {
+                            ui.colored_label(MUTED, "No events recorded in this range.");
+                        } else {
+                            pill(ui, &plural(chart.markers.len(), "marker"), LINK);
+                        }
+                    }
+                });
+                self.history.hide_markers = !show;
+                if show {
+                    charts
+                        .as_ref()
+                        .and_then(|c| c.as_ref().ok())
+                        .map_or(&[][..], |c| c.markers.as_slice())
+                } else {
+                    &[][..]
+                }
+            } else {
+                &[][..]
+            };
+            match &charts {
                 None => busy_line(ui, RichText::new("Reading the history…").color(MUTED)),
                 Some(Err(error)) if self.on_client() => drop(ui.label(RichText::new(error).color(WARN))),
                 Some(Err(error)) => drop(
@@ -182,12 +215,32 @@ impl App {
                         };
                         ui.label(RichText::new(note).small().color(MUTED));
                     }
-                    let times = axis_times(&chart, range.1);
+                    let times = axis_times(chart, range.1);
                     for metric in 0..METRICS.len() {
                         ui.add_space(5.0);
-                        draw_chart(ui, &chart, metric, range.0, &times, dashboard);
+                        draw_chart(ui, chart, metric, range.0, &times, dashboard, markers);
                     }
                 }
+            }
+            if !markers.is_empty() {
+                ui.collapsing(format!("Event list ({})", markers.len()), |ui| {
+                    ui.label(
+                        RichText::new("Latest 500 events in range and the highest sampled player count. Times are local.")
+                            .small()
+                            .color(MUTED),
+                    );
+                    let row = ui.text_style_height(&egui::TextStyle::Body);
+                    egui::ScrollArea::vertical().id_salt("server-events").max_height(150.0).show_rows(
+                        ui,
+                        row,
+                        markers.len(),
+                        |ui, rows| {
+                            for event in &markers[rows] {
+                                ui.add(egui::Label::new(event_label(event)).truncate().selectable(true));
+                            }
+                        },
+                    );
+                });
             }
         });
         if open_stats {
@@ -235,7 +288,19 @@ fn chart_summary(latest: &str, peak: &str, average: &str) -> egui::text::LayoutJ
 }
 
 /// One metric with a time axis, an inspection tooltip and a screen reader summary.
-fn draw_chart(ui: &mut Ui, chart: &Chart, metric: usize, range_name: &str, times: &[String; 3], dashboard: bool) {
+fn event_label(event: &crate::history::Marker) -> String {
+    format!("{}, {}", when(event.at, "%-d %b %H:%M:%S"), event.description())
+}
+
+fn draw_chart(
+    ui: &mut Ui,
+    chart: &Chart,
+    metric: usize,
+    range_name: &str,
+    times: &[String; 3],
+    dashboard: bool,
+    markers: &[crate::history::Marker],
+) {
     let (name, unit, colour) = METRICS[metric];
     let latest = chart.latest.map_or_else(|| "none".into(), |latest| shown(metric, latest[metric]));
     let peak = shown(metric, chart.peak[metric]);
@@ -257,11 +322,17 @@ fn draw_chart(ui: &mut Ui, chart: &Chart, metric: usize, range_name: &str, times
             ui.label(RichText::new(unit).color(MUTED));
         });
     }
-    let height = if dashboard { 86.0 } else { CHART_HEIGHT };
+    let height = if dashboard {
+        // Keep the three aligned charts visible together on shorter laptop screens.
+        ((ui.ctx().content_rect().height() - 600.0) / 3.0).clamp(64.0, 86.0)
+    } else {
+        CHART_HEIGHT
+    };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let visible = ui.is_rect_visible(rect);
     let hovered = response.hovered();
     let mut pointed = None;
+    let mut nearby = &markers[..0];
     if visible || hovered {
         let painter = ui.painter_at(rect);
         let font = FontId::proportional(scale::SMALL);
@@ -330,6 +401,23 @@ fn draw_chart(ui: &mut Ui, chart: &Chart, metric: usize, range_name: &str, times
                 previous = Some(point.at);
             }
             draw(&mut line);
+            // Newest first. Group nearby times in screen space without changing the sample buckets.
+            let event_x = |at: i64| plot.left() + (at - chart.from) as f32 / span * plot.width();
+            let mut rest = markers;
+            while let Some(first) = rest.first() {
+                let x = event_x(first.at);
+                let count = rest.partition_point(|e| x - event_x(e.at) < 15.0).max(1);
+                painter.vline(x, plot.y_range(), Stroke::new(1.0, WARN.linear_multiply(0.7)));
+                if count == 1 {
+                    painter.circle_filled(pos2(x, plot.top() + 4.0), 3.0, WARN);
+                } else {
+                    painter.text(pos2(x, plot.top()), egui::Align2::CENTER_TOP, count.to_string(), font.clone(), WARN);
+                }
+                if response.hover_pos().is_some_and(|p| plot.contains(p) && (p.x - x).abs() <= 7.5) {
+                    nearby = &rest[..count];
+                }
+                rest = &rest[count..];
+            }
         }
 
         pointed = if !plot_ready {
@@ -370,7 +458,16 @@ fn draw_chart(ui: &mut Ui, chart: &Chart, metric: usize, range_name: &str, times
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_label(format!("{name} over the last {range_name}: {summary}"));
     });
-    if let Some(point) = pointed {
+    if !nearby.is_empty() {
+        response.on_hover_ui_at_pointer(|ui| {
+            for event in nearby.iter().take(6) {
+                ui.label(event_label(event));
+            }
+            if nearby.len() > 6 {
+                ui.label(format!("{} more in the event list", nearby.len() - 6));
+            }
+        });
+    } else if let Some(point) = pointed {
         response.on_hover_ui_at_pointer(|ui| {
             let time = when(point.at, "%-d %b %H:%M");
             let value = shown(metric, point.values[metric]);

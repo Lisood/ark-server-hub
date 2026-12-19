@@ -49,7 +49,7 @@ impl Run {
             reason,
             after,
             |live, server, token, _| {
-                let can_restart = server.is_some_and(|s| s.start_hold().is_none());
+                let can_restart = server.is_some_and(|s| engine.launch_hold(s).is_none());
                 if list_pending_restart && can_restart {
                     let mut pending = lock(&engine.pending_restarts);
                     if !pending.contains(&index) {
@@ -106,12 +106,13 @@ impl Run {
                     // convert UpdateStart to StartOnly. Its wait can outlast UNKNOWN_GRACE_MS.
                     job.index() == index && job.starts_server() && !live.start_is_independent
                 }) || lock(&engine.pending_restarts).contains(&index));
-            (self.outcome(server, live, queued), self.owns_countdown(live))
+            let held = restart && live.state == State::Stopped && engine.launch_hold(server).is_some();
+            (self.outcome(held, live, queued), self.owns_countdown(live))
         })
         .unwrap_or((Some(JobState::Unknown), false))
     }
 
-    fn outcome(&self, server: &Server, live: &Live, queued: bool) -> Option<JobState> {
+    fn outcome(&self, held: bool, live: &Live, queued: bool) -> Option<JobState> {
         use JobState::{Cancelled, Failed, Succeeded, Unknown};
         let restart = is_restart(self.after);
         let same_run = live.run_generation == self.generation;
@@ -156,13 +157,11 @@ impl Run {
         }
         // A later run may have come and gone between observations. Claim a failure only if
         // the engine reported one or left the profile stopped with a start hold.
-        Some(
-            if failure.is_some() || (restart && live.state == State::Stopped && server.start_hold().is_some()) {
-                Failed
-            } else {
-                Unknown
-            },
-        )
+        Some(if failure.is_some() || (restart && live.state == State::Stopped && held) {
+            Failed
+        } else {
+            Unknown
+        })
     }
 }
 
@@ -398,27 +397,25 @@ mod tests {
 
     #[test]
     fn stop_does_not_claim_a_replaced_token_or_a_new_engine_failure() {
-        let server = Server::default();
         let mut live = Live {
             state: State::Stopped,
             ..Live::default()
         };
         let run = observed_run(After::Nothing, &live);
-        assert_eq!(run.outcome(&server, &live, false), Some(JobState::Succeeded));
+        assert_eq!(run.outcome(false, &live, false), Some(JobState::Succeeded));
         live.cancel = Arc::new(AtomicBool::new(true));
-        let replaced = run.outcome(&server, &live, false);
+        let replaced = run.outcome(false, &live, false);
         live.cancel = run.cancel.clone();
         live.last_failure = Some((
             DateTime::from_timestamp_millis(1_000).unwrap().with_timezone(&Local),
             "Game exited during countdown".into(),
         ));
-        let crashed = run.outcome(&server, &live, false);
+        let crashed = run.outcome(false, &live, false);
         assert_eq!((replaced, crashed), (Some(JobState::Unknown), Some(JobState::Failed)));
     }
 
     #[test]
     fn countdown_exit_without_a_shutdown_event_is_unknown() {
-        let server = Server::default();
         let mut live = Live {
             state: State::Running,
             ..Live::default()
@@ -426,11 +423,11 @@ mod tests {
         let run = observed_run(After::Nothing, &live);
         live.state = State::Stopped;
         live.in_countdown = true;
-        let interrupted = run.outcome(&server, &live, false);
+        let interrupted = run.outcome(false, &live, false);
         live.in_countdown = false;
-        let after_worker_cleanup = run.outcome(&server, &live, false);
+        let after_worker_cleanup = run.outcome(false, &live, false);
         live.event_counts[Event::ShuttingDown.slot()] += 1;
-        let confirmed = run.outcome(&server, &live, false);
+        let confirmed = run.outcome(false, &live, false);
         assert_eq!(
             (interrupted, after_worker_cleanup, confirmed),
             (Some(JobState::Unknown), Some(JobState::Unknown), Some(JobState::Succeeded))

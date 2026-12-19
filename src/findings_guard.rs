@@ -66,6 +66,7 @@ pub(crate) fn blank_test_modules(text: &str) -> (String, Vec<String>) {
         let tidy = line.trim();
         let module = tidy
             .strip_prefix("pub(crate) mod ")
+            .or_else(|| tidy.strip_prefix("pub(super) mod "))
             .or_else(|| tidy.strip_prefix("pub mod "))
             .or_else(|| tidy.strip_prefix("mod "));
         match module {
@@ -509,6 +510,8 @@ fn a_test_module_is_found_by_its_braces_not_its_layout() {
     let (code, _) =
         blank_test_modules("mod outer {\n    #[cfg(test)]\n    mod tests {\n        fn t() {}\n    }\n    fn shipped() {}\n}\n");
     assert!(code.contains("fn shipped() {}") && !code.contains("fn t()"), "{code:?}");
+    let (code, _) = blank_test_modules("#[cfg(test)]\npub(super) mod tests {\n    #[test] fn t() {}\n}\nfn shipped() {}\n");
+    assert!(code.contains("fn shipped() {}") && !code.contains("#[test]"), "{code:?}");
     // Without the test attribute a module is shipped code.
     assert!(blank_test_modules("mod menu {\n    fn x() {}\n}\n").0.contains("fn x()"));
 }

@@ -98,7 +98,7 @@ pub struct BackupsState {
     /// Asks for a server's waiting changes to be shown. `pending_for` is the one on screen, by its permanent
     /// name, as the list can shift while it is open.
     pub pending_open: Option<usize>,
-    pending_for: Option<String>,
+    pub(super) pending_for: Option<String>,
 }
 
 /// Marks a background job done when it is dropped, so a panic can't leave it looking busy for ever.
@@ -162,6 +162,10 @@ struct FolderEdit {
 }
 
 impl BackupsState {
+    pub(super) fn remote_choices(&self) -> impl Iterator<Item = (&Path, &str, u64)> + Clone {
+        self.items.iter().map(|item| (item.path.as_path(), item.label.as_str(), item.size))
+    }
+
     /// Typing never changes where automatic backups go before Apply is pressed.
     fn folder_draft(&mut self, server: &Server) -> &mut String {
         if self
@@ -840,6 +844,10 @@ impl App {
                         if menu_item_if(ui, can_restore, "Restore...", restore_wait) {
                             self.dialog = Some(Dialog::restore(index, &server.endpoint, path));
                         }
+                        if menu_item_if(ui, problem.is_none(), "Upload copy...", problem.unwrap_or_default()) {
+                            self.offsite.select_world(server, path);
+                            self.tab = 4;
+                        }
                         if menu_item(ui, "Show in folder") {
                             crate::desktop::show_in_folder(path);
                         }
@@ -928,14 +936,16 @@ impl App {
             self.backups.reload();
         }
         (self.backups.drawn, self.backups.backing_up) = (Some(frame), backing_up);
-        ui.label(RichText::new("Restoring settings keeps local passwords. Keep backups private. Older ZIPs and import safety copies can contain passwords.").small().color(WARN));
-        marked_tabs(
-            ui,
-            &mut self.tab,
-            &["World backups", "Player profiles", "Settings files", "Options"],
-            &[icon::BACKUPS, icon::PEOPLE, icon::DOCUMENT, icon::SETTINGS],
-        );
+        if self.tab != 4 {
+            ui.label(RichText::new("Restoring settings keeps local passwords. Keep backups private. Older ZIPs and import safety copies can contain passwords.").small().color(WARN));
+        }
         if self.on_client() {
+            marked_tabs(
+                ui,
+                &mut self.tab,
+                &["World backups", "Player profiles", "Settings files", "Options", "Test a download"],
+                &[icon::BACKUPS, icon::PEOPLE, icon::DOCUMENT, icon::SETTINGS, icon::BACKUP_RESTORE],
+            );
             // The backups are files on the host: it lists them and restores them itself.
             if self.tab == 3 {
                 self.backup_option_links(ui);
@@ -949,12 +959,22 @@ impl App {
                         .show(ui, |ui| match tab {
                             1 => self.client_side_backups(ui, index, true),
                             2 => self.client_side_backups(ui, index, false),
+                            4 => {
+                                let profile = self.client.as_ref().and_then(|link| link.recovery_profile(&planned.endpoint));
+                                self.offsite.client_verifier(ui, profile);
+                            }
                             _ => self.backup_settings(ui, index),
                         });
                 }
             }
             return;
         }
+        marked_tabs(
+            ui,
+            &mut self.tab,
+            &["World backups", "Player profiles", "Settings files", "Options", "Remote copies"],
+            &[icon::BACKUPS, icon::PEOPLE, icon::DOCUMENT, icon::SETTINGS, icon::HOSTS],
+        );
         if self.tab == 3 {
             self.backups.refresh(&planned, &self.engine, ui.ctx());
             self.backup_option_links(ui);
@@ -970,17 +990,29 @@ impl App {
             Err(why) => (planned.clone(), Some(why)),
         };
         let problem = problem.as_deref();
-        if let Some(why) = problem {
+        if let Some(why) = problem.filter(|_| self.tab != 4) {
             banner(ui, WARN, &format!("{why}. The backups here are those of its settings as they are now. Nothing can be backed up or restored until it restarts."), None);
         }
         let needs_folder = server.folder.trim().is_empty();
         let setup = "Choose an install folder before making or restoring backups.";
-        if needs_folder && banner(ui, WARN, setup, Some("Open Overview")) {
+        if self.tab != 4 && needs_folder && banner(ui, WARN, setup, Some("Open Overview")) {
             self.open_page(super::Page::Overview);
             return;
         }
         let problem = problem.or(needs_folder.then_some(setup));
         self.backups.refresh(&server, &self.engine, ui.ctx());
+        if self.tab == 4 {
+            self.offsite.show(ui, &self.engine.offsite, Some((&server, &self.backups, problem)));
+            match self.offsite.handoff.take() {
+                Some(super::offsite::Handoff::World) => {
+                    self.backups.reload();
+                    self.tab = 0;
+                }
+                Some(super::offsite::Handoff::Settings) => self.dialog = Some(super::dialogs::Dialog::settings_history()),
+                None => {}
+            }
+            return;
+        }
         let stopped = self.engine.live().get(index).is_some_and(|l| l.state == State::Stopped);
         let restore_running = self.backups.restore_running() || self.engine.restore_running(Some(&server.endpoint));
         if restore_running {
@@ -1569,11 +1601,9 @@ impl App {
                     let written =
                         crate::launch::apply_waiting(&server).map_err(|error| format!("The waiting changes were not written: {error}"))?;
                     // Only what was written goes, so a change saved while this ran still waits for the next start.
-                    if let Some(stored) = engine.config().servers.iter_mut().find(|s| s.endpoint == target_endpoint) {
-                        stored.retain_pending_ini(|entry| !server.pending_ini.contains(entry));
-                        stored.retain_pending_files(|file| !server.pending_files.contains(file));
-                    }
-                    engine.save();
+                    engine.acknowledge_ini_write(pos, &server).map_err(|error| {
+                        format!("Files written. Could not clear the waiting changes. Retry after fixing settings storage. {error}")
+                    })?;
                     Ok(format!("Wrote {} to the settings files", plural(written, "waiting change")))
                 });
         }

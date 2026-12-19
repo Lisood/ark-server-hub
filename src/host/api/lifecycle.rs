@@ -477,7 +477,7 @@ fn profile_live_snapshot(
         // and removes the queue entry while holding these same locks.
         entry.start_waiting || lock(&engine.queue).iter().any(|job| job.index() == index && job.starts_server()),
         entry.start_retry,
-        server.start_hold(),
+        engine.launch_hold(server),
     ))
 }
 
@@ -572,13 +572,32 @@ impl HostApi<'_> {
     }
 
     pub(super) fn start_profile(&self, engine: &Arc<Engine>, id: &str, path: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
-        let input = Input::read(body, &["hostId", "requestId"], &[])?;
+        let input = Input::read(body, &["hostId", "requestId"], &["emptyStartRevision"])?;
+        let approval = input
+            .0
+            .get("emptyStartRevision")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| invalid_field("emptyStartRevision", "Review the empty mod list again"))
+            })
+            .transpose()?;
         let id = crate::web::decoded(id);
+        if approval.is_some()
+            && (!caller.allows_check_permission(crate::checks::Permission::Configure)
+                || (caller.tool_controls && !crate::ipc::controls(&profiles::snapshot(engine, &id)?.0)))
+        {
+            return Err(error(
+                ErrorCode::PermissionRequired,
+                "Starting once without mods requires configuration and start permissions",
+            ));
+        }
         let policy = MutationPolicy::Privileged;
         self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
             let (index, name) = profiles::find(engine, &id)?;
             let (_, _, initial_generation, last_failure, ..) = profile_live_snapshot(engine, &id).ok_or_else(profiles::no_server)?;
-            event.operation = "start".into();
+            event.operation = if approval.is_some() { "start_empty_once" } else { "start" }.into();
             event.profile_id = Some(id.clone());
             event.profile_name = Some(name);
             let (job_id, unrecorded) = {
@@ -587,12 +606,17 @@ impl HostApi<'_> {
             };
             let auth_pair = self.restart_auth_operate(caller, engine);
             let mut inserted = false;
-            match engine.start_outcome_guarded(index, Some(&id), None, None, || {
-                inserted = true;
-                if let Some((auth, _)) = &auth_pair {
-                    engine.register_restart_auth(&id, auth.clone());
-                }
-            }) {
+            let start = if let Some(revision) = approval {
+                engine.start_empty_once(index, &id, revision)
+            } else {
+                engine.start_outcome_guarded(index, Some(&id), None, None, || {
+                    inserted = true;
+                    if let Some((auth, _)) = &auth_pair {
+                        engine.register_restart_auth(&id, auth.clone());
+                    }
+                })
+            };
+            match start {
                 Ok(outcome) => {
                     engine.end_auto_start_pause_as(&id);
                     let (auth, denied) = match auth_pair.filter(|_| inserted) {
@@ -1186,7 +1210,7 @@ fn bulk_snapshot(
     for entry in &entries {
         let id = &entry.server.endpoint;
         let state = state_label(entry.state);
-        let hold = entry.server.start_hold();
+        let hold = engine.launch_hold(&entry.server);
         let installed = entry.server.installed();
         scope_summary.push(json!([id, &state, entry.server.skip_multi, hold.is_some(), installed]));
 

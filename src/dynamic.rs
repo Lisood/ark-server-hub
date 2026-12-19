@@ -682,7 +682,7 @@ pub(crate) fn baseline(server: &Server) -> Baseline {
     }
 }
 
-fn usual_value(user: &str, game: &str, key: &str) -> Option<f64> {
+pub(crate) fn usual_value(user: &str, game: &str, key: &str) -> Option<f64> {
     ini::get(user, "ServerSettings", key)
         .or_else(|| ini::get(game, "/script/shootergame.shootergamemode", key))
         .and_then(|v| v.parse::<f64>().ok())
@@ -844,7 +844,7 @@ fn profile_in_force_at(server: &Server, at: NaiveDateTime, timestamp: i64) -> Op
         })
 }
 
-fn render_with(server: &Server, now: DateTime<Local>, base: &dyn Fn(&str) -> Option<f64>) -> String {
+pub(crate) fn render_with(server: &Server, now: DateTime<Local>, base: &dyn Fn(&str) -> Option<f64>) -> String {
     let mut lines: Vec<String> = std::iter::once(server.dynamic_base.as_str())
         .chain(profile_in_force(server, now).map(|profile| profile.ini.as_str()))
         .flat_map(str::lines)

@@ -308,6 +308,7 @@ impl HostApi<'_> {
             "modNames": server.mod_names,
             "autoManagedMods": server.auto_managed_mods,
             "cleanModsOnStart": server.clean_mods_on_start,
+            "holdEmptyMods": server.hold_empty_mods,
             "resetModsOnRestart": server.reset_mods_on_restart,
             "revision": self.mods_revision(server),
         })
@@ -431,6 +432,7 @@ impl HostApi<'_> {
                 "replace",
                 "autoManagedMods",
                 "cleanModsOnStart",
+                "holdEmptyMods",
                 "resetModsOnRestart",
             ],
         )?;
@@ -451,9 +453,31 @@ impl HostApi<'_> {
         }
         let auto_managed = parse_optional_bool(&input, "autoManagedMods")?;
         let clean_on_start = parse_optional_bool(&input, "cleanModsOnStart")?;
+        let hold_empty = parse_optional_bool(&input, "holdEmptyMods")?;
+        if hold_empty.is_some() && !caller.allows_check_permission(crate::checks::Permission::Configure) {
+            return Err(error(
+                ErrorCode::PermissionRequired,
+                "Changing the empty mod hold requires configuration permission",
+            ));
+        }
+        if hold_empty.is_some() {
+            if base_revision.is_none() {
+                return Err(invalid_field(
+                    "baseRevision",
+                    "Review the current mod settings before changing the empty mod hold",
+                ));
+            }
+            if force {
+                return Err(invalid_field("force", "The empty mod hold cannot override a running server lock"));
+            }
+        }
         let reset_on_restart = parse_optional_bool(&input, "resetModsOnRestart")?;
-        let has_config_edit =
-            set.is_some() || order.is_some() || auto_managed.is_some() || clean_on_start.is_some() || reset_on_restart.is_some();
+        let has_config_edit = set.is_some()
+            || order.is_some()
+            || auto_managed.is_some()
+            || clean_on_start.is_some()
+            || reset_on_restart.is_some()
+            || hold_empty.is_some();
         let id = crate::web::decoded(id);
         let policy = MutationPolicy::Privileged;
         self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
@@ -475,6 +499,9 @@ impl HostApi<'_> {
                             .ok_or_else(profiles::no_server)?;
                         self.check_base_revision(&config.servers[index], base_revision)?;
                         if has_config_edit {
+                            if hold_empty.is_some() && caller.tool_controls && !crate::ipc::controls(&config.servers[index]) {
+                                return Err(error(ErrorCode::PermissionRequired, "This server does not allow mod changes"));
+                            }
                             let entry = live.get(index).ok_or_else(profiles::no_server)?;
                             check_config_writable(config.lock_while_running, force, entry)?;
                             let server = &mut config.servers[index];
@@ -509,6 +536,9 @@ impl HostApi<'_> {
                             }
                             if let Some(value) = clean_on_start {
                                 server.clean_mods_on_start = value;
+                            }
+                            if let Some(value) = hold_empty {
+                                server.hold_empty_mods = value;
                             }
                             if let Some(value) = reset_on_restart {
                                 server.reset_mods_on_restart = value;
@@ -578,11 +608,23 @@ impl HostApi<'_> {
         let base_revision = parse_optional_revision(&input, "baseRevision")?;
         let copy_revision = parse_optional_revision(&input, "copyRevision")?;
         let force = parse_optional_bool(&input, "force")?.unwrap_or(false);
+        let check_access = |source: &Server, target: &Server| {
+            if caller.tool_controls {
+                if !crate::ipc::visible(source) || !crate::ipc::visible(target) {
+                    return Err(profiles::no_server());
+                }
+                if !crate::ipc::controls(target) {
+                    return Err(error(ErrorCode::PermissionRequired, "The target server does not allow mod changes"));
+                }
+            }
+            Ok(())
+        };
 
         if preview_only {
             self.check_host(&input)?;
             let (source, _, _) = profiles::snapshot(engine, &id)?;
             let (target, target_state, _) = profiles::snapshot(engine, target_id)?;
+            check_access(&source, &target)?;
             let preview = crate::mods::preview_mod_copy(&source, &target, options);
             let mut response = mod_copy_preview_json(&id, target_id, &self.mods_revision(&target), is_active(target_state), &preview);
             response["sourceRevision"] = json!(self.mods_revision(&source));
@@ -595,6 +637,7 @@ impl HostApi<'_> {
         self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
             let (source, _, _) = profiles::snapshot(engine, &id)?;
             let (target_before, _, _) = profiles::snapshot(engine, target_id)?;
+            check_access(&source, &target_before)?;
             event.operation = "mod_copy".into();
             event.profile_id = Some(id.clone());
             event.profile_name = Some(source.name.clone());
@@ -604,6 +647,7 @@ impl HostApi<'_> {
             self.run_job(event, policy, precreated_job, request_recorded, || {
                 let result = engine
                     .copy_mods_between_checked(&id, target_id, force.then_some(target_id), options, |source, target| {
+                        check_access(source, target)?;
                         self.check_base_revision(target, base_revision)?;
                         if let Some(expected) = copy_revision {
                             if expected != crate::mods::mod_copy_revision(source, target, options) {
@@ -1288,6 +1332,7 @@ mod tests {
             assert_eq!(initial["modNames"]["100"], "First");
             assert_eq!(initial["autoManagedMods"], true);
             assert_eq!(initial["cleanModsOnStart"], false);
+            assert_eq!(initial["holdEmptyMods"], false);
             assert_eq!(initial["resetModsOnRestart"], false);
             let rev0 = initial["revision"].as_str().unwrap().to_owned();
             assert_eq!(rev0.len(), 64);
@@ -1319,6 +1364,20 @@ mod tests {
             );
             assert_eq!(conflict["fields"], json!(["baseRevision"]));
 
+            for (body, field) in [
+                (
+                    json!({"hostId": HOST_ID, "requestId": "hold-unreviewed", "holdEmptyMods": true}),
+                    "baseRevision",
+                ),
+                (
+                    json!({"hostId": HOST_ID, "requestId": "hold-force", "holdEmptyMods": true, "baseRevision": rev1, "force": true}),
+                    "force",
+                ),
+            ] {
+                let refused = expect(call(api, engine, "/profiles/srv-a/mods/update", body), "400 Bad Request");
+                assert_eq!(refused["fields"], json!([field]));
+            }
+
             // Toggle disable + reorder via mods/update.
             let updated = expect(
                 call(
@@ -1328,6 +1387,7 @@ mod tests {
                     json!({
                         "hostId": HOST_ID,
                         "requestId": "upd-1",
+                        "holdEmptyMods": true,
                         "baseRevision": rev1,
                         "set": {"id": 200, "disabled": true, "passive": true},
                         "order": [300, 200, 100]
@@ -1336,6 +1396,7 @@ mod tests {
                 "202 Accepted",
             );
             assert_eq!(updated["mods"], json!([300, 200, 100]));
+            assert_eq!(updated["holdEmptyMods"], true);
             assert_eq!(updated["disabledMods"], json!([200]));
             assert_eq!(updated["passiveMods"], json!([200]));
             let rev2 = updated["revision"].as_str().unwrap().to_owned();
@@ -1887,6 +1948,31 @@ mod tests {
                 None,
             );
             expect_error(denied, "403 Forbidden", "permission_required");
+            let (_, op_token) = operators::mint(dir, "operate-only".into(), vec![Set::Operate], 7, "op".into(), now).unwrap();
+            let op = operators::authenticate(dir, Some(&format!("Bearer {op_token}")), now).unwrap();
+            for (path, body) in [
+                (
+                    "/api/host/1/profiles/srv-a/mods/update",
+                    json!({"hostId": HOST_ID, "requestId": "deny-hold", "holdEmptyMods": false}),
+                ),
+                (
+                    "/api/host/1/profiles/srv-a/start",
+                    json!({"hostId": HOST_ID, "requestId": "deny-once", "emptyStartRevision": "1234567890abcdef"}),
+                ),
+            ] {
+                expect_error(
+                    api.dispatch_authenticated(
+                        engine,
+                        "POST",
+                        path,
+                        &body.to_string(),
+                        super::super::Authentication::Operator(&op),
+                        None,
+                    ),
+                    "403 Forbidden",
+                    "permission_required",
+                );
+            }
             let (_, cfg_token) = operators::mint(dir, "cfg-only-id".into(), vec![Set::Configure], 7, "cfg".into(), now).unwrap();
             let cfg_key = operators::authenticate(dir, Some(&format!("Bearer {cfg_token}")), now).unwrap();
             let import_no_host = api.dispatch_authenticated(
@@ -2012,6 +2098,43 @@ mod tests {
             assert_eq!(same["unchanged"], 1);
             assert_eq!(same["skipped"], 2);
             assert_eq!(engine.config().servers[2].mods, [43]);
+        });
+    }
+
+    #[test]
+    fn web_copy_checks_both_profiles_on_preview_and_again_when_applying() {
+        let root = own_dir("web-mods-copy");
+        let mut source = server_with_folder("Source", "srv-a", &root.join("a"));
+        source.mods = vec![100];
+        source.tool_access = crate::config::CONTROL;
+        let mut target = server_with_folder("Target", "srv-b", &root.join("b"));
+        target.tool_access = crate::config::CONTROL;
+        fixture_with(vec![source, target], |api, engine, _, _| {
+            let post = |body: Value| {
+                api.dispatch_authenticated(
+                    engine,
+                    "POST",
+                    "/api/host/1/profiles/srv-a/mods/copy",
+                    &body.to_string(),
+                    super::super::Authentication::Legacy(AUTH),
+                    None,
+                )
+            };
+            let preview = || post(json!({"hostId": HOST_ID, "targetProfileId": "srv-b", "preview": true}));
+            let plan = expect(preview(), "200 OK");
+            engine.config().servers[1].tool_access = crate::config::WATCH_ONLY;
+            expect(preview(), "403 Forbidden");
+            expect(
+                post(json!({"hostId": HOST_ID, "requestId": "revoked", "targetProfileId": "srv-b",
+                "baseRevision": plan["targetRevision"], "copyRevision": plan["copyRevision"]})),
+                "403 Forbidden",
+            );
+            engine.config().servers[1].tool_access = 0;
+            expect(preview(), "404 Not Found");
+            engine.config().servers[1].tool_access = crate::config::CONTROL;
+            engine.config().servers[0].tool_access = 0;
+            expect(preview(), "404 Not Found");
+            assert!(engine.config().servers[1].mods.is_empty());
         });
     }
 

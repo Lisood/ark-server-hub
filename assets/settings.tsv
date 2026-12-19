@@ -148,3 +148,63 @@ transfers	Downloads to this server	both	ServerSettings	CrossARKAllowForeignDinoD
 transfers	Uploads from this server	both	ServerSettings	PreventUploadSurvivors	bool	false
 transfers	Uploads from this server	both	ServerSettings	PreventUploadItems	bool	false
 transfers	Uploads from this server	both	ServerSettings	PreventUploadDinos	bool	false
+dragontopia	Elemental island shutdowns	both	ServerSettings	ElementalIslandShutdownDurationMultiplier	float	1
+dragontopia	Elemental island shutdowns	both	ServerSettings	ElementalIslandShutdownFrequencyMultiplier	float	1
+dragontopia	Active islands and outposts	both	/script/shootergame.shootergamemode	MaxActiveDTGoldIslands	int
+dragontopia	Active islands and outposts	both	/script/shootergame.shootergamemode	MaxActiveDTDragonNestOutposts	int
+dragontopia	Active islands and outposts	both	/script/shootergame.shootergamemode	MaxActiveDTTrenchDragonNestOutposts	int
+dragontopia	Active islands and outposts	both	/script/shootergame.shootergamemode	MaxActiveDTAttackOutposts	int
+dragontopia	Active islands and outposts	both	/script/shootergame.shootergamemode	MaxActiveDTDefendOutposts	int
+dragontopia	Tribe building limits	both	/script/shootergame.shootergamemode	LimitSkyPlatformGeneratorsPerTribe	int
+lostcolony	Outposts and resource caches	both	ServerSettings	MaxActiveOutposts	int
+lostcolony	Outposts and resource caches	both	ServerSettings	MaxActiveCityOutposts	int
+lostcolony	Outposts and resource caches	both	ServerSettings	MaxActiveResourceCaches	int
+lostcolony	Outposts and resource caches	both	ServerSettings	OutpostSigilRewardMultiplier	float	1
+lostcolony	Tek bunkers	both	ServerSettings	LimitBunkersPerTribe	bool	True
+lostcolony	Tek bunkers	both	ServerSettings	LimitBunkersPerTribeNum	int	3
+lostcolony	Tek bunkers	both	ServerSettings	MinDistanceBetweenBunkers	float	3000
+lostcolony	Tek bunkers	both	ServerSettings	AllowBunkersInPreventionZones	bool	False
+lostcolony	Tek bunkers	both	ServerSettings	AllowBunkerModulesInPreventionZones	bool	False
+lostcolony	Tek bunkers	both	ServerSettings	AllowBunkerModulesAboveGround	bool	False
+lostcolony	Tek bunkers	both	ServerSettings	AllowRidingDinosInsideBunkers	bool	True
+lostcolony	Tek bunkers	both	ServerSettings	AllowDinoAIInsideBunkers	bool	True
+lostcolony	Tek bunkers	both	ServerSettings	EnemyAccessBunkerHPThreshold	float	0.25
+lostcolony	Tek bunkers	both	ServerSettings	BunkerUnderHPThresholdDmgMultiplier	float	0.05
+lostcolony	Cryo Hospital	both	ServerSettings	CryoHospitalHoursToRegenHP	float	1
+lostcolony	Cryo Hospital	both	ServerSettings	CryoHospitalHoursToRegenFood	float	24
+lostcolony	Cryo Hospital	both	ServerSettings	CryoHospitalHoursToDrainTorpor	float	1
+lostcolony	Cryo Hospital	both	ServerSettings	CryoHospitalMatingCooldownReduction	float	2
+lostcolony	Bloodforge	both	ServerSettings	BloodforgeReinforceExtraDurability	float	0.3
+lostcolony	Bloodforge	both	ServerSettings	BloodforgeReinforceResourceCostMultiplier	float	3
+lostcolony	Bloodforge	both	ServerSettings	BloodforgeReinforceSpeedMultiplier	float	0.1
+lostcolony	Veilwyn	both	ServerSettings	YoungIceFoxDeathCooldown	float	3600
+extinction	Wandering King Titan	both	ServerSettings	WorldBossKingKaijuSpawnTime	text	19:00:00
+extinction	Gachas in caves	both	ServerSettings	ForceGachaUnhappyInCaves	bool	True
+extinction	Gacha feeding	both	/script/shootergame.shootergamemode	NumGachasPerTribeForPenalty	int	100
+extinction	Gacha feeding	both	/script/shootergame.shootergamemode	GachasOverTribeLimitPenalty	float	3
+bobs	Scorched Earth · Frontier Showdown	both	ServerSettings	MaxTrainCars	int	8
+bobs	Scorched Earth · Frontier Showdown	both	ServerSettings	OverrideSecondsUntilBuriedTreasureAutoReveals	int	1209600
+bobs	Aberration · Steampunk Ascent	pvp	ServerSettings	AllowTeslaCoilCaveBuildingPVP	bool	False
+bobs	Aberration · Steampunk Ascent	both	ServerSettings	MaxCosmoWeaponAmmo	float	-1
+bobs	Aberration · Steampunk Ascent	both	ServerSettings	CosmoWeaponAmmoReloadAmount	float	1
+bobs	Extinction · Wasteland War	both	ServerSettings	ArmadoggoDeathCooldown	float	3600
+genesis	Genesis missions and Club ARK	both	/script/shootergame.shootergamemode	BaseHexagonRewardMultiplier	float	1
+genesis	Genesis missions and Club ARK	both	/script/shootergame.shootergamemode	HexagonCostMultiplier	float	1
+genesis	Genesis mission controls	both	/script/shootergame.shootergamemode	HexagonRewardMultiplier	float	1
+genesis	Genesis mission controls	both	/script/shootergame.shootergamemode	MaxHexagonsPerCharacter	int	2000000000
+genesis	Genesis mission controls	both	/script/shootergame.shootergamemode	MaxHexagonsToAward	int	-1
+genesis	Genesis mission controls	both	/script/shootergame.shootergamemode	bDisableGenesisMissions	bool	False
+tides	Ship anchoring	both	ServerSettings	MaxAnchoredVesselsInRange	int	50
+tides	Ship anchoring	both	ServerSettings	AnchoredVesselCheckRadius	float	30000
+tides	Aquatic compartments	both	ServerSettings	NeedsPowerToActivateAquaticCompartments	bool	True
+valguero	Valguero memorial	both	/script/shootergame.shootergamemode	ValgueroMemorialEntries	text
+astraeos	Astraeos travel	both	ServerSettings	UseAstraeosTraversalBuff	bool	True
+shared_dlc	Creature abilities	both	ServerSettings	DisableBurrowDecayTimers	bool	False
+shared_dlc	Creature abilities	both	ServerSettings	AllowVariantDinoPacks	bool	False
+shared_dlc	Creature abilities	pvp	ServerSettings	IgnorePVPMountedWeaponryRestrictions	bool	False
+shared_dlc	Platform saddle blueprints	both	ServerSettings	PreventTemplateOnSaddle	bool	False
+shared_dlc	Tek construction	both	/script/shootergame.shootergamemode	LimitReplicatorsPerSaddle	int	1
+shared_dlc	Tek construction	both	/script/shootergame.shootergamemode	LimitCloningChambersRange	float	10000
+shared_dlc	Tek construction	both	/script/shootergame.shootergamemode	LimitCloningChambersInRangeNum	int	10
+shared_dlc	Tek construction	both	/script/shootergame.shootergamemode	LimitCloningChambersInTribeNum	int	50
+shared_dlc	Tribe Tower	pvp	/script/shootergame.shootergamemode	TribeTowerBonusMultiplier	float	2

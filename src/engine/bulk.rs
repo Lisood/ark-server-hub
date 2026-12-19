@@ -282,7 +282,7 @@ impl Engine {
 
     /// How many servers in the group would be restarted by Update all.
     pub fn running_to_update(&self, cluster: Option<&str>) -> usize {
-        let held = |i: usize| self.server(i).is_some_and(|server| server.start_hold().is_some());
+        let held = |i: usize| self.server(i).is_some_and(|server| self.launch_hold(&server).is_some());
         let waiting_for_steam = self.build_answer_old();
         self.group(cluster)
             .into_iter()
@@ -353,7 +353,7 @@ impl Engine {
                 Some(true) => current += 1,
                 Some(false) if server.installed() => match self.state_of(index) {
                     Some(State::Stopped) => stopped.push(index),
-                    Some(State::Running | State::Starting) if server.start_hold().is_none() => running.push((index, server.endpoint)),
+                    Some(State::Running | State::Starting) if self.launch_hold(&server).is_none() => running.push((index, server.endpoint)),
                     _ => skipped += 1,
                 },
                 _ => skipped += 1,
@@ -1051,7 +1051,7 @@ impl Engine {
                     && unchanged
                     && members.iter().all(|(i, id, _, grant)| {
                         config.servers[*i].endpoint == *id
-                            && config.servers[*i].start_hold().is_none()
+                            && self.launch_hold(&config.servers[*i]).is_none()
                             && pending.contains(i)
                             && RestartAuth::same_request(grant.as_ref(), self.peek_restart_auth(id).as_ref())
                             && live[*i].state == State::Running
@@ -1250,7 +1250,10 @@ impl Engine {
                     .filter(|entry| matches!(entry.state, State::Running | State::Starting))
                 {
                     if let Some(auth) = &auth {
-                        if entry.bulk_restart.is_some() || lock(&self.pending_restarts).contains(&index) || server.start_hold().is_some() {
+                        if entry.bulk_restart.is_some()
+                            || lock(&self.pending_restarts).contains(&index)
+                            || self.launch_hold(server).is_some()
+                        {
                             continue;
                         }
                         self.register_restart_auth(&server.endpoint, auth.clone());
@@ -1334,7 +1337,7 @@ impl Engine {
                         if expected.is_some_and(|id| server.endpoint != id) || !matches!(entry.state, State::Running | State::Starting) {
                             return None;
                         }
-                        if let Some(reason) = server.start_hold() {
+                        if let Some(reason) = self.launch_hold(server) {
                             held.push((index, reason));
                             return None;
                         }
@@ -1361,7 +1364,7 @@ impl Engine {
                 reason,
                 after,
                 |entry, _, _, config| {
-                    if listed && config.servers[index].start_hold().is_none() {
+                    if listed && self.launch_hold(&config.servers[index]).is_none() {
                         let mut pending = lock(&self.pending_restarts);
                         if auth.is_some() && (entry.bulk_restart.is_some() || pending.contains(&index)) {
                             return false;
@@ -1552,6 +1555,15 @@ impl Engine {
         for entry in self.live().iter().filter(|entry| countdown_cancellable(entry)) {
             entry.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn start_empty_in_background(self: &Arc<Self>, index: usize, endpoint: String, revision: String) {
+        let engine = self.clone();
+        thread::spawn(move || match engine.start_empty_once(index, &endpoint, &revision) {
+            Ok(_) => engine.end_auto_start_pause_as(&endpoint),
+            Err(error) => _ = engine.fail(Some(index), &format!("Didn't start: {error}")),
+        });
     }
 
     /// Starts off the UI thread, because preparing the files and firewall can take a while.

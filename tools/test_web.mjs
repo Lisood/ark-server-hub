@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const html = readFileSync(new URL('../assets/web.html', import.meta.url), 'utf8');
+const asset = name => readFileSync(new URL('../assets/' + name, import.meta.url), 'utf8');
+const html = asset('web.html').replace('/* HUB_OPERATIONS */',
+  ['operations.js', 'breeding.js', 'calendar.js', 'recovery.js'].map(asset).join('\n'));
 const script = new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1], { filename: 'web.html' });
 const pause = () => new Promise(resolve => setImmediate(resolve));
 
@@ -24,6 +26,7 @@ class Element {
   getAttribute(key) { return this.attributes.get(key) ?? null; }
   removeAttribute(key) { this.attributes.delete(key); }
   get parentNode() { return this.parent; }
+  get options() { return this.children.filter(c => c.tagName === 'option'); }
   get nextSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null; }
   contains(node) { return node === this || this.children.some(child => child.contains(node)); }
   set textContent(text) { this.replaceChildren(); this.text = String(text); }
@@ -43,7 +46,7 @@ class Element {
     this.parent.children.splice(this.parent.children.indexOf(this), 1);
     this.parent = null;
   }
-  replaceChildren() { for (const child of [...this.children]) child.remove(); this.text = ''; }
+  replaceChildren(...children) { for (const child of [...this.children]) child.remove(); this.text = ''; this.append(...children); }
   focus() { this.document.activeElement = this; }
 }
 
@@ -82,8 +85,10 @@ function harness() {
     document,
     window: { addEventListener: document.addEventListener },
     AbortController,
+    URLSearchParams,
     TextEncoder,
     confirm: () => true,
+    crypto: { getRandomValues: bytes => bytes.fill(42) },
     fetch: (url, options) => {
       calls.push({ url, options });
       if (!replies.length) {
@@ -1453,6 +1458,286 @@ const open = async box => {
   await pause();
 };
 
+test('single start refuses stale approval and never changes the hold', async () => {
+  const page = harness();
+  const startup = {id:'north', changes:[], readyMods:[{id:123}], nextMods:[], emptyModRisk:true, holdEmptyMods:true, emptyStartRevision:'1234567890abcdef'};
+  const review = {profileId:'north', hostId:'test-host', emptyStartRevision:startup.emptyStartRevision};
+  page.reply(response([server('north')]), response(startup), response({...review, emptyStartRevision:'old'}), response(review), response({}));
+  await page.connect();
+  const box = page.card('north').children.find(c => c.tagName === 'details' && c.children[0]?.textContent === 'Server tools');
+  await open(box);
+  await box.children[1].children[0].onclick();
+  const output = box.children[2];
+  const once = output.children[0].children.find(c => c.textContent === 'Start once without active mods');
+  await once.onclick();
+  assert.match(output.textContent, /reviewed launch changed/);
+  assert.ok(page.calls.every(c => c.options.method !== 'POST'));
+  await once.onclick();
+  await once.onclick();
+  const writes = page.calls.filter(c => c.options.method === 'POST');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].url, '/api/host/1/profiles/north/start');
+  assert.deepEqual(JSON.parse(writes[0].options.body), {hostId:'test-host', requestId:'2a'.repeat(16), emptyStartRevision:startup.emptyStartRevision});
+  assert.match(output.textContent, /hold stays enabled/);
+});
+
+test('startup warns by default and enabling the hold needs a fresh revision on the same host profile', async () => {
+  const page = harness();
+  const startup = {id:'north', changes:[], readyMods:[{id:123}], nextMods:[], emptyModRisk:true, holdEmptyMods:false};
+  const mods = {profileId:'north', hostId:'test-host', revision:'revision-1', holdEmptyMods:false};
+  page.reply(response([server('north')]), response(startup), response({}, 403),
+    response({...mods, holdEmptyMods:true}), response(mods), response({}), response({...startup, holdEmptyMods:true}));
+  await page.connect();
+  const box = page.card('north').children.find(c => c.tagName === 'details' && c.children[0]?.textContent === 'Server tools');
+  await open(box);
+  await box.children[1].children[0].onclick();
+  const output = box.children[2];
+  assert.match(output.textContent, /Warning.*No active mods/);
+  const hold = output.children[0].children.at(-1);
+  await hold.onclick();
+  assert.match(output.textContent, /additional host permissions/);
+  await hold.onclick();
+  assert.match(output.textContent, /Settings changed/);
+  assert.ok(page.calls.every(c => c.options.method !== 'POST'));
+  await hold.onclick();
+  const writes = page.calls.filter(c => c.options.method === 'POST');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].url, '/api/host/1/profiles/north/mods/update');
+  assert.deepEqual(JSON.parse(writes[0].options.body), {hostId:'test-host', requestId:'2a'.repeat(16),
+    baseRevision:'revision-1', holdEmptyMods:true});
+  assert.match(output.textContent, /Empty-list hold enabled/);
+  await hold.onclick();
+  assert.equal(page.calls.length, 7, 'a replaced control cannot issue another request');
+});
+
+test('comparison uses the reviewed target revision, excludes secrets and never forces a stale change', async () => {
+  const page = harness();
+  const game = id => ({id, lines:['[/Script/ShooterGame.ShooterGameMode]', 'ServerPassword=private',
+    'EggHatchSpeedMultiplier=' + (id === 'north' ? '5' : '2'), '[ServerSettings]', 'DisallowedScale=49']});
+  page.reply(response([server('north'),server('south')]), response({id:'north'}), response({id:'south'}),
+    response(game('north')), response(game('south')), response({id:'north', lines:[]}), response({id:'south', lines:[]}),
+    response({hostId:'host', profileId:'south', file:{revision:'a'.repeat(64),content:game('south').lines.join('\n')}}),
+    response({},409));
+  await page.connect();
+  const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+  await open(box);
+  await box.children[1].children[1].onclick();
+  const output = box.children[2], root = output.children[0];
+  root.children[0].value = 'south';
+  await root.children[1].onclick();
+  const review = root.children[2].children[0].children.at(-1);
+  assert.doesNotMatch(output.textContent, /private|ServerPassword|disallowedscale/i);
+  await review.children[0].onclick();
+  assert.match(review.textContent, /2 → 5/);
+  assert.ok(page.calls.every(c => c.options.method !== 'POST'));
+  await review.children.at(-1).onclick();
+  const write = page.calls.at(-1);
+  assert.equal(write.url, '/api/host/1/profiles/south/ini');
+  const body = JSON.parse(write.options.body);
+  assert.equal(body.baseRevision,'a'.repeat(64));
+  assert.equal(body.force, undefined);
+  assert.deepEqual(body.edits,[{key:'EggHatchSpeedMultiplier',section:'/Script/ShooterGame.ShooterGameMode',value:'5'}]);
+  assert.match(output.textContent,/refused|changed/);
+});
+
+test('mod comparison binds both reviewed revisions, skips ambiguous rates and respects read-only access', async () => {
+  for (const access of ['watch', 'control']) {
+    const page = harness();
+    const game = id => ({id, lines:['[/Script/ShooterGame.ShooterGameMode]', 'EggHatchSpeedMultiplier=4','egghatchspeedmultiplier=hidden']});
+    const preview = {preview:true, targetProfileId:'south',sourceProfileId:'north',sourceRevision:'before',
+      targetRevision:'target',copyRevision:'pair',wouldChange:true,added:[{id:77,passive:true}],
+      kept:[],removed:[{id:99,disabled:true}],skipped:[]};
+    page.reply(response([server('north'),server('south')],200,{'X-Hub-Access':access}),
+      response({id:'north', nextMods:[{id:77}]}), response({id:'south',nextMods:[{id:99}]}),
+      response(game('north')),response({id:'south',lines:[]}),response({id:'north',lines:[]}),response({id:'south',lines:[]}),
+      response({hostId:'host',profileId:'north',revision:'before'}),response(preview),response({},409));
+    await page.connect();
+    const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+    await open(box);
+    await box.children[1].children[1].onclick();
+    const output = box.children[2], root = output.children[0];
+    root.children[0].value = 'south';
+    await root.children[1].onclick();
+    assert.match(output.textContent,/Repeated or unsupported/);
+    assert.doesNotMatch(output.textContent,/hidden/);
+    if (access === 'watch') {
+      assert.doesNotMatch(output.textContent,/Review replace|Review merge/);
+      continue;
+    }
+    const panel = root.children[2].children[0].children.find(c => c.textContent.includes('Review replace'));
+    await panel.children[1].onclick();
+    assert.match(panel.textContent,/77 passive/);
+    assert.match(panel.textContent,/99 disabled/);
+    const options = {hostId:'host',targetProfileId:'south',replace:true,includeDisabled:true,includePassive:true,includeDev:true};
+    assert.deepEqual(JSON.parse(page.calls.at(-1).options.body),{...options,preview:true});
+    await panel.children.at(-1).onclick();
+    assert.equal(page.calls.at(-1).url,'/api/host/1/profiles/north/mods/copy');
+    assert.deepEqual(JSON.parse(page.calls.at(-1).options.body),{...options,requestId:'2a'.repeat(16),baseRevision:'target',copyRevision:'pair'});
+    assert.match(output.textContent,/Settings changed/);
+  }
+});
+
+async function breedingTrial() {
+  const page = harness();
+  const keys = ['EggHatchSpeedMultiplier','BabyMatureSpeedMultiplier','BabyCuddleIntervalMultiplier','BabyImprintAmountMultiplier'];
+  const saved = {kind:'saved',rates:[1,1,1,1],rows:[]};
+  const data = {id:'north',keys,selection:15,queued:false,species:['Rex','Giga','Argent','Wolf','Dodo','Raptor','Spino','Thylacoleo'].map(name => ({name})),
+    limiting:'Wolf',snapshot:123,scenarios:[saved,{kind:'trial',rates:[1,1,1,1],rows:[]}]};
+  const file = {name:'Game.ini',waitingForNextStart:false,content:'[/Script/ShooterGame.ShooterGameMode]\n' + keys.map(k => k+'=1').join('\n'),revision:'b'.repeat(64)};
+  const trial = {...data,scenarios:[saved,{...saved,kind:'next'},{kind:'trial',rates:[5,1,1,1],changedRates:[0],rows:[]}]};
+  const host = {hostId:'host',profileId:'north',file};
+  page.reply(response([server('north')]),response(data),response(trial));
+  await page.connect();
+  const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+  await open(box);
+  await box.children[1].children.at(-1).onclick();
+  await pause();
+  const panel = box.children[2].children[0].children[0];
+  const form = panel.children[1], field = form.children[1].children[0].children[0];
+  field.value = '5';
+  field.oninput();
+  form.onsubmit({preventDefault() {}});
+  await pause();
+  const review = panel.children[3].children.at(-1).children.at(-1);
+  return {page,review,field,host,trial,output:box.children[2]};
+}
+
+test('breeding changes require a reviewed trial and invalidate when a rate changes', async () => {
+  const {page,review,field,host,trial} = await breedingTrial();
+  page.reply(response(host),response({...trial,snapshot:456}));
+  await review.children[0].onclick();
+  assert.match(review.textContent,/EggHatchSpeedMultiplier.*1 → 5/);
+  assert.doesNotMatch(review.textContent,/BabyMatureSpeedMultiplier/);
+  const apply = review.children.at(-1);
+  field.value = '6';
+  field.oninput();
+  await apply.onclick();
+  assert.equal(page.calls.length,5);
+  assert.ok(page.calls.every(c => c.options.method !== 'POST'));
+});
+
+test('breeding review rejects queued files, single-player tuning and changes outside the edit', async () => {
+  for (const change of ['queue','singleplayer','growth','duplicate','override','cr-only']) {
+    const {page,review,host,trial,output} = await breedingTrial();
+    const file = {...host.file};
+    if (change === 'queue') file.waitingForNextStart = true;
+    if (change === 'singleplayer') file.content += '\nbUseSingleplayerSettings=True';
+    if (change === 'cr-only') file.content = file.content.replaceAll('\n','\r') + '\rbUseSingleplayerSettings=True';
+    if (change === 'growth') file.content = file.content.replace('BabyMatureSpeedMultiplier=1','BabyMatureSpeedMultiplier=9');
+    if (change === 'duplicate') file.content += '\nBabyImprintAmountMultiplier=1';
+    page.reply(response({...host,file}),change === 'override' ? response({error:'GameUserSettings.ini override'},400) : response(trial));
+    await review.children[0].onclick();
+    assert.match(output.textContent,/Reload saved rates and compare again/,change);
+    assert.doesNotMatch(review.textContent,/Apply reviewed changes/,change);
+    assert.ok(page.calls.every(c => c.options.method !== 'POST'),change);
+  }
+});
+
+test('breeding approval rechecks the full preview and writes only a still-current trial', async () => {
+  for (const change of ['queue','saved','live','override','unchanged']) {
+    const {page,review,host,trial,output} = await breedingTrial();
+    const fresh = {...trial,snapshot:789,scenarios:[...trial.scenarios]};
+    if (change === 'queue') fresh.queued = true;
+    if (change === 'saved') fresh.scenarios[0] = {...fresh.scenarios[0],rates:[1,1,1,2]};
+    if (change === 'live') fresh.scenarios.push({kind:'live',rates:[1,2,1,1],rows:[]});
+    page.reply(response(host),response(trial),response(host),
+      change === 'override' ? response({error:'GameUserSettings.ini override'},400) : response(fresh),response({}));
+    await review.children[0].onclick();
+    assert.match(review.textContent,/Apply reviewed changes/);
+    await review.children.at(-1).onclick();
+    assert.equal(page.calls[4].url,page.calls[2].url);
+    assert.equal(page.calls[6].url,page.calls[2].url);
+    const posts = page.calls.filter(c => c.options.method === 'POST');
+    if (change !== 'unchanged') {
+      assert.equal(posts.length,0,change);
+      assert.match(output.textContent,/Reload saved rates and compare again/,change);
+    } else {
+      assert.equal(posts.length,1);
+      assert.deepEqual(JSON.parse(posts[0].options.body).edits,
+        [{section:'/Script/ShooterGame.ShooterGameMode',key:'EggHatchSpeedMultiplier',value:'5'}]);
+    }
+  }
+});
+
+test('player search discards earlier sightings if another host answers or access is lost', async () => {
+  for (const last of [response({hostId:'other',profileId:'south',players:[]}), response({},403)]) {
+    const page = harness();
+    page.reply(response([server('north'),server('south')]),
+      response({hostId:'host',profileId:'north',players:[{name:'Alice',id:'a'.repeat(32)}]}),last);
+    await page.connect();
+    const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+    await open(box);
+    await box.children[1].children[2].onclick();
+    const root = box.children[2].children[0];
+    root.children[0].value = 'alice';
+    await root.children[1].onclick();
+    assert.match(root.textContent,/changed/);
+    assert.doesNotMatch(root.textContent,/Alice|Find survivor|Showing/);
+  }
+});
+
+test('player search groups exact IDs, keeps names separate and sends only logical IDs for investigation', async () => {
+  const page = harness();
+  const eos = 'a'.repeat(32), other = 'b'.repeat(32);
+  const profile = {profileId:'north',hostId:'host'};
+  page.reply(response([server('north','North','Running')]),
+    response({...profile,players:[{name:'Alex',id:eos},{name:'Alex',id:other}]}),
+    response({...profile,players:[{name:'Alias',id:eos.toUpperCase()}],state:'running',partial:true}),
+    response({hostId:'host',eosId:eos,profilesChecked:1,archivesInspected:1,
+      readiness:{blockers:[{title:'Still running',detail:'Stop North before recovery'}]},timeline:[]}));
+  await page.connect();
+  const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+  await open(box);
+  await box.children[1].children[2].onclick();
+  const root = box.children[2].children[0];
+  root.children[0].value = 'alex';
+  await root.children[1].onclick();
+  assert.match(root.textContent,/Showing 1 to 2 of 2.*1 incomplete live/);
+  const [online,unknown] = root.children[2].children[0].children[1].children;
+  assert.match(online.textContent, /Status unconfirmed.*Alias.*Incomplete roster/);
+  assert.doesNotMatch(online.textContent, /Online|Live roster/);
+  assert.match(unknown.textContent, /Status unconfirmed/);
+  await online.children.find(c => c.tagName === 'button').onclick();
+  assert.equal(page.calls.at(-1).url, '/api/host/1/players/investigate');
+  assert.deepEqual(JSON.parse(page.calls.at(-1).options.body), {hostId:'host',eosId:eos,scope:'all',sourceProfileId:'north'});
+  assert.match(online.textContent,/Still running.*Stop North/);
+});
+
+test('survivor transfer filters use logical IDs, discard superseded results and flag uncertain archives', async () => {
+  const page = harness(), eos = 'c'.repeat(32), slow = deferred();
+  const report = {hostId:'host',eosId:eos,profilesChecked:2,archivesInspected:1,readiness:{blocked:true,blockers:[]},
+    unreadableArchives:1,uncertainLeads:[{archiveName:'old.zip',reason:'Unknown owner'}],timeline:[]};
+  page.reply(response([server('north','North'),server('south','South')]),
+    response({hostId:'host',profileId:'north',players:[{name:'Alex',id:eos}]}),
+    response({hostId:'host',profileId:'south',players:[]}),slow.promise,response(report));
+  await page.connect();
+  const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+  await open(box);
+  await box.children[1].children[2].onclick();
+  const root = box.children[2].children[0];
+  root.children[0].value = 'alex';
+  await root.children[1].onclick();
+  const row = root.children[2].children[0].children[1].children[0];
+  const options = row.children.find(c => c.tagName === 'details');
+  await open(options);
+  const [source,destination,incident,cluster] = options.children.slice(1).map(label => label.children[0]);
+  source.value = '';
+  destination.value = 'south';
+  incident.value = '2026-12-19T12:15';
+  cluster.checked = true;
+  const find = row.children.find(c => c.tagName === 'button');
+  const pending = find.onclick();
+  assert.deepEqual(JSON.parse(page.calls.at(-1).options.body),{hostId:'host',eosId:eos,scope:'cluster',
+    destinationProfileId:'south',incidentTimeUtc:new Date(incident.value).toISOString()});
+  incident.value = '';
+  incident.oninput();
+  slow.resolve(response(report));
+  await pending;
+  assert.doesNotMatch(row.textContent,/old.zip|Checking survivor/);
+  await find.onclick();
+  assert.match(row.textContent,/incomplete.*Recovery blocked.*Unverified leads.*old.zip.*Unknown owner/);
+});
+
 test('history cancels superseded reads, rejects mismatched ranges and expires with the session', async () => {
   const page = harness();
   const slow = deferred(), old = deferred();
@@ -1498,7 +1783,7 @@ test('reg_f5_history_draws_three_charts_for_the_chosen_range_and_says_the_value_
   slow.resolve(response(history([[1000, 1], [1060, 3], [3000, 2]])));
   await opened;
   await pause();
-  assert.equal(page.calls.at(-1).url, '/api/v1/servers/north/history?range=1h');
+  assert.equal(page.calls.at(-1).url, '/api/v1/servers/north/history?range=1h&events=1');
   assert.equal(page.calls.at(-1).options.headers.Authorization, 'Bearer test password');
   assert.equal(box.children[2].textContent, '');
   const charts = box.children[3].children;
@@ -1524,7 +1809,7 @@ test('reg_f5_history_draws_three_charts_for_the_chosen_range_and_says_the_value_
   assert.equal(box.children[2].textContent, 'Reading the history…', 'a new range says it is loading');
   await pause();
   await pause();
-  assert.equal(page.calls.at(-1).url, '/api/v1/servers/north/history?range=30d');
+  assert.equal(page.calls.at(-1).url, '/api/v1/servers/north/history?range=30d&events=1');
   assert.deepEqual(ranges.children.map(b => b.getAttribute('aria-pressed')), ['false', 'false', 'false', 'true']);
   assert.equal(box.children[2].textContent, 'No history yet for the last 30 days. It builds up while the server runs.');
   assert.equal(box.children[3].children.length, 0);
@@ -1601,11 +1886,11 @@ test('reg_f2_a_watch_only_key_keeps_the_history_usable_while_actions_stay_off', 
   assert.ok(box.buttons.every(b => b.getAttribute('aria-disabled') === null && !b.title), 'the ranges stay on');
   page.reply(response(history([[1000, 1]])));
   await open(box);
-  assert.equal(page.calls.at(-1).url, '/api/v1/servers/north/history?range=1h');
+  assert.equal(page.calls.at(-1).url, '/api/v1/servers/north/history?range=1h&events=1');
   page.reply(response(history([[1000, 1]], '24h')));
   box.buttons[1].onclick();
   await pause();
-  assert.equal(page.calls.at(-1).url, '/api/v1/servers/north/history?range=24h');
+  assert.equal(page.calls.at(-1).url, '/api/v1/servers/north/history?range=24h&events=1');
   assert.equal(box.buttons[1].getAttribute('aria-pressed'), 'true');
   assert.equal(page.button('north', 'Update').getAttribute('aria-disabled'), 'true', 'actions stay off');
   page.done();

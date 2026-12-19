@@ -41,6 +41,64 @@ impl App {
             if supported {
                 self.history_card(ui, &server.endpoint);
             }
+            if self.client.as_ref().is_none_or(|link| link.refusal("startupReview").is_none()) {
+                ui.push_id(("startup-review", &server.endpoint), |ui| {
+                    ui.collapsing("Since last successful start", |ui| {
+                        let review = if remote {
+                            match self.remote_startup_review(&server.endpoint) {
+                                Some(Ok(lines)) => lines,
+                                Some(Err(why)) => {
+                                    banner(ui, WARN, &why, None);
+                                    return;
+                                }
+                                None => {
+                                    busy_line(ui, RichText::new("Reading host startup history…").color(MUTED));
+                                    return;
+                                }
+                            }
+                        } else {
+                            Arc::new(super::client::stats::StartupReview {
+                                lines: self.engine.startup_comparison(&server),
+                                revision: self.engine.empty_start_revision(&server),
+                            })
+                        };
+                        for line in &review.lines {
+                            ui.label(line);
+                        }
+                        if let Some(revision) = review.revision.as_ref().filter(|_| {
+                            self.engine.state_of(index) == Some(crate::engine::State::Stopped)
+                                && self.client_why("emptyStartOnce").is_none()
+                        }) {
+                            let key = ui.scope_id().with(("confirm-empty", remote, revision));
+                            let mut confirmed = ui.data(|data| data.get_temp::<bool>(key)).unwrap_or(false);
+                            ui.colored_label(WARN, "Starting without mods can permanently remove modded items, structures and creatures. Check your backup first.");
+                            tick(ui, &mut confirmed, "I have reviewed this server and intend to start without active mods.");
+                            if danger_if(ui, confirmed, "Start once without active mods").clicked() {
+                                confirmed = false;
+                                if remote {
+                                    self.client_send(Some(index), super::client::Built::start_empty_once(&server.endpoint, &server.name, revision));
+                                } else {
+                                    self.engine.start_empty_in_background(index, server.endpoint.clone(), revision.clone());
+                                }
+                            }
+                            ui.data_mut(|data| data.insert_temp(key, confirmed));
+                        }
+                        ui.label(RichText::new("Changes are clues. Game readiness does not confirm plugin or RCON health.").color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            use super::Page;
+                            for (label, page) in [
+                                ("Console", Page::Console), ("Launch options", Page::Launch), ("Mods", Page::Mods),
+                                ("Game settings", Page::GameSettings), ("Server API", Page::ServerApi),
+                                ("Updates", Page::Updates), ("Backups", Page::Backups),
+                            ] {
+                                if ui.link(label).clicked() {
+                                    self.open_page(page);
+                                }
+                            }
+                        });
+                    });
+                });
+            }
             // Do not mix measurements with unsaved drafts in a connected window.
             let profile = self
                 .client

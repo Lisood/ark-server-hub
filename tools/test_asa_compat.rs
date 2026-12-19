@@ -20,22 +20,26 @@ fn reads_empty_roster_from_live_asa() {
     let password = std::env::var("HUB_TEST_RCON_PASSWORD").expect("HUB_TEST_RCON_PASSWORD");
     let endpoint = address.to_socket_addrs().expect("resolve host:port").find(|addr| addr.is_ipv4())
         .expect("IPv4 address for test server");
-    // ASA starts listening during map load before its main thread answers RCON.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    let mut client = loop {
-        match rcon::Rcon::connect(endpoint, &password) {
-            Ok(client) => break client,
+    // During map load even authentication can succeed minutes before the
+    // first command. Retry only this read-only probe on a fresh connection.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let (mut client, first) = loop {
+        let probe = rcon::Rcon::connect(endpoint, &password).and_then(|mut client| {
+            let reply = client.run_checked("ListPlayers").map_err(|(_, error)| error)?;
+            Ok((client, reply))
+        });
+        match probe {
+            Ok(ready) => break ready,
             Err(error) if std::time::Instant::now() < deadline && matches!(error.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut |
                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof) => {
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
-            Err(error) => panic!("authenticate to test server: {error}"),
+            Err(error) => panic!("read initial test server roster: {error}"),
         }
     };
-    // A second request exercises the persistent connection the supervisor uses for polling.
-    for _ in 0..2 {
-        let reply = client.run_checked("ListPlayers").expect("ListPlayers response");
+    // The second request must succeed on the same connection without a retry.
+    for reply in [first, client.run_checked("ListPlayers").expect("second ListPlayers response")] {
         assert!(reply.complete, "incomplete roster");
         assert!(
             reply.text.trim().trim_end_matches('.').eq_ignore_ascii_case("No Players Connected"),

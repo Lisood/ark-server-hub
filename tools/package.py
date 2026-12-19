@@ -73,7 +73,7 @@ PRIVATE = "private"
 # Old packages, screenshots and research notes stay out even when git tracks them.
 SKIP = {"target", "dist", "shots", "reference", ".hallmark", ".git"}
 # Private notes may still be tracked in older revisions.
-SKIP_PATTERNS = ("CODE_REVIEW*", "FINDINGS.MD", "MECHANICS.MD", "MECHANICS.JSON", "LINUX_RELEASE_PLAN.MD")
+SKIP_PATTERNS = ("CODE_REVIEW*", "FINDINGS.MD", "MECHANICS.MD", "MECHANICS.JSON", "LINUX_RELEASE_PLAN.MD", "BETA_3_PLAN.MD")
 SUMS = "SHA256SUMS.txt"
 NOTICES = "THIRD-PARTY-NOTICES.txt"
 # The program is built for this target, so only what is linked for it is listed.

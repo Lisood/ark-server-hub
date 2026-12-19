@@ -31,6 +31,8 @@ mod api;
 #[cfg(feature = "desktop")]
 pub(crate) mod api_health;
 mod api_recovery;
+#[cfg(feature = "desktop")]
+pub(crate) use api_recovery::plugin_reports;
 mod applog;
 mod backups;
 mod bulk;
@@ -62,6 +64,7 @@ mod smart_checks;
 mod start;
 mod startup;
 mod startup_history;
+mod startup_review;
 pub(crate) use startup::BatchMember;
 #[cfg(test)]
 mod startup_workflow_tests;
@@ -531,6 +534,7 @@ pub struct Live {
     pub(crate) last_load: Option<Duration>,
     pub(crate) forecast_key: Option<u64>,
     pub(crate) load_observation: Option<startup_history::Observation>,
+    pub(crate) review_attempt: Option<u64>,
     pub(crate) start_batch: Option<BatchMember>,
     pub started: Option<Instant>,
     /// The planned shutdown time, not when its warning countdown begins.
@@ -671,6 +675,8 @@ pub struct Live {
     pub(crate) prepared_api: Option<(Arc<AtomicBool>, Arc<steam::PreparedApi>)>,
     pub(crate) api_mode: ApiMode,
     pub(crate) api_watch: api_recovery::CacheWatch,
+    #[cfg(feature = "desktop")]
+    pub(crate) plugin_launch: Option<std::time::SystemTime>,
     pub(crate) api_warning: Option<String>,
     /// The Server API version whose install last failed, so it doesn't stop the server again and again.
     pub(crate) api_failed: Option<String>,
@@ -752,7 +758,7 @@ impl Live {
 
     /// Allow two regular player polls plus scheduling jitter. A roster from
     /// another run must never be used to skip this run's update warning.
-    fn has_fresh_roster(&self) -> bool {
+    pub(crate) fn has_fresh_roster(&self) -> bool {
         !self.is_roster_partial()
             && !self.console_down
             && !self.not_responding
@@ -1363,6 +1369,8 @@ pub struct ToolsStatus {
 type RconLinks = HashMap<(SocketAddr, String), Arc<Mutex<Rcon>>>;
 
 pub struct Engine {
+    #[cfg(feature = "desktop")]
+    pub(crate) offsite: crate::offsite::Service,
     pub config: Mutex<Config>,
     pub live: Mutex<Vec<Live>>,
     #[cfg(feature = "desktop")]
@@ -1488,6 +1496,7 @@ pub struct Engine {
     start_cpu: Mutex<startup::CpuWindow>,
     start_cpu_limit: AtomicU32,
     startup_history: startup_history::History,
+    startup_review: startup_review::History,
     pub(crate) queue: Mutex<VecDeque<Queued>>,
     /// Who waits for a queued update of the server with this id to end, to say how it went.
     pub(crate) update_waiters: Mutex<Vec<(String, mpsc::Sender<bool>)>>,
@@ -1786,7 +1795,13 @@ impl Engine {
             })
             .collect();
         let engine = Arc::new(Self {
+            #[cfg(feature = "desktop")]
+            offsite: Default::default(),
             startup_history,
+            startup_review: startup_review::History::open_for_servers(
+                (supervise && !config.no_save && !cfg!(test)).then(|| data_dir().join("startup-review.json")),
+                &config.servers,
+            ),
             config: Mutex::new(config),
             live: Mutex::new(live),
             #[cfg(feature = "desktop")]
@@ -2219,6 +2234,16 @@ impl Engine {
     }
 
     pub(crate) fn alert(&self, server: &Server, kind: Alert, text: Option<&str>, tone: Tone) {
+        use crate::history::Kind;
+        let marker = match kind {
+            Alert::Stopping => Some(Kind::Stopping),
+            Alert::Updating => Some(Kind::Update),
+            Alert::NotResponding => Some(Kind::Unresponsive),
+            _ => None,
+        };
+        if let Some(marker) = marker {
+            self.history.mark(&server.endpoint, marker);
+        }
         lock(&self.events).push(server, kind, text, tone);
         // Every planned restart stops and starts a server, so those only go to the log. A server that
         // goes down or stays down unasked is reported by `fail`.

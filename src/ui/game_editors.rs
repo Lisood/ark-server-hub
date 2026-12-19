@@ -634,7 +634,7 @@ impl<T> Lines<T> {
 }
 
 pub struct EditorState {
-    which: usize,
+    pub(super) which: usize,
     /// The server the rows belong to, by its `endpoint` id. Not by index, which removing a server hands to the
     /// next one, nor by folder, which two servers can share and a move changes.
     server: Option<String>,

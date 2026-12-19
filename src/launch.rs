@@ -75,7 +75,7 @@ pub fn managed_mods(line: &str) -> Option<(Vec<u64>, Vec<u64>)> {
 
 /// Both launch lists contribute loaded IDs. The last flag for each list wins, and a dev marker
 /// from either list survives the union (a generated passive list repeats the ordinary ID).
-fn applied_mods(args: &[String]) -> (Vec<u64>, Vec<u64>) {
+pub(crate) fn applied_mods(args: &[String]) -> (Vec<u64>, Vec<u64>) {
     let mut lists = [None, None];
     for arg in args {
         if let Some((flag, value)) = arg.split_once('=') {
@@ -99,9 +99,38 @@ fn applied_mods(args: &[String]) -> (Vec<u64>, Vec<u64>) {
     (ids, dev)
 }
 
+/// A mod the next start loads.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct ResolvedMod {
+    pub id: u64,
+    pub passive: bool,
+    pub dev: bool,
+}
+
+/// The mods a launch line loads, in its order. Custom arguments can replace the profile's list, so the line is
+/// what counts.
+pub(crate) fn resolved_mods(line: &str) -> Vec<ResolvedMod> {
+    let args = split_args(line);
+    let (ids, dev) = applied_mods(&args);
+    let passive: std::collections::HashSet<u64> = args
+        .iter()
+        .rev()
+        .filter_map(|arg| arg.split_once('='))
+        .find(|(flag, _)| flag.eq_ignore_ascii_case("-passivemods"))
+        .map(|(_, list)| mod_items(list).map(|(id, _)| id).collect())
+        .unwrap_or_default();
+    ids.into_iter()
+        .map(|id| ResolvedMod {
+            id,
+            passive: passive.contains(&id),
+            dev: dev.contains(&id),
+        })
+        .collect()
+}
+
 /// The ids in a -mods= or -passivemods= list, and whether each is marked -dev. The whole list or
 /// one id may be quoted.
-fn mod_items(list: &str) -> impl Iterator<Item = (u64, bool)> + '_ {
+pub(crate) fn mod_items(list: &str) -> impl Iterator<Item = (u64, bool)> + '_ {
     list.trim().trim_matches('"').split(',').filter_map(|item| {
         let item = item.trim().trim_matches('"').trim();
         let (id, is_dev) = item.strip_suffix("-dev").map_or((item, false), |id| (id, true));
@@ -1279,24 +1308,18 @@ pub(crate) fn option_findings(s: &Server) -> Vec<(&'static str, String)> {
     warnings
 }
 
-/// Splits custom arguments on spaces, keeping quoted text together.
-pub(crate) fn split_args(text: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let (mut current, mut quoted) = (String::new(), false);
-    for c in text.chars() {
+/// Keep quoted text together. The settings page can inspect flags without allocating every frame.
+pub(crate) fn argument_tokens(text: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    text.split(move |c: char| {
         quoted ^= c == '"';
-        if c.is_whitespace() && !quoted {
-            if !current.is_empty() {
-                args.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(c);
-        }
-    }
-    if !current.is_empty() {
-        args.push(current);
-    }
-    args
+        c.is_whitespace() && !quoted
+    })
+    .filter(|arg| !arg.is_empty())
+}
+
+pub(crate) fn split_args(text: &str) -> Vec<String> {
+    argument_tokens(text).map(str::to_owned).collect()
 }
 
 /// The port of an address in exactly the form this app writes, `http://127.0.0.1:<port>/adminlist/<name>.txt`.
@@ -1370,6 +1393,9 @@ pub fn apply_ini(s: &Server, index: usize, port: u16) -> std::io::Result<usize> 
     check_under(&dir)?;
     check_under(&dir.join(WaitingIni::Game.name()))?;
     check_under(&dir.join(WaitingIni::User.name()))?;
+    if !s.ini_guards.is_empty() {
+        return apply_checked(s, Some((index, port)));
+    }
     // A start reads a file in the old Windows encoding too, rather than leave the server down for one letter in it.
     let game = waiting_text(&dir, WaitingIni::Game, &s.pending_files, &s.pending_ini, crate::ini::decode_ansi)?;
     let (base, original) = waiting_base(&dir, WaitingIni::User, &s.pending_files, crate::ini::decode_ansi, u64::MAX)?;
@@ -1385,6 +1411,30 @@ pub fn apply_ini(s: &Server, index: usize, port: u16) -> std::io::Result<usize> 
     check_under(&user_dest)?;
     crate::ini::write_unlocked(&user_dest, &crate::ini::encode_like(&original, &text))?;
     Ok(removed)
+}
+
+pub(crate) fn queued_over(s: &Server, file: &str, disk: &str) -> Option<String> {
+    let kind = crate::config::WaitingIni::parse(file)?;
+    let queued = s.pending_files.iter().rev().find(|[name, _]| name == file);
+    if queued.is_none() && !s.pending_ini.iter().any(|row| row[0] == file) {
+        return None;
+    }
+    let text = queued.map_or(disk, |row| row[1].as_str()).to_owned();
+    Some(waiting_entries(text, kind, &s.pending_ini))
+}
+
+pub(crate) fn preview_ini(s: &Server, file: &str, text: &str, index: usize, port: u16) -> Result<String, String> {
+    use crate::config::WaitingIni;
+    not_held(s).map_err(|e| e.to_string())?;
+    validate_waiting(&s.pending_files, &s.pending_ini).map_err(|e| e.to_string())?;
+    if text.contains('\0') || text.len() as u64 > crate::ini::MAX_LOCAL_BYTES {
+        return Err("Invalid settings text or too large".into());
+    }
+    match WaitingIni::parse(file) {
+        Some(WaitingIni::Game) => Ok(waiting_entries(text.to_owned(), WaitingIni::Game, &s.pending_ini)),
+        Some(WaitingIni::User) => Ok(start_user_settings(text.to_owned(), s, index, port).0),
+        None => Err("Unknown settings file".into()),
+    }
 }
 
 fn start_user_settings(base: String, s: &Server, index: usize, port: u16) -> (String, usize) {
@@ -1482,7 +1532,7 @@ fn waiting_base(
     Ok((text, std::array::from_fn(|i| original.get(i).copied().unwrap_or_default())))
 }
 
-fn waiting_entries(mut text: String, file: crate::config::WaitingIni, entries: &[[String; 4]]) -> String {
+pub(crate) fn waiting_entries(mut text: String, file: crate::config::WaitingIni, entries: &[[String; 4]]) -> String {
     for [name, section, key, value] in entries.iter().filter(|e| e[0] == file.name()) {
         // A legacy single edit must not override a profile credential, regardless of padding or case.
         if crate::config::ManagedPassword::for_ini(name, section, key).is_none() {
@@ -1558,6 +1608,9 @@ pub(crate) fn apply_waiting(s: &Server) -> std::io::Result<usize> {
     use crate::config::WaitingIni;
     not_held(s)?;
     validate_waiting(&s.pending_files, &s.pending_ini)?;
+    if !s.ini_guards.is_empty() {
+        return apply_checked(s, None);
+    }
     let dir = s.ini_dir();
     let game = waiting_text(&dir, WaitingIni::Game, &s.pending_files, &s.pending_ini, crate::ini::decode_checked)?;
     let user = waiting_text(&dir, WaitingIni::User, &s.pending_files, &s.pending_ini, crate::ini::decode_checked)?;
@@ -1577,6 +1630,82 @@ pub(crate) fn apply_waiting(s: &Server) -> std::io::Result<usize> {
         crate::ini::write_unlocked(&dir.join(file.name()), &crate::ini::encode_like(&original, &text))?;
     }
     Ok(s.pending_files.len() + s.pending_ini.len())
+}
+
+/// Render both files and persist the expected output digests before publishing
+/// either one. A retry after a partial write can recognise its own first file.
+fn apply_checked(s: &Server, start: Option<(usize, u16)>) -> std::io::Result<usize> {
+    use crate::{config::WaitingIni, ini, ini_guard, settings_file};
+    use std::io::Error;
+    if s.ini_guards.keys().any(|file| WaitingIni::parse(file).is_none()) {
+        return Err(Error::other("Unknown file in waiting settings"));
+    }
+    let mut outputs = Vec::new();
+    let mut revisions = settings_file::Revisions::default();
+    let mut removed = 0;
+    for kind in [WaitingIni::Game, WaitingIni::User] {
+        let file = kind.name();
+        if !(settings_file::waiting_for(s, file) || kind == WaitingIni::User && start.is_some()) {
+            continue;
+        }
+        let prior = ini_guard::read(s, file)?;
+        let digest = prior.as_deref().map(crate::host::sha256_hex);
+        let guard = ini_guard::prepare(s, file)?;
+        let base = if let Some(intent) = &guard {
+            if intent.revision != digest {
+                return Err(Error::other(settings_file::FILE_CHANGED));
+            }
+            intent.text.clone()
+        } else if let Some([_, whole]) = s.pending_files.iter().rev().find(|row| row[0] == file) {
+            whole.clone()
+        } else {
+            let data = prior.as_deref().unwrap_or_default();
+            if start.is_some() {
+                ini::decode_ansi(data)?
+            } else {
+                ini::decode_checked(data)?
+            }
+        };
+        let text = match (kind, start) {
+            (WaitingIni::User, Some((index, port))) => {
+                let (text, count) = start_user_settings(base, s, index, port);
+                removed = count;
+                text
+            }
+            _ => {
+                let mut text = waiting_entries(base, kind, &s.pending_ini);
+                if kind == WaitingIni::User {
+                    for (key, value) in [("ServerAdminPassword", &s.rcon_password), ("ServerPassword", &s.server_password)] {
+                        text = ini::set(&ini::remove_key(&text, "ServerSettings", key).0, "ServerSettings", key, value);
+                    }
+                }
+                text
+            }
+        };
+        if text.contains('\0') || ini::encode_like(prior.as_deref().unwrap_or_default(), &text).len() as u64 > ini::MAX_LOCAL_BYTES {
+            return Err(Error::other("Invalid or oversized waiting file"));
+        }
+        if let Some(guard) = guard {
+            guard.record(&text)?;
+            if let Some(bytes) = &prior {
+                ini_guard::keep_revision(s, file, bytes)?;
+            }
+        }
+        revisions[settings_file::slot(file)] = digest;
+        outputs.push((file, text));
+    }
+    let result = settings_file::write_files(s, &outputs, Some(revisions));
+    if let Some(error) = result.error {
+        return Err(error);
+    }
+    if !result.held.is_empty() || !result.skipped.is_empty() {
+        return Err(Error::other("An INI file changed or is in use. Waiting edits were retained."));
+    }
+    Ok(if start.is_some() {
+        removed
+    } else {
+        s.pending_files.len() + s.pending_ini.len()
+    })
 }
 
 /// When the two ini files were last written, used to spot changes that need a restart.

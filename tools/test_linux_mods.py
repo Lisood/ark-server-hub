@@ -29,7 +29,8 @@ PAKS = "ShooterGame/Content/Paks"
 
 def hub_mod_flags():
     test = "launch::tests::emit_live_mod_fixture_flags"
-    output = subprocess.check_output(["cargo", "test", "--locked", test, "--", "--ignored", "--exact", "--nocapture"],
+    output = subprocess.check_output(["cargo", "test", "--locked", "--config", ".github/ci.toml", "--lib",
+                                      test, "--", "--ignored", "--exact", "--nocapture"],
                                      cwd=APP, text=True, timeout=1800)
     flags = [json.loads(s.removeprefix("HUB_MOD_FLAGS ")) for s in output.splitlines() if s.startswith("HUB_MOD_FLAGS ")]
     if len(flags) != 2:
@@ -44,7 +45,8 @@ def check_hub_inventory(container, scratch):
     for name in ("Mods", "ModsUserData"):
         docker("cp", f"{container}:{BIN}/ShooterGame/{name}", str(game))
     test = "mods::tests::read_live_mod_library_with_the_hub"
-    output = subprocess.check_output(["cargo", "test", "--locked", test, "--", "--ignored", "--exact", "--nocapture"],
+    output = subprocess.check_output(["cargo", "test", "--locked", "--config", ".github/ci.toml", "--lib",
+                                      test, "--", "--ignored", "--exact", "--nocapture"],
                                      cwd=APP, env=dict(os.environ, HUB_TEST_MOD_INSTALL=str(scratch / "inventory")), text=True, timeout=1800)
     return json.loads(next(s.removeprefix("HUB_INSTALLED_MODS ") for s in output.splitlines()
                            if s.startswith("HUB_INSTALLED_MODS ")))
@@ -52,8 +54,8 @@ def check_hub_inventory(container, scratch):
 
 def check_boot(container, phase, scratch, exe, env):
     ready(container, 600)
-    # ASA opens its RCON socket during map load. Start the two-request assertion
-    # once the game announces completion, so a startup reply cannot stand in for a roster.
+    # The log marker can precede actual command handling. The Rust probe below
+    # requires two complete, consecutive rosters on a single connection.
     log = scratch / "server.log"
     deadline = time.monotonic() + 240
     while True:

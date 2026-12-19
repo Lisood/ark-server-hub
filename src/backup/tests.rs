@@ -1,4 +1,37 @@
 #[test]
+fn save_restore_never_places_archive_programs_in_the_installed_plugin_tree() {
+    let dir = crate::paths::TestDir::new("plugin-restore");
+    let game = dir.join("ShooterGame");
+    let saved = game.join("Saved");
+    let targets = Targets {
+        map: "Map".into(),
+        save_games: saved.join("SaveGames"),
+        saves: saved.join("SavedArks"),
+        ini: saved.join("Config/WindowsServer"),
+        cluster: dir.join("Cluster"),
+        cluster_id: "Demo".into(),
+        owner: String::new(),
+        others: None,
+    };
+    let plugin = game.join("Binaries/Win64/ArkApi/Plugins/Shop/Shop.dll");
+    fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    fs::create_dir_all(&targets.saves).unwrap();
+    fs::write(&plugin, b"existing").unwrap();
+    let archive = dir.join("world.zip");
+    for name in [
+        "ShooterGame/Binaries/Win64/ArkApi/Plugins/Shop/Shop.dll",
+        "../../Binaries/Win64/ArkApi/Plugins/Shop/Shop.dll",
+        "SaveGames/../../Binaries/Win64/ArkApi/Plugins/Shop/Shop.dll",
+    ] {
+        zip_of(&archive, [(name, b"replacement")], None, zip_options());
+        for pick in [Pick::Everything, Pick::One(name.to_string()), Pick::ModData] {
+            let _ = restore(&archive, &targets, &pick);
+            assert_eq!(fs::read(&plugin).unwrap(), b"existing");
+        }
+    }
+}
+
+#[test]
 fn extract_and_restore_preserve_unrelated_part_siblings() {
     let root = scratch("part-restore");
     let dest = root.join("out");
@@ -133,6 +166,108 @@ fn no_launch_record_goes_with_a_server_copy() {
 }
 
 use super::*;
+
+/// With HUB_DRILL_WORLD set, read a stopped disposable map and leave the verified
+/// copy under a unique name in TEMP for a second ASA boot. Never restore in place.
+#[cfg(feature = "desktop")]
+#[test]
+fn world_backup_verification_restore_and_undo_drill() {
+    use std::io::BufReader;
+    let root = crate::paths::TestDir::new("world-drill");
+    let source = root.join("source");
+    let saved = root.join("ShooterGame/Saved");
+    let targets = Targets {
+        map: "Dragontopia_WP".into(),
+        save_games: saved.join("SaveGames"),
+        saves: saved.join("SavedArks/Dragontopia_WP"),
+        ini: saved.join("Config/WindowsServer"),
+        cluster: root.join("Cluster"),
+        cluster_id: String::new(),
+        owner: "drill".into(),
+        others: None,
+    };
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&targets.saves).unwrap();
+    let name = "Dragontopia_WP.ark";
+    let original = source.join(name);
+    let supplied = std::env::var_os("HUB_DRILL_WORLD");
+    if let Some(path) = &supplied {
+        let path = Path::new(path);
+        assert_eq!(path.file_name().unwrap(), name);
+        let check = || {
+            for suffix in ["-journal", "-wal", "-shm"] {
+                assert!(
+                    !sidecar_path(path, suffix).try_exists().unwrap(),
+                    "Stop ASA and check the save first"
+                );
+            }
+            let info = fs::metadata(path).unwrap();
+            (info.len(), info.modified().unwrap())
+        };
+        let before = check();
+        assert!(before.0 > 0);
+        assert_eq!(fs::copy(path, &original).unwrap(), before.0);
+        assert_eq!(check(), before, "Source changed during the copy");
+    } else {
+        fs::write(&original, b"synthetic world").unwrap();
+    }
+    let what = Contents {
+        map: targets.map.clone(),
+        advanced: false,
+        profiles: false,
+        cluster: None,
+        settings: vec![],
+        mods: vec![],
+        save_games: None,
+        server: None,
+    };
+    let made = create_made_owned(&source, &root.join("archive"), true, &what, false, &targets.owner).unwrap();
+    assert!(made.failed.is_empty() && made.links.is_empty());
+    let job = crate::offsite::ClientArchiveTest::start(&made.path, String::new(), &targets.map, &targets.owner).unwrap();
+    let start = std::time::Instant::now();
+    let (failed, report) = loop {
+        if let Some(answer) = job.poll() {
+            break answer;
+        }
+        assert!(start.elapsed() < StdDuration::from_secs(180));
+        thread::sleep(StdDuration::from_millis(20));
+    };
+    assert!(
+        !failed && report.contains("Archive verified") && report.contains("Owner matches"),
+        "{report}"
+    );
+    let world = targets.saves.join(name);
+    let survivor = targets.saves.join("example.arkprofile");
+    fs::write(&world, b"prior version").unwrap();
+    fs::write(&survivor, b"untouched").unwrap();
+    assert_eq!(restore(&made.path, &targets, &Pick::World).unwrap(), 1);
+    let mut before = BufReader::new(File::open(&original).unwrap());
+    let mut after = BufReader::new(File::open(&world).unwrap());
+    let mut block = [0; 8192];
+    let mut restored = [0; 8192];
+    loop {
+        let n = before.read(&mut block).unwrap();
+        if n == 0 {
+            break;
+        }
+        after.read_exact(&mut restored[..n]).unwrap();
+        assert!(block[..n] == restored[..n]);
+    }
+    assert_eq!(after.read(&mut restored).unwrap(), 0);
+    drop(after);
+    assert_eq!(fs::read(&survivor).unwrap(), b"untouched");
+    if supplied.is_some() {
+        let export = format!("drill-{}.ark", crate::config::new_id());
+        let mut out = File::create_new(std::env::temp_dir().join(&export)).unwrap();
+        let bytes = std::io::copy(&mut File::open(&world).unwrap(), &mut out).unwrap();
+        out.sync_all().unwrap();
+        println!("{report} Restored and byte-compared {bytes} world bytes. Exported {export}");
+    }
+    undo_restore(&targets).unwrap();
+    assert_eq!(fs::read(&world).unwrap(), b"prior version");
+    assert_eq!(fs::read(&survivor).unwrap(), b"untouched");
+    assert!(!can_undo(&targets));
+}
 
 #[test]
 fn only_names_a_backup_of_this_map_makes_are_its_own() {

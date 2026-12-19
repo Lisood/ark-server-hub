@@ -1,4 +1,8 @@
 //! Who's online, who has played, and who's allowed in.
+pub(super) mod investigate;
+pub(super) mod search;
+
+use super::client::player_ops::{RemoteGlobalPlayers, RemoteInvestigationPoll};
 use super::client::Act;
 use super::dialogs::Dialog;
 use super::theme::*;
@@ -23,6 +27,8 @@ const ADMIN_LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const START_FIRST: &str = "Start the server first";
 const WAIT_FOR_UPDATE: &str = "Wait for the update to finish";
 const INVALID_PLAYER: &str = "This player doesn't have a valid ID";
+const TAB_ALL_SERVERS: usize = 5;
+const TAB_FIND_SURVIVOR: usize = 6;
 
 #[derive(Default)]
 pub struct PlayersState {
@@ -74,6 +80,12 @@ pub struct PlayersState {
     admin_download: Option<(String, Receiver<Result<AdminImport, String>>)>,
     /// Set by a whitelist save that failed, so the page shows the file again instead of a list that isn't in it.
     whitelist_failed: Arc<std::sync::atomic::AtomicBool>,
+    /// O6 global player search index and query state (in memory only, cleared on scope/host change).
+    global_search: search::GlobalSearchState,
+    /// O10 read-only lost character investigation state (in memory only, cleared on scope/host change).
+    investigation: investigate::InvestigationState,
+    /// Tracks whether `global_search` and `investigation` belong to local desktop or a specific host.
+    ops_scope: Option<String>,
 }
 
 /// What a downloaded admin list holds, and what had to be ignored.
@@ -592,7 +604,11 @@ fn ban_dialog(banned: bool, index: usize, id: &str, name: &str) -> Dialog {
 
 /// When a player was seen, as the other pages write times. Text that isn't a time is shown as it is.
 fn seen_text(seen: &str) -> String {
-    chrono::NaiveDateTime::parse_from_str(seen, "%Y-%m-%d %H:%M").map_or_else(|_| seen.to_string(), moment_text)
+    let trimmed = seen.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return moment_text(dt.with_timezone(&chrono::Local).naive_local());
+    }
+    chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M").map_or_else(|_| seen.to_string(), moment_text)
 }
 
 /// What the box for adding a player asks for.
@@ -724,9 +740,14 @@ impl App {
             card(ui, |ui| {
                 card_title(ui, "No player history yet");
                 ui.label(RichText::new("Once someone joins, you can look up their name, player ID and previous visits here.").color(MUTED));
+                if (!self.on_client() || self.client_can_global_search()) && ui.button("Search all servers").clicked() {
+                    self.players.clear_add_id();
+                    self.tab = TAB_ALL_SERVERS;
+                }
             });
             return;
         }
+        let mut open_all_servers = false;
         let (term, matching) = ui
             .horizontal_wrapped(|ui| {
                 ui.add(
@@ -736,6 +757,9 @@ impl App {
                 );
                 if !self.players.search.is_empty() && ui.button("Clear search").clicked() {
                     self.players.search.clear();
+                }
+                if (!self.on_client() || self.client_can_global_search()) && ui.button("Search all servers").clicked() {
+                    open_all_servers = true;
                 }
                 let search = &self.players.search;
                 let (term, _, matching) = match self
@@ -756,6 +780,15 @@ impl App {
                 (term, matching)
             })
             .inner;
+        if open_all_servers {
+            if !self.players.search.trim().is_empty() {
+                self.players.global_search.set_term(self.players.search.clone());
+            }
+            self.players.matching = Some((term, history, matching));
+            self.players.clear_add_id();
+            self.tab = TAB_ALL_SERVERS;
+            return;
+        }
         if matching.is_empty() {
             self.players.matching = Some((term, history, matching));
             ui.label(RichText::new("Nobody matches that search.").color(MUTED));
@@ -1450,6 +1483,9 @@ impl App {
         ) {
             self.dialog = Some(Dialog::find_player(index, &server.endpoint, id));
         }
+        if menu_item_if(ui, valid, "Find survivor...", INVALID_PLAYER) {
+            self.start_survivor_investigation(id, vec![name.to_string()], Some(server.endpoint.clone()), None);
+        }
         if menu_item(ui, "Copy player ID") {
             ui.ctx().copy_text(id.to_string());
         }
@@ -1627,13 +1663,430 @@ impl App {
         }
     }
 
-    /// The Players page on a host's screens: the lists are the host's, read from it now and then, and every
-    /// change to them is asked of the host.
+    fn sync_player_ops_scope(&mut self) {
+        let scope = self.player_ops_scope_key();
+        let changed = match self.players.ops_scope.as_deref() {
+            Some(prev) => prev != scope,
+            None => scope != "local",
+        };
+        if changed {
+            self.players.global_search.clear_for_access_change();
+            self.players.investigation.clear_for_access_change();
+            if self.on_client() {
+                self.client_clear_player_ops();
+            }
+        }
+        if self.players.ops_scope.as_deref() != Some(scope.as_str()) {
+            self.players.ops_scope = Some(scope);
+        }
+    }
+
+    pub(super) fn start_survivor_investigation(
+        &mut self,
+        eos_id: &str,
+        names: Vec<String>,
+        source_endpoint: Option<String>,
+        destination_endpoint: Option<String>,
+    ) {
+        self.sync_player_ops_scope();
+        if self.on_client() {
+            if let Some(why) = self.client_why("survivorInvestigate") {
+                self.engine.toast_error(why);
+                return;
+            }
+            self.client_cancel_survivor_investigation();
+        }
+        self.players
+            .investigation
+            .prefill(eos_id.to_string(), names, source_endpoint, destination_endpoint);
+        self.page = Page::Players;
+        self.tab = TAB_FIND_SURVIVOR;
+        self.players.clear_add_id();
+    }
+
+    fn all_servers_tab(&mut self, ui: &mut Ui) {
+        if self.on_client() {
+            self.host_all_servers_tab(ui);
+            return;
+        }
+        let now = chrono::Local::now();
+        let snapshots = {
+            let config = self.engine.config();
+            let live = self.engine.live();
+            search::ProfileSnapshot::capture_all(&config.servers, &live, now)
+        };
+        let Some(action) = self.players.global_search.show(ui, &snapshots, now) else {
+            return;
+        };
+        match action {
+            search::GlobalSearchAction::Refresh => {}
+            search::GlobalSearchAction::OpenMapPlayers { endpoint, online_tab } => {
+                let target = self.engine.config().servers.iter().position(|s| s.endpoint == endpoint);
+                match target {
+                    Some(target_index) => {
+                        let tab = usize::from(!online_tab);
+                        self.open_server_at(target_index, Some((Page::Players, tab)));
+                    }
+                    None => self.engine.toast("That server is no longer available"),
+                }
+            }
+            search::GlobalSearchAction::FindInBackups { endpoint, id } => {
+                let target = {
+                    let config = self.engine.config();
+                    config.servers.iter().position(|s| s.endpoint == endpoint).map(|i| {
+                        let s = &config.servers[i];
+                        (i, !s.folder.trim().is_empty() || !s.backup_dir.trim().is_empty())
+                    })
+                };
+                match target {
+                    Some((target_index, true)) => {
+                        self.dialog = Some(Dialog::find_player(target_index, &endpoint, &id));
+                    }
+                    Some((_, false)) => self.engine.toast("Choose an install or backup folder for that server first"),
+                    None => self.engine.toast("That server is no longer available"),
+                }
+            }
+            search::GlobalSearchAction::InvestigateSurvivor {
+                eos_id,
+                names,
+                source_endpoint,
+                destination_endpoint,
+            } => {
+                self.start_survivor_investigation(&eos_id, names, source_endpoint, destination_endpoint);
+            }
+        }
+    }
+
+    fn host_all_servers_tab(&mut self, ui: &mut Ui) {
+        let now = chrono::Local::now();
+        let view = self.client_global_player_snapshots(now, false);
+        let RemoteGlobalPlayers::Ready {
+            host_name,
+            snapshots,
+            history_incomplete,
+            loading_count,
+        } = view
+        else {
+            if let RemoteGlobalPlayers::Unavailable(why) = view {
+                self.players.global_search.clear_for_access_change();
+                banner(ui, MUTED, &why, None);
+            }
+            return;
+        };
+        if loading_count > 0 {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+        let investigate_why = self.client_why("survivorInvestigate");
+        let backups_why = self.client_why("backups");
+        let ctx = search::GlobalSearchContext {
+            remote_host: Some(&host_name),
+            history_incomplete: &history_incomplete,
+            loading_count,
+            can_investigate: investigate_why.is_none(),
+            investigate_why: investigate_why.as_deref(),
+            can_find_in_backups: backups_why.is_none(),
+            backups_why: backups_why.as_deref(),
+            show_refresh: true,
+        };
+        let Some(action) = self.players.global_search.show_with_context(ui, &snapshots, now, &ctx) else {
+            return;
+        };
+        match action {
+            search::GlobalSearchAction::Refresh => {
+                let _ = self.client_global_player_snapshots(now, true);
+            }
+            search::GlobalSearchAction::OpenMapPlayers { endpoint, online_tab } => {
+                let target = self.engine.config().servers.iter().position(|s| s.endpoint == endpoint);
+                match target {
+                    Some(target_index) => {
+                        let tab = usize::from(!online_tab && self.client_has_history());
+                        self.open_server_at(target_index, Some((Page::Players, tab)));
+                    }
+                    None => self.engine.toast("That server is no longer available on the host"),
+                }
+            }
+            search::GlobalSearchAction::FindInBackups { endpoint, .. } => {
+                if let Some(why) = self.client_why("backups") {
+                    self.engine.toast_error(why);
+                    return;
+                }
+                let target = self.engine.config().servers.iter().position(|s| s.endpoint == endpoint);
+                match target {
+                    Some(target_index) => {
+                        self.open_server_at(target_index, Some((Page::Backups, 0)));
+                    }
+                    None => self.engine.toast("That server is no longer available on the host"),
+                }
+            }
+            search::GlobalSearchAction::InvestigateSurvivor {
+                eos_id,
+                names,
+                source_endpoint,
+                destination_endpoint,
+            } => {
+                self.start_survivor_investigation(&eos_id, names, source_endpoint, destination_endpoint);
+            }
+        }
+    }
+
+    fn find_survivor_tab(&mut self, ui: &mut Ui, index: usize) {
+        if self.on_client() {
+            self.host_find_survivor_tab(ui, index);
+            return;
+        }
+        let profiles_list: Vec<(String, String, String)> = {
+            let config = self.engine.config();
+            config
+                .servers
+                .iter()
+                .map(|s| (s.endpoint.clone(), s.name.clone(), s.map.clone()))
+                .collect()
+        };
+        let Some(action) = self.players.investigation.show(ui, &profiles_list) else {
+            return;
+        };
+        match action {
+            investigate::InvestigationAction::CancelScan => {
+                self.players.investigation.cancel_in_flight();
+            }
+            investigate::InvestigationAction::RunScan => {
+                let eos_id = self.players.investigation.eos_id_input.trim().to_lowercase();
+                if !valid_id(&eos_id) {
+                    self.players.investigation.input_error = Some(banlist::ID_HELP.into());
+                    return;
+                }
+                let incident_time = match investigate::parse_incident_time(&self.players.investigation.incident_time_input) {
+                    Ok(ts) => ts,
+                    Err(why) => {
+                        self.players.investigation.input_error = Some(why);
+                        return;
+                    }
+                };
+                self.players.investigation.input_error = None;
+                let source_ep = self.players.investigation.source_endpoint.clone();
+                let dest_ep = self.players.investigation.destination_endpoint.clone();
+                let scope = self.players.investigation.scope;
+                let known_names = self.players.investigation.known_names.clone();
+                let (profiles, backup_claims) = {
+                    let config = self.engine.config();
+                    let live = self.engine.live();
+                    let mut profiles = config
+                        .servers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| investigate::ProfileTarget::capture(s, live.get(i), &eos_id))
+                        .collect::<Vec<_>>();
+                    if matches!(scope, investigate::InvestigationScope::ClusterOrAll) {
+                        investigate::retain_transfer_cluster(
+                            &mut profiles,
+                            source_ep.as_deref(),
+                            dest_ep.as_deref(),
+                            config.servers.get(index).map(|s| s.endpoint.as_str()),
+                        );
+                    }
+                    (profiles, investigate::backup_claims(&config.servers, &live))
+                };
+                let request = investigate::InvestigationRequest {
+                    eos_id,
+                    known_names,
+                    source_endpoint: source_ep,
+                    destination_endpoint: dest_ep,
+                    incident_time,
+                    profiles,
+                    backup_claims,
+                    requested_at: chrono::Local::now(),
+                };
+                self.players.investigation.start_worker(request, ui.ctx());
+            }
+            investigate::InvestigationAction::VerifyLocalArchive {
+                endpoint,
+                map,
+                archive_path,
+            } => {
+                let matches_profile = self.engine.config().servers.iter().any(|s| s.endpoint == endpoint && s.map == map);
+                if matches_profile {
+                    self.players.investigation.start_candidate_verification(archive_path, endpoint, map);
+                } else {
+                    self.engine
+                        .toast("That server changed or is no longer available; rescan before verifying");
+                }
+            }
+            investigate::InvestigationAction::OpenDownloadVerifier { .. } => {}
+            investigate::InvestigationAction::OpenServerBackups { endpoint, map, player_tab } => {
+                let check = {
+                    let config = self.engine.config();
+                    let live = self.engine.live();
+                    config.servers.iter().position(|s| s.endpoint == endpoint).map(|i| {
+                        let map_ok = config.servers[i].map == map;
+                        let active = live
+                            .get(i)
+                            .is_some_and(|l| matches!(l.state, State::Starting | State::Running | State::Stopping));
+                        (i, map_ok, active)
+                    })
+                };
+                match check {
+                    Some((target_index, true, false)) => {
+                        let tab = usize::from(player_tab);
+                        self.open_server_at(target_index, Some((Page::Backups, tab)));
+                    }
+                    Some((_, false, _)) => self.engine.toast("That server's map changed; rescan before reviewing backups"),
+                    Some((_, true, true)) => self.engine.toast("Stop this server and rescan before reviewing a restore"),
+                    None => self.engine.toast("That server is no longer available"),
+                }
+            }
+        }
+    }
+
+    fn host_find_survivor_tab(&mut self, ui: &mut Ui, index: usize) {
+        let capability_refusal = self.client_why("survivorInvestigate");
+        let mut remote_busy = None;
+        if capability_refusal.is_some() {
+            self.client_cancel_survivor_investigation();
+            self.players.investigation.clear_for_access_change();
+        } else {
+            match self.client_poll_survivor_investigation() {
+                RemoteInvestigationPoll::Idle => {}
+                RemoteInvestigationPoll::Pending(status) => {
+                    remote_busy = Some(status);
+                    ui.ctx().request_repaint_after(Duration::from_millis(150));
+                }
+                RemoteInvestigationPoll::Done(report) => {
+                    self.players.investigation.report = Some(*report);
+                }
+                RemoteInvestigationPoll::Failed => {}
+            }
+        }
+        let remote_error = if capability_refusal.is_some() {
+            None
+        } else {
+            self.client.as_ref().and_then(|link| link.player_ops.investigation_error.clone())
+        };
+        let host_name = self.client_host();
+        let backups_refusal = self.client_why("backups");
+        let player_backups_refusal = self.client_why("playerBackups");
+        let profiles_list: Vec<(String, String, String)> = {
+            let config = self.engine.config();
+            config
+                .servers
+                .iter()
+                .map(|s| (s.endpoint.clone(), s.name.clone(), s.map.clone()))
+                .collect()
+        };
+        let ui_ctx = investigate::InvestigationUiContext {
+            remote_host: Some(&host_name),
+            remote_busy: remote_busy.as_deref(),
+            remote_error: remote_error.as_deref(),
+            capability_refusal: capability_refusal.as_deref(),
+            backups_refusal: backups_refusal.as_deref(),
+            player_backups_refusal: player_backups_refusal.as_deref(),
+            can_verify_download: backups_refusal.is_none(),
+        };
+        let Some(action) = self.players.investigation.show_with_context(ui, &profiles_list, &ui_ctx) else {
+            return;
+        };
+        match action {
+            investigate::InvestigationAction::CancelScan => {
+                self.client_cancel_survivor_investigation();
+            }
+            investigate::InvestigationAction::RunScan => {
+                let eos_id = self.players.investigation.eos_id_input.trim().to_lowercase();
+                if !valid_id(&eos_id) {
+                    self.players.investigation.input_error = Some(banlist::ID_HELP.into());
+                    return;
+                }
+                let incident_time = match investigate::parse_incident_time(&self.players.investigation.incident_time_input) {
+                    Ok(ts) => ts,
+                    Err(why) => {
+                        self.players.investigation.input_error = Some(why);
+                        return;
+                    }
+                };
+                self.players.investigation.input_error = None;
+                let source_ep = self.players.investigation.source_endpoint.clone();
+                let dest_ep = self.players.investigation.destination_endpoint.clone();
+                let scope = self.players.investigation.scope;
+                let anchor_ep = self.engine.config().servers.get(index).map(|s| s.endpoint.clone());
+                if let Err(why) = self.client_start_survivor_investigation(
+                    &eos_id,
+                    source_ep.as_deref(),
+                    dest_ep.as_deref(),
+                    incident_time,
+                    scope,
+                    anchor_ep.as_deref(),
+                ) {
+                    self.players.investigation.input_error = Some(why);
+                }
+            }
+            investigate::InvestigationAction::VerifyLocalArchive { .. } => {}
+            investigate::InvestigationAction::OpenDownloadVerifier { endpoint, map } => {
+                if let Some(why) = self.client_why("backups") {
+                    self.engine.toast_error(why);
+                    return;
+                }
+                let target = {
+                    let config = self.engine.config();
+                    config
+                        .servers
+                        .iter()
+                        .position(|s| s.endpoint == endpoint)
+                        .map(|i| (i, config.servers[i].map == map))
+                };
+                match target {
+                    Some((target_index, true)) => {
+                        self.open_server_at(target_index, Some((Page::Backups, 4)));
+                    }
+                    Some((_, false)) => self.engine.toast("That server's map changed on the host; rescan first"),
+                    None => self.engine.toast("That server is no longer available on the host"),
+                }
+            }
+            investigate::InvestigationAction::OpenServerBackups { endpoint, map, player_tab } => {
+                let required_op = if player_tab { "playerBackups" } else { "backups" };
+                if let Some(why) = self.client_why(required_op) {
+                    self.engine.toast_error(why);
+                    return;
+                }
+                let check = {
+                    let config = self.engine.config();
+                    let live = self.engine.live();
+                    config.servers.iter().position(|s| s.endpoint == endpoint).map(|i| {
+                        let map_ok = config.servers[i].map == map;
+                        let active = live
+                            .get(i)
+                            .is_some_and(|l| matches!(l.state, State::Starting | State::Running | State::Stopping));
+                        (i, map_ok, active)
+                    })
+                };
+                match check {
+                    Some((target_index, true, false)) => {
+                        let tab = usize::from(player_tab);
+                        self.open_server_at(target_index, Some((Page::Backups, tab)));
+                    }
+                    Some((_, false, _)) => self.engine.toast("That server's map changed on the host; rescan first"),
+                    Some((_, true, true)) => self
+                        .engine
+                        .toast("Stop this server on the host and rescan before reviewing a restore"),
+                    None => self.engine.toast("That server is no longer available on the host"),
+                }
+            }
+        }
+    }
+
+    /// The Players page on a host's screens: the lists, global search, and survivor investigation all
+    /// use authorized host API routes and never touch local server files.
     fn host_players_page(&mut self, ui: &mut Ui, index: usize) {
+        self.sync_player_ops_scope();
         let before = self.tab;
-        player_tabs(ui, &mut self.tab);
+        all_player_tabs(ui, &mut self.tab);
         if before != self.tab {
             self.players.clear_add_id();
+        }
+        if self.tab == TAB_ALL_SERVERS {
+            self.host_all_servers_tab(ui);
+            return;
+        }
+        if self.tab == TAB_FIND_SURVIVOR {
+            self.host_find_survivor_tab(ui, index);
+            return;
         }
         let problem = self.client_player_lists(index);
         let Some(server) = self.view_of(index) else { return };
@@ -1671,6 +2124,7 @@ impl App {
             self.host_players_page(ui, index);
             return;
         }
+        self.sync_player_ops_scope();
         let Some(server) = self.view_of(index) else { return };
         self.sync_player_lists();
         // Read again as the page opens. What is on hand stays until that is in.
@@ -1678,16 +2132,15 @@ impl App {
         if self.players.drawn.replace(frame).is_none_or(|drawn| drawn + 1 < frame) {
             self.players.loaded_at = None;
         }
-        // The Online tab needs only the live player list, so it is drawn at once while the files are read. Once they
-        // are in, the History tab needs only who is banned.
-        self.players.watched = self.tab > 1 || (self.tab == 1 && !self.players.ready(&server));
+        // The Online, All servers and Find survivor tabs do not need this server's ban or whitelist files.
+        self.players.watched = matches!(self.tab, 2..=4) || (self.tab == 1 && !self.players.ready(&server));
         self.players.refresh(&server, ui.ctx());
         let before = self.tab;
-        player_tabs(ui, &mut self.tab);
+        all_player_tabs(ui, &mut self.tab);
         if before != self.tab {
             self.players.clear_add_id();
         }
-        if self.tab != 0 && !self.players.ready(&server) {
+        if matches!(self.tab, 1..=4) && !self.players.ready(&server) {
             if self.players.read_failed.contains_key(&server.endpoint) {
                 banner(
                     ui,
@@ -1705,17 +2158,28 @@ impl App {
             1 => self.history_tab(ui, index, &server),
             2 => self.bans_tab(ui, index, &server),
             3 => self.whitelist_tab(ui, index, &server),
+            4 => self.admins_tab(ui, index, &server),
+            TAB_ALL_SERVERS => self.all_servers_tab(ui),
+            TAB_FIND_SURVIVOR => self.find_survivor_tab(ui, index),
             _ => self.admins_tab(ui, index, &server),
         }
     }
 }
 
-fn player_tabs(ui: &mut Ui, selected: &mut usize) {
+fn all_player_tabs(ui: &mut Ui, selected: &mut usize) {
     marked_tabs(
         ui,
         selected,
-        &["Online", "History", "Banned", "Whitelist", "Admins"],
-        &[icon::PEOPLE, icon::BACKUP_RESTORE, icon::BANNED, icon::CHECK, icon::ADMIN],
+        &["Online", "History", "Banned", "Whitelist", "Admins", "All servers", "Find survivor"],
+        &[
+            icon::PEOPLE,
+            icon::BACKUP_RESTORE,
+            icon::BANNED,
+            icon::CHECK,
+            icon::ADMIN,
+            icon::SEARCH,
+            icon::CHECK_FILES,
+        ],
     );
 }
 
@@ -2491,5 +2955,432 @@ mod tests {
         let bad_id = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.player_menu(ui, 0, "bad id", "Rex"));
         assert!(bad_id.nodes.iter().any(|(_, n, d, _)| n == "Kick" && *d));
         assert!(bad_id.nodes.iter().any(|(_, n, d, _)| n == "Send message..." && *d));
+    }
+
+    #[test]
+    fn o6_global_player_search_groups_across_servers_and_opens_target_players_page() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let id = "000e11a3b2c4d5e6f708192a3b4c5d6e";
+        {
+            let mut config = app.engine.config();
+            config.servers[0].cluster_id = "alpha".into();
+            config.servers[1].cluster_id = "alpha".into();
+            config.servers[0].history = Arc::new(vec![HistoryEntry {
+                name: "Rex".into(),
+                profile: "IslandBob".into(),
+                id: id.into(),
+                first_seen: "2026-11-20 10:00".into(),
+                last_seen: "2026-11-22 10:00".into(),
+                sessions: 2,
+            }]);
+            config.servers[1].history = Arc::new(vec![HistoryEntry {
+                name: "Rex".into(),
+                profile: "RagBob".into(),
+                id: id.into(),
+                first_seen: "2026-11-21 10:00".into(),
+                last_seen: "2026-11-24 12:00".into(),
+                sessions: 5,
+            }]);
+        }
+        app.tab = TAB_ALL_SERVERS;
+        let drawn = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(drawn.text.contains("2 servers"), "{}", drawn.text);
+        assert!(drawn.text.contains("IslandBob"), "{}", drawn.text);
+        assert!(drawn.text.contains("Rex"), "{}", drawn.text);
+        let details = click_named(&ctx, TALL, "Details", &mut |ui| app.players_page(ui, 0));
+        assert!(
+            details.text.contains("Ragnarok Cluster") && details.text.contains("The Island PvE"),
+            "{}",
+            details.text
+        );
+        // Click Open Players on the newest sighting (Ragnarok Cluster, index 1).
+        click_named(&ctx, TALL, "Open Players", &mut |ui| app.players_page(ui, 0));
+        assert!(app.view == View::Server(1) && app.page == Page::Players);
+    }
+
+    #[test]
+    fn o6_and_o10_clear_local_state_on_remote_switch_and_handle_missing_capabilities_safely() {
+        let ctx = egui::Context::default();
+        let (mut app, commands) = crate::ui::client::live_host(&[], serde_json::json!({}));
+        app.players.global_search.set_term("secret-local-term".into());
+        app.players.investigation.eos_id_input = "000e11a3b2c4d5e6f708192a3b4c5d6e".into();
+
+        app.tab = TAB_ALL_SERVERS;
+        let o6 = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(o6.text.contains("All servers"), "{}", o6.text);
+        assert!(o6.text.contains("Not supported by this host"), "{}", o6.text);
+        assert!(app.players.global_search.draft_term.is_empty(), "local term cleared on host switch");
+        assert!(app.players.investigation.eos_id_input.is_empty(), "local id cleared on host switch");
+
+        app.tab = TAB_FIND_SURVIVOR;
+        let o10 = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(o10.text.contains("Find survivor"), "{}", o10.text);
+        assert!(o10.text.contains("Not supported by this host"), "{}", o10.text);
+        assert!(o10.named("Investigate").unwrap().2, "Investigate disabled when unsupported");
+        assert!(commands.try_recv().is_err(), "no unsupported host commands sent");
+    }
+
+    #[test]
+    fn o6_and_o10_work_remotely_using_authorized_host_reads_and_investigate_route() {
+        use crate::remote_host::{lock as rlock, Command, Fetched};
+        let ctx = egui::Context::default();
+        let (mut app, commands) = crate::ui::client::live_host(
+            &["playerHistory", "players", "survivorInvestigate", "backups"],
+            serde_json::json!({}),
+        );
+        let id = "000e11a3b2c4d5e6f708192a3b4c5d6e";
+
+        // Open O6 All servers on connected host and answer the authorized host reads.
+        app.tab = TAB_ALL_SERVERS;
+        draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        let reads: Vec<Command> = commands.try_iter().collect();
+        assert_eq!(reads.len(), 3, "expected 2 history reads + 1 running roster read");
+        {
+            let mut view = rlock(&app.client.as_ref().unwrap().session.view);
+            let now = Instant::now();
+            for cmd in reads {
+                let Command::Read { key, path, .. } = cmd else {
+                    panic!("expected Read");
+                };
+                let body = if path.ends_with("/one/players/history") {
+                    serde_json::json!({
+                        "profileId": "one",
+                        "players": [{
+                            "id": id,
+                            "name": "RemoteRex",
+                            "profile": "HostSurvivor",
+                            "firstSeen": "2026-11-20T10:00:00Z",
+                            "lastSeen": "2026-11-24T12:00:00Z",
+                            "sessions": 3
+                        }]
+                    })
+                } else if path.ends_with("/two/players/history") {
+                    serde_json::json!({"profileId": "two", "players": []})
+                } else {
+                    serde_json::json!({
+                        "profileId": "one",
+                        "partial": false,
+                        "players": [{"id": id, "name": "RemoteRex", "profile": "HostSurvivor"}]
+                    })
+                };
+                view.reads.insert(key, Fetched { at: now, result: Ok(body) });
+            }
+        }
+        let drawn = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(drawn.text.contains("RemoteRex"), "{}", drawn.text);
+        assert!(drawn.text.contains("Online"), "{}", drawn.text);
+
+        // Hand off from O6 -> O10 and run remote investigation via host API.
+        click_named(&ctx, TALL, "Investigate survivor", &mut |ui| app.players_page(ui, 0));
+        assert_eq!(app.tab, TAB_FIND_SURVIVOR);
+        assert_eq!(app.players.investigation.eos_id_input, id);
+        click_named(&ctx, TALL, "Investigate", &mut |ui| app.players_page(ui, 0));
+        let Command::Preview {
+            key,
+            operation,
+            path,
+            body,
+        } = commands.try_recv().expect("expected investigate preview command")
+        else {
+            panic!("expected Preview command");
+        };
+        assert_eq!(operation, "survivorInvestigate");
+        assert_eq!(path, "/api/host/1/players/investigate");
+        assert_eq!(body["eosId"], id);
+
+        // Deliver validated host report and confirm UI displays it without touching local disk.
+        rlock(&app.client.as_ref().unwrap().session.view).reads.insert(
+            key,
+            Fetched {
+                at: Instant::now(),
+                result: Ok(serde_json::json!({
+                    "eosId": id,
+                    "accountNames": ["RemoteRex"],
+                    "survivorNames": ["HostSurvivor"],
+                    "scannedAtUtc": "2026-11-24T15:00:00Z",
+                    "timedOut": false,
+                    "profilesChecked": 2,
+                    "saveRootsChecked": 2,
+                    "clusterRootsChecked": 1,
+                    "backupRootsChecked": 2,
+                    "archivesInspected": 1,
+                    "unreadableArchives": 0,
+                    "truncated": false,
+                    "tribeFilesSeen": 0,
+                    "liveProfiles": [],
+                    "transferClues": [],
+                    "candidates": [{
+                        "profileId": "one",
+                        "serverName": "The Island",
+                        "map": "TheIsland_WP",
+                        "clusterId": "alpha",
+                        "source": "world_backup",
+                        "archiveName": "TheIsland_WP_24.11.2026_14.00.00.zip",
+                        "entryName": format!("{id}.arkprofile"),
+                        "entrySizeBytes": 512,
+                        "archiveSizeBytes": 2048,
+                        "timestampUtc": "2026-11-24T14:00:00Z",
+                        "manual": false,
+                        "relevance": "expected_source",
+                        "selectionReason": "Matches expected source map",
+                        "elapsedText": "1h ago",
+                        "progressNote": "Progress saved after may be absent."
+                    }],
+                    "uncertainLeads": [],
+                    "timeline": [],
+                    "issues": [],
+                    "readiness": {"blocked": false, "blockers": []}
+                })),
+            },
+        );
+        let report_ui = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(report_ui.text.contains("Verified backup candidates (1)"), "{}", report_ui.text);
+        assert!(
+            report_ui.text.contains("TheIsland_WP_24.11.2026_14.00.00.zip"),
+            "{}",
+            report_ui.text
+        );
+    }
+
+    #[test]
+    fn o10_hands_off_from_o6_runs_worker_read_only_and_finds_verified_backup() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let root = crate::paths::own_dir("o10-ui-handoff");
+        let id = "000e11a3b2c4d5e6f708192a3b4c5d6e";
+        let (island_dir, island_ep) = {
+            let mut config = app.engine.config();
+            config.servers[0].folder = root.join("island").to_string_lossy().into_owned();
+            config.servers[1].folder = root.join("rag").to_string_lossy().into_owned();
+            config.servers[0].cluster_id = "alpha".into();
+            config.servers[1].cluster_id = "alpha".into();
+            config.servers[0].history = Arc::new(vec![HistoryEntry {
+                name: "Rex".into(),
+                profile: "SurvivorRex".into(),
+                id: id.into(),
+                first_seen: "2026-11-20 10:00".into(),
+                last_seen: "2026-11-24 14:00".into(),
+                sessions: 4,
+            }]);
+            (config.servers[0].clone(), config.servers[0].endpoint.clone())
+        };
+        let saves = island_dir.saves_dir();
+        std::fs::create_dir_all(&saves).unwrap();
+        let live_file = saves.join(format!("{id}.arkprofile"));
+        std::fs::write(&live_file, b"untouched-live").unwrap();
+        let backups = island_dir.backups_dir();
+        std::fs::create_dir_all(&backups).unwrap();
+        let archive = backups.join("TheIsland_WP_24.11.2026_13.55.00.zip");
+        let profile_entry = format!("{id}.arkprofile");
+        crate::backup::zip_of(
+            &archive,
+            [
+                ("TheIsland_WP.ark", b"world".as_slice()),
+                (profile_entry.as_str(), b"verified-backup-bytes".as_slice()),
+            ],
+            Some(format!("ArkServerHub backup v1 owner={island_ep}")),
+            zip::write::SimpleFileOptions::default(),
+        );
+
+        // Start on O6 All servers and hand off to O10 Find survivor.
+        app.tab = TAB_ALL_SERVERS;
+        draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        click_named(&ctx, TALL, "Investigate survivor", &mut |ui| app.players_page(ui, 0));
+        assert_eq!(app.tab, TAB_FIND_SURVIVOR);
+        assert_eq!(app.players.investigation.eos_id_input, id);
+
+        // Run the read-only worker scan via the UI button.
+        click_named(&ctx, TALL, "Investigate", &mut |ui| app.players_page(ui, 0));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        while app.players.investigation.report.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            last = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        }
+        let report = app
+            .players
+            .investigation
+            .report
+            .as_ref()
+            .expect("worker produced investigation report");
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.live_profiles.len(), 1);
+        assert!(last.text.contains("Verified backup candidates (1)"), "{}", last.text);
+        assert_eq!(std::fs::read(&live_file).unwrap(), b"untouched-live", "strictly read-only");
+    }
+
+    #[test]
+    fn o6_and_o10_clear_cached_ui_state_when_host_permissions_are_revoked() {
+        use crate::remote_host::{lock as rlock, Command, Fetched};
+        let ctx = egui::Context::default();
+        let (mut app, commands) = crate::ui::client::live_host(
+            &["playerHistory", "players", "survivorInvestigate", "backups"],
+            serde_json::json!({}),
+        );
+        let id = "000e11a3b2c4d5e6f708192a3b4c5d6e";
+
+        // Populate O6 search cache.
+        app.tab = TAB_ALL_SERVERS;
+        draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        let reads: Vec<Command> = commands.try_iter().collect();
+        {
+            let mut view = rlock(&app.client.as_ref().unwrap().session.view);
+            let now = Instant::now();
+            for cmd in reads {
+                let Command::Read { key, path, .. } = cmd else { continue };
+                let body = if path.ends_with("/one/players/history") {
+                    serde_json::json!({
+                        "profileId": "one",
+                        "players": [{"id": id, "name": "SecretName", "profile": "HiddenChar", "sessions": 1}]
+                    })
+                } else if path.ends_with("/two/players/history") {
+                    serde_json::json!({"profileId": "two", "players": []})
+                } else {
+                    serde_json::json!({"profileId": "one", "partial": false, "players": []})
+                };
+                view.reads.insert(key, Fetched { at: now, result: Ok(body) });
+            }
+        }
+        let populated = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(populated.text.contains("SecretName"), "{}", populated.text);
+        assert_eq!(app.players.global_search.index.records.len(), 1);
+
+        // Populate O10 report on host.
+        click_named(&ctx, TALL, "Investigate survivor", &mut |ui| app.players_page(ui, 0));
+        click_named(&ctx, TALL, "Investigate", &mut |ui| app.players_page(ui, 0));
+        let Command::Preview { key, .. } = commands.try_recv().unwrap() else {
+            panic!("expected Preview");
+        };
+        rlock(&app.client.as_ref().unwrap().session.view).reads.insert(
+            key,
+            Fetched {
+                at: Instant::now(),
+                result: Ok(serde_json::json!({
+                    "eosId": id,
+                    "accountNames": ["SecretName"],
+                    "survivorNames": ["HiddenChar"],
+                    "scannedAtUtc": "2026-11-24T15:00:00Z",
+                    "timedOut": false,
+                    "profilesChecked": 2,
+                    "saveRootsChecked": 2,
+                    "clusterRootsChecked": 1,
+                    "backupRootsChecked": 2,
+                    "archivesInspected": 1,
+                    "unreadableArchives": 0,
+                    "truncated": false,
+                    "tribeFilesSeen": 0,
+                    "liveProfiles": [],
+                    "transferClues": [],
+                    "candidates": [{
+                        "profileId": "two",
+                        "serverName": "Ragnarok",
+                        "map": "Ragnarok_WP",
+                        "clusterId": "alpha",
+                        "source": "world_backup",
+                        "archiveName": "Ragnarok_WP_24.11.2026_14.00.00.zip",
+                        "entryName": format!("{id}.arkprofile"),
+                        "entrySizeBytes": 256,
+                        "archiveSizeBytes": 1024,
+                        "profileCrc32": "01020304",
+                        "timestampUtc": "2026-11-24T14:00:00Z",
+                        "manual": false,
+                        "relevance": "expected_source",
+                        "selectionReason": "Matches expected source map",
+                        "elapsedText": "1h ago",
+                        "progressNote": "Progress saved after may be absent."
+                    }],
+                    "uncertainLeads": [],
+                    "timeline": [],
+                    "issues": [],
+                    "readiness": {"blocked": false, "blockers": []}
+                })),
+            },
+        );
+        let report_ui = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(report_ui.text.contains("Ragnarok_WP_24.11.2026_14.00.00.zip"), "{}", report_ui.text);
+
+        // Verify connected-host handoff into Backups -> Test a download (tab 4).
+        click_named(&ctx, TALL, "Verify downloaded copy", &mut |ui| app.players_page(ui, 0));
+        assert!(app.view == View::Server(1) && app.page == Page::Backups && app.tab == 4);
+
+        // Return to Players and revoke all O6/O10 capabilities -> cached UI data must vanish immediately.
+        app.page = Page::Players;
+        {
+            let mut view = rlock(&app.client.as_ref().unwrap().session.view);
+            let ops = view.operations.as_object_mut().unwrap();
+            ops.remove("playerHistory");
+            ops.remove("players");
+            ops.remove("survivorInvestigate");
+        }
+        app.tab = TAB_ALL_SERVERS;
+        let revoked_o6 = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(!revoked_o6.text.contains("SecretName"), "{}", revoked_o6.text);
+        assert!(app.players.global_search.index.records.is_empty());
+
+        app.tab = TAB_FIND_SURVIVOR;
+        let revoked_o10 = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        assert!(
+            !revoked_o10.text.contains("Ragnarok_WP_24.11.2026_14.00.00.zip"),
+            "{}",
+            revoked_o10.text
+        );
+        assert!(app.players.investigation.report.is_none());
+    }
+
+    #[test]
+    fn o10_local_handoff_runs_o4_verification_and_rechecks_running_state_before_opening_backups() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let root = crate::paths::own_dir("o10-ui-verify-recheck");
+        let id = "000e11a3b2c4d5e6f708192a3b4c5d6e";
+        let (island_dir, island_ep) = {
+            let mut config = app.engine.config();
+            config.servers[0].folder = root.join("island").to_string_lossy().into_owned();
+            config.servers[0].cluster_id = "alpha".into();
+            (config.servers[0].clone(), config.servers[0].endpoint.clone())
+        };
+        let backups = island_dir.backups_dir();
+        std::fs::create_dir_all(&backups).unwrap();
+        let archive = backups.join("TheIsland_WP_24.11.2026_13.55.00.zip");
+        let profile_entry = format!("{id}.arkprofile");
+        crate::backup::zip_of(
+            &archive,
+            [
+                ("TheIsland_WP.ark", b"world".as_slice()),
+                (profile_entry.as_str(), b"verified-backup-bytes".as_slice()),
+            ],
+            Some(format!("ArkServerHub backup v1 owner={island_ep}")),
+            zip::write::SimpleFileOptions::default(),
+        );
+
+        app.start_survivor_investigation(id, vec!["Rex".into()], Some(island_ep), None);
+        click_named(&ctx, TALL, "Investigate", &mut |ui| app.players_page(ui, 0));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.players.investigation.report.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        }
+
+        // Trigger read-only O4 verification directly from the candidate card.
+        click_named(&ctx, TALL, "Verify archive", &mut |ui| app.players_page(ui, 0));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut verified_ui = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        while !verified_ui.text.contains("Archive verified") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            verified_ui = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        }
+        assert!(verified_ui.text.contains("Archive verified"), "{}", verified_ui.text);
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1, "no files written by O4 check");
+
+        // If the server starts running after the scan, Open Backups to review must refuse navigation.
+        app.engine.live()[0].state = State::Running;
+        click_named(&ctx, TALL, "Open Backups to review", &mut |ui| app.players_page(ui, 0));
+        assert!(app.page == Page::Players, "must not hand off while server is running");
+
+        // Once stopped again, handoff opens Backups read-only.
+        app.engine.live()[0].state = State::Stopped;
+        click_named(&ctx, TALL, "Open Backups to review", &mut |ui| app.players_page(ui, 0));
+        assert!(app.view == View::Server(0) && app.page == Page::Backups && app.tab == 0);
     }
 }

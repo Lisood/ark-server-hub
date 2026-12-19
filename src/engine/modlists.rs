@@ -93,6 +93,7 @@ fn same_mod_settings(left: &Server, right: &Server) -> bool {
         && left.mod_names == right.mod_names
         && left.auto_managed_mods == right.auto_managed_mods
         && left.clean_mods_on_start == right.clean_mods_on_start
+        && left.hold_empty_mods == right.hold_empty_mods
         && left.reset_mods_on_restart == right.reset_mods_on_restart
 }
 
@@ -104,6 +105,7 @@ fn publish_mod_settings(target: &mut Server, staged: &mut Server) {
     target.mod_names = std::mem::take(&mut staged.mod_names);
     target.auto_managed_mods = staged.auto_managed_mods;
     target.clean_mods_on_start = staged.clean_mods_on_start;
+    target.hold_empty_mods = staged.hold_empty_mods;
     target.reset_mods_on_restart = staged.reset_mods_on_restart;
 }
 

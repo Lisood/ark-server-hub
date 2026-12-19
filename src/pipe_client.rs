@@ -72,7 +72,7 @@ mod linux {
         use crate::mcp;
         use serde_json::{json, Value};
         use std::fs;
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::{chown, symlink, DirBuilderExt, MetadataExt, PermissionsExt};
         use std::os::unix::net::UnixListener;
@@ -237,19 +237,22 @@ mod linux {
         }
 
         #[test]
-        fn socket_owner_must_match_peer_before_writing() {
+        fn untrusted_socket_owner_is_rejected_before_connecting() {
             // SAFETY: geteuid reads the process UID and does not use pointers.
             if unsafe { libc::geteuid() } != 0 {
                 return;
             }
             let fixture = Fixture::new();
             let listener = UnixListener::bind(&fixture.path).unwrap();
-            chown(&fixture.path, Some(65534), None).unwrap();
+            let uid = 65534;
+            chown(&fixture.path, Some(uid), None).unwrap();
             let error = fixture.exchange(request()).unwrap_err();
-            assert!(error.message().contains("socket file belongs to UID 65534"), "{error:?}");
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            assert!(
+                error.message().contains(&format!("socket file belongs to untrusted UID {uid}")),
+                "{error:?}"
+            );
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         }
 
         #[test]

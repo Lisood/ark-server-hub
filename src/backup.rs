@@ -85,7 +85,7 @@ fn open_zip(path: &Path) -> io::Result<zip::ZipArchive<File>> {
     checked_zip(File::open(path)?)
 }
 
-fn checked_zip(file: File) -> io::Result<zip::ZipArchive<File>> {
+pub(crate) fn checked_zip(file: File) -> io::Result<zip::ZipArchive<File>> {
     let zip = zip::ZipArchive::new(file)?;
     if zip.has_duplicate_names() {
         return Err(io::Error::new(
@@ -117,6 +117,8 @@ fn backed_up_worlds(backup: &Path) -> Vec<String> {
         .map(|n| n[..n.len() - ".ark".len()].to_lowercase())
         .collect()
 }
+
+pub(crate) mod investigation;
 
 /// Backups in `dir`, newest first.
 pub fn list(dir: &Path) -> Vec<(PathBuf, DateTime<Local>)> {
@@ -816,6 +818,34 @@ pub(crate) fn zip_of(
         zip.write_all(bytes.as_ref()).unwrap();
     }
     zip.finish().unwrap();
+}
+
+/// ZipWriter rejects duplicate names, so patch both headers after writing.
+#[cfg(test)]
+pub(crate) fn duplicate_profile_zip(path: &Path, name: &str) {
+    let alias = name.replace(".arkprofile", ".arkprofilX");
+    assert_eq!(alias.len(), name.len());
+    zip_of(
+        path,
+        [
+            ("TheIsland_WP.ark", b"world".as_slice()),
+            (name, b"copy-one".as_slice()),
+            (alias.as_str(), b"copy-two".as_slice()),
+        ],
+        Some("ArkServerHub backup v1 owner=island".into()),
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+    );
+    let mut data = fs::read(path).unwrap();
+    let offsets: Vec<_> = data
+        .windows(alias.len())
+        .enumerate()
+        .filter_map(|(i, entry)| (entry == alias.as_bytes()).then_some(i))
+        .collect();
+    assert_eq!(offsets.len(), 2);
+    for offset in offsets {
+        data[offset..offset + alias.len()].copy_from_slice(name.as_bytes());
+    }
+    fs::write(path, data).unwrap();
 }
 
 #[cfg(test)]
@@ -1687,7 +1717,20 @@ fn kept_zip(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-mod private_archive;
+pub(crate) mod private_archive;
+
+/// Exclusively create a private recovery artifact or plugin manifest.
+pub(crate) fn protected_file(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        private_archive::create(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        File::options().read(true).write(true).create_new(true).mode(0o600).open(path)
+    }
+}
 
 fn private_backup_file(path: &Path) -> io::Result<File> {
     // Cross-volume moves use the same numbered .part names as new archives.
@@ -3120,7 +3163,7 @@ fn starts_clusters(path: &Path) -> bool {
     path.iter().next().is_some_and(|part| part.eq_ignore_ascii_case("clusters"))
 }
 
-fn owner_of(comment: &[u8]) -> Option<&str> {
+pub(crate) fn owner_of(comment: &[u8]) -> Option<&str> {
     std::str::from_utf8(comment.strip_prefix(BACKUP_OWNER)?)
         .ok()
         .filter(|owner| !owner.is_empty())
