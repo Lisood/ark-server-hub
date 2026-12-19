@@ -92,7 +92,9 @@ mod windows {
     }
 
     fn policy() -> io::Result<LocalMemory> {
-        let text = paths::wide(&format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)", user_sid()?));
+        // Elevated tokens may otherwise default to the Administrators group as owner.
+        let sid = user_sid()?;
+        let text = paths::wide(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"));
         let mut ptr = null_mut();
         // SAFETY: NUL-terminated SDDL and valid output, released by LocalMemory.
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), 1, &mut ptr, null_mut()) } == 0 {

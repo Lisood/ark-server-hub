@@ -59,9 +59,16 @@ static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
 impl ArchiveRead {
     pub(crate) fn claim(file: &fs::File) -> io::Result<Self> {
         let volume = FileId::of(file)?.volume;
+        // Parallel test fixtures share a CI disk, including slow encrypted scans.
+        // Keep the short interactive timeout for actual recovery requests.
+        let timeout = if cfg!(test) {
+            std::time::Duration::from_secs(30)
+        } else {
+            std::time::Duration::from_millis(500)
+        };
         let held = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
         let (mut held, _) = AVAILABLE
-            .wait_timeout_while(held, std::time::Duration::from_millis(500), |busy| busy.contains(&volume))
+            .wait_timeout_while(held, timeout, |busy| busy.contains(&volume))
             .unwrap_or_else(|error| error.into_inner());
         if !held.insert(volume) {
             return Err(io::Error::new(

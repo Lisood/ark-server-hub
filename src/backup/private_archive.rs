@@ -62,7 +62,8 @@ fn create_with(path: &Path, temporary: bool) -> io::Result<File> {
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     let name = crate::paths::wide_path(&crate::paths::resolved_name(path)?)?;
     // Protected DACL grants full access to the Hub account and Local System only.
-    let sddl = crate::paths::wide(&format!("D:P(A;;FA;;;{})(A;;FA;;;SY)", user_sid()?));
+    let sid = user_sid()?;
+    let sddl = crate::paths::wide(&format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)"));
     let mut descriptor = null_mut();
     // SAFETY: NUL-terminated SDDL and writable output. LocalMemory owns the returned allocation.
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, null_mut()) } == 0 {

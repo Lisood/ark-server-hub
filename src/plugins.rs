@@ -297,7 +297,7 @@ fn publish(root: &Path, m: &Manifest) -> Result<()> {
     if bytes.len() as u64 > MAX_MANIFEST {
         return Err("Plugin manifest exceeds 32 MiB. Discard unused staged drafts.".into());
     }
-    config::atomic_write(&root.join(MANIFEST), &bytes).map_err(err)
+    config::atomic_write_private(&root.join(MANIFEST), &bytes).map_err(err)
 }
 
 #[derive(Debug)]

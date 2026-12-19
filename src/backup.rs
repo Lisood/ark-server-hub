@@ -1719,8 +1719,7 @@ fn kept_zip(path: &Path) -> bool {
 #[cfg(windows)]
 pub(crate) mod private_archive;
 
-/// Recovery artifacts may contain unredacted secrets regardless of their filename.
-#[cfg(feature = "desktop")]
+/// Exclusively create a private recovery artifact or plugin manifest.
 pub(crate) fn protected_file(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {

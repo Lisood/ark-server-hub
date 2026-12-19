@@ -231,6 +231,8 @@ mod tests {
         assert!(inspect(&root, changed).unwrap().finish(&root, Some(&review)).is_err());
         assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), original);
         inspect(&root, vec![]).unwrap().finish(&root, Some(&review)).unwrap();
+        #[cfg(windows)]
+        verify_owner(&root.join(MANIFEST)).unwrap();
         assert_eq!(manifest(&root).unwrap().install, root_id(&root).unwrap());
         assert_eq!(fs::read(dll).unwrap(), before);
         assert!(inspect(&root, vec![]).is_err());

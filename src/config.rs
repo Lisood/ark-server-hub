@@ -3095,10 +3095,25 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_with(target, |file| file.write_all(bytes))
 }
 
+/// The staged file keeps its ownership and permissions when published.
+pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_then(
+        target,
+        crate::backup::protected_file,
+        |file| file.write_all(bytes),
+        |source| publish_file(source, target, true, true),
+    )
+}
+
+fn create_scratch(path: &Path) -> io::Result<fs::File> {
+    fs::File::options().write(true).create_new(true).open(path)
+}
+
 /// Syncs the staged bytes, checks the destination, then attempts to publish once.
 pub(crate) fn atomic_write_once(target: &Path, bytes: &[u8], replace: bool, check: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     atomic_write_then(
         target,
+        create_scratch,
         |file| file.write_all(bytes),
         |source| {
             check()?;
@@ -3197,7 +3212,7 @@ fn atomic_write_checked(
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     verify: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    atomic_write_then(target, write, |source| {
+    atomic_write_then(target, create_scratch, write, |source| {
         verify(source)?;
         publish_file(source, target, replace, true)
     })
@@ -3205,6 +3220,7 @@ fn atomic_write_checked(
 
 fn atomic_write_then(
     target: &Path,
+    create: fn(&Path) -> io::Result<fs::File>,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -3215,6 +3231,7 @@ fn atomic_write_then(
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             target.with_file_name(format!(".arkhub-write-{}-{number}.tmp", std::process::id()))
         }),
+        create,
         write,
         publish,
     )
@@ -3222,6 +3239,7 @@ fn atomic_write_then(
 
 fn write_from_candidates(
     candidates: impl IntoIterator<Item = PathBuf>,
+    create: fn(&Path) -> io::Result<fs::File>,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -3235,7 +3253,7 @@ fn write_from_candidates(
     }
     for temp in candidates {
         let mut owned;
-        let mut file = match fs::File::options().write(true).create_new(true).open(&temp) {
+        let mut file = match create(&temp) {
             Ok(file) => file,
             Err(error)
                 if error.kind() == io::ErrorKind::AlreadyExists
@@ -5513,6 +5531,7 @@ mod tests {
         let names = || [occupied.clone(), candidate.clone()];
         assert!(write_from_candidates(
             names(),
+            create_scratch,
             |file| {
                 file.write_all(b"partial")?;
                 Err(io::Error::other("stopped"))
@@ -5524,6 +5543,7 @@ mod tests {
         assert!(!candidate.exists());
         write_from_candidates(
             names(),
+            create_scratch,
             |file| file.write_all(b"new"),
             |source| publish_file(source, &target, true, true),
         )
