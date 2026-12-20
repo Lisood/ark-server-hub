@@ -1,7 +1,7 @@
 //! The comparison over a connected host's servers. Everything shown was served by the host for this connection: its
 //! INI files, profile settings, smart checks, mod reviews and backup list. Accepted differences and approved cluster
-//! standards stay on this PC. A reviewed change goes out as the host's own key edit, with the revision and value
-//! it was reviewed against.
+//! standards stay on this PC, unless one is shared with the host's other operators by a confirmed click. A reviewed
+//! change goes out as the host's own key edit, with the revision and value it was reviewed against.
 //!
 //! It keeps rows of its own, as `model::Profile` can only be made by reading local files.
 use super::model::{load_allowed, mods_on, save_allowed, Allowed, Change, FileSeen, Found, Key, ModCell, NextMod, Risk, FILES};
@@ -46,6 +46,7 @@ struct Held {
 type Lines = BTreeMap<(String, String), Held>;
 
 struct ServedFile {
+    installation: Option<String>,
     revision: String,
     lines: Result<Lines, String>,
 }
@@ -56,6 +57,11 @@ fn served_ini(id: &str, body: &Value, repeatable: &[String]) -> Result<Served, S
     if body.get("profileId").is_some_and(|profile| profile != id) {
         return Err("The host answered for a different server. Refresh to try again.".into());
     }
+    let installation = match body.get("installationRevision") {
+        None => None,
+        Some(Value::String(s)) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => Some(s.clone()),
+        _ => return Err("The host could not identify the installation. Check the server folder and refresh.".into()),
+    };
     let mut files = Vec::new();
     for name in FILES {
         let file = &body["files"][name];
@@ -67,9 +73,22 @@ fn served_ini(id: &str, body: &Value, repeatable: &[String]) -> Result<Served, S
                 "{name} is still empty. Start the server once so it gets its first settings."
             ))
         } else {
-            Ok(lines(text, repeatable))
+            let mut served = lines(text, repeatable);
+            if file["waitingForNextStart"] == true {
+                if let Some(disk) = file["diskScalars"].as_str() {
+                    for (key, old) in lines(disk, repeatable) {
+                        if let Some(next) = served.get_mut(&key) {
+                            if !old.hidden && !next.hidden && !next.found.list && old.found.next.len() == 1 && next.found.next.len() == 1 {
+                                next.found.disk = old.found.next;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(served)
         };
         files.push(ServedFile {
+            installation: installation.clone(),
             revision: revision.to_owned(),
             lines,
         });
@@ -91,7 +110,7 @@ fn lines(text: &str, repeatable: &[String]) -> Lines {
                 .iter()
                 .any(|value| value.contains("[hidden]") || settings_file::is_secret(&entry.key, value));
             let held = Held {
-                // The host serves the text of the next start only, so there is no other one to show.
+                // A disk value is distinct only when confirmed in the host's projection.
                 found: Found {
                     next: values.clone(),
                     disk: values,
@@ -149,7 +168,8 @@ impl Column {
                 folder.to_owned()
             },
             sharing: Vec::new(),
-            cluster: launch::effective_line(&line, server).cluster_id,
+            // The host joins cluster ids whatever their case, so they are one cluster here too.
+            cluster: launch::effective_line(&line, server).cluster_id.to_ascii_lowercase(),
             managed: launch::ini_values(server, 0, 0)
                 .into_iter()
                 .map(|(section, name, _)| (section.to_lowercase(), name.to_lowercase()))
@@ -205,6 +225,23 @@ fn listed(view: &HostView) -> Vec<Column> {
         column.sharing = same.map(|(_, id, name)| (id.clone(), name.clone())).collect();
     }
     all
+}
+
+fn share_aliases(columns: &mut [Column], served: &BTreeMap<String, Result<Served, String>>) {
+    let pin = |id: &str| served.get(id)?.as_ref().ok()?[0].installation.as_deref();
+    let peers: Vec<_> = columns
+        .iter()
+        .filter_map(|c| Some((pin(&c.id)?, c.id.clone(), c.name.clone())))
+        .collect();
+    for c in columns {
+        if let Some(id) = pin(&c.id) {
+            for (token, peer, name) in &peers {
+                if *token == id && peer != &c.id && !c.sharing.iter().any(|(p, _)| p == peer) {
+                    c.sharing.push((peer.clone(), name.clone()));
+                }
+            }
+        }
+    }
 }
 
 struct Row {
@@ -318,6 +355,7 @@ fn change(row: &Row, columns: &[Column], target: usize) -> Result<Change, &'stat
         name: row.name.clone(),
         seen,
         want,
+        ordered: None,
     })
 }
 
@@ -429,13 +467,18 @@ fn served_review(id: &str, body: &Value) -> Result<ModReview, String> {
     let notes: Vec<String> =
         serde_json::from_value(body["notes"].clone()).map_err(|_| "The host returned an incomplete mod review.".to_owned())?;
     let (emptied, held) = (body["emptyModRisk"] == true, body["holdEmptyMods"] == true);
-    let risk = |at: usize, text: &str| match at {
-        // The host names this one first.
-        0 if emptied && held => Risk::Problem,
-        0 if emptied => Risk::Warning,
-        // The host sends these as words only. Worded another way, they are still shown as notes.
-        _ if text.contains(" requires missing mod ") || text.contains(" conflicts with mod ") => Risk::Problem,
-        _ => Risk::Note,
+    let risk = |at: usize, text: &str| match &body["findings"][at] {
+        finding if finding["message"] == text && finding["severity"] == "problem" => Risk::Problem,
+        finding if finding["message"] == text && finding["severity"] == "warning" => Risk::Warning,
+        finding if finding["message"] == text && finding["severity"] == "note" => Risk::Note,
+        _ => match at {
+            // The host names this one first.
+            0 if emptied && held => Risk::Problem,
+            0 if emptied => Risk::Warning,
+            // Older hosts send these as words only. Worded another way, they are still shown as notes.
+            _ if text.contains(" requires missing mod ") || text.contains(" conflicts with mod ") => Risk::Problem,
+            _ => Risk::Note,
+        },
     };
     let files = body["installedFiles"].as_object().into_iter().flatten();
     let next = |m: &Value| {
@@ -668,6 +711,10 @@ enum Read {
     Requirements,
     Checks,
     Backups,
+    /// The cluster's shared review, read only when asked for.
+    Standard,
+    /// The answer to one confirmed change to it. Kept through a refresh, as it is never sent again.
+    Share,
 }
 
 impl Read {
@@ -679,6 +726,8 @@ impl Read {
             Read::Requirements => ("modReview", "stats/mod-requirements"),
             Read::Checks => ("checks", "checks"),
             Read::Backups => ("backups", "backups"),
+            Read::Standard => ("standardRead", "standard"),
+            Read::Share => ("standardSave", "standard"),
         }
     }
 }
@@ -727,6 +776,8 @@ struct Panel {
     host: Option<String>,
     standard: standard::State,
     confirming: Option<standard::Pending>,
+    /// The host's shared review of the cluster. Nothing here leaves this PC without a confirmed click.
+    shared: standard::Shared,
     open: bool,
     reference: String,
     targets: BTreeSet<String>,
@@ -773,7 +824,7 @@ struct Panel {
 enum Do {
     Refresh,
     Toggle(String),
-    Settings(String),
+    Settings(String, Option<&'static str>),
     Mods(String),
     CopyMods(String),
     Backup(String),
@@ -828,6 +879,7 @@ impl Panel {
                 self.mods.clear();
                 self.standard = standard::State::default();
                 self.confirming = None;
+                self.shared = standard::Shared::default();
                 self.shown = None;
                 self.built = None;
             }
@@ -879,10 +931,35 @@ impl Panel {
         });
     }
 
+    /// Sends one confirmed change to the shared review, for this host and the reference it was reviewed with. Its
+    /// answer is only ever read back, never sent again.
+    fn share(&mut self, session: &Session, mut body: Value) {
+        let Some(host) = self.host.clone().filter(|_| !self.reference.is_empty()) else {
+            return self.shared.saved(Err("The host isn't known, so nothing was sent.".into()));
+        };
+        self.serial += 1;
+        let key = format!("{KEY}{}:{}", self.serial, self.reference);
+        body["hostId"] = json!(host);
+        body["requestId"] = json!(crate::secure::to_hex(&crate::secure::random_bytes(16)));
+        self.wanted.insert(key.clone(), (Read::Share, self.reference.clone()));
+        session.send(Command::Preview {
+            key,
+            operation: "standardSave",
+            path: format!("/api/host/1/profiles/{}/standard", segment(&self.reference)),
+            body,
+        });
+    }
+
+    /// Drops the shared review with any read of it still unanswered, so that seeing it again takes a new click.
+    fn unshare(&mut self) {
+        self.shared.cancel();
+        self.wanted.retain(|_, (read, _)| *read != Read::Standard);
+    }
+
     /// Reads every chosen server again. What was reviewed belongs to what was read before, so it goes.
     fn read(&mut self, session: &Session) {
         self.review.clear();
-        self.wanted.clear();
+        self.wanted.retain(|_, (read, _)| *read == Read::Share);
         self.safety.clear();
         self.mod_reviews.clear();
         self.reread = false;
@@ -944,6 +1021,8 @@ impl Panel {
                     let backup = answer.result.and_then(|body| newest_backup(&id, map, &body));
                     self.safety.entry(id).or_default().backup = Some(backup);
                 }
+                Read::Standard => self.shared.read(answer.result),
+                Read::Share => self.shared.saved(answer.result),
             }
         }
         view.reads.retain(|key, _| !key.starts_with(KEY) || self.wanted.contains_key(key));
@@ -1008,6 +1087,7 @@ impl Panel {
             .filter(|c| c.id != self.reference)
             .map(|c| (c.id.clone(), c.name.clone()))
             .collect();
+        share_aliases(&mut all, &self.served);
         all.retain(|c| c.id == self.reference || self.targets.contains(&c.id));
         (self.rows, self.hidden) = compare(&all, &self.served);
         // What the host said about a mod list that has changed since is no longer about the next start.
@@ -1016,7 +1096,8 @@ impl Panel {
             if now.basis != old.basis || now.map != old.map {
                 self.safety.remove(&old.id);
                 self.mod_reviews.remove(&old.id);
-                self.wanted.retain(|_, (read, of)| *read == Read::Ini || *of != old.id);
+                self.wanted
+                    .retain(|_, (read, of)| matches!(read, Read::Ini | Read::Share) || *of != old.id);
             }
         }
         for column in &mut all {
@@ -1098,9 +1179,11 @@ fn button(ui: &mut Ui, text: &str, why: Option<&str>) -> bool {
     explained(ui.add_enabled(why.is_none(), egui::Button::new(text)), why).clicked()
 }
 
-fn panel_for(ctx: &egui::Context, salt: egui::Id) -> Arc<Mutex<Panel>> {
+// One active comparison per desktop. keep_current clears the previous session before
+// reading replies, including when the same connection changes hosts and then comes back.
+fn panel_for(ctx: &egui::Context) -> Arc<Mutex<Panel>> {
     ctx.data_mut(|data| {
-        let id = egui::Id::unique(("connected-compare", salt));
+        let id = egui::Id::unique("connected-compare");
         data.get_temp_mut_or_insert_with::<Arc<Mutex<Panel>>>(id, Arc::<Mutex<Panel>>::default)
             .clone()
     })
@@ -1122,7 +1205,7 @@ impl App {
         };
         let (shared, salt, offline) = (link.session.view.clone(), link.salt(), link.refusal("iniRead"));
         let ctx = ui.ctx().clone();
-        let state = panel_for(&ctx, salt);
+        let state = panel_for(&ctx);
         let mut panel = lock(&state);
         panel.keep_current(&shared, &lock(&shared));
         let opens = egui::Button::new("Compare servers and check mods");
@@ -1154,6 +1237,8 @@ impl App {
         }
         panel.build(&lock(&shared));
         if offline.is_some() || !panel.open {
+            // What was read or proposed before the connection dropped needs a new click on the host as it is now.
+            panel.unshare();
             if panel.confirming.take().is_some() {
                 self.engine
                     .toast_error("Cluster standard was not saved. Reconnect and review it again.");
@@ -1311,10 +1396,31 @@ impl App {
                     return;
                 }
                 let sample = panel.standard_sample();
-                panel.standard.draw(ui, sample, &mut panel.confirming);
+                panel.standard.draw(ui, sample.clone(), &mut panel.confirming);
                 if panel.confirming.is_some() {
                     panel.read(&link.session);
                     panel.ask_mod_reviews(&link.session, refusal.as_deref());
+                    return;
+                }
+                if let Some(why) = link.refusal("standardRead") {
+                    panel.unshare();
+                    ui.colored_label(MUTED, format!("Sharing with other operators: {why}"));
+                    return;
+                }
+                let waiting = panel.wanted.values().any(|(read, _)| matches!(read, Read::Standard | Read::Share));
+                let hold = if self.locked {
+                    Some("Unlock to change this".to_owned())
+                } else {
+                    link.refusal("standardSave")
+                };
+                let (publish, host) = (panel.standard.offer(), panel.host.clone().unwrap_or_default());
+                match panel.shared.draw(ui, &sample, &host, publish, waiting, hold.as_deref()) {
+                    Some(standard::Ask::Read) => {
+                        let id = panel.reference.clone();
+                        panel.ask(&link.session, Read::Standard, &id);
+                    }
+                    Some(standard::Ask::Save(body)) => panel.share(&link.session, body),
+                    None => {}
                 }
             });
         }
@@ -1458,12 +1564,17 @@ impl App {
                 None => drop(ui.colored_label(BAD, "The host couldn't serve this file.")),
                 Some(found) => {
                     let area = egui::ScrollArea::vertical().id_salt("connected-cell").max_height(110.0);
-                    area.auto_shrink([false, true])
-                        .show(ui, |ui| ui.label(format!("Next start: {}", lines_text(&found.next))));
+                    area.auto_shrink([false, true]).show(ui, |ui| {
+                        ui.label(format!("Next start: {}", lines_text(&found.next)));
+                        if found.disk != found.next {
+                            ui.label(format!("In the file now: {}", lines_text(&found.disk)));
+                        }
+                    });
                 }
             }
             if let Some(setting) = row.setting {
                 ui.colored_label(MUTED, setting.default_label());
+                self.comparison_context(ui, &column.id, setting);
             }
             sharing_line(ui, column);
             ui.horizontal_wrapped(|ui| {
@@ -1497,7 +1608,7 @@ impl App {
                     todo.push(Do::ReviewRow(at));
                 }
                 if ui.button("Open its settings").clicked() {
-                    todo.push(Do::Settings(column.id.clone()));
+                    todo.push(Do::Settings(column.id.clone(), row.setting.map(|s| s.key)));
                 }
             });
         });
@@ -1705,10 +1816,15 @@ impl App {
                     panel.targets.insert(id);
                 }
             }
-            Do::Settings(id) | Do::Mods(id) if place(self, &id).is_none() => {
+            Do::Settings(id, _) | Do::Mods(id) if place(self, &id).is_none() => {
                 self.engine.toast_error("That server is no longer on the host.");
             }
-            Do::Settings(id) => self.connected_open(panel, &id, Page::GameSettings),
+            Do::Settings(id, key) => {
+                self.connected_open(panel, &id, Page::GameSettings);
+                if let Some(key) = key.filter(|_| !panel.open) {
+                    self.settings.focus_compared_setting(key);
+                }
+            }
             Do::Mods(id) => self.connected_open(panel, &id, Page::Mods),
             Do::CopyMods(id) => {
                 if let Some(index) = place(self, &id).filter(|_| self.connected_mods_hold(panel, &id).is_none()) {
@@ -1791,8 +1907,15 @@ impl App {
                 operation: "iniEdit",
                 what: format!("Change {what}"),
                 path: format!("/api/host/1/profiles/{}/ini", segment(&batch.id)),
-                body: edit_body(&batch, revision.map_or("", |files| &files[batch.file].revision)),
+                body: {
+                    let mut body = edit_body(&batch, revision.map_or("", |files| &files[batch.file].revision));
+                    if let Some(pin) = revision.and_then(|f| f[batch.file].installation.as_deref()) {
+                        body["installationRevision"] = serde_json::json!(pin);
+                    }
+                    body
+                },
                 preview: None,
+                survivor: None,
                 verb: "Apply",
             };
             let running = index.and_then(|index| self.engine.state_of(index)) != Some(RunState::Stopped);
@@ -1872,8 +1995,8 @@ mod tests {
         draw_headless(ctx, TALL, Vec::new(), &mut |ui| app.operations_connected(ui, 0));
     }
 
-    fn panel(app: &App, ctx: &egui::Context) -> Arc<Mutex<Panel>> {
-        panel_for(ctx, app.client.as_ref().unwrap().salt())
+    fn panel(_app: &App, ctx: &egui::Context) -> Arc<Mutex<Panel>> {
+        panel_for(ctx)
     }
 
     /// The key and path of each read sent, and the path and body of each change.
@@ -1913,6 +2036,137 @@ mod tests {
 
     fn row(panel: &Panel, name: &str) -> usize {
         panel.rows.iter().position(|row| row.name == name).expect("the setting")
+    }
+
+    /// The key, path and body of everything sent about the shared review. A read has no body.
+    fn shared_calls(commands: &Receiver<Command>) -> Vec<(String, String, Value)> {
+        let calls = commands.try_iter().filter_map(|command| match command {
+            Command::Read { key, path, .. } => Some((key, path, Value::Null)),
+            Command::Preview { key, path, body, .. } => Some((key, path, body)),
+            _ => None,
+        });
+        calls.filter(|(_, path, _)| path.ends_with("/standard")).collect()
+    }
+
+    #[test]
+    fn the_shared_review_is_asked_only_on_request_sent_once_and_dropped_with_its_host() {
+        let ctx = egui::Context::default();
+        let operations = [ALL, &["standardRead", "standardSave"][..]].concat();
+        let (mut app, commands, shared) = host(&operations, ["/srv/one", "/srv/two"]);
+        opened(&mut app, &ctx, &commands, &shared, [THREE, ONE]);
+        draw(&mut app, &ctx);
+        assert!(shared_calls(&commands).is_empty(), "private until asked");
+        let state = panel(&app, &ctx);
+        fn session(app: &App) -> &Session {
+            &app.client.as_ref().unwrap().session
+        }
+        lock(&state).ask(session(&app), Read::Standard, "one");
+        let read = shared_calls(&commands);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].1, "/api/host/1/profiles/one/standard");
+        assert!(read[0].2.is_null());
+
+        let reviewed = json!({"baseRevision": "r", "action": "publish", "standard": {"fields": [], "mods": null}});
+        lock(&state).share(session(&app), reviewed.clone());
+        let saved = shared_calls(&commands);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].1, "/api/host/1/profiles/one/standard");
+        let body = saved[0].2.as_object().unwrap();
+        assert_eq!(body.len(), 5, "the host, a request id and what was reviewed, nothing else");
+        assert_eq!(body["hostId"], "stub-host");
+        let id = body["requestId"].as_str().unwrap();
+        assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        for part in ["baseRevision", "action", "standard"] {
+            assert_eq!(body[part], reviewed[part]);
+        }
+        // A refresh keeps waiting for the save's answer, and a failed save is not sent again.
+        lock(&state).read(session(&app));
+        assert!(lock(&state).wanted.values().any(|(read, _)| *read == Read::Share));
+        answer(&shared, &saved[0].0, Err("No answer".into()));
+        draw(&mut app, &ctx);
+        draw(&mut app, &ctx);
+        assert!(shared_calls(&commands).iter().all(|(_, _, body)| body.is_null()));
+        assert!(!lock(&state).wanted.values().any(|(read, _)| *read == Read::Share));
+
+        // An answer that comes after the host changed belongs to nothing here.
+        lock(&state).share(session(&app), reviewed.clone());
+        let late = shared_calls(&commands);
+        assert_eq!(late.len(), 1);
+        lock(&shared).host_id = Some("other-host".into());
+        draw(&mut app, &ctx);
+        assert!(lock(&state).wanted.is_empty());
+        answer(&shared, &late[0].0, Ok(json!({"version": 9})));
+        draw(&mut app, &ctx);
+        assert!(!lock(&shared).reads.keys().any(|key| key.starts_with(KEY)));
+        lock(&state).host = None;
+        lock(&state).share(session(&app), reviewed);
+        assert!(shared_calls(&commands).is_empty(), "nothing is sent to a host that isn't known");
+    }
+
+    #[test]
+    fn a_shared_review_asked_before_the_connection_dropped_is_not_shown_after_it() {
+        let ctx = egui::Context::default();
+        let operations = [ALL, &["standardRead", "standardSave"][..]].concat();
+        let (mut app, commands, shared) = host(&operations, ["/srv/one", "/srv/two"]);
+        opened(&mut app, &ctx, &commands, &shared, [THREE, ONE]);
+        let state = panel(&app, &ctx);
+        lock(&state).ask(&app.client.as_ref().unwrap().session, Read::Standard, "one");
+        let read = shared_calls(&commands);
+        assert_eq!(read.len(), 1);
+        lock(&shared).machine.conn = Conn::Stale { since: Instant::now() };
+        draw(&mut app, &ctx);
+        assert!(lock(&state).wanted.values().all(|(read, _)| *read != Read::Standard));
+        lock(&shared).machine.conn = Conn::Live;
+        answer(&shared, &read[0].0, Ok(json!({})));
+        draw(&mut app, &ctx);
+        assert!(!lock(&shared).reads.contains_key(&read[0].0), "the late answer is dropped");
+        assert!(shared_calls(&commands).is_empty(), "and nothing is read without a new click");
+    }
+
+    #[test]
+    fn cluster_ids_that_differ_only_in_case_are_one_cluster() {
+        let ctx = egui::Context::default();
+        let (mut app, commands, shared) = host(ALL, ["/srv/one", "/srv/two"]);
+        {
+            let mut view = lock(&shared);
+            view.settings.get_mut("two").unwrap()["settings"]["launch_and_map"]["cluster_id"] = json!("HOME");
+            view.generation += 1;
+        }
+        opened(&mut app, &ctx, &commands, &shared, [THREE, ONE]);
+        let state = panel(&app, &ctx);
+        let panel = lock(&state);
+        assert!(panel.targets.contains("two"));
+        assert!(panel.columns.len() == 2 && panel.columns[0].cluster == panel.columns[1].cluster);
+    }
+
+    #[test]
+    fn queued_rates_show_confirmed_disk_values_separately() {
+        let mut body = ini("one", THREE);
+        let file = &mut body["files"][FILES[1]];
+        file["waitingForNextStart"] = Value::Bool(true);
+        file["diskScalars"] = Value::String("[ServerSettings]\nXPMultiplier=1\n".into());
+        let files = served_ini("one", &body, &[]).unwrap();
+        let found = &files[1].lines.as_ref().unwrap().values().next().unwrap().found;
+        assert_eq!(found.next, ["3"]);
+        assert_eq!(found.disk, ["1"]);
+    }
+
+    #[test]
+    fn host_installation_tokens_group_aliases_and_refuse_unknown_roots() {
+        let (_, _, shared) = host(ALL, ["/srv/one", "/srv/two"]);
+        let mut columns = listed(&lock(&shared));
+        assert!(columns[0].sharing.is_empty());
+        let mut served = BTreeMap::new();
+        for id in ["one", "two"] {
+            let mut body = ini(id, THREE);
+            body["installationRevision"] = Value::Null;
+            assert!(served_ini(id, &body, &[]).is_err());
+            body["installationRevision"] = Value::String("a".repeat(64));
+            served.insert(id.into(), served_ini(id, &body, &[]));
+        }
+        share_aliases(&mut columns, &served);
+        assert_eq!(columns[0].sharing[0].0, "two");
+        assert_eq!(columns[1].sharing[0].0, "one");
     }
 
     const THREE: &str = "[ServerSettings]\nXPMultiplier=3\n";
@@ -1974,6 +2228,7 @@ mod tests {
             name: "K".into(),
             seen: None,
             want: Some("1".into()),
+            ordered: None,
         };
         let review = ["one", "two"].map(|id| ((id.to_owned(), key.clone()), change.clone()));
         let once = batches(&columns, review.clone().into_iter().collect());

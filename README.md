@@ -29,12 +29,16 @@ Ark Server Hub is a **free, open-source ARK: Survival Ascended server manager fo
 | Feature | What you can do |
 | --- | --- |
 | **Game settings** | Search for taming, breeding and harvesting rates. Filter by PvE or PvP, show only changed values, apply presets, reset settings or lock a page against edits. |
-| **INI editor** | Edit `Game.ini` and `GameUserSettings.ini` directly, import individual files, add custom sections and review which lines changed. |
+| **INI editor** | [Edit and inspect INI files](GUIDE.md#edit-an-ini-file), resolve outside changes against your draft, search large files and review earlier revisions. On the host, preview Windows-1252 conversion or check the next start. |
+| **Maps and DLCs** | [Configure expansion rules](GUIDE.md#configure-maps-and-dlcs), including Dragontopia shutdowns and limits. Disable the Hexagon Store from Launch options. |
+| **Breeding calculator** | Compare hatching, gestation, growth and imprint estimates for eight creatures before changing rates. |
 | **Game data** | Replace dinos, change crafting ingredients and stack sizes, and adjust player and dino stats. |
 | **Launch options** | Set the map, ports, passwords and extra launch arguments for each profile. Check the installed game build and verify server files. |
 | **CurseForge mods** | Browse by category, save favourites and revisit searches. Find mods on disk, set load order, switch mods on or off, use development mode and clean up unused files. |
 | **Mod collections** | Save a named set for other maps, copy mods between servers, import a list or server folder, and export a Markdown list for players. |
 | **ArkAPI on Windows** | Install, update or remove ArkAPI. Check download mirrors for your game build. [Start once without plugins](GUIDE.md#when-arkapi-cannot-start) only if your server can run safely without them. |
+| **Server plugins** | On the Windows host, [adopt existing ArkAPI plugins](GUIDE.md#manage-an-arkapi-plugin), review local ZIP updates, coordinate shared-map maintenance and export retained data. |
+| **Compare servers and check mods** | [Compare next-start settings and mod order](GUIDE.md#check-a-cluster-before-a-restart). Keep a private standard or publish selected values to the host. Warn by default or hold starts when all active mods disappear. |
 
 ### Updates, backups and scheduled events
 
@@ -48,17 +52,20 @@ Ark Server Hub is a **free, open-source ARK: Survival Ascended server manager fo
 | **Selective restore** | Search backups for a player or tribe. Recover one profile, a tribe, the world, tribute data or settings. Undo the last file restore or return to an earlier Hub configuration. |
 | **Scheduler** | Schedule world wipes, wild dino wipes, seasonal events, chat messages and console commands. Set your own warnings before maintenance. |
 | **Live settings** | Share rate profiles across maps, choose dino colours and run temporary overrides. After the initial restart, change supported rates live. The normal schedule resumes when an override ends. |
-| **Hub updates** | Review signed Windows updates, choose whether to include beta releases and decide when the desktop restarts. |
+| **Calendar and guide** | [Review the next seven days](GUIDE.md#plan-events-and-share-server-rules) in host time and export selected public rates, events and rules for players. |
+| **Backup testing** | Check archive integrity before restoring. Test an eligible ZIP on the host from a connected desktop or browser, or verify a downloaded copy locally. |
+| **Hub updates** | Review signed Windows updates, opt in to betas and decide when the desktop restarts. Use [Choose version](GUIDE.md#update-the-hub) to switch between compatible official releases from Beta 2 onward. |
 
 ### Monitoring, players and remote access
 
 | Feature | What you can do |
 | --- | --- |
-| **Server stats** | Compare player count, CPU and RAM over an hour, a day, a week or 30 days. Check uptime, ports and installation details. |
+| **Server stats** | Compare player count, CPU and RAM over an hour, a day, a week or 30 days. Check chart events, uptime, ports and installation details. Compare startup attempts with the last game-ready run. |
 | **Smart checks** | Find port conflicts, low disk space, overdue backups and missing prerequisites. Apply suggested fixes such as assigning new ports or setting up SteamCMD. |
 | **Server visibility** | Check the public server listing and official ARK network status. Copy a join address or hide your public address on screen. |
 | **Console and logs** | Follow live output and chat, browse log files, monitor events and connected players, and run saved commands. Use RCON over a private connection for servers outside the Hub. |
 | **Player history** | See who’s online. Search a server’s history by name or player ID to find visit counts and first and last connection dates. |
+| **All servers and Find survivor** | Search permitted maps by name or EOS ID. [Investigate a missing survivor](GUIDE.md#investigate-a-missing-survivor), check transfer clues and review a verified profile for recovery on stopped maps. |
 | **Bans and permissions** | Kick, ban or unban players, look up names for banned IDs, and manage each server’s whitelist and in-game administrators. |
 | **Discord bot** | Pick servers by name in slash commands, set permissions and keep a live status board in a channel. Run console presets and read replies in Discord. |
 | **Alerts** | Send crash notifications and reports of failed starts, updates or backups to Discord, Slack or Microsoft Teams. |
@@ -87,21 +94,39 @@ The Hub saves the files it replaces. If you picked the wrong survivor, stop the 
 <!-- /desktop-gallery -->
 
 <!-- release -->
-## Changes in v0.1.0-beta.3
+## Changes in v0.1.0-beta.4
 
-GitHub lists this build as Latest. The Hub still treats it as a beta. To update, open **App settings → General → App updates**, enable **Include test releases** and select **Check now**.
+Windows x64 · Test release
 
-On Windows, open **App updates → Choose version** to review a signed Hub release or return to Beta 2. Back up settings and data and stop local servers before reverting.
+Beta 4 lets you verify a backup and recover one survivor from a connected desktop or browser. It also helps you resolve conflicting INI edits and plan maintenance across maps that share an installation.
 
-On the Windows host, open **Backups → Remote copies** to send backups to a network folder, Amazon S3 or compatible storage. Keep the recovery passphrase somewhere you can reach if the host fails.
+### Before you update
 
-In **Game settings → Raw files**, use **Tools → Next start** to check what the Hub will write when the map starts. Press **Ctrl+I** on an INI key for its default and accepted values where available.
+- Back up your Hub settings, saves and external cluster folders. In App settings → General → App updates, enable Include test releases and select Check now. Update both host and desktop to use the new remote controls.
+- Finish queued edits before going back to an older Hub. Beta 4 can compress large protected drafts that older versions cannot read. Stop local servers and finish plugin changes before using Choose version.
+- If launch reports a non-UTF-8 INI, review the file in Game settings → Raw files on the host. Convert only if the Windows-1252 preview is correct. The Hub keeps a private copy of the original. Resolve uncertain characters before starting.
 
-Before a restart, [compare cluster settings and mods](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.3/GUIDE.md#check-a-cluster-before-a-restart) and review the last successful launch alongside performance events. A disappearing active mod list triggers a warning by default. You can enable a hold per server.
+### Recover a survivor and check backups
 
-[Search across maps and investigate a missing survivor](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.3/GUIDE.md#investigate-a-missing-survivor) using the account ID, transfer clues and backup evidence. Test an archive before choosing a manual restore.
+- In Players → Find survivor, search by EOS ID. Check the map, account, archive and exact profile before approving recovery. Stop the affected maps. Undo requires unchanged evidence, so decide before playing or saving the character. Check tribe membership in game. Older hosts may show unknown cluster membership.
+- Test an eligible ZIP on the host without extracting it into live saves. Follow progress, cancel the test or check a failed result. The connected desktop tracks the restore job. If the connection drops, check the original job before retrying.
+- Remote copies shows the last confirmed upload and skipped automatic copies per server. Re-save an existing folder destination while the correct drive or share is connected to enable folder identity checks. Keep a separate copy until you have tested recovery on your storage.
+- Restricted operators see only permitted profiles. Shared saves and risky actions need the appropriate control permissions. Linux hosts built from source can grant listing, verification, download, restore, pruning and wipe separately. Treat downloaded ZIPs as private. This release includes Windows binaries and source code.
 
-[Check the event calendar, estimate breeding times and export a community guide](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.3/GUIDE.md#plan-events-and-share-server-rules). Update both host and desktop to use the new remote controls.
+### Review settings and launch changes
+
+- In Raw files, compare the original, your draft and the current file. Resolve conflicts individually. Page through search results, jump between changes and edit parts of very long lines. Large edits may require a checkpoint. Connected history shows supported settings only.
+- Choose individual preset changes. Inspect the source and tested build of a setting where known. A saved value alone cannot confirm its effect in game.
+- Compare disk settings, queued edits and mod order. Keep a cluster standard private or explicitly share selected values and accepted differences with other authorised operators on the host.
+- Review changed mods on a manual start and choose Back up first or Continue once. Warnings are the default. The optional hold still blocks automatic starts if all active mods disappear. Server stats separates game readiness, RCON and plugin load evidence and keeps startup events on the history chart.
+
+### Maintain Windows plugins and plan events
+
+- On the Windows host, Server plugins distinguishes installed, enabled and observed loads. Review package changes and data size. Maintenance can save and stop shared maps gracefully, then restart the approved maps in sequence. After an exit request, cancelling can leave maps stopped.
+- Export and verify a removed plugin’s recovery copy before deleting retained data. Back up publisher databases separately before changing versions. Supply trusted plugin ZIPs yourself. Direct downloads remain disabled pending package and migration checks.
+- Calendar flags overlapping work on shared installations. Review the public fields before exporting a guide as Markdown, Discord messages or HTML. Breeding results are estimates and flag uncertain imprint boundaries.
+
+[Recovery guide](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.4/GUIDE.md#investigate-a-missing-survivor) · [INI editing](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.4/GUIDE.md#edit-an-ini-file) · [Plugin maintenance](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.4/GUIDE.md#manage-an-arkapi-plugin) · [Full comparison](https://github.com/Lisood/ark-server-hub/compare/v0.1.0-beta.3...v0.1.0-beta.4)
 <!-- /release -->
 
 [Release history](CHANGELOG.md)

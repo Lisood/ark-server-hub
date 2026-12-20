@@ -17,6 +17,103 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+// Drafts never enter the review, exception or publish models.
+fn draft_value(setting: &crate::catalog::Setting, text: &str) -> String {
+    use crate::catalog::Kind;
+    if text.len() > 256 * 1024 {
+        return "Open the editor to review this large draft.".into();
+    }
+    let mut in_section = false;
+    let mut found = None;
+    for line in crate::ini::rows(text) {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_section = line
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|section| section.eq_ignore_ascii_case(setting.section));
+        } else if in_section {
+            let Some((name, value)) = line.split_once('=') else { continue };
+            if !name.trim().eq_ignore_ascii_case(setting.key) {
+                continue;
+            }
+            if found.replace(value.trim()).is_some() {
+                return "Repeated key. Review the draft in the editor.".into();
+            }
+        }
+    }
+    let Some(raw) = found else { return "Not set".into() };
+    let value = match setting.kind {
+        Kind::Bool => match raw.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => Some("True".into()),
+            "false" | "no" | "0" => Some("False".into()),
+            _ => None,
+        },
+        Kind::Int => raw.parse::<i64>().ok().map(|n| n.to_string()),
+        Kind::Float => raw.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.to_string()),
+        Kind::Text => None,
+    };
+    value
+        .filter(|_| !settings_file::is_secret(setting.key, raw))
+        .unwrap_or_else(|| "Cannot compare this value safely.".into())
+}
+
+impl App {
+    fn comparison_context(&self, ui: &mut Ui, id: &str, setting: &crate::catalog::Setting) {
+        use crate::web::calendar;
+        let rate = calendar::RATES.iter().any(|(_, key)| setting.key.eq_ignore_ascii_case(key));
+        if rate {
+            let delivered = if let Some(link) = self.client.as_ref() {
+                let view = lock(&link.session.view);
+                (view.machine.conn.is_live() && view.servers.iter().any(|s| s.id == id && s.state == "running"))
+                    .then(|| view.schedule.profiles.get(id)?.1["deliveredRates"][setting.key].as_f64())
+                    .flatten()
+                    .filter(|v| v.is_finite() && *v >= 0.)
+            } else {
+                let config = self.engine.config();
+                config
+                    .servers
+                    .iter()
+                    .position(|s| s.endpoint == id)
+                    .and_then(|i| calendar::delivered(self.engine.live().get(i), setting.key))
+            };
+            match delivered {
+                Some(value) => ui.label(format!("Last confirmed delivery: {value}. In-game effect unverified.")),
+                None => ui.colored_label(MUTED, "No confirmed live delivery for this rate."),
+            };
+        }
+        if self.locked || setting.kind == crate::catalog::Kind::Text || settings_file::is_secret(setting.key, "") {
+            return;
+        }
+        let remote = |read: bool| {
+            let link = self.client.as_ref()?;
+            let view = lock(&link.session.view);
+            let draft = view.ini_draft(id, setting.file)?;
+            if !view.machine.conn.is_live() || view.host_id.as_deref() != Some(draft.host_id.as_str()) {
+                return None;
+            }
+            let text = draft.value.as_str()?;
+            Some(if read { draft_value(setting, text) } else { String::new() })
+        };
+        let local = self
+            .client
+            .is_none()
+            .then(|| self.settings.comparison_draft(id, setting.file))
+            .flatten();
+        if local.is_some() || remote(false).is_some() {
+            ui.push_id((id, setting.file, setting.section, setting.key), |ui| {
+                ui.collapsing("Compare unsaved draft", |ui| {
+                    let Some(value) = local.map(|text| draft_value(setting, text)).or_else(|| remote(true)) else {
+                        return;
+                    };
+                    ui.label(format!("Draft only: {value}"));
+                    ui.colored_label(MUTED, "Excluded from next start, shared standards and changes to review.");
+                });
+            });
+        }
+    }
+}
+
 const GAP: f32 = 8.0;
 const NARROWEST_CELL: f32 = 120.0;
 /// The space kept clear at each end of a row, inside its band.
@@ -127,7 +224,7 @@ fn sharing_conflict(name: &str) -> String {
 /// What a click asks for, done once the window has been drawn.
 enum Act {
     Refresh,
-    OpenSettings(String),
+    OpenSettings(String, Option<&'static str>),
     OpenLists,
     CopyMods(String),
     Allow(usize, usize, bool),
@@ -181,10 +278,20 @@ fn apply(engine: &Arc<Engine>, batches: &[Batch]) -> Vec<Outcome> {
             }
             let count = plural(changes.len(), "setting");
             let running = engine.state_of(index).is_some_and(|state| state != RunState::Stopped);
-            let written = settings_file::edit_file_with(engine, index, &server, file, batch.unlocked, false, &|| {}, &|| {}, |old, _| {
-                let old = old.map_err(|error| format!("{file} couldn't be read: {error}"))?;
-                model::revise(old, file, &changes, &repeatable)
-            });
+            let written = settings_file::edit_file_with(
+                engine,
+                index,
+                &server,
+                file,
+                batch.unlocked,
+                settings_file::EditSource::Direct,
+                &|| {},
+                &|| {},
+                |old, _| {
+                    let old = old.map_err(|error| format!("{file} couldn't be read: {error}"))?;
+                    model::revise(old, file, &changes, &repeatable)
+                },
+            );
             let name = &server.name;
             out.push(match written {
                 Ok(_) if running => Outcome {
@@ -397,9 +504,13 @@ fn grid(
             });
         }
     });
+    // Fit whole rows in the visible part of the outer workspace.
+    let stride = height + ui.spacing().item_spacing.y;
+    let space = (ui.clip_rect().bottom() - ui.cursor().min.y - GAP).min(300.);
+    let visible = (space / stride).floor().max(3.);
     egui::ScrollArea::vertical()
         .id_salt(id)
-        .max_height(300.0)
+        .max_height(visible * stride - ui.spacing().item_spacing.y)
         .auto_shrink([false, true])
         .show_rows(ui, height, rows.len(), |ui, range| {
             for (place, &row) in range.clone().zip(&rows[range]) {
@@ -623,7 +734,7 @@ fn compared_cluster(sources: &[model::Source], reference: &str, targets: &BTreeS
     let cluster = launch::effective(&sources[0].server).cluster_id;
     if sources[1..]
         .iter()
-        .all(|s| targets.contains(&s.server.endpoint) && launch::effective(&s.server).cluster_id == cluster)
+        .all(|s| targets.contains(&s.server.endpoint) && launch::effective(&s.server).cluster_id.eq_ignore_ascii_case(&cluster))
     {
         cluster
     } else {
@@ -734,7 +845,7 @@ impl App {
         config
             .servers
             .iter()
-            .filter(|s| !s.endpoint.is_empty() && s.endpoint != endpoint && launch::effective(s).cluster_id == own)
+            .filter(|s| !s.endpoint.is_empty() && s.endpoint != endpoint && launch::effective(s).cluster_id.eq_ignore_ascii_case(&own))
             .map(|s| s.endpoint.clone())
             .collect()
     }
@@ -875,7 +986,9 @@ impl App {
     fn compare_settings(&self, ui: &mut Ui, panel: &mut Panel, found: &Compared, acts: &mut Vec<Act>) {
         let profiles = &found.profiles;
         for profile in profiles {
-            for problem in (0..FILES.len()).filter_map(|file| profile.problem(file)) {
+            let mut problems = (0..FILES.len()).filter_map(|file| profile.problem(file)).collect::<Vec<_>>();
+            problems.dedup();
+            for problem in problems {
                 ui.colored_label(BAD, format!("{}: {problem}", profile.name));
             }
         }
@@ -972,6 +1085,7 @@ impl App {
             }
             if let Some(setting) = row.setting {
                 ui.colored_label(MUTED, setting.default_label());
+                self.comparison_context(ui, &profile.endpoint, setting);
             }
             if !profile.sharing.is_empty() {
                 ui.colored_label(WARN, format!("This file is shared with {}.", profile.sharing.join(", ")));
@@ -1014,7 +1128,7 @@ impl App {
                     acts.push(Act::ReviewRow(at));
                 }
                 if ui.button("Open its settings").clicked() {
-                    acts.push(Act::OpenSettings(profile.endpoint.clone()));
+                    acts.push(Act::OpenSettings(profile.endpoint.clone(), row.setting.map(|s| s.key)));
                 }
                 if row.cells.iter().flatten().any(|found| found.list) && ui.button("Copy lists").clicked() {
                     acts.push(Act::OpenLists);
@@ -1045,13 +1159,23 @@ impl App {
                                 if ui.button("Remove").clicked() {
                                     acts.push(Act::Unreview(id.clone()));
                                 }
-                                let text = format!(
-                                    "{}: {} changes from {} to {}",
-                                    profile.name,
-                                    change.name,
-                                    shown(&change.seen),
-                                    shown(&change.want)
-                                );
+                                let text = if let Some([seen, want]) = &change.ordered {
+                                    let sequence = |values: &[String]| if values.is_empty() { "Not set".into() } else { values.join(", ") };
+                                    format!(
+                                        "{}: Replace all engram points in level order\nCurrent: {}\nAfter applying: {}",
+                                        profile.name,
+                                        sequence(seen),
+                                        sequence(want)
+                                    )
+                                } else {
+                                    format!(
+                                        "{}: {} changes from {} to {}",
+                                        profile.name,
+                                        change.name,
+                                        shown(&change.seen),
+                                        shown(&change.want)
+                                    )
+                                };
                                 ui.label(text);
                                 if !profile.sharing.is_empty() {
                                     ui.colored_label(WARN, format!("Also changes {}", profile.sharing.join(", ")));
@@ -1239,9 +1363,12 @@ impl App {
                 panel.outcomes.clear();
                 panel.read(&self.engine, ctx);
             }
-            Act::OpenSettings(endpoint) => {
+            Act::OpenSettings(endpoint, key) => {
                 if let Some(index) = place(self, &endpoint) {
                     if self.open_server_at(index, Some((Page::GameSettings, 0))) {
+                        if let Some(key) = key {
+                            self.settings.focus_compared_setting(key);
+                        }
                         panel.open = false;
                     }
                 }
@@ -1279,7 +1406,7 @@ impl App {
                 panel.review.remove(&id);
             }
             Act::Allow(at, target, on) => self.accept_difference(panel, ctx, at, target, on),
-            Act::Apply => self.apply_review(panel, ctx),
+            Act::Apply => self.apply_comparison_review(panel, ctx),
             Act::Requirements => {
                 let Some(found) = &panel.found else { return };
                 let files: Vec<u64> = found.profiles.iter().flat_map(Profile::files).collect();
@@ -1327,7 +1454,7 @@ impl App {
         panel.allowing = Some(worker(ctx, move || model::save_allowed(&allowed_path(), &item, on, &servers)));
     }
 
-    fn apply_review(&self, panel: &mut Panel, ctx: &egui::Context) {
+    fn apply_comparison_review(&self, panel: &mut Panel, ctx: &egui::Context) {
         if self.locked || panel.applying.is_some() || panel.review.is_empty() {
             return;
         }
@@ -1499,6 +1626,19 @@ mod tests {
             "two readings of one file are never settled by a guess"
         );
         assert_eq!(on_disk(&app, 1), texts[1]);
+    }
+
+    #[test]
+    fn draft_projection_is_scalar_only_and_never_guesses_at_ambiguous_values() {
+        let xp = crate::catalog::all().iter().find(|s| s.key == "XPMultiplier").unwrap();
+        assert_eq!(
+            draft_value(xp, "[Other]\nXPMultiplier=1\r[ServerSettings]\rxpmultiplier=2.50"),
+            "2.5"
+        );
+        assert_eq!(draft_value(xp, "[Other]\nXPMultiplier=4"), "Not set");
+        assert!(draft_value(xp, "[ServerSettings]\nXPMultiplier=1\nxpmultiplier=3").contains("Repeated"));
+        assert!(!draft_value(xp, "[ServerSettings]\nXPMultiplier=private").contains("private"));
+        assert!(draft_value(xp, &"a".repeat(256 * 1024 + 1)).contains("large draft"));
     }
 
     #[test]

@@ -346,6 +346,8 @@ const CHECK = {
 };
 // Older Hubs only tell us the access level when they refuse an action.
 let watchOnly = '';
+let operatorStandards = false;
+let backupDownload = false;
 const LABELS = { start: 'Start', update: 'Update', stop: 'Stop', restart: 'Restart', kill: 'Force stop', cancel: 'Cancel countdown' };
 // The Hub answers these paths directly. Never replay an authenticated
 // command through a redirect or use cached state for an admission decision.
@@ -736,6 +738,7 @@ function signOut(message) {
   cancelListRequest();
   clearList();
   watchOnly = '';
+  backupDownload = false;
   setStale(true);
   password = '';
   pw.value = '';
@@ -1127,6 +1130,8 @@ async function load() {
   if (request.followUp) return load();
   wait = BASE;
   const access = r.headers?.get('X-Hub-Access');
+  operatorStandards = r.headers?.get('X-Hub-Standard') === 'read';
+  backupDownload = r.headers?.get('X-Hub-Backup-Download') === 'yes';
   if (access === 'watch') setAccess('Watch only. You can view servers, players and history. To make changes, disconnect and use a key with Control access.');
   else if (access === 'control') setAccess('');
   if (!login.hidden) {

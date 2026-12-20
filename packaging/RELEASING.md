@@ -26,6 +26,37 @@ The two public keys live in `packaging/release-keys`. The signer reads the encry
 
 The README shows the first entry. The publisher takes the same text from the signed source archive for the GitHub draft. If a change is needed, update the source and rebuild before signing.
 
+### Account for every feature
+
+The release owner keeps one working table outside the public package. Start it when the first change lands. The reviewer checks it again after the last fix, including any fixes made during signing or draft review.
+
+| Planned or discovered change | Entry point and result | Where it works and default | Evidence at candidate revision | Decision and public note |
+| --- | --- | --- | --- | --- |
+| Example, disappearing mods | Mods → Hold starts and restarts if all active mods disappear | Per server, warns by default | Record the revision, warn and hold tests, and the result of a second start after approval | Shipped with opt-in hold. Mention the data-loss risk and one-start exception. |
+
+1. Start with the plan, outstanding review decisions and changes since the previous **public** tag. In the public checkout, run `git diff --stat <previous-tag> <candidate-sha>` and `git diff --name-status <previous-tag> <candidate-sha>`. Check newly added files, settings catalogues, platform flags, defaults, UI labels, API routes, installers and recovery behaviour. A single import can contain several features. Repeat the comparison for any commits after the first candidate.
+2. Give every planned item and every extra user-facing change a row. Mark it **shipped**, **limited**, **deferred** or **removed**. Record verification separately as source review, automated test, live test or unverified. A successful archive check only establishes what the verifier measured. Record a game load separately. Escalate any unmet release gate for an explicit decision.
+3. Trace each action from its visible control to the handler in the candidate. Check the local desktop, connected desktop, browser and host API separately. Record operating system, supported package, required role, default, opt-in behaviour and older-host limits. Confirm disabled features have a clear boundary in the notes. Check the actual downloadable packages before promising platform support.
+4. Match each shipped or limited row to a specific bullet. Record a reason for omissions such as internal refactoring. Put deferred work in the follow-up list with a next test or decision. A second reviewer should be able to find each advertised action in the candidate and each new user-facing action in the notes.
+
+### Write for the server owner
+
+Lead with platform, who should update and any action needed before restarting. Group changes by task and distinguish additions, changed defaults, fixes and removals. For each bullet name the control, what it does, and the most important limit or risk. For example, “In Players → Find survivor, enter an EOS ID to compare transfer clues and backup candidates. The search is read-only. Restore separately after reviewing the map and archive.”
+
+Use [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) for the human-facing summary. Use [GitHub’s generated notes](https://docs.github.com/en/repositories/releasing-projects-on-github/automatically-generated-release-notes) to cross-check merged pull requests and contributors. Link the full tag comparison at the end. Keep internal plans, test paths, credentials and unpublished work out of the public text.
+
+- Use `###` subheadings inside a version. The [extractor](../tools/release_docs.py) stops at the next `## ` heading, even when it was meant as a subsection.
+- Keep the body, including the install link, below 20 KiB in UTF-8. The [updater](../src/appupdate.rs) limits the text and the [desktop](../src/ui/title_bar.rs) displays it as plain text. Use short paragraphs and bullets. Put links last. Check both the GitHub rendering and the plain text.
+- Use `###` for subheadings inside release notes. The release check validates inline HTTPS links, version-pinned project documents and their headings against the candidate, and the comparison range against the two latest entries. Open each link from the draft after tagging to check the rendered headings, comparison and external destinations.
+- Where development and publication use separate checkouts, carry the approved entry and feature list into both before signing. Compare the generated sections. The sync check verifies matching text and version within one checkout. It cannot detect a missing feature or drift across checkouts.
+
+### Check the release and handle corrections
+
+1. Record the public tag, commit, signed manifest revision and intended update channel. Follow [Draft and review](#draft-and-review). Compare the draft body with the top entry in the source ZIP plus the install link appended by the [publisher](../tools/sign_release.py). Verify the tag still resolves to the signed revision. Reconcile every late change before publishing.
+2. Record the draft’s prerelease and Latest choices separately from the Hub channel. The publisher requests a prerelease for a suffixed version. The Hub still treats a beta suffix as a test release even if someone changes GitHub’s label.
+3. After publication, read the public release, check the default-branch README and changelog, and compare downloaded asset digests with the signed checksums. Record the reviewer, date, release URL, revision and evidence. Test the update from the previous supported package.
+4. For a published wording error, prepare a dated correction in current documentation and a matching release description for approval. Keep the tag and signed downloads intact. Preserve the original release date and explain which text changed in the review record. Follow [GitHub’s release editing guidance](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository) when authorised. Verify the public body after editing. If a change requires new packaged content or code, use a new version and sign it through the full process.
+
 ## Before a release
 
 Use a fresh version greater than any public release in its channel. Match `Cargo.toml`, `Cargo.lock` and the display strings in `assets/app.rc`. The fixed Windows version fields and `assets/app.manifest` use the three core numbers followed by zero. Use file flags `0x2` for prereleases and `0x0` for stable builds. The tag is `v` plus the exact Cargo version. A prerelease suffix such as `-beta.1` keeps the release off the stable channel. Commit the reviewed files and check that the checkout is clean. Run the [build and test checks](../CONTRIBUTING.md#building) and these commands from the repository root.

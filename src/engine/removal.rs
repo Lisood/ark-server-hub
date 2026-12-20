@@ -210,6 +210,7 @@ impl Engine {
         {
             return Err("Stop the game before moving its folder".into());
         }
+        let stores = plugin_stores_inside(&server.folder, &snapshot)?;
         if !claim.still_covers(Path::new(&server.folder)) || !claim.still_covers(Path::new(target)) {
             return Err("The old or new folder's physical location changed".into());
         }
@@ -278,15 +279,46 @@ impl Engine {
                 "The folder moved, but the move record couldn't be cleared. Restart the app to retry recovery: {e}"
             ));
         }
+        // The rename keeps Win64's identity, so each store must read exactly as it did.
+        for (old, before) in stores {
+            let verified = moved_path(&old.to_string_lossy(), &server.folder, target)
+                .ok_or_else(|| "Its new location could not be worked out.".to_string())
+                .and_then(|new| crate::plugins::lifecycle_guard(Path::new(&new)))
+                .and_then(|store| match store {
+                    Some(store) if store.state == before => Ok(()),
+                    _ => Err("It no longer matches what was there before the move.".into()),
+                });
+            if let Err(why) = verified {
+                self.toast_error(format!(
+                    "The folder moved, but its plugin store needs a review on Server plugins before starting. {why}"
+                ));
+            }
+        }
         Ok(())
     }
 
     /// Removes a stopped server. Its files stay: `prepare_install_deletion` and `complete_install_deletion` take those too.
     pub fn delete_server(&self, index: usize) {
         let Some(server) = self.server(index) else { return };
-        if let Err(why) = self.remove_captured_server(index, &server).map(|()| self.save()) {
-            self.toast_error(why);
+        let removed = self.last_profile_store(&server).and_then(|retained| {
+            self.remove_captured_server(index, &server)?;
+            self.save();
+            Ok(retained)
+        });
+        match removed {
+            Ok(true) => self.toast(STORE_RETAINED),
+            Ok(false) => {}
+            Err(why) => self.toast_error(why),
         }
+    }
+
+    /// Keeping the files of the last profile on an install keeps its plugin store too, which is true
+    /// here. An unfinished plugin change refuses, as only a listed profile can repair it.
+    fn last_profile_store(&self, server: &Server) -> Result<bool, String> {
+        if server.folder.trim().is_empty() || self.on_install(&server.folder).len() > 1 {
+            return Ok(false);
+        }
+        crate::plugins::retained_store(&server.win64())
     }
 
     pub(crate) fn prepare_install_deletion(&self, server: &Server) -> Result<PreparedDeletion, String> {
@@ -300,6 +332,9 @@ impl Engine {
         // Asked again just before deleting; asked here too so a preview refuses at once.
         #[cfg(target_os = "linux")]
         if let Some(why) = linux_install_in_use(server) {
+            return Err(format!("The install can't be deleted because {why}"));
+        }
+        if let Some(why) = plugin_deletion_blocker(server) {
             return Err(format!("The install can't be deleted because {why}"));
         }
         Ok(PreparedDeletion {
@@ -360,6 +395,10 @@ impl Engine {
                 if let Some(why) = linux_install_in_use(&server) {
                     return kept(format!("The install was kept because {why}"));
                 }
+                // Asked last and released at once: the lock is a file inside the folder being deleted.
+                if let Some(why) = plugin_deletion_blocker(&server) {
+                    return kept(format!("The install was kept because {why}"));
+                }
                 if !claim.still_covers(folder) || !crate::paths::FileId::directory(folder).is_ok_and(|id| id == identity) {
                     return kept("The install was kept because its physical location or identity changed".into());
                 }
@@ -388,6 +427,13 @@ impl Engine {
     /// Removes a stopped server identified by its permanent `endpoint`, keeping its files on disk.
     /// Persists settings when saving is enabled, and returns the removed list index.
     pub(crate) fn remove_profile_by_endpoint(&self, endpoint: &str) -> Result<usize, String> {
+        let server = {
+            let config = self.config();
+            let index = endpoint_index(&config, endpoint).ok_or(LIST_MOVED)?;
+            config.servers[index].clone()
+        };
+        // Read with nothing held. The removal below finds the endpoint again.
+        let retained = self.last_profile_store(&server)?;
         let index = {
             let mut config = self.config();
             let index = endpoint_index(&config, endpoint).ok_or(LIST_MOVED)?;
@@ -396,6 +442,9 @@ impl Engine {
             index
         };
         self.save();
+        if retained {
+            self.toast(STORE_RETAINED);
+        }
         Ok(index)
     }
 
@@ -454,6 +503,14 @@ impl Engine {
                 "Set a shared cluster folder under Launch options first, so cluster data stays where the other servers expect it".into(),
             );
         }
+        let profiles = self.config().servers.clone();
+        if transfer::other_volume(&server.folder, target) {
+            if let Some(why) = copying_move_store_blocker(&server, &profiles) {
+                return Err(why);
+            }
+        } else {
+            plugin_stores_inside(&server.folder, &profiles)?;
+        }
         {
             let live = self.live();
             for &(i, _) in &listed {
@@ -498,6 +555,7 @@ impl Engine {
             config.servers[index].clone()
         };
         if !delete_files {
+            self.last_profile_store(&server)?;
             return Ok((0, None));
         }
         let prepared = self.prepare_install_deletion(&server)?;
@@ -550,6 +608,132 @@ impl Engine {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+const STORE_RETAINED: &str = "Its plugin store stays in Win64/.hub-plugins with its files. Add the folder again to manage those plugins.";
+
+/// The plugin store in `server`'s Win64, locked and verified for work on the whole install. None
+/// without an install folder or a store. An unfinished plugin change, or any doubt, refuses.
+pub(super) fn plugin_store_guard(server: &Server) -> Result<Option<crate::plugins::Lifecycle>, String> {
+    if server.folder.trim().is_empty() {
+        return Ok(None);
+    }
+    crate::plugins::lifecycle_guard(&server.win64())
+}
+
+/// Why a copying move of `server` would lose its plugin store, if it would: the copy leaves Win64's
+/// Hub folders out and then deletes the source. `transfer::prepare_move_server` must ask this too.
+pub(super) fn copying_move_store_blocker(server: &Server, profiles: &[Server]) -> Option<String> {
+    match plugin_stores_inside(&server.folder, profiles) {
+        Ok(stores) if stores.is_empty() => None,
+        Ok(_) => Some(
+            "This install has a Hub plugin store, which only moves with its folder on the same drive. Choose a folder on this drive".into(),
+        ),
+        Err(why) => Some(why),
+    }
+}
+
+/// Each unique Win64 directory inside `folder` (resolved through physical folder aliases such as
+/// junctions or symlinks), anchored under `folder` when physically inside it so a same-volume
+/// rename can map each store into the destination.
+fn candidate_win64s_inside(folder: &str, profiles: &[Server]) -> Result<Vec<PathBuf>, String> {
+    if folder.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = Path::new(folder);
+    let root_resolved = crate::paths::resolve(root).map_err(|error| format!("Could not resolve {}: {error}", root.display()))?;
+    let root_real = crate::paths::Real::from_resolved(&root_resolved);
+    let root_parts = root_resolved.components().count();
+
+    let mut seen_real: Vec<crate::paths::Real> = Vec::new();
+    let mut seen_raw: Vec<PathBuf> = Vec::new();
+    let mut found = Vec::new();
+    let mut push_unique = |win64: PathBuf| {
+        match crate::paths::Real::of(&win64) {
+            Ok(real) => {
+                if seen_real.contains(&real) {
+                    return;
+                }
+                seen_real.push(real);
+            }
+            Err(_) => {
+                if seen_raw.contains(&win64) {
+                    return;
+                }
+                seen_raw.push(win64.clone());
+            }
+        }
+        found.push(win64);
+    };
+
+    // Always inspect the moved root itself, even when profile paths have already been rewritten.
+    push_unique(root.join("ShooterGame").join("Binaries").join("Win64"));
+
+    for profile in profiles {
+        if profile.folder.trim().is_empty() {
+            continue;
+        }
+        let profile_path = Path::new(&profile.folder);
+        let lexical = contains_folder(root, profile_path);
+        match crate::paths::resolve(profile_path) {
+            Ok(resolved) => {
+                let profile_real = crate::paths::Real::from_resolved(&resolved);
+                if profile_real.within(&root_real) {
+                    let relative: PathBuf = resolved.components().skip(root_parts).collect();
+                    let anchored = if relative.as_os_str().is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        root.join(relative)
+                    };
+                    push_unique(anchored.join("ShooterGame").join("Binaries").join("Win64"));
+                } else if lexical {
+                    push_unique(profile.win64());
+                }
+            }
+            Err(error) => {
+                if lexical {
+                    push_unique(profile.win64());
+                } else {
+                    let under_root = profile_path
+                        .ancestors()
+                        .skip(1)
+                        .find_map(|ancestor| crate::paths::Real::of(ancestor).ok())
+                        .is_some_and(|ancestor| ancestor.within(&root_real));
+                    if under_root {
+                        return Err(format!("Could not verify plugin store for {}: {error}", profile.name));
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Each plugin store inside `folder` with how it read, checked under its lock and released again:
+/// Windows cannot rename a folder with an open file beneath it. The held profiles keep this Hub's
+/// plugin changes out until the move ends.
+fn plugin_stores_inside(folder: &str, profiles: &[Server]) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut stores = Vec::new();
+    for win64 in candidate_win64s_inside(folder, profiles)? {
+        if let Some(store) = crate::plugins::lifecycle_guard(&win64)? {
+            stores.push((win64, store.state));
+        }
+    }
+    Ok(stores)
+}
+
+/// Why deleting `server`'s install would take plugin data nobody agreed to lose, if it would.
+// shortcut: refuses outright, as a prepared deletion carries no separate consent for plugin data.
+// Upgrade when the removal dialog and the host API confirm that on their own.
+fn plugin_deletion_blocker(server: &Server) -> Option<String> {
+    match plugin_store_guard(server) {
+        Ok(Some(store)) if !store.managed.is_empty() => Some(format!(
+            "its plugin store still holds data for {} managed plugin(s). Remove the server and keep its files instead",
+            store.managed.len()
+        )),
+        Ok(_) => None,
+        Err(why) => Some(format!("its plugin store could not be verified. {why}")),
     }
 }
 
@@ -638,6 +822,156 @@ fn unlink_at(dir: &impl std::os::fd::AsRawFd, name: &std::ffi::OsStr, directory:
 mod tests {
     use super::*;
     use crate::paths::TestDir;
+
+    // The Steam update takes this same guard before SteamCMD or the copy touches the install.
+    #[test]
+    fn an_unfinished_plugin_change_refuses_whole_install_work_and_no_store_needs_no_win64() {
+        let root = TestDir::new("hub-plugin-store-guard");
+        let server = Server {
+            folder: root.join("install").to_string_lossy().into_owned(),
+            ..Server::default()
+        };
+        assert!(plugin_store_guard(&Server::default()).unwrap().is_none());
+        assert!(plugin_store_guard(&server).unwrap().is_none(), "a fresh install has no Win64 yet");
+        assert!(plugin_deletion_blocker(&server).is_none());
+        let store = server.win64().join(".hub-plugins");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("intent.json"), b"interrupted").unwrap();
+        let refused = plugin_store_guard(&server).unwrap_err();
+        assert!(refused.contains("unfinished plugin change"), "{refused}");
+        assert!(plugin_deletion_blocker(&server).is_some());
+        assert!(plugin_stores_inside(&server.folder, std::slice::from_ref(&server)).is_err());
+        assert_eq!(fs::read(store.join("intent.json")).unwrap(), b"interrupted");
+    }
+
+    #[test]
+    fn last_profile_preview_refuses_same_pending_journal_as_execution() {
+        let root = TestDir::new("hub-preview-last-journal");
+        let install = root.join("install");
+        fs::create_dir_all(install.join("ShooterGame")).unwrap();
+        let make = |name: &str, endpoint: &str| Server {
+            name: name.into(),
+            endpoint: endpoint.into(),
+            folder: install.to_string_lossy().into_owned(),
+            ..Server::default()
+        };
+        let first = make("First", "ep-1");
+        let second = make("Second", "ep-2");
+        let journal = first.win64().join(".hub-plugins").join("intent.json");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, b"interrupted").unwrap();
+
+        let engine = Engine::new(
+            Config {
+                servers: vec![first, second],
+                no_save: true,
+                ..Config::default()
+            },
+            false,
+        );
+        // Another profile still shares the install, so both preview and removal succeed.
+        assert_eq!(engine.preview_remove_by_endpoint("ep-1", false), Ok((0, None)));
+        assert_eq!(engine.remove_profile_by_endpoint("ep-1"), Ok(0));
+
+        // Now ep-2 is the last profile on this install: preview and execution refuse identically.
+        let preview_err = engine.preview_remove_by_endpoint("ep-2", false).unwrap_err();
+        let exec_err = engine.remove_profile_by_endpoint("ep-2").unwrap_err();
+        assert!(preview_err.contains("unfinished plugin change"), "{preview_err}");
+        assert_eq!(preview_err, exec_err);
+        assert_eq!(engine.config().servers.len(), 1);
+        assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+
+        // Clearing the journal allows both preview and execution while leaving the store behind.
+        fs::remove_file(&journal).unwrap();
+        assert_eq!(engine.preview_remove_by_endpoint("ep-2", false), Ok((0, None)));
+        assert_eq!(engine.remove_profile_by_endpoint("ep-2"), Ok(0));
+    }
+
+    #[test]
+    fn plugin_stores_inside_resolves_physical_aliases_and_deduplicates() {
+        let root = TestDir::new("hub-plugin-store-alias");
+        let outer = root.join("outer");
+        let nested = outer.join("nested");
+        let outside = root.join("outside");
+        fs::create_dir_all(nested.join("ShooterGame").join("Binaries").join("Win64")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let alias_outer = root.join("alias-outer");
+        let alias_nested = root.join("alias-nested");
+        let make_alias = |link: &Path, target: &Path| -> bool {
+            #[cfg(windows)]
+            {
+                crate::paths::junction(link, target)
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                let _ = (link, target);
+                false
+            }
+        };
+        let remove_alias = |link: &Path| {
+            #[cfg(windows)]
+            let _ = fs::remove_dir(link);
+            #[cfg(unix)]
+            let _ = fs::remove_file(link);
+        };
+        let has_outer_alias = make_alias(&alias_outer, &outer);
+        let has_nested_alias = make_alias(&alias_nested, &nested);
+
+        let outer_str = outer.to_string_lossy().into_owned();
+        let slash_variant = format!("{}/", outer_str.replace('\\', "/"));
+        let server_at = |name: &str, folder: String| Server {
+            name: name.into(),
+            folder,
+            ..Server::default()
+        };
+        let outer_server = server_at("Outer", outer_str.clone());
+        let slash_server = server_at("Slash", slash_variant);
+        let outside_server = server_at("Outside", outside.to_string_lossy().into_owned());
+
+        let mut same_root_profiles = vec![slash_server, outer_server.clone(), outside_server];
+        if has_outer_alias {
+            same_root_profiles.insert(0, server_at("AliasOuter", alias_outer.to_string_lossy().into_owned()));
+        }
+        let candidates = candidate_win64s_inside(&outer_str, &same_root_profiles).unwrap();
+        assert_eq!(candidates, vec![outer.join("ShooterGame").join("Binaries").join("Win64")]);
+
+        if has_nested_alias {
+            let alias_nested_server = server_at("AliasNested", alias_nested.to_string_lossy().into_owned());
+            let direct_nested_server = server_at("DirectNested", nested.to_string_lossy().into_owned());
+            let nested_candidates = candidate_win64s_inside(&outer_str, &[alias_nested_server.clone(), direct_nested_server]).unwrap();
+            assert_eq!(
+                nested_candidates,
+                vec![
+                    outer.join("ShooterGame").join("Binaries").join("Win64"),
+                    nested.join("ShooterGame").join("Binaries").join("Win64"),
+                ]
+            );
+            // A pending journal inside a nested folder reached only via a physical alias must refuse.
+            let journal = nested
+                .join("ShooterGame")
+                .join("Binaries")
+                .join("Win64")
+                .join(".hub-plugins")
+                .join("intent.json");
+            fs::create_dir_all(journal.parent().unwrap()).unwrap();
+            fs::write(&journal, b"interrupted").unwrap();
+            let err = plugin_stores_inside(&outer_str, std::slice::from_ref(&alias_nested_server)).unwrap_err();
+            assert!(err.contains("unfinished plugin change"), "{err}");
+            assert!(copying_move_store_blocker(&outer_server, std::slice::from_ref(&alias_nested_server)).is_some());
+        }
+
+        if has_outer_alias {
+            remove_alias(&alias_outer);
+        }
+        if has_nested_alias {
+            remove_alias(&alias_nested);
+        }
+    }
 
     #[test]
     fn headless_remove_profile_by_endpoint_resists_index_shift_and_persists() {

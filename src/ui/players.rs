@@ -85,7 +85,7 @@ pub struct PlayersState {
     /// O10 read-only lost character investigation state (in memory only, cleared on scope/host change).
     investigation: investigate::InvestigationState,
     /// Tracks whether `global_search` and `investigation` belong to local desktop or a specific host.
-    ops_scope: Option<String>,
+    pub(super) ops_scope: Option<String>,
 }
 
 /// What a downloaded admin list holds, and what had to be ignored.
@@ -1663,7 +1663,7 @@ impl App {
         }
     }
 
-    fn sync_player_ops_scope(&mut self) {
+    pub(super) fn sync_player_ops_scope(&mut self) {
         let scope = self.player_ops_scope_key();
         let changed = match self.players.ops_scope.as_deref() {
             Some(prev) => prev != scope,
@@ -1842,10 +1842,27 @@ impl App {
                 .map(|s| (s.endpoint.clone(), s.name.clone(), s.map.clone()))
                 .collect()
         };
+        self.players
+            .investigation
+            .set_sidebar(profiles_list.get(index).map(|p| p.0.as_str()));
         let Some(action) = self.players.investigation.show(ui, &profiles_list) else {
             return;
         };
         match action {
+            investigate::InvestigationAction::ConfirmRecovery => {
+                if self.removal_preparing() || self.backups.restore_running() {
+                    self.players.investigation.invalidate_report();
+                    self.engine.toast("Wait for the current file operation to finish before restoring.");
+                    return;
+                }
+                match self.players.investigation.confirm_recovery(&self.engine) {
+                    Ok(done) => self.backups.track_restore(done),
+                    Err(why) => {
+                        self.players.investigation.invalidate_report();
+                        self.players.investigation.input_error = Some(why);
+                    }
+                }
+            }
             investigate::InvestigationAction::CancelScan => {
                 self.players.investigation.cancel_in_flight();
             }
@@ -1907,23 +1924,25 @@ impl App {
                 if matches_profile {
                     self.players.investigation.start_candidate_verification(archive_path, endpoint, map);
                 } else {
+                    self.players.investigation.invalidate_report();
                     self.engine
                         .toast("That server changed or is no longer available; rescan before verifying");
                 }
             }
-            investigate::InvestigationAction::OpenDownloadVerifier { .. } => {}
+            investigate::InvestigationAction::OpenDownloadVerifier { .. } | investigate::InvestigationAction::ReviewHost { .. } => {}
             investigate::InvestigationAction::OpenServerBackups { endpoint, map, player_tab } => {
                 let check = {
                     let config = self.engine.config();
                     let live = self.engine.live();
                     config.servers.iter().position(|s| s.endpoint == endpoint).map(|i| {
                         let map_ok = config.servers[i].map == map;
-                        let active = live
-                            .get(i)
-                            .is_some_and(|l| matches!(l.state, State::Starting | State::Running | State::Stopping));
+                        let active = live.get(i).is_none_or(|l| l.state != State::Stopped);
                         (i, map_ok, active)
                     })
                 };
+                if !matches!(check, Some((_, true, false))) {
+                    self.players.investigation.invalidate_report();
+                }
                 match check {
                     Some((target_index, true, false)) => {
                         let tab = usize::from(player_tab);
@@ -1937,7 +1956,55 @@ impl App {
         }
     }
 
+    pub(super) fn rescan_recovered_survivor(&mut self, inputs: &investigate::InvestigationInputs, anchor: &str) -> bool {
+        self.sync_player_ops_scope();
+        if self.page != Page::Players
+            || self.tab != TAB_FIND_SURVIVOR
+            || self.players.investigation.current_inputs() != *inputs
+            || self.client_why("survivorInvestigate").is_some()
+        {
+            return false;
+        }
+        self.client_cancel_survivor_investigation();
+        self.players.investigation.begin_host_scan();
+        self.run_host_scan(Some(anchor.to_owned()));
+        self.players.investigation.input_error.is_none()
+    }
+
+    fn run_host_scan(&mut self, anchor_ep: Option<String>) {
+        let eos_id = self.players.investigation.eos_id_input.trim().to_lowercase();
+        if !valid_id(&eos_id) {
+            self.players.investigation.input_error = Some(banlist::ID_HELP.into());
+            return;
+        }
+        let incident_time = match investigate::parse_incident_time(&self.players.investigation.incident_time_input) {
+            Ok(ts) => ts,
+            Err(why) => {
+                self.players.investigation.input_error = Some(why);
+                return;
+            }
+        };
+        self.players.investigation.input_error = None;
+        let source_ep = self.players.investigation.source_endpoint.clone();
+        let dest_ep = self.players.investigation.destination_endpoint.clone();
+        let scope = self.players.investigation.scope;
+        if let Err(why) = self.client_start_survivor_investigation(
+            &eos_id,
+            source_ep.as_deref(),
+            dest_ep.as_deref(),
+            incident_time,
+            scope,
+            anchor_ep.as_deref(),
+        ) {
+            self.players.investigation.input_error = Some(why);
+        }
+    }
+
     fn host_find_survivor_tab(&mut self, ui: &mut Ui, index: usize) {
+        let sidebar = self.engine.config().servers.get(index).map(|s| s.endpoint.clone());
+        if self.players.investigation.set_sidebar(sidebar.as_deref()) {
+            self.client_cancel_survivor_investigation();
+        }
         let capability_refusal = self.client_why("survivorInvestigate");
         let mut remote_busy = None;
         if capability_refusal.is_some() {
@@ -1980,44 +2047,82 @@ impl App {
             backups_refusal: backups_refusal.as_deref(),
             player_backups_refusal: player_backups_refusal.as_deref(),
             can_verify_download: backups_refusal.is_none(),
+            can_review_host: backups_refusal.is_none()
+                && self.client_why("survivorRecovery").is_none()
+                && self.client_why("backupRestore").is_none()
+                && self.client_why("jobs").is_none()
+                && !self.client.as_ref().is_some_and(|link| link.tracking_survivor()),
         };
         let Some(action) = self.players.investigation.show_with_context(ui, &profiles_list, &ui_ctx) else {
             return;
         };
         match action {
+            investigate::InvestigationAction::ConfirmRecovery => self.players.investigation.clear_for_access_change(),
             investigate::InvestigationAction::CancelScan => {
                 self.client_cancel_survivor_investigation();
             }
-            investigate::InvestigationAction::RunScan => {
-                let eos_id = self.players.investigation.eos_id_input.trim().to_lowercase();
-                if !valid_id(&eos_id) {
-                    self.players.investigation.input_error = Some(banlist::ID_HELP.into());
+            investigate::InvestigationAction::RunScan => self.run_host_scan(sidebar),
+            investigate::InvestigationAction::VerifyLocalArchive { .. } => {}
+            investigate::InvestigationAction::ReviewHost {
+                endpoint,
+                map,
+                archive,
+                entry,
+                revision,
+                crc,
+                incident,
+            } => {
+                if self.client.as_ref().is_some_and(|link| link.tracking_survivor()) {
+                    self.engine.toast_error("Wait for the current survivor recovery to finish.");
                     return;
                 }
-                let incident_time = match investigate::parse_incident_time(&self.players.investigation.incident_time_input) {
-                    Ok(ts) => ts,
-                    Err(why) => {
-                        self.players.investigation.input_error = Some(why);
-                        return;
-                    }
-                };
-                self.players.investigation.input_error = None;
-                let source_ep = self.players.investigation.source_endpoint.clone();
-                let dest_ep = self.players.investigation.destination_endpoint.clone();
-                let scope = self.players.investigation.scope;
-                let anchor_ep = self.engine.config().servers.get(index).map(|s| s.endpoint.clone());
-                if let Err(why) = self.client_start_survivor_investigation(
-                    &eos_id,
-                    source_ep.as_deref(),
-                    dest_ep.as_deref(),
-                    incident_time,
-                    scope,
-                    anchor_ep.as_deref(),
-                ) {
-                    self.players.investigation.input_error = Some(why);
+                if let Some(why) = self
+                    .client_why("survivorRecovery")
+                    .or_else(|| self.client_why("backupRestore"))
+                    .or_else(|| self.client_why("jobs"))
+                {
+                    self.engine.toast_error(why);
+                    return;
                 }
+                // Only use the local mirror for routing, never its unsaved name or map.
+                let target = self.client.as_ref().and_then(|link| {
+                    let index = self.engine.config().servers.iter().position(|s| s.endpoint == endpoint)?;
+                    let view = crate::remote_host::lock(&link.session.view);
+                    let mut profiles = view.servers.iter().filter(|s| s.id == endpoint);
+                    let s = profiles.next()?;
+                    (profiles.next().is_none() && s.map == map && s.state == "stopped" && s.players == 0).then(|| (index, s.name.clone()))
+                });
+                self.players.investigation.invalidate_report();
+                self.client_cancel_survivor_investigation();
+                let Some((index, name)) = target else {
+                    self.engine.toast_error("The selected server changed. Rescan before recovery.");
+                    return;
+                };
+                let mut built = super::client::Built::restore(&endpoint, &name, &archive, "survivor", Some(&entry));
+                let Some((_, body)) = &mut built.preview else { return };
+                body["recoveryRevision"] = serde_json::json!(revision);
+                built.what.push_str(&format!(", {map}, entry checksum {crc}"));
+                let Some(host) = self
+                    .client
+                    .as_ref()
+                    .and_then(|link| crate::remote_host::lock(&link.session.view).host_id.clone())
+                else {
+                    self.engine
+                        .toast_error("The host identity is unavailable. Reconnect and scan again.");
+                    return;
+                };
+                built.survivor = Some(Box::new(super::client::survivor::Review {
+                    host,
+                    map,
+                    crc,
+                    anchor: sidebar.unwrap_or_default(),
+                    inputs: self.players.investigation.current_inputs(),
+                }));
+                if !incident.trim().is_empty() {
+                    built.what.push_str(&format!(", Transfer time {incident}"));
+                }
+                self.client_send(Some(index), built);
             }
-            investigate::InvestigationAction::VerifyLocalArchive { .. } => {}
             investigate::InvestigationAction::OpenDownloadVerifier { endpoint, map } => {
                 if let Some(why) = self.client_why("backups") {
                     self.engine.toast_error(why);
@@ -2050,12 +2155,14 @@ impl App {
                     let live = self.engine.live();
                     config.servers.iter().position(|s| s.endpoint == endpoint).map(|i| {
                         let map_ok = config.servers[i].map == map;
-                        let active = live
-                            .get(i)
-                            .is_some_and(|l| matches!(l.state, State::Starting | State::Running | State::Stopping));
+                        let active = live.get(i).is_none_or(|l| l.state != State::Stopped);
                         (i, map_ok, active)
                     })
                 };
+                if !matches!(check, Some((_, true, false))) {
+                    self.players.investigation.invalidate_report();
+                    self.client_cancel_survivor_investigation();
+                }
                 match check {
                     Some((target_index, true, false)) => {
                         let tab = usize::from(player_tab);
@@ -3378,8 +3485,15 @@ mod tests {
         click_named(&ctx, TALL, "Open Backups to review", &mut |ui| app.players_page(ui, 0));
         assert!(app.page == Page::Players, "must not hand off while server is running");
 
-        // Once stopped again, handoff opens Backups read-only.
+        // Stopping again does not make the invalidated report current.
+        assert!(app.players.investigation.report.is_none());
         app.engine.live()[0].state = State::Stopped;
+        click_named(&ctx, TALL, "Investigate", &mut |ui| app.players_page(ui, 0));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.players.investigation.report.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.players_page(ui, 0));
+        }
         click_named(&ctx, TALL, "Open Backups to review", &mut |ui| app.players_page(ui, 0));
         assert!(app.view == View::Server(0) && app.page == Page::Backups && app.tab == 0);
     }

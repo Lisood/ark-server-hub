@@ -7,6 +7,15 @@ use super::*;
 use crate::config::HistoryEntry;
 use dialogs::Dialog;
 
+mod archive_test;
+mod download;
+
+// Older hosts omit the object and enforce their own broad permissions.
+// Once advertised, a missing or malformed grant must not enable an action.
+fn backup_granted(body: &serde_json::Value, action: &str) -> bool {
+    body.get("backupGrants").is_none_or(|grants| grants[action] == true)
+}
+
 /// What a backup restore can put back, as the host's restore preview takes it, with the words for each.
 pub(in crate::ui) const RESTORE_SCOPES: [(&str, &str); 11] = [
     ("world", "The world"),
@@ -36,6 +45,7 @@ pub(in crate::ui) struct Built {
     pub(in crate::ui) preview: Option<(String, Value)>,
     /// The verb on the button that confirms it, before the host's name.
     pub(in crate::ui) verb: &'static str,
+    pub(in crate::ui) survivor: Option<Box<super::survivor::Review>>,
 }
 
 fn profile_path(profile: &str, rest: &str) -> String {
@@ -60,6 +70,7 @@ impl Built {
             body,
             preview: None,
             verb: "Go ahead",
+            survivor: None,
         }
     }
 
@@ -72,6 +83,7 @@ impl Built {
             body: json!({}),
             preview: Some((format!("{base}/preview"), body)),
             verb,
+            survivor: None,
         }
     }
 
@@ -536,6 +548,7 @@ struct BackupRow {
     utc: String,
     file: String,
     size: String,
+    testable: bool,
 }
 
 /// On narrow host grids, keep the date and filename ahead of the decorative arrow.
@@ -582,8 +595,21 @@ pub(in crate::ui) struct PagesState {
     search: String,
     searched: Option<String>,
     searches: u64,
+    archive_test: Option<archive_test::Test>,
+    archive_history: archive_test::History,
+    download: download::Panel,
     /// Cached parsed backup rows keyed by `(profile_id, Fetched::at)`.
     backups_cache: Option<(String, Instant, std::sync::Arc<[BackupRow]>)>,
+}
+
+fn ini_preview(ui: &mut Ui, content: &str) {
+    let end = content.floor_char_boundary(16 * 1024);
+    egui::ScrollArea::both().max_height(250.).max_width(460.).show(ui, |ui| {
+        ui.monospace(&content[..end]);
+    });
+    if end < content.len() {
+        ui.label("Showing the first 16 KiB.");
+    }
 }
 
 /// One of a server's game INI files as the host serves it.
@@ -811,6 +837,7 @@ impl App {
             }
             crate::settings_file::FILES
                 .iter()
+                .filter(|&&name| body["files"][name]["unavailable"] != "waitingConflict")
                 .map(|&name| {
                     let file = &body["files"][name];
                     let incomplete = || format!("The host returned incomplete data for {name}. Waiting for a fresh copy.");
@@ -825,6 +852,84 @@ impl App {
                 })
                 .collect()
         }))
+    }
+
+    pub(in crate::ui) fn host_ini_context(&mut self, ui: &mut Ui, id: &str, file: &HostIni) {
+        let Some(link) = self.client.as_mut() else { return };
+        let (status, failed, lossless, guarded) = {
+            let view = lock(&link.session.view);
+            (
+                view.ini_storage(id, file.name),
+                view.draft_read_failed,
+                view.has_operation("iniLossless"),
+                view.has_operation("iniGuardedQueue"),
+            )
+        };
+        if let Some(status) = status {
+            ui.label(status);
+        }
+        if failed {
+            ui.colored_label(WARN, "Draft recovery failed. Check the drafts file on this PC before closing.");
+        }
+        if !lossless {
+            ui.label("This host does not confirm encoding and line ending preservation.");
+        }
+        if !guarded {
+            ui.label("This host does not confirm protection against changes to waiting edits.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            if link.refusal("iniRead").is_none() {
+                ui.menu_button("Next start", |ui| {
+                    ui.label(if file.waiting {
+                        "Includes the edits waiting on the host. Local drafts are excluded."
+                    } else {
+                        "Host file before launch options. Local drafts are excluded."
+                    });
+                    ini_preview(ui, &file.content);
+                });
+            }
+            if let Some(why) = link.refusal("iniHistory") {
+                ui.add_enabled(false, egui::Button::new("History")).on_disabled_hover_text(why);
+                return;
+            }
+            ui.menu_button("History", |ui| {
+                let file_id = if file.name == "Game.ini" { "game" } else { "gus" };
+                let key = format!("ini-history:{id}:{file_id}");
+                link.read_now_and_then(key.clone(), "iniHistory", profile_path(id, &format!("ini?history={file_id}")));
+                let fetched = lock(&link.session.view).reads.get(&key).cloned();
+                ui.label("Read-only preview of known numbers and switches");
+                match fetched.as_ref().map(|f| &f.result) {
+                    None => {
+                        ui.spinner();
+                    }
+                    Some(Ok(body)) if body["profileId"] == id && body["name"] == file.name && body["revisions"].is_array() => {
+                        if body["limited"] == true {
+                            ui.colored_label(WARN, "Large revisions omitted.");
+                        }
+                        let revisions = body["revisions"].as_array().unwrap();
+                        if revisions.is_empty() {
+                            ui.label("No saved revisions to show.");
+                        }
+                        for (i, row) in revisions.iter().enumerate() {
+                            ui.push_id(i, |ui| {
+                                ui.collapsing(row["label"].as_str().unwrap_or("Earlier file"), |ui| {
+                                    ini_preview(ui, row["content"].as_str().unwrap_or_default());
+                                    if row["truncated"] == true {
+                                        ui.label("Partial preview");
+                                    }
+                                })
+                            });
+                        }
+                    }
+                    Some(Err(why)) => {
+                        ui.colored_label(WARN, why);
+                    }
+                    _ => {
+                        ui.colored_label(WARN, "History unavailable. Reopen the file and try again.");
+                    }
+                }
+            });
+        });
     }
 
     pub(in crate::ui) fn client_ini_matches(&self, id: &str, file: &HostIni, text: &str) -> bool {
@@ -2059,19 +2164,21 @@ impl App {
                 }
                 pressed
             }
-            Dialog::ConfirmPreset { which, .. } => {
+            Dialog::ConfirmPreset { which, review, .. } => {
                 let which = *which;
+                let why = review.empty().then_some("Select at least one rate.");
                 let pressed = question(
                     ctx,
                     &format!("Use the {} rates on {server}?", super::super::game_settings::preset_name(which)),
                     |ui| {
                         ui.label(super::super::game_settings::preset_help(which));
                         ui.label(format!("They are sent once you save to {host}."));
+                        review.show(ui);
                     },
-                    &[("Use them", Look::Primary, None)],
+                    &[("Use them", Look::Primary, why)],
                 );
                 if pressed == Some(1) {
-                    self.apply_preset(now, which);
+                    self.apply_reviewed_preset(now, which, review);
                 }
                 pressed
             }
@@ -2402,7 +2509,9 @@ impl App {
             ui.label(RichText::new("The host listed no world backups.").color(MUTED));
             return;
         }
-        let ready = self.client_why("backupCreate").is_none() && crate::ui::backups::backup_wait(Some(state)).is_none();
+        let ready = backup_granted(body, "create")
+            && self.client_why("backupCreate").is_none()
+            && crate::ui::backups::backup_wait(Some(state)).is_none();
         let period = self.link().and_then(|link| {
             let view = lock(&link.session.view);
             view.settings.get(id)?["settings"]["backups"]["backup_minutes"].as_u64()?;
@@ -2439,13 +2548,25 @@ impl App {
         link.read_now_and_then(key.clone(), "backups", profile_path(&id, "backups"));
         let fetched = lock(&link.session.view).reads.get(&key).cloned();
         let stopped = state == State::Stopped;
-        let restore_why = if stopped {
+        let allowed = |grant| {
+            fetched
+                .as_ref()
+                .and_then(|f| f.result.as_ref().ok())
+                .is_none_or(|body| backup_granted(body, grant))
+        };
+        let restore_why = if !allowed("restore") {
+            Some("This key cannot restore backups on this server.".to_owned())
+        } else if stopped {
             self.client_why("backupRestore")
         } else {
             Some("Stop the server first".to_owned())
         };
         ui.horizontal(|ui| {
-            let why = self.client_refusal(&Act::Backup);
+            let why = if allowed("create") {
+                self.client_refusal(&Act::Backup)
+            } else {
+                Some("This key cannot create backups on this server.".to_owned())
+            };
             let backup = icon_button_if(ui, why.is_none(), icon::BACKUPS, "Back up now", Look::Primary);
             if explained(backup, why.as_deref()).clicked() {
                 self.client_act(Some(index), Act::Backup);
@@ -2453,7 +2574,7 @@ impl App {
             let can_undo = fetched
                 .as_ref()
                 .and_then(|f| f.result.as_ref().ok())
-                .is_some_and(|body| body["canUndoRestore"] == true);
+                .is_some_and(|body| body["canUndoRestore"] == true && backup_granted(body, "restore"));
             if can_undo {
                 let why = if stopped {
                     self.client_why("backupUndoRestore")
@@ -2473,7 +2594,24 @@ impl App {
                 }
             }
         });
+        ui.label(
+            RichText::new("To manage copies on S3 or a network share, open Remote copies on the local Windows host.")
+                .small()
+                .color(MUTED),
+        );
+        if let Some(link) = self.client.as_mut() {
+            download::panel(link, ui, &id, fetched.as_ref());
+        }
         self.client_backup_search(ui, &id, restore_why.as_deref());
+        let test_host = self
+            .client
+            .as_mut()
+            .and_then(|link| archive_test::panel(link, ui, &id, fetched.as_ref()));
+        let testing = self
+            .client
+            .as_ref()
+            .is_some_and(|link| link.pages.archive_test.as_ref().is_some_and(|test| !test.done));
+        let mut test_file = None;
         if let Some(at) = fetched.as_ref().map(|f| f.at) {
             ui.label(
                 RichText::new(format!("Listed by the host {} ago", remote_host::ago(at.elapsed())))
@@ -2515,6 +2653,7 @@ impl App {
                                     utc: backup["utc"].as_str().unwrap_or_default().to_owned(),
                                     file: backup["fileName"].as_str().unwrap_or_default().to_owned(),
                                     size: crate::process::format_bytes(backup["sizeBytes"].as_u64().unwrap_or_default()),
+                                    testable: archive_test::eligible(backup),
                                 })
                                 .collect();
                             link.pages.backups_cache = Some((id.clone(), at, parsed));
@@ -2529,21 +2668,42 @@ impl App {
                     if rows.is_empty() {
                         self.empty_host_backups(ui, &id, state, &body, at);
                     } else {
+                        if test_host.is_none() {
+                            ui.label(
+                                RichText::new("Host testing is unavailable. To check a local copy, open Test a download.").color(MUTED),
+                            );
+                        }
                         let row_height = ui.spacing().interact_size.y.max(BUTTON_HEIGHT) + 4.0;
                         egui::ScrollArea::vertical()
                             .id_salt(("host-backups", &id))
                             .auto_shrink(false)
                             .show_rows(ui, row_height, rows.len(), |ui, range| {
                                 // Measure inside the scroller so its scrollbar doesn't take space from Restore.
-                                let (roomy, gap, room) = host_backup_columns(ui.available_width(), false);
+                                let (roomy, gap, room) = host_backup_columns(ui.available_width(), test_host.is_some());
                                 egui::Grid::new(("host-backups-grid", &id))
-                                    .num_columns(4)
+                                    .num_columns(if test_host.is_some() { 5 } else { 4 })
                                     .spacing([gap, 4.0])
                                     .striped(true)
                                     .show(ui, |ui| {
                                         for backup in &rows[range] {
                                             host_backup_labels(ui, room, &backup.utc, &backup.file);
                                             ui.label(backup.size.as_str());
+                                            if test_host.is_some() {
+                                                let why = if testing {
+                                                    Some("Wait for the current test to finish or cancel it.")
+                                                } else if !backup.testable {
+                                                    Some("Choose a complete world backup tagged for this server.")
+                                                } else {
+                                                    None
+                                                };
+                                                let button = ui.add_enabled(why.is_none(), styled("Test", Look::Plain));
+                                                if explained(button, why)
+                                                    .on_hover_text("Check this archive on the host without restoring it.")
+                                                    .clicked()
+                                                {
+                                                    test_file = Some(backup.file.clone());
+                                                }
+                                            }
                                             if host_restore_button(ui, restore_why.as_deref(), roomy) {
                                                 chosen = Some(backup.file.clone());
                                             }
@@ -2556,6 +2716,10 @@ impl App {
             }
         } else {
             busy_line(ui, "Reading the host's backups");
+        }
+        if let (Some(link), Some(host), Some(file)) = (self.client.as_mut(), test_host, test_file) {
+            archive_test::start(link, host, id.clone(), file);
+            ui.ctx().request_repaint();
         }
         if let Some(backup) = chosen {
             self.client_ask_open(Ask::Restore {
@@ -2676,6 +2840,82 @@ mod tests {
     }
 
     #[test]
+    fn backup_controls_respect_the_authorized_listing_and_support_older_hosts() {
+        assert!(backup_granted(&json!({}), "verify"));
+        let limited = json!({"backupGrants":{"list":true,"verify":true,"restore":false,"create":"true"}});
+        assert!(backup_granted(&limited, "verify"));
+        for verb in ["create", "restore", "wipe", "prune"] {
+            assert!(!backup_granted(&limited, verb));
+        }
+        assert!(!backup_granted(&json!({"backupGrants":null}), "verify"));
+    }
+
+    #[test]
+    fn changed_host_listing_cancels_the_known_job_without_restarting_it() {
+        use crate::ui::tests::draw_headless;
+        let (mut app, commands) = live_host(&with(&["backupTest"]), json!({}));
+        let ctx = egui::Context::default();
+        let draw = |app: &mut App| {
+            draw_headless(&ctx, egui::vec2(900.0, 620.0), vec![], &mut |ui| app.client_backups(ui, 0));
+        };
+        let mut list = json!({"hostId":"stub-host", "profileId":"one", "backups":[{
+            "fileName":"save.zip","owner":"this_server","incomplete":false,"verified":true,
+            "utc":"2026-09-30T23:59:58Z","sizeBytes":123
+        }]});
+        answer(&app, "backups:one", list.clone());
+        archive_test::start(app.client.as_mut().unwrap(), "stub-host".into(), "one".into(), "save.zip".into());
+        draw(&mut app);
+        let key = sent(&commands)
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                Command::Preview {
+                    key,
+                    operation: "backupTest",
+                    path,
+                    body,
+                } => {
+                    assert_eq!(path, "/api/host/1/profiles/one/backups/test");
+                    assert_eq!(body, json!({"hostId":"stub-host","fileName":"save.zip"}));
+                    Some(key)
+                }
+                _ => None,
+            })
+            .unwrap();
+        answer(
+            &app,
+            &key,
+            json!({"hostId":"stub-host","id":"one","profileId":"one","fileName":"save.zip",
+            "jobId":"0123456789abcdef","status":"started","verified":false}),
+        );
+        draw(&mut app);
+        {
+            let mut view = lock(&app.client.as_ref().unwrap().session.view);
+            let at = Instant::now();
+            view.interrupted_listing = Some(("backups:one".into(), at));
+            view.reads.insert(
+                "backups:one".into(),
+                remote_host::Fetched {
+                    at,
+                    result: Err("No answer".into()),
+                },
+            );
+        }
+        draw(&mut app);
+        assert!(app.client.as_ref().unwrap().pages.archive_test.is_some());
+        list["backups"] = json!([]);
+        answer(&app, "backups:one", list);
+        draw(&mut app);
+        draw(&mut app);
+        assert!(app.client.as_ref().unwrap().pages.archive_test.is_none());
+        let tests: Vec<_> = calls(&commands).into_iter().filter(|c| c.0 == "backupTest").collect();
+        assert_eq!(tests.len(), 1);
+        assert_eq!(
+            tests[0].2,
+            json!({"hostId":"stub-host","fileName":"save.zip","jobId":"0123456789abcdef","cancel":true})
+        );
+    }
+
+    #[test]
     fn host_archive_requires_a_complete_idle_fresh_listing() {
         use crate::ui::tests::draw_headless;
         let (mut app, _commands) = live_host(OPERATIONS, json!({}));
@@ -2714,13 +2954,14 @@ mod tests {
     fn long_host_backup_names_leave_actions_visible_at_both_widths() {
         use crate::ui::tests::draw_headless;
         let (mut app, _commands) = live_host(
-            &with(&["settingsBackups", "settingsBackupDelete", "settingsBackupRestore"]),
+            &with(&["settingsBackups", "settingsBackupDelete", "settingsBackupRestore", "backupTest"]),
             json!({}),
         );
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
-        let rows = json!({"backups": [{
+        let rows = json!({"hostId":"stub-host","profileId":"one","backups": [{
             "fileName": format!("{}.zip", "Long_Backup_Name_".repeat(20)),
+            "owner": "this_server", "incomplete": false, "verified": true,
             "utc": "2026-09-30T23:59:58.999999Z",
             "sizeBytes": 100_000_000_000_u64
         }]});
@@ -2744,6 +2985,10 @@ mod tests {
                 if side {
                     let delete = page.named("Delete...").unwrap().3.unwrap();
                     assert!(restore.3.unwrap().right() <= delete.left() && delete.right() <= width);
+                } else {
+                    let test = page.named("Test").unwrap();
+                    assert!(!test.2, "read-only tests can run while the server is online");
+                    assert!(test.3.unwrap().right() <= restore.3.unwrap().left());
                 }
             }
         }
@@ -3155,6 +3400,11 @@ mod tests {
         body["files"]["Game.ini"] = json!({"revision":"g1","content":""});
         answer(&app, "ini:one", body.clone());
         assert!(app.client_ini(0).unwrap().unwrap().iter().all(|f| f.content.is_empty()));
+        body["files"]["GameUserSettings.ini"] = json!({"unavailable":"waitingConflict"});
+        answer(&app, "ini:one", body.clone());
+        let available = app.client_ini(0).unwrap().unwrap();
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].name, "Game.ini");
         body["profileId"] = json!("two");
         answer(&app, "ini:one", body);
         assert!(app.client_ini(0).unwrap().is_err());

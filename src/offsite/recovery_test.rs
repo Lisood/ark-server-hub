@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 const RECEIPT: &str = "last-recovery-test.json";
 const STAGE: &str = "Staging failed. Check free space and permissions in the private temporary folder.";
 const OPEN: &str = "Cannot open the selected file. Choose a regular local copy.";
+const READ: &str = "Cannot read the selected file completely. Check that its drive or share is connected, then try again.";
 const BUSY: &str = "Cannot reserve this volume for backup testing. Try again after other scans finish.";
 const INTERRUPTED: &str = "The test stopped unexpectedly. Check the copy and try again.";
 const CHANGED: &str = "The backup changed during the test. Choose a stable copy.";
@@ -57,6 +58,8 @@ pub(crate) enum Outcome {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
+    #[serde(skip)]
+    stamp: Option<crate::backup::ArchiveStamp>,
     time: i64,
     kind: Kind,
     sha256: Option<String>,
@@ -115,7 +118,7 @@ fn run_check(path: &Path, password: Zeroizing<String>, expected: Option<&(String
             report
         }
         Err(why) => {
-            if matches!(why, STAGE | OPEN | BUSY | INTERRUPTED | CHANGED) {
+            if matches!(why, STAGE | OPEN | READ | BUSY | INTERRUPTED | CHANGED) {
                 receipt.outcome = Outcome::Unavailable;
             }
             why.to_owned()
@@ -128,7 +131,7 @@ fn run_check(path: &Path, password: Zeroizing<String>, expected: Option<&(String
 /// No Session, provider Service, persistent receipt or host-side paths enter this worker.
 pub(crate) struct ClientArchiveTest {
     cancel: Arc<AtomicBool>,
-    answer: std::sync::mpsc::Receiver<(Outcome, String)>,
+    answer: std::sync::mpsc::Receiver<(Outcome, String, Option<crate::backup::ArchiveStamp>)>,
 }
 
 impl ClientArchiveTest {
@@ -153,7 +156,7 @@ impl ClientArchiveTest {
             .spawn(move || {
                 let (receipt, details) = run_check(&path, password, Some(&expected), &stop);
                 let label = receipt.label().unwrap_or_default();
-                let _ = send.send((receipt.outcome, format!("{label}\n{details}")));
+                let _ = send.send((receipt.outcome, format!("{label}\n{details}"), receipt.stamp));
                 crate::ui::redraw::wake();
             })
             .map_err(|_| "Could not start the offline backup test. Try again.")?;
@@ -162,14 +165,14 @@ impl ClientArchiveTest {
 
     pub(crate) fn poll(&self) -> Option<(bool, String)> {
         self.poll_result()
-            .map(|(outcome, detail)| (matches!(outcome, Outcome::Failed | Outcome::Unavailable), detail))
+            .map(|(outcome, detail, _)| (matches!(outcome, Outcome::Failed | Outcome::Unavailable), detail))
     }
 
-    pub(crate) fn poll_result(&self) -> Option<(Outcome, String)> {
+    pub(crate) fn poll_result(&self) -> Option<(Outcome, String, Option<crate::backup::ArchiveStamp>)> {
         match self.answer.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((Outcome::Unavailable, INTERRUPTED.into())),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((Outcome::Unavailable, INTERRUPTED.into(), None)),
         }
     }
 
@@ -243,7 +246,8 @@ struct Input<'a> {
     left: u64,
     cancel: &'a AtomicBool,
     until_check: u64,
-    no_space: bool,
+    // Why the copy stopped, when the archive's own contents are not to blame.
+    why: Option<&'static str>,
 }
 
 impl Read for Input<'_> {
@@ -253,12 +257,29 @@ impl Read for Input<'_> {
             self.until_check = 16 << 20;
             let needed = self.left.saturating_add(64 << 20);
             if crate::process::disk_free(&std::env::temp_dir()).is_none_or(|free| free < needed) {
-                self.no_space = true;
+                self.why = Some(STAGE);
                 return Err(io::Error::other(STAGE));
             }
         }
-        let n = self.file.read(buf)?;
-        self.left = self.left.checked_sub(n as u64).ok_or_else(|| io::Error::other(STAGE))?;
+        let n = match self.file.read(buf) {
+            Ok(n) => n,
+            Err(e) => {
+                // A lost drive or share must never be recorded as a damaged or forged archive.
+                if e.kind() != io::ErrorKind::Interrupted {
+                    self.why = Some(READ);
+                }
+                return Err(e);
+            }
+        };
+        if n == 0 && !buf.is_empty() && self.left != 0 {
+            self.why = Some(CHANGED);
+            return Err(io::Error::other(CHANGED));
+        }
+        let Some(left) = self.left.checked_sub(n as u64) else {
+            self.why = Some(CHANGED);
+            return Err(io::Error::other(CHANGED));
+        };
+        self.left = left;
         self.until_check = self.until_check.saturating_sub(n as u64);
         self.digest.update(&buf[..n]);
         Ok(n)
@@ -269,14 +290,15 @@ fn inspect(path: &Path, password: &str, expected: Option<&(String, String)>, can
     cancelled(cancel)?;
     let mut file = source::downloaded(path).map_err(|_| OPEN)?;
     let _read = paths::ArchiveRead::claim(&file).map_err(|_| BUSY)?;
-    let size = file.metadata().map_err(|_| STAGE)?.len();
-    let stamp = paths::change_time(&file).map_err(|_| STAGE)?;
+    let size = file.metadata().map_err(|_| READ)?.len();
+    let stamp = paths::change_time(&file).map_err(|_| READ)?;
+    receipt.stamp = crate::backup::ArchiveStamp::read(&file).ok();
     if !(4..=256 << 30).contains(&size) {
         return Err(LIMIT);
     }
     let mut header = [0; 4];
-    file.read_exact(&mut header).map_err(|_| STAGE)?;
-    file.rewind().map_err(|_| STAGE)?;
+    file.read_exact(&mut header).map_err(|_| READ)?;
+    file.rewind().map_err(|_| READ)?;
     let encrypted = &header == b"ASHB" || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ashb"));
     if encrypted {
         receipt.kind = Kind::Encrypted;
@@ -290,15 +312,26 @@ fn inspect(path: &Path, password: &str, expected: Option<&(String, String)>, can
         left: size,
         cancel,
         until_check: 0,
-        no_space: false,
+        why: None,
     };
     let copied = if encrypted {
-        crypto::decrypt(&mut input, &mut stage, password)
+        let mut output = crypto::Sink(&mut stage, false);
+        let result = crypto::decrypt(&mut input, &mut output, password);
+        if output.1 {
+            return Err(STAGE);
+        }
+        result
     } else {
         io::copy(&mut input, &mut stage).map(|_| ())
     };
-    if input.no_space {
-        return Err(STAGE);
+    if let Some(why) = input.why {
+        return Err(why);
+    }
+    // A copy cut short or rewritten mid-test also fails authentication. Report the change.
+    if paths::change_time(&input.file).map_err(|_| READ)? != stamp
+        || (copied.is_err() && input.file.metadata().map_err(|_| READ)?.len() != size)
+    {
+        return Err(CHANGED);
     }
     copied.map_err(|e| {
         if encrypted
@@ -312,7 +345,7 @@ fn inspect(path: &Path, password: &str, expected: Option<&(String, String)>, can
             STAGE
         }
     })?;
-    if input.left != 0 || paths::change_time(&input.file).map_err(|_| STAGE)? != stamp {
+    if input.left != 0 {
         return Err(CHANGED);
     }
     receipt.sha256 = Some(input.digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect());
@@ -717,7 +750,7 @@ mod tests {
             let job = ClientArchiveTest::start(&path, String::new(), map, owner).unwrap();
             job.answer.recv_timeout(std::time::Duration::from_secs(15)).unwrap()
         };
-        let (outcome, report) = check("Island_WP", "authorized");
+        let (outcome, report, _) = check("Island_WP", "authorized");
         assert!(matches!(outcome, Outcome::Verified) && report.contains("Archive verified") && report.contains("Owner matches"));
         assert!(matches!(check("Island_WP", "other").0, Outcome::Failed));
         assert!(matches!(check("Other_WP", "authorized").0, Outcome::Failed));
@@ -753,6 +786,35 @@ mod tests {
             fs::write(&path, invalid).unwrap();
             assert_eq!(check(&path, ""), Err(BAD_CONFIG));
         }
+    }
+
+    #[test]
+    fn a_copy_that_grows_or_cannot_be_read_is_never_blamed_on_the_archive() {
+        let root = test_folder("hub-offsite-drill-source");
+        let path = root.join("copy.zip");
+        fs::write(&path, [7; 1000]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let input = |file, left| Input {
+            file,
+            digest: Context::new(&SHA256),
+            left,
+            cancel: &cancel,
+            until_check: u64::MAX,
+            why: None,
+        };
+        let mut steady = input(File::open(&path).unwrap(), 1000);
+        assert_eq!(io::copy(&mut steady, &mut io::sink()).unwrap(), 1000);
+        assert!(steady.why.is_none() && steady.left == 0);
+        let mut grown = input(File::open(&path).unwrap(), 999);
+        assert!(io::copy(&mut grown, &mut io::sink()).is_err());
+        assert_eq!(grown.why, Some(CHANGED));
+        let mut shortened = input(File::open(&path).unwrap(), 1001);
+        assert!(io::copy(&mut shortened, &mut io::sink()).is_err());
+        assert_eq!(shortened.why, Some(CHANGED));
+        // A write-only handle stands in for a drive or share that stops answering.
+        let mut lost = input(File::create(root.join("unreadable.zip")).unwrap(), 1000);
+        assert!(io::copy(&mut lost, &mut io::sink()).is_err());
+        assert_eq!(lost.why, Some(READ));
     }
 
     #[test]
@@ -865,10 +927,12 @@ mod tests {
         let mut damaged = cipher.clone();
         *damaged.last_mut().unwrap() ^= 1;
         fs::write(&key, damaged).unwrap();
-        assert!(finish(&fetch(&entry, pass)).err().unwrap().contains("Authentication failed"));
+        // Select the damaged revision itself so the test reaches authentication.
+        assert!(finish(&fetch(&list(), pass)).err().unwrap().contains("Authentication failed"));
         empty();
 
         fs::write(&key, &cipher).unwrap();
+        let entry = list();
         let task = fetch(&entry, pass);
         assert!(matches!(finish(&task).unwrap(), Download::Saved(_)));
         assert_eq!(task.progress.load(Ordering::Relaxed), entry.size);

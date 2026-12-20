@@ -16,6 +16,7 @@ use crate::remote_host::{self, lock, segment, Call, Command, Conn, Outcome, Save
 pub(super) mod pages;
 pub(super) mod player_ops;
 pub(super) mod stats;
+pub(super) mod survivor;
 pub(super) use pages::{Ask, Built, HostIni};
 
 /// How often a page's players and console lines are read again while it is on screen.
@@ -218,6 +219,7 @@ pub(super) struct ClientLink {
     /// The `Fetched::at` timestamp last consumed for each read key, so unchanged JSON isn't reparsed every frame.
     pub(super) consumed: HashMap<String, Instant>,
     pub(super) plan: Option<PendingPlan>,
+    recovery: Option<survivor::Watch>,
     /// Whether the last toast for each request was a final answer.
     told: HashMap<String, bool>,
     /// Previews asked for so far, so a late answer to an earlier one is never taken for the newest.
@@ -247,6 +249,7 @@ impl ClientLink {
             asked: HashMap::new(),
             consumed: HashMap::new(),
             plan: None,
+            recovery: None,
             told: HashMap::new(),
             previews: 0,
             question_about: None,
@@ -282,6 +285,10 @@ impl ClientLink {
             return None;
         }
         Some((host.clone(), profile.clone()))
+    }
+
+    pub(super) fn tracking_survivor(&self) -> bool {
+        self.recovery.is_some()
     }
 
     /// Why a changing control is off: the connection's state, or a capability the host doesn't advertise.
@@ -1145,7 +1152,15 @@ impl App {
                     }
                     Ok(body) => {
                         let plan_doc = &body["plan"];
-                        let lines = plan_lines(&plan_doc["targets"]);
+                        let lines = match plan.review() {
+                            Some(review) => {
+                                let view = lock(&link.session.view);
+                                review
+                                    .lines(&view, &plan.profile, &plan.act.preview_body(), body)
+                                    .unwrap_or_default()
+                            }
+                            None => plan_lines(&plan_doc["targets"]),
+                        };
                         if lines.is_empty() {
                             ui.label(RichText::new(format!("{host} didn't say what this would change, so it isn't offered.")).color(BAD));
                             close |= ui.add(styled("Close", Look::Plain)).clicked();
@@ -1180,6 +1195,18 @@ impl App {
         if let Some(plan_id) = execute {
             let plan = link.plan.take().expect("shown above");
             lock(&link.session.view).reads.remove(&plan.key);
+            if let Some(review) = plan.review() {
+                if link.recovery.is_some()
+                    || link.refusal("survivorRecovery").is_some()
+                    || link.refusal("backupRestore").is_some()
+                    || link.refusal("jobs").is_some()
+                {
+                    self.engine
+                        .toast_error("Recovery unavailable. Check the original job and host access before retrying.");
+                    return;
+                }
+                link.recovery = Some(survivor::Watch::new(review.clone(), plan_id.clone(), plan.profile.clone()));
+            }
             link.session.send(Command::Call(Call {
                 profile: (!plan.profile.is_empty()).then_some(plan.profile),
                 label: plan.label,
@@ -1245,11 +1272,19 @@ impl App {
         self.client_plan(ctx);
         self.client_admin_frame(ctx);
         self.client_toasts();
+        self.poll_survivor_restore(ctx);
         self.typing = ctx.text_edit_focused();
     }
 }
 
 impl PendingPlan {
+    fn review(&self) -> Option<&survivor::Review> {
+        match &self.act {
+            Act::Built(built) => built.survivor.as_deref(),
+            _ => None,
+        }
+    }
+
     fn act_verb(&self) -> &'static str {
         match &self.act {
             Act::Kill => "Force stop",

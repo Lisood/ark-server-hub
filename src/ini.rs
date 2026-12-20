@@ -111,25 +111,93 @@ pub(crate) fn decode_checked(bytes: &[u8]) -> io::Result<String> {
 /// As `decode_checked`, but text with no encoding mark that isn't UTF-8 is read as Windows-1252, which
 /// older editors save in and which has a letter for every byte.
 pub(crate) fn decode_ansi(bytes: &[u8]) -> io::Result<String> {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•',
-        '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
-    ];
     decode_checked(bytes).or_else(|error| {
         if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
             return Err(error);
         }
-        Ok(bytes
-            .iter()
-            .map(|byte| {
-                if (0x80..0xa0).contains(byte) {
-                    HIGH[usize::from(*byte) - 0x80]
-                } else {
-                    char::from(*byte)
-                }
-            })
-            .collect())
+        Ok(ansi(bytes))
     })
+}
+
+const ANSI_HIGH: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–',
+    '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+fn ansi(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| {
+            if (0x80..0xa0).contains(byte) {
+                ANSI_HIGH[usize::from(*byte) - 0x80]
+            } else {
+                char::from(*byte)
+            }
+        })
+        .collect()
+}
+
+/// Shown as a file's encoding when only an explicit, reviewed conversion can make it editable.
+pub(crate) const LEGACY: &str = "Not UTF-8";
+
+/// Unmarked text that isn't UTF-8 and has no NUL: the only bytes a Windows-1252 conversion is offered for.
+pub(crate) fn is_legacy(bytes: &[u8]) -> bool {
+    encoding(bytes) == "UTF-8" && std::str::from_utf8(bytes).is_err() && !bytes.contains(&0)
+}
+
+/// A line a Windows-1252 reading had to interpret, for the person converting to check.
+pub(crate) struct LegacyLine {
+    pub(crate) line: usize,
+    pub(crate) text: String,
+    /// Holds a byte Windows-1252 gives no character.
+    pub(crate) undefined: bool,
+    /// Its bytes are also valid UTF-8, so part of the file may already be UTF-8 and would be garbled.
+    pub(crate) utf8: bool,
+}
+
+/// What reading the whole file as Windows-1252 gives. Nothing is written.
+pub(crate) struct Legacy {
+    pub(crate) text: String,
+    /// How many lines hold a byte outside ASCII.
+    pub(crate) count: usize,
+    pub(crate) undefined: usize,
+    pub(crate) utf8: usize,
+    /// The first `LEGACY_LINES` of them.
+    pub(crate) lines: Vec<LegacyLine>,
+}
+
+pub(crate) const LEGACY_LINES: usize = 200;
+
+pub(crate) fn legacy_preview(bytes: &[u8]) -> Option<Legacy> {
+    if !is_legacy(bytes) {
+        return None;
+    }
+    let mut found = Legacy {
+        text: ansi(bytes),
+        count: 0,
+        undefined: 0,
+        utf8: 0,
+        lines: Vec::new(),
+    };
+    for (at, row) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if row.is_ascii() {
+            continue;
+        }
+        let undefined = row.iter().any(|byte| matches!(byte, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d));
+        let utf8 = std::str::from_utf8(row).is_ok();
+        found.count += 1;
+        found.undefined += usize::from(undefined);
+        found.utf8 += usize::from(utf8);
+        if found.lines.len() < LEGACY_LINES {
+            found.lines.push(LegacyLine {
+                line: at + 1,
+                text: ansi(row).trim_end_matches('\r').chars().take(240).collect(),
+                undefined,
+                utf8,
+            });
+        }
+    }
+    Some(found)
 }
 
 /// Keep the encoding (including its BOM) after an edit to successfully decoded text.

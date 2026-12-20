@@ -24,6 +24,9 @@ fn remote_mod_review_keeps_unknown_baselines_and_files_explicit() {
         assert!(body["readyMods"].is_null());
         assert!(body["installedFiles"].is_null());
         assert!(body["notes"][0].as_str().unwrap().contains("No successful start"));
+        assert_eq!(body["findings"][0]["code"], "noBaseline");
+        assert_eq!(body["findings"][0]["severity"], "note");
+        assert_eq!(body["findings"][0]["message"], body["notes"][0]);
     });
 }
 
@@ -36,6 +39,7 @@ fn legacy_history_and_statistics_obey_per_server_visibility() {
             "stats/mod-requirements",
             "stats/live",
             "stats/1h",
+            "players",
             "players/history",
         ] {
             let path = format!("{BASE}/profiles/test-id/{route}");

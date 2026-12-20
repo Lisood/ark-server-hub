@@ -2,6 +2,23 @@
 use super::*;
 use startup::START_PAUSED;
 
+enum StartApproval<'a> {
+    Normal,
+    EmptyOnce(&'a str),
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    ModReviewOnce(&'a str),
+    #[cfg(feature = "desktop")]
+    PluginRestart(&'a Server, &'a Arc<AtomicBool>),
+}
+
+#[derive(Clone, Copy)]
+enum ReviewApproval<'a> {
+    None,
+    EmptyOnce(&'a str),
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    ModReviewOnce(&'a str),
+}
+
 impl Engine {
     pub(crate) fn state_of(&self, index: usize) -> Option<State> {
         self.live().get(index).map(|l| l.state)
@@ -249,25 +266,101 @@ impl Engine {
         token: Option<u64>,
         bypass: Option<(&Server, bool)>,
     ) -> Result<(), String> {
-        self.start_reviewed(index, expected, run, token, bypass, None)
+        self.start_reviewed(index, expected, run, token, bypass, StartApproval::Normal)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn restart_after_plugins(
+        &self,
+        index: usize,
+        server: &Server,
+        generation: u64,
+        signal: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        self.start_reviewed(
+            index,
+            Some(&server.endpoint),
+            Some(generation),
+            None,
+            None,
+            StartApproval::PluginRestart(server, signal),
+        )
+    }
+
+    fn single_start_ready(&self, index: usize, endpoint: &str) -> Result<u64, String> {
+        let config = self.config();
+        let server = config.servers.get(index).filter(|s| s.endpoint == endpoint).ok_or(LIST_CHANGED)?;
+        let live = self.live();
+        let entry = live.get(index).ok_or(LIST_CHANGED)?;
+        if entry.state != State::Stopped
+            || entry.start_retry.is_some()
+            || (server.auto_update && entry.update_available)
+            || lock(&self.queue).iter().any(|job| job.index() == index && job.starts_server())
+        {
+            return Err("Finish pending work and stop this server before approving a single start.".into());
+        }
+        Ok(entry.run_generation)
     }
 
     /// A manual approval belongs only to this immediate call. It cannot enter
     /// the update queue, override a second hold, or be claimed by automation.
     pub(crate) fn start_empty_once(&self, index: usize, endpoint: &str, revision: &str) -> Result<Outcome, String> {
         self.refuse_on_client_copy()?;
-        let generation = {
-            let config = self.config();
-            let server = config.servers.get(index).filter(|s| s.endpoint == endpoint).ok_or(LIST_CHANGED)?;
-            let live = self.live();
-            let entry = live.get(index).ok_or(LIST_CHANGED)?;
-            if entry.state != State::Stopped || entry.start_retry.is_some() || (server.auto_update && entry.update_available) {
-                return Err("Finish pending work and stop this server before approving a single start.".into());
-            }
-            entry.run_generation
-        };
-        self.start_reviewed(index, Some(endpoint), Some(generation), None, None, Some(revision))?;
+        let generation = self.single_start_ready(index, endpoint)?;
+        self.start_reviewed(
+            index,
+            Some(endpoint),
+            Some(generation),
+            None,
+            None,
+            StartApproval::EmptyOnce(revision),
+        )?;
         Ok(Outcome::Started)
+    }
+
+    /// Revalidates that a local mod-reviewed launch can proceed right now for one unchanged attempt.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn validate_mod_review_start(&self, index: usize, endpoint: &str, revision: &str) -> Result<(), String> {
+        self.refuse_on_client_copy()?;
+        let server = self.server(index).filter(|s| s.endpoint == endpoint).ok_or(LIST_CHANGED)?;
+        if self.mod_start_hold(&server).is_some() {
+            self.single_start_ready(index, endpoint)?;
+        } else if self.state_of(index) != Some(State::Stopped) {
+            return Err("Stop the server before reviewing another start.".into());
+        }
+        self.check_mod_review(&server, revision)
+    }
+
+    /// Approve an empty-list hold only on the immediate attempt. An advisory
+    /// review grants no override and can use the normal update and start queue.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn start_mod_reviewed_once(&self, index: usize, endpoint: &str, revision: &str) -> Result<Outcome, String> {
+        self.refuse_on_client_copy()?;
+        let reviewed = self.server(index).filter(|s| s.endpoint == endpoint).ok_or(LIST_CHANGED)?;
+        if self.mod_start_hold(&reviewed).is_none() {
+            self.validate_mod_review_start(index, endpoint, revision)?;
+            return self.start_outcome(index, Some(endpoint));
+        }
+        let generation = self.single_start_ready(index, endpoint)?;
+        self.start_reviewed(
+            index,
+            Some(endpoint),
+            Some(generation),
+            None,
+            None,
+            StartApproval::ModReviewOnce(revision),
+        )?;
+        Ok(Outcome::Started)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn start_mod_reviewed_in_background(self: &Arc<Self>, index: usize, endpoint: String, revision: String) {
+        let engine = self.clone();
+        thread::spawn(move || match engine.start_mod_reviewed_once(index, &endpoint, &revision) {
+            Ok(_) => engine.end_auto_start_pause_as(&endpoint),
+            Err(error) if error == START_WAITING => engine.toast_only_with(crate::notices::Tone::Info, error),
+            Err(error) => _ = engine.fail(Some(index), &format!("Didn't start: {error}")),
+        });
     }
 
     fn start_reviewed(
@@ -277,15 +370,31 @@ impl Engine {
         run: Option<u64>,
         token: Option<u64>,
         bypass: Option<(&Server, bool)>,
-        approval: Option<&str>,
+        approval: StartApproval<'_>,
     ) -> Result<(), String> {
         let server = self.server(index).ok_or("No such server")?;
+        let (approval, maintenance) = match approval {
+            StartApproval::Normal => (ReviewApproval::None, None),
+            StartApproval::EmptyOnce(revision) => (ReviewApproval::EmptyOnce(revision), None),
+            StartApproval::ModReviewOnce(revision) => (ReviewApproval::ModReviewOnce(revision), None),
+            #[cfg(feature = "desktop")]
+            StartApproval::PluginRestart(original, signal) => {
+                if server.api_version != original.api_version || recovery::input_key(&server) != recovery::input_key(original) {
+                    return Err(LIST_CHANGED.into());
+                }
+                (ReviewApproval::None, Some(signal))
+            }
+        };
         if expected.is_some_and(|id| id != server.endpoint)
             || bypass.is_some_and(|(original, automatic)| !api_recovery::permitted(&server, original, automatic))
         {
             return Err(LIST_CHANGED.into());
         }
-        self.check_start_review(&server, approval)?;
+        match approval {
+            ReviewApproval::None => self.check_start_review(&server, None)?,
+            ReviewApproval::EmptyOnce(revision) => self.check_start_review(&server, Some(revision))?,
+            ReviewApproval::ModReviewOnce(revision) => self.check_mod_review(&server, revision)?,
+        }
         let program = if bypass.is_some() { server.server_exe() } else { server.program() };
         if !program.is_file() {
             return Err(format!("{} isn't installed yet. Press Install first.", server.name));
@@ -348,7 +457,7 @@ impl Engine {
         if let Some(meanwhile) = tests::DURING_START.take() {
             meanwhile(self);
         }
-        self.reserve_start_of(index, &server, run, token)?;
+        self.reserve_start_with(index, &server, run, token, maintenance)?;
         // File operations see the captured roots from here on.
         drop(files);
         // Looked at again now that it is reserved: a rollback or update that failed during the probes
@@ -470,7 +579,19 @@ impl Engine {
     /// Moves a stopped server to Starting while the expected run and queued start still match. Two
     /// starts can both see a stopped server, and the port probes can't see a server still loading, so
     /// reservations are checked under one lock. Any other start ends the planned one.
+    #[cfg(test)]
     pub(super) fn reserve_start_of(&self, index: usize, server: &Server, run: Option<u64>, token: Option<u64>) -> Result<(), String> {
+        self.reserve_start_with(index, server, run, token, None)
+    }
+
+    pub(super) fn reserve_start_with(
+        &self,
+        index: usize,
+        server: &Server,
+        run: Option<u64>,
+        token: Option<u64>,
+        maintenance: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), String> {
         let proposed = launch::effective(server);
         let run_files = RunFiles::capture(server, &launch::arguments(server));
         // Resolving junctions can touch a sleeping or remote disk. Sample the profile roots
@@ -512,6 +633,18 @@ impl Engine {
             return Err(LIST_CHANGED.into());
         }
         let entry = live.get(index).ok_or("No such server")?;
+        // Only the owner may restart a map until all approved maps have been checked.
+        if entry.plugin_maintenance != maintenance.is_some() {
+            return Err("Server plugin maintenance is still in progress.".into());
+        }
+        if maintenance.is_some_and(|signal| {
+            !Arc::ptr_eq(signal, &entry.cancel)
+                || signal.load(Ordering::Acquire)
+                || self.session_ending()
+                || config.servers[index].api_version != server.api_version
+        }) {
+            return Err(CALLED_OFF.into());
+        }
         if run.is_some_and(|run| entry.run_generation != run) {
             return Err(STARTED_SINCE.into());
         }
@@ -646,7 +779,7 @@ impl Engine {
     /// File and firewall work happens here, outside the lock, so the window keeps drawing.
     #[cfg(test)]
     pub(super) fn launch(&self, index: usize, server: &Server, respawn: bool) -> Result<(), String> {
-        self.launch_selected(index, server, respawn, None, None)
+        self.launch_selected(index, server, respawn, None, ReviewApproval::None)
     }
 
     fn launch_selected(
@@ -655,21 +788,44 @@ impl Engine {
         server: &Server,
         respawn: bool,
         bypass: Option<bool>,
-        approval: Option<&str>,
+        approval: ReviewApproval<'_>,
     ) -> Result<(), String> {
         #[cfg(test)]
         assert!(!tests::PANIC_IN_LAUNCH.get(), "a start that panics");
-        if let Some(revision) = approval {
-            let current = self.server(index).ok_or(LIST_CHANGED)?;
-            self.check_start_review(&current, Some(revision))?;
-            self.note(
-                index,
-                "Starting once without active mods after explicit approval. The empty-list hold stays enabled.",
-            );
-        } else if let Some(hold) = self.mod_start_hold(server) {
-            return Err(hold);
-        }
-        let review_id = self.begin_start_review(index, server, respawn, bypass.is_some(), approval.is_some());
+        let empty_once = match approval {
+            ReviewApproval::EmptyOnce(revision) => {
+                let current = self.server(index).filter(|s| s.endpoint == server.endpoint).ok_or(LIST_CHANGED)?;
+                self.check_start_review(&current, Some(revision))?;
+                self.consume_start_review(&current, revision);
+                self.note(
+                    index,
+                    "Starting once without active mods after explicit approval. The empty-list hold stays enabled.",
+                );
+                true
+            }
+            ReviewApproval::ModReviewOnce(revision) => {
+                let current = self.server(index).filter(|s| s.endpoint == server.endpoint).ok_or(LIST_CHANGED)?;
+                self.check_mod_review(&current, revision)?;
+                let empty_hold = current.hold_empty_mods && self.empty_mod_risk(&current);
+                self.consume_start_review(&current, revision);
+                self.note(
+                    index,
+                    if empty_hold {
+                        "Starting once without active mods after explicit approval. The empty-list hold stays enabled."
+                    } else {
+                        "Starting once after reviewing mod warnings."
+                    },
+                );
+                empty_hold
+            }
+            ReviewApproval::None => {
+                if let Some(hold) = self.mod_start_hold(server) {
+                    return Err(hold);
+                }
+                false
+            }
+        };
+        let review_id = self.begin_start_review(index, server, respawn, bypass.is_some(), empty_once);
         let released;
         let mut config_changed = false;
         let server = if launch::admin_list_moved(server) {
@@ -694,9 +850,6 @@ impl Engine {
         };
         for warning in launch::option_warnings(server) {
             self.note(index, warning);
-        }
-        for name in launch::ansi_files(server) {
-            self.note(index, format!("{name} isn't saved as UTF-8, so it was read in the old Windows encoding and is saved as UTF-8 now. Check it if its letters look wrong."));
         }
         let win64 = server.win64();
         let side_loader = || win64.join("Version.dll").try_exists().map_err(|e| e.to_string());
@@ -867,7 +1020,8 @@ impl Engine {
         }
         .map_err(|error| format!("Could not start the server: {error}"))?;
         if let (Some(id), Some(inputs)) = (review_id, review) {
-            self.startup_review.spawned(id, inputs, (process.pid(), process.created()));
+            self.startup_review
+                .spawned_at(id, inputs, (process.pid(), process.created()), launch_time);
         }
         #[cfg(not(target_os = "linux"))]
         if let Some(created) = process.created() {
@@ -1104,5 +1258,64 @@ mod start_persist_tests {
         let saved = Config::read_for_test(&settings);
         assert!(saved.servers[0].pending_ini.is_empty());
         assert!(saved.servers[0].pending_files.is_empty());
+    }
+
+    #[test]
+    fn mod_reviewed_once_requires_unchanged_revision_and_consumes_on_launch() {
+        let root = crate::paths::own_dir("mod-reviewed-start-once");
+        let folder = root.join("srv");
+        std::fs::create_dir_all(&folder).unwrap();
+        let server = Server {
+            name: "Alpha".into(),
+            endpoint: "alpha".into(),
+            folder: folder.to_string_lossy().into_owned(),
+            hold_empty_mods: true,
+            ..Server::default()
+        };
+        let engine = Engine::new(
+            Config {
+                servers: vec![server.clone()],
+                no_save: true,
+                ..Config::default()
+            },
+            false,
+        );
+        engine.seed_modded_ready_run(&server);
+
+        // An advisory review must preserve an existing queue place without
+        // granting an exception to the launch policy.
+        engine.config().servers[0].hold_empty_mods = false;
+        engine.live()[0].start_retry = Some((1, false));
+        let advisory = engine.mod_review_revision(&engine.server(0).unwrap()).unwrap();
+        assert!(matches!(engine.start_mod_reviewed_once(0, "alpha", &advisory), Ok(Outcome::Queued)));
+        assert!(engine.start_mod_reviewed_once(0, "alpha", "stale").is_err());
+        engine.live()[0].start_retry = None;
+        engine.config().servers[0].hold_empty_mods = true;
+
+        // Normal start is blocked by opt-in empty-list hold.
+        assert!(engine.start_outcome(0, Some("alpha")).is_err());
+
+        // Pending update blocks single-start approval even with a valid revision.
+        let revision = engine.mod_review_revision(&server).unwrap();
+        engine.config().servers[0].auto_update = true;
+        engine.live()[0].update_available = true;
+        let blocked = engine.start_mod_reviewed_once(0, "alpha", &revision).unwrap_err();
+        assert!(blocked.contains("Finish pending work"), "{blocked}");
+        engine.live()[0].update_available = false;
+
+        // Mutating mods invalidates the approval before any INI/launch work runs.
+        engine.config().servers[0].mods = vec![99];
+        engine.config().servers[0].passive_mods = vec![99];
+        let stale = engine.start_mod_reviewed_once(0, "alpha", &revision).unwrap_err();
+        assert!(stale.contains("changed"), "{stale}");
+
+        // Fresh revision passes into launch_selected and is consumed on that single attempt.
+        let current = engine.server(0).unwrap();
+        let fresh = engine.mod_review_revision(&current).unwrap();
+        let _ = engine.launch_selected(0, &current, false, None, ReviewApproval::ModReviewOnce(&fresh));
+        let replayed = engine.validate_mod_review_start(0, "alpha", &fresh).unwrap_err();
+        assert!(replayed.contains("already used"), "{replayed}");
+        // Hold remains enabled after the approved attempt.
+        assert!(engine.mod_start_hold(&current).is_some());
     }
 }

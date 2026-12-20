@@ -31,6 +31,22 @@ enum Show {
     Updates,
 }
 
+fn looks_like_plugin_query(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if ["plugin", "arkapi", "asaapi", "arkshop", "permissions", "server api"]
+        .iter()
+        .any(|term| lower.contains(term))
+    {
+        return true;
+    }
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "api" | "dll"))
+}
+
 /// What the toast says after a bulk change.
 fn bulk_text(what: mods::Bulk, count: usize) -> String {
     let mods = plural(count, "mod");
@@ -2061,6 +2077,14 @@ impl App {
                 _ => "No mods match. Try a different name or clear the filters.",
             };
             ui.colored_label(MUTED, note);
+            if looks_like_plugin_query(&self.mods.list_filter) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Looking for ArkAPI server plugins?").small().color(MUTED));
+                    if ui.link("Open Server plugins").clicked() {
+                        self.open_page(Page::ServerApi);
+                    }
+                });
+            }
         }
         if let Some((id, ticked)) = pick_change {
             if ticked {
@@ -2192,6 +2216,7 @@ impl App {
     fn search_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let mut search = false;
+        let mut open_plugins = false;
         let (compact, has_history, starred) = {
             let config = self.engine.config();
             (config.mod_compact, !config.mod_searches.is_empty(), config.favourite_mods.len())
@@ -2442,6 +2467,24 @@ impl App {
                 });
             }
         });
+        let plugin_query = looks_like_plugin_query(&self.mods.query.term) || looks_like_plugin_query(&self.mods.term_sent);
+        if plugin_query {
+            if banner(
+                ui,
+                ACCENT,
+                "ArkAPI server plugins are managed separately from CurseForge game mods.",
+                Some("Open Server plugins"),
+            ) {
+                open_plugins = true;
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Looking for ArkAPI plugins?").small().color(MUTED));
+                if ui.link("Open Server plugins").clicked() {
+                    open_plugins = true;
+                }
+            });
+        }
         if search {
             self.mods.query.page = 0;
             self.mods.favourites_view = false;
@@ -2451,6 +2494,9 @@ impl App {
                 self.load_categories(&ctx);
             }
             self.start_search(&ctx);
+        }
+        if open_plugins {
+            self.open_page(Page::ServerApi);
         }
     }
 
@@ -4733,5 +4779,40 @@ mod tests {
             !app.mods.removing_picked && !drawn.text.contains("They come off this server's list"),
             "empty picked set must close bulk remove modal"
         );
+    }
+
+    #[test]
+    fn mods_search_links_to_server_plugins() {
+        use super::super::tests::{click_named, draw_headless, test_app, TALL};
+
+        for term in ["ArkShop", "arkapi", "permissions", "plugin", "server api", "api", "dll"] {
+            assert!(looks_like_plugin_query(term), "expected {term} to match plugin query");
+        }
+        for term in ["", "rapid", "Primal Fear", "Structures Plus"] {
+            assert!(!looks_like_plugin_query(term), "did not expect {term} to match plugin query");
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.page = Page::Mods;
+        app.tab = 1;
+        app.mods.searched = true;
+
+        let browse = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.mods_page(ui, 0));
+        assert!(browse.text.contains("Looking for ArkAPI plugins?"));
+        click_named(&ctx, TALL, "Open Server plugins", &mut |ui| app.mods_page(ui, 0));
+        assert!(app.page == Page::ServerApi);
+        assert_eq!(app.tab, 0);
+
+        app.page = Page::Mods;
+        app.tab = 1;
+        app.mods.query.term = "ArkShop".into();
+        let prompt = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.mods_page(ui, 0));
+        assert!(prompt
+            .text
+            .contains("ArkAPI server plugins are managed separately from CurseForge game mods."));
+        click_named(&ctx, TALL, "Open Server plugins", &mut |ui| app.mods_page(ui, 0));
+        assert!(app.page == Page::ServerApi);
+        assert_eq!(app.tab, 0);
     }
 }

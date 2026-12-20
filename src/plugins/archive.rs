@@ -175,6 +175,7 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
     let (name, dll, prefix) = dll.ok_or("The package is missing its plugin DLL.")?;
     let mut files = Vec::new();
     let mut plugin = Plugin::default();
+    let mut changelog: Option<(usize, Changelog)> = None;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(err)?;
         let path = entry.name().map_err(err)?.replace('\\', "/");
@@ -195,6 +196,7 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
         }
         let is_info = rel.eq_ignore_ascii_case("PluginInfo.json");
         let is_config = settings(rel);
+        let changelog_match = changelog_rank(rel);
         let limit = if is_info {
             MAX_META
         } else if is_config {
@@ -217,6 +219,8 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
             (1 << 20) + 26
         } else if is_info || is_config {
             limit
+        } else if changelog_match.is_some() {
+            MAX_CHANGELOG + 1
         } else {
             0
         };
@@ -238,6 +242,18 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
             metadata::parse(&head, &mut plugin)?
         } else if is_config {
             metadata::check_config(rel, &crate::ini::decode_checked(&head).map_err(err)?)?
+        } else if let Some(rank) = changelog_match {
+            if changelog.as_ref().is_none_or(|(best, _)| rank < *best) {
+                let oversize = expected_len > MAX_CHANGELOG;
+                let slice = if head.len() as u64 > MAX_CHANGELOG {
+                    &head[..MAX_CHANGELOG as usize]
+                } else {
+                    &head
+                };
+                if let Some(parsed) = decode_changelog(rel, slice, oversize) {
+                    changelog = Some((rank, parsed));
+                }
+            }
         }
         files.push(rel.to_owned());
     }
@@ -260,5 +276,6 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
         dependencies: plugin.dependencies,
         files,
         size: total,
+        changelog: changelog.map(|(_, parsed)| parsed),
     })
 }

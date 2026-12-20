@@ -111,10 +111,32 @@ impl HostState {
             BeginRequest::Running => Ok(BeginRequestJob::Running),
             BeginRequest::Recorded => {
                 let job = create_job_in_tx(&tx, retention, request.host, clock, random, exempt_cap)?;
+                // The request may expire before its job. Keep only the caller and
+                // route, atomically with the job, and prune them with the job.
+                #[cfg(target_os = "linux")]
+                if request.operation.ends_with("/execute") {
+                    tx.execute(
+                        "INSERT INTO job_origins(job,caller,operation) VALUES (?1,?2,?3)",
+                        params![job.id, request.caller, request.operation],
+                    )
+                    .map_err(state_sql)?;
+                }
                 tx.commit().map_err(state_sql)?;
                 Ok(BeginRequestJob::Recorded(job))
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn own_job_operation(&self, job: &str, caller: &str) -> Result<Option<String>, HostError> {
+        self.db
+            .query_row(
+                "SELECT operation FROM job_origins WHERE job=?1 AND caller=?2",
+                params![job, caller],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(state_sql)
     }
 
     /// Store the first result. A repeated finish returns that original result.

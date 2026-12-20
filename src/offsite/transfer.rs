@@ -1,3 +1,4 @@
+use super::s3::READ_FAILED;
 use super::*;
 use io::{Read, Write};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -37,19 +38,35 @@ fn key(job: &Job, settings: &Settings) -> Result<String, String> {
     Ok(path)
 }
 
+const CHANGED: &str = "The local backup changed during the upload, so no copy was published.";
+const LEFTOVER: &str = "A partial file may remain in the destination folder. After reconnecting, check for this upload's .part file. Leave active transfers alone.";
+
+/// Cleanup that could not be confirmed must reach the operator even after a pause or cancel.
+pub(super) fn leftover(why: &str) -> bool {
+    why.ends_with(LEFTOVER) || why.ends_with(s3::LEFTOVER)
+}
+
 // Check the open handle, never re-open a selected filename to read the body.
 struct Checked {
     file: fs::File,
     change: i64,
     len: u64,
     left: u64,
+    changed: bool,
 }
 
 impl Read for Checked {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // A lost drive or share fails here and is not a change.
         let n = self.file.read(buf)?;
-        self.left = self.left.checked_sub(n as u64).ok_or_else(|| io::Error::other("Backup grew"))?;
-        if self.left == 0 && (self.file.metadata()?.len() != self.len || crate::paths::change_time(&self.file)? != self.change) {
+        let left = self.left.checked_sub(n as u64);
+        self.left = left.unwrap_or(0);
+        let cut_short = n == 0 && self.left > 0 && !buf.is_empty();
+        if left.is_none()
+            || cut_short
+            || (self.left == 0 && (self.file.metadata()?.len() != self.len || crate::paths::change_time(&self.file)? != self.change))
+        {
+            self.changed = true;
             return Err(io::Error::other("Backup changed"));
         }
         Ok(n)
@@ -91,6 +108,7 @@ pub(super) fn send(job: &Job, settings: &Settings, keys: &Secrets, control: &Con
         change,
         len,
         left: len,
+        changed: false,
     };
     let upload = |size, source: &mut dyn Read| -> Result<(), String> {
         control.total(size);
@@ -101,24 +119,35 @@ pub(super) fn send(job: &Job, settings: &Settings, keys: &Secrets, control: &Con
             s3::upload(settings, keys, &key, size, source, control)
         }
     };
-    if settings.encrypted {
+    let sent = if settings.encrypted {
         let size = crypto::encrypted_size(len).map_err(|_| error)?;
         let mut stream = crypto::encrypt(&mut input, len, &keys.password).map_err(|_| "Couldn't prepare encrypted backup.")?;
-        upload(size, &mut stream)?;
+        upload(size, &mut stream)
     } else {
-        upload(len, &mut input)?;
-    }
+        upload(len, &mut input)
+    };
+    // Keep any cleanup warning that follows the read error.
+    sent.map_err(|why| {
+        if input.changed {
+            why.replacen(READ_FAILED, CHANGED, 1)
+        } else {
+            why
+        }
+    })?;
     Ok(key)
 }
 
 struct Partial(PathBuf);
 impl Drop for Partial {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 }
 
 fn folder(settings: &Settings, key: &str, source: &mut dyn Read, size: u64, control: &Control) -> Result<PathBuf, String> {
+    settings.check_folder()?;
     let unavailable = "Can't write to the destination folder. Check the mount, permissions and free space.";
     let root = Path::new(&settings.remote);
     if !root.is_dir() {
@@ -139,7 +168,18 @@ fn folder(settings: &Settings, key: &str, source: &mut dyn Read, size: u64, cont
         options.mode(0o600);
     }
     let mut file = options.open(&name).map_err(|_| unavailable)?;
-    let partial = Partial(name);
+    let mut partial = Partial(name);
+    // Removing the partial file can fail along with the share. Never imply it is gone.
+    let discard = |mut why: String| {
+        let stays = |e: io::Error| e.kind() != io::ErrorKind::NotFound || !parent.is_dir();
+        if fs::remove_file(&partial.0).is_err_and(stays) {
+            why.push(' ');
+            why.push_str(LEFTOVER);
+        }
+        why
+    };
+    let mut read_failed = false;
+    let mut interrupted = false;
     let mut write = || -> io::Result<()> {
         let mut left = size;
         let mut buffer = [0; 64 * 1024];
@@ -150,24 +190,49 @@ fn folder(settings: &Settings, key: &str, source: &mut dyn Read, size: u64, cont
                 buffer.len().min(settings.kib_per_second as usize * 256)
             };
             let n = left.min(chunk as u64) as usize;
-            source.read_exact(&mut buffer[..n])?;
-            control.pace(n)?;
+            source.read_exact(&mut buffer[..n]).inspect_err(|_| read_failed = true)?;
+            control.pace(n).inspect_err(|_| interrupted = true)?;
             file.write_all(&buffer[..n])?;
             left -= n as u64;
         }
-        if source.read(&mut [0])? != 0 || file.metadata()?.len() != size {
+        // A source that is longer than promised is a source fault, not a full destination.
+        read_failed = true;
+        if source.read(&mut [0])? != 0 {
+            return Err(io::Error::other("Length mismatch"));
+        }
+        read_failed = false;
+        if file.metadata()?.len() != size {
             return Err(io::Error::other("Length mismatch"));
         }
         file.sync_all()?;
-        control.checkpoint()
+        control.checkpoint().inspect_err(|_| interrupted = true)
     };
     let result = write();
     drop(file);
-    result.map_err(|_| unavailable)?;
-    crate::paths::rename_new(&partial.0, &dest).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => "A copy may already exist. Verify it before retrying.",
-        io::ErrorKind::Unsupported => "This share does not support safe publication without overwriting files.",
-        _ => "Couldn't publish the copy. Check for an existing file or a disconnected share.",
+    if let Err(why) = settings.check_folder() {
+        // Do not remove a matching filename on the replacement volume.
+        partial.0.clear();
+        return Err(format!("{why} {LEFTOVER}"));
+    }
+    if result.is_err() {
+        let why = if interrupted {
+            "The upload was interrupted."
+        } else if read_failed {
+            READ_FAILED
+        } else {
+            unavailable
+        };
+        return Err(discard(why.into()));
+    }
+    crate::paths::rename_new(&partial.0, &dest).map_err(|e| {
+        discard(
+            match e.kind() {
+                io::ErrorKind::AlreadyExists => "A copy may already exist. Verify it before retrying.",
+                io::ErrorKind::Unsupported => "This share does not support safe publication without overwriting files.",
+                _ => "Couldn't publish the copy. Check for an existing file or a disconnected share.",
+            }
+            .into(),
+        )
     })?;
     Ok(dest)
 }
@@ -210,10 +275,16 @@ pub(super) fn decrypt_file(input: &Path, output: &Path, password: &str, cancel: 
     let temp = parent.join(format!(".{}.part", id()?));
     let mut file = crate::backup::protected_file(&temp).map_err(|_| "Choose a local folder that supports private files.")?;
     let partial = Partial(temp);
-    let result = crypto::decrypt(&mut restore::Interruptible(source, cancel), &mut file, password).and_then(|()| file.sync_all());
+    let mut out = crypto::Sink(&mut file, false);
+    let result = crypto::decrypt(&mut restore::Interruptible(source, cancel), &mut out, password);
+    let mut unwritable = out.1;
+    let result = result.and_then(|()| file.sync_all().inspect_err(|_| unwritable = true));
     drop(file);
     if cancel.load(Ordering::Relaxed) {
         return Err("Recovery cancelled. No file was saved.".into());
+    }
+    if unwritable {
+        return Err("Couldn't write the recovered file. Check free space and permissions in that folder.".into());
     }
     result.map_err(|_| "Couldn't recover the backup. Check the password, file integrity and free space.")?;
     crate::paths::rename_new(&partial.0, output).map_err(|_| "Choose a new file. Existing backups are never replaced.".into())
@@ -275,6 +346,31 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_mount_is_refused_until_the_original_folder_returns() {
+        let root = crate::paths::TestDir::new("offsite-mount");
+        let mount = root.join("share");
+        let offline = root.join("offline");
+        fs::create_dir_all(&mount).unwrap();
+        let mut settings = Settings {
+            remote: mount.to_string_lossy().into_owned(),
+            region: String::new(),
+            kib_per_second: 0,
+            ..Default::default()
+        };
+        settings.identify_folder().unwrap();
+        let settings: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        fs::rename(&mount, &offline).unwrap();
+        fs::create_dir(&mount).unwrap();
+        let control = Control::for_test();
+        let attempt = || folder(&settings, "worlds/job/world.zip", &mut &b"test"[..], 4, &control);
+        assert!(attempt().unwrap_err().contains("folder changed"));
+        assert_eq!(fs::read_dir(&mount).unwrap().count(), 0);
+        fs::remove_dir(&mount).unwrap();
+        fs::rename(offline, &mount).unwrap();
+        assert_eq!(fs::read(attempt().unwrap()).unwrap(), b"test");
+    }
+
+    #[test]
     fn a_source_that_drops_ends_early_or_grows_leaves_no_partial_or_published_file() {
         let root = crate::paths::TestDir::new("offsite-source-drop");
         fs::create_dir(&root).unwrap();
@@ -289,13 +385,53 @@ mod tests {
         let key = "worlds/job/world.zip";
         let attempt = |source: &mut dyn Read, size| folder(&settings, key, source, size, &control);
         // The source share drops after the first block, the file is shorter than promised, or it grew.
-        assert!(attempt(&mut (&data[..]).chain(Dropped), 200_000).is_err());
-        assert!(attempt(&mut &data[..], 200_000).is_err());
-        assert!(attempt(&mut &data[..], 99_999).is_err());
+        // Each is a source fault. None may be reported as a full or missing destination.
+        assert_eq!(attempt(&mut (&data[..]).chain(Dropped), 200_000).unwrap_err(), READ_FAILED);
+        assert_eq!(attempt(&mut &data[..], 200_000).unwrap_err(), READ_FAILED);
+        assert_eq!(attempt(&mut &data[..], 99_999).unwrap_err(), READ_FAILED);
         let parent = root.join("worlds").join("job");
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 0, "a partial file was left");
         let saved = attempt(&mut &data[..], 100_000).unwrap();
         assert_eq!(fs::read(saved).unwrap(), data);
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        // The published name is taken. The message prefix stops the worker retrying it.
+        let taken = attempt(&mut &data[..], 100_000).unwrap_err();
+        assert!(taken.starts_with("A copy may already exist") && !leftover(&taken));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_truncated_grown_or_rewritten_source_is_reported_as_changed_not_unreadable() {
+        let root = crate::paths::TestDir::new("offsite-source-changed");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("world.zip");
+        fs::write(&path, [7; 1000]).unwrap();
+        let checked = |len| {
+            let file = fs::File::open(&path).unwrap();
+            let change = crate::paths::change_time(&file).unwrap();
+            Checked {
+                file,
+                change,
+                len,
+                left: len,
+                changed: false,
+            }
+        };
+        let mut steady = checked(1000);
+        assert_eq!(io::copy(&mut steady, &mut io::sink()).unwrap(), 1000);
+        assert!(!steady.changed);
+        // The size recorded at the start no longer matches what the handle returns.
+        for len in [2000, 500] {
+            let mut input = checked(len);
+            assert!(io::copy(&mut input, &mut io::sink()).is_err());
+            assert!(input.changed, "{len}");
+        }
+        // The encrypting reader passes the fault through, and the route's read error names it.
+        let mut input = checked(2000);
+        let mut stream = crypto::encrypt(&mut input, 2000, "synthetic original password").unwrap();
+        assert!(io::copy(&mut stream, &mut io::sink()).is_err());
+        drop(stream);
+        assert!(input.changed);
+        assert_eq!(format!("{READ_FAILED} x").replacen(READ_FAILED, CHANGED, 1), format!("{CHANGED} x"));
     }
 }

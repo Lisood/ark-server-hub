@@ -68,13 +68,58 @@ impl OnlineReading {
     }
 }
 
+/// Resolved cluster membership for a server profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum ClusterMembership {
+    /// Confirmed member of the named cluster.
+    Cluster(String),
+    /// Confirmed unclustered (no active `-clusterID`).
+    Unclustered,
+    /// Cluster membership could not be confirmed (for example an older host before opening
+    /// the profile, or a running server whose launch arguments could not be verified).
+    Unknown,
+}
+
+impl ClusterMembership {
+    pub(in crate::ui) fn from_id(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::Unclustered
+        } else {
+            Self::Cluster(trimmed.to_owned())
+        }
+    }
+}
+
+fn active_local_membership(server: &Server, live: Option<&Live>) -> (Option<String>, ClusterMembership) {
+    if let Some(entry) = live.filter(|e| matches!(e.state, State::Starting | State::Running | State::Stopping)) {
+        if let Some(active) = crate::engine::active_data_profile(server, entry).ok().flatten() {
+            let map = (!active.map.trim().is_empty()).then_some(active.map);
+            return (map, ClusterMembership::from_id(&active.cluster_id));
+        }
+        if let Some(binds) = entry.active_binds() {
+            if binds.guessed {
+                return (None, ClusterMembership::Unknown);
+            }
+            let map = crate::launch::file_options(&entry.applied_line)
+                .map(|(map, _)| map)
+                .filter(|map| !map.trim().is_empty());
+            let cluster = crate::launch::cluster_place_of(binds.clone(), server).0;
+            return (map, ClusterMembership::from_id(&cluster));
+        }
+        return (None, ClusterMembership::Unknown);
+    }
+    let cluster = crate::launch::cluster_place(server).0;
+    (None, ClusterMembership::from_id(&cluster))
+}
+
 /// Immutable per-profile snapshot captured under short engine locks or from host API reads.
 #[derive(Clone)]
 pub(in crate::ui) struct ProfileSnapshot {
     pub(in crate::ui) endpoint: String,
     pub(in crate::ui) server_name: String,
     pub(in crate::ui) map: String,
-    pub(in crate::ui) cluster_id: String,
+    pub(in crate::ui) cluster: ClusterMembership,
     pub(in crate::ui) history: Arc<Vec<HistoryEntry>>,
     pub(in crate::ui) online_players: Vec<Player>,
     pub(in crate::ui) reading: OnlineReading,
@@ -93,11 +138,12 @@ impl ProfileSnapshot {
                     .filter(|_| reading == OnlineReading::Live)
                     .map(|l| l.players.clone())
                     .unwrap_or_default();
+                let (active_map, cluster) = active_local_membership(server, entry);
                 Self {
                     endpoint: server.endpoint.clone(),
                     server_name: server.name.clone(),
-                    map: entry.and_then(Live::roster_map).unwrap_or(&server.map).to_owned(),
-                    cluster_id: server.cluster_id.clone(),
+                    map: active_map.unwrap_or_else(|| server.map.clone()),
+                    cluster,
                     history: Arc::clone(&server.history),
                     online_players,
                     reading,
@@ -112,7 +158,7 @@ impl ProfileSnapshot {
         EndpointFingerprint {
             server_name: self.server_name.clone(),
             map: self.map.clone(),
-            cluster_id: self.cluster_id.clone(),
+            cluster: self.cluster.clone(),
             history_len: self.history.len(),
             reading: self.reading.clone(),
             online_len: self.online_players.len(),
@@ -125,7 +171,7 @@ impl ProfileSnapshot {
 struct EndpointFingerprint {
     server_name: String,
     map: String,
-    cluster_id: String,
+    cluster: ClusterMembership,
     history_len: usize,
     reading: OnlineReading,
     online_len: usize,
@@ -176,7 +222,7 @@ pub(super) struct MapSighting {
     pub(super) endpoint: String,
     pub(super) server_name: String,
     pub(super) map: String,
-    pub(super) cluster_id: String,
+    pub(super) cluster: ClusterMembership,
     pub(super) account_name: String,
     pub(super) survivor_name: String,
     pub(super) sessions: u32,
@@ -236,6 +282,7 @@ pub(super) struct IndexCoverage {
     pub(super) clusters: Vec<String>,
     pub(super) maps: Vec<String>,
     pub(super) has_unclustered: bool,
+    pub(super) unknown_cluster_servers: Vec<String>,
 }
 
 /// Cached per-endpoint bucket rebuilt only when that server's history `Arc` or live readings change.
@@ -334,10 +381,16 @@ impl GlobalPlayerIndex {
         let mut clusters = BTreeSet::new();
         let mut maps = BTreeSet::new();
         for snap in snapshots {
-            if snap.cluster_id.trim().is_empty() {
-                coverage.has_unclustered = true;
-            } else {
-                clusters.insert(snap.cluster_id.clone());
+            match &snap.cluster {
+                ClusterMembership::Cluster(id) => {
+                    clusters.insert(id.clone());
+                }
+                ClusterMembership::Unclustered => {
+                    coverage.has_unclustered = true;
+                }
+                ClusterMembership::Unknown => {
+                    coverage.unknown_cluster_servers.push(snap.server_name.clone());
+                }
             }
             if !snap.map.trim().is_empty() {
                 maps.insert(snap.map.clone());
@@ -484,7 +537,7 @@ fn build_endpoint_sightings(snap: &ProfileSnapshot) -> Vec<(PlayerKey, String, M
             endpoint: snap.endpoint.clone(),
             server_name: snap.server_name.clone(),
             map: snap.map.clone(),
-            cluster_id: snap.cluster_id.clone(),
+            cluster: snap.cluster.clone(),
             account_name: entry.name.trim().to_string(),
             survivor_name: entry.profile.trim().to_string(),
             sessions: entry.sessions,
@@ -547,7 +600,7 @@ fn build_endpoint_sightings(snap: &ProfileSnapshot) -> Vec<(PlayerKey, String, M
                         endpoint: snap.endpoint.clone(),
                         server_name: snap.server_name.clone(),
                         map: snap.map.clone(),
-                        cluster_id: snap.cluster_id.clone(),
+                        cluster: snap.cluster.clone(),
                         account_name: player.name.trim().to_string(),
                         survivor_name: player.profile.trim().to_string(),
                         sessions: 0,
@@ -758,8 +811,8 @@ fn matches_filters(record: &GlobalPlayer, criteria: &SearchCriteria, cutoff: Opt
     record.sightings.iter().any(|s| {
         let cluster_ok = match &criteria.cluster {
             ClusterFilter::All => true,
-            ClusterFilter::Unclustered => s.cluster_id.trim().is_empty(),
-            ClusterFilter::Cluster(id) => s.cluster_id == *id,
+            ClusterFilter::Unclustered => s.cluster == ClusterMembership::Unclustered,
+            ClusterFilter::Cluster(id) => matches!(&s.cluster, ClusterMembership::Cluster(cluster) if cluster == id),
         };
         let map_ok = criteria.map.as_ref().is_none_or(|map| s.map == *map);
         let seen_ok = cutoff.is_none_or(|cut| s.last_seen_dt.is_some_and(|dt| dt >= cut));
@@ -1051,6 +1104,28 @@ impl GlobalSearchState {
                 WARN,
                 &format!(
                     "Online status coverage is partial: {}{suffix}. Players not listed online cannot be confirmed offline.",
+                    names.join(", ")
+                ),
+                None,
+            );
+        }
+
+        if !self.index.coverage.unknown_cluster_servers.is_empty() {
+            let names: Vec<&str> = self
+                .index
+                .coverage
+                .unknown_cluster_servers
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let more = self.index.coverage.unknown_cluster_servers.len().saturating_sub(names.len());
+            let suffix = if more > 0 { format!(" and {more} more") } else { String::new() };
+            banner(
+                ui,
+                WARN,
+                &format!(
+                    "Cluster membership is unconfirmed for {}{suffix}. Cluster filters may omit those servers.",
                     names.join(", ")
                 ),
                 None,
@@ -1461,8 +1536,10 @@ fn show_player_details(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&sighting.server_name).strong().color(TEXT));
                         ui.label(RichText::new(map_name(&sighting.map)).color(MUTED));
-                        if !sighting.cluster_id.trim().is_empty() {
-                            pill(ui, &format!("Cluster {}", sighting.cluster_id), LINK);
+                        match &sighting.cluster {
+                            ClusterMembership::Cluster(id) => pill(ui, &format!("Cluster {id}"), LINK),
+                            ClusterMembership::Unclustered => {}
+                            ClusterMembership::Unknown => pill(ui, "Cluster unknown", WARN),
                         }
                         if sighting.online_now {
                             pill(
@@ -1534,7 +1611,7 @@ mod tests {
             endpoint: endpoint.into(),
             server_name: name.into(),
             map: map.into(),
-            cluster_id: cluster.into(),
+            cluster: ClusterMembership::from_id(cluster),
             history,
             online_players: online,
             reading,
@@ -2089,7 +2166,12 @@ mod tests {
         }
 
         let mut state = GlobalSearchState::default();
+        let started = std::time::Instant::now();
         state.sync_and_query(&snapshots, now);
+        let cold = started.elapsed();
+        let started = std::time::Instant::now();
+        state.sync_and_query(&snapshots, now);
+        let cached = started.elapsed();
 
         // Full 12,000-entry browse totals and paging.
         let full = state.summary();
@@ -2100,11 +2182,16 @@ mod tests {
         assert_eq!((full.range_start, full.range_end), (1, PAGE_SIZE));
 
         // Verify exact filtered totals across cluster, map, recency and status.
+        let started = std::time::Instant::now();
         state.criteria.cluster = ClusterFilter::Cluster("alpha".into());
         state.criteria.last_seen = LastSeenFilter::Last24Hours;
         state.bump_query();
         state.ensure_hits(now);
         let alpha_recent = state.summary();
+        eprintln!(
+            "12,000 players: cold {cold:?}, cached {cached:?}, cluster and recency filter {:?}",
+            started.elapsed()
+        );
         assert_eq!(alpha_recent.total_indexed, 12_000);
         assert_eq!(alpha_recent.filtered_total, 1_000, "4 alpha servers x 250 recent players");
         assert_eq!(alpha_recent.total_pages, 20);
@@ -2174,5 +2261,129 @@ mod tests {
                 assert_eq!(gen_now, before, "unchanged server kept generation");
             }
         }
+    }
+
+    #[test]
+    fn unknown_cluster_membership_never_matches_cluster_or_unclustered_filters() {
+        let now = NaiveDateTime::parse_from_str("2026-11-20 12:00", "%Y-%m-%d %H:%M").unwrap();
+        let make = |endpoint: &str, name: &str, eos: &str, cluster: ClusterMembership| ProfileSnapshot {
+            endpoint: endpoint.into(),
+            server_name: name.into(),
+            map: "TheIsland_WP".into(),
+            cluster,
+            history: Arc::new(vec![HistoryEntry {
+                name: name.into(),
+                id: eos.into(),
+                last_seen: "2026-11-20 11:00".into(),
+                ..Default::default()
+            }]),
+            online_players: Vec::new(),
+            reading: OnlineReading::Stopped,
+            observed_at: Local::now(),
+        };
+        let a = make(
+            "a",
+            "Clustered",
+            "000e11a3b2c4d5e6f708192a3b4c5d6e",
+            ClusterMembership::Cluster("alpha".into()),
+        );
+        let b = make("b", "Solo", "111e11a3b2c4d5e6f708192a3b4c5d6e", ClusterMembership::Unclustered);
+        let c_unknown = make("c", "Pending", "222e11a3b2c4d5e6f708192a3b4c5d6e", ClusterMembership::Unknown);
+
+        let mut index = GlobalPlayerIndex::default();
+        assert!(index.sync(&[a.clone(), b.clone(), c_unknown]));
+        assert_eq!(index.coverage.unknown_cluster_servers, vec!["Pending"]);
+        assert!(index.coverage.has_unclustered);
+        assert_eq!(index.coverage.clusters, vec!["alpha"]);
+
+        let all = query_index(&index, &SearchCriteria::default(), now);
+        assert_eq!(all.len(), 3);
+
+        let unclustered = query_index(
+            &index,
+            &SearchCriteria {
+                cluster: ClusterFilter::Unclustered,
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(unclustered.len(), 1);
+        assert_eq!(index.records[unclustered[0].record_index].primary_name, "Solo");
+
+        let alpha = query_index(
+            &index,
+            &SearchCriteria {
+                cluster: ClusterFilter::Cluster("alpha".into()),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(alpha.len(), 1);
+        assert_eq!(index.records[alpha[0].record_index].primary_name, "Clustered");
+
+        // Once server C's cluster resolves, only C's bucket rebuilds and alpha now includes C.
+        let gen_a = index.endpoint_generation("a").unwrap();
+        let gen_b = index.endpoint_generation("b").unwrap();
+        let gen_c = index.endpoint_generation("c").unwrap();
+        let c_resolved = make(
+            "c",
+            "Pending",
+            "222e11a3b2c4d5e6f708192a3b4c5d6e",
+            ClusterMembership::Cluster("alpha".into()),
+        );
+        assert!(index.sync(&[a, b, c_resolved]));
+        assert_eq!(index.endpoint_generation("a"), Some(gen_a));
+        assert_eq!(index.endpoint_generation("b"), Some(gen_b));
+        assert_ne!(index.endpoint_generation("c"), Some(gen_c));
+        assert!(index.coverage.unknown_cluster_servers.is_empty());
+
+        let alpha_after = query_index(
+            &index,
+            &SearchCriteria {
+                cluster: ClusterFilter::Cluster("alpha".into()),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(alpha_after.len(), 2);
+    }
+
+    #[test]
+    fn local_search_uses_active_running_map_and_cluster_and_marks_guessed_run_unknown() {
+        let mut server = Server {
+            name: "Island".into(),
+            endpoint: "one".into(),
+            map: "TheIsland_WP".into(),
+            cluster_id: "next-beta".into(),
+            ..Server::default()
+        };
+        let mut entry = Live {
+            state: State::Running,
+            recovery_run: crate::engine::RunFiles::capture(&server, "Ragnarok_WP?listen -clusterID=live-alpha"),
+            ..Live::default()
+        };
+
+        let running = ProfileSnapshot::capture_all(std::slice::from_ref(&server), std::slice::from_ref(&entry), Local::now()).remove(0);
+        assert_eq!(running.map, "Ragnarok_WP");
+        assert_eq!(running.cluster, ClusterMembership::Cluster("live-alpha".into()));
+
+        // Guessed reattached run must not claim next-start cluster or unclustered.
+        entry.recovery_run = None;
+        entry.run_binds = Some(crate::launch::Effective {
+            guessed: true,
+            cluster_id: "guessed".into(),
+            ..crate::launch::Effective::default()
+        });
+        let guessed = ProfileSnapshot::capture_all(std::slice::from_ref(&server), std::slice::from_ref(&entry), Local::now()).remove(0);
+        assert_eq!(guessed.cluster, ClusterMembership::Unknown);
+
+        // Stopped server resolves effective cluster including -ClusterID in extra_args.
+        entry.state = State::Stopped;
+        entry.run_binds = None;
+        server.cluster_id.clear();
+        server.extra_args = "-ClusterID=from-extra".into();
+        let stopped = ProfileSnapshot::capture_all(std::slice::from_ref(&server), std::slice::from_ref(&entry), Local::now()).remove(0);
+        assert_eq!(stopped.map, "TheIsland_WP");
+        assert_eq!(stopped.cluster, ClusterMembership::Cluster("from-extra".into()));
     }
 }

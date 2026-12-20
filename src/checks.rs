@@ -678,10 +678,31 @@ fn web_password_issue(config: &Config, operators: bool) -> Option<Issue> {
 pub(crate) fn issues_for_engine(engine: &crate::engine::Engine, config: &Config, facts: &[CheckLive]) -> Vec<Issue> {
     let mut issues = issues_with_facts(config, facts);
     for (index, server) in config.servers.iter().enumerate() {
-        if !engine.empty_mod_risk(server) {
+        if engine.last_ready_mods(server).is_none() {
             continue;
         }
-        let mut issue = if server.hold_empty_mods {
+        // Use the proposed command, including event and passive mods. Smart
+        // checks don't probe the mod library or contact providers in the UI.
+        let next = crate::launch::resolved_mods(&crate::launch::arguments(server));
+        let findings = engine.proposed_mod_findings(server, &next, None);
+        let mut issue = if !findings.iter().any(|finding| finding.code == "empty") {
+            let mut warnings = findings.iter().filter(|finding| finding.severity == "warning");
+            let Some(first) = warnings.next() else { continue };
+            let more = warnings.count();
+            let suffix = if more == 0 {
+                String::new()
+            } else {
+                format!(" and {more} more changes")
+            };
+            advice(
+                "mod-changes",
+                format!(
+                    "{}: {}{suffix}. Review Mods and back up the world before restarting.",
+                    server.name, first.message
+                ),
+                None,
+            )
+        } else if server.hold_empty_mods {
             problem(
                 "empty-mods",
                 format!(

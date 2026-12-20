@@ -1396,9 +1396,8 @@ pub fn apply_ini(s: &Server, index: usize, port: u16) -> std::io::Result<usize> 
     if !s.ini_guards.is_empty() {
         return apply_checked(s, Some((index, port)));
     }
-    // A start reads a file in the old Windows encoding too, rather than leave the server down for one letter in it.
-    let game = waiting_text(&dir, WaitingIni::Game, &s.pending_files, &s.pending_ini, crate::ini::decode_ansi)?;
-    let (base, original) = waiting_base(&dir, WaitingIni::User, &s.pending_files, crate::ini::decode_ansi, u64::MAX)?;
+    let game = waiting_text(&dir, WaitingIni::Game, &s.pending_files, &s.pending_ini, crate::ini::decode_checked)?;
+    let (base, original) = waiting_base(&dir, WaitingIni::User, &s.pending_files, crate::ini::decode_checked, u64::MAX)?;
     let (text, removed) = start_user_settings(base, s, index, port);
     std::fs::create_dir_all(&dir)?;
     check_under(&dir)?;
@@ -1419,7 +1418,7 @@ pub(crate) fn queued_over(s: &Server, file: &str, disk: &str) -> Option<String> 
     if queued.is_none() && !s.pending_ini.iter().any(|row| row[0] == file) {
         return None;
     }
-    let text = queued.map_or(disk, |row| row[1].as_str()).to_owned();
+    let text = queued.map_or(disk, |row| row[1].trim_start_matches('\u{feff}')).to_owned();
     Some(waiting_entries(text, kind, &s.pending_ini))
 }
 
@@ -1475,24 +1474,8 @@ fn validate_waiting(files: &[[String; 2]], entries: &[[String; 4]]) -> std::io::
 // Keep only the three bytes needed to restore the source encoding, not a second copy of the INI.
 type WaitingText = (String, [u8; 3]);
 
-/// How a settings file's bytes are read: `ini::decode_checked`, or `ini::decode_ansi` for a start.
+/// Decoder for guarded and legacy queue reads.
 type Decode = fn(&[u8]) -> std::io::Result<String>;
-
-/// The settings files a start has to read in the old Windows encoding, which it then writes as UTF-8.
-pub(crate) fn ansi_files(s: &Server) -> Vec<&'static str> {
-    use crate::config::WaitingIni;
-    let queued = |file: WaitingIni| s.pending_files.iter().any(|[name, _]| name == file.name());
-    let read = |file: WaitingIni| file == WaitingIni::User || s.pending_ini.iter().any(|entry| entry[0] == file.name());
-    [WaitingIni::User, WaitingIni::Game]
-        .into_iter()
-        .filter(|file| read(*file) && !queued(*file))
-        .map(WaitingIni::name)
-        .filter(|name| {
-            crate::ini::read_local(&s.ini_dir().join(name))
-                .is_ok_and(|bytes| crate::ini::decode_checked(&bytes).is_err() && crate::ini::decode_ansi(&bytes).is_ok())
-        })
-        .collect()
-}
 
 /// The text a file's waiting edits apply over. More than `most` bytes of it is `FileTooLarge`, found without
 /// reading the rest of the file.
@@ -1660,11 +1643,7 @@ fn apply_checked(s: &Server, start: Option<(usize, u16)>) -> std::io::Result<usi
             whole.clone()
         } else {
             let data = prior.as_deref().unwrap_or_default();
-            if start.is_some() {
-                ini::decode_ansi(data)?
-            } else {
-                ini::decode_checked(data)?
-            }
+            ini::decode_checked(data)?
         };
         let text = match (kind, start) {
             (WaitingIni::User, Some((index, port))) => {
@@ -2133,7 +2112,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_file_in_an_old_windows_encoding_starts_and_keeps_its_letters() {
+    fn a_start_never_converts_legacy_settings_without_review() {
         let root = std::env::temp_dir().join(format!("hub-ansi-ini-{}", crate::config::new_id()));
         let server = Server {
             folder: root.to_string_lossy().into_owned(),
@@ -2157,14 +2136,9 @@ mod tests {
         };
         assert!(apply_waiting(&edit).is_err());
         assert_eq!(std::fs::read(&user).unwrap(), original);
-        apply_ini(&server, 0, 8765).unwrap();
-        let text = std::fs::read_to_string(&user).unwrap();
-        assert_eq!(crate::ini::get(&text, "MessageOfTheDay", "Title").as_deref(), Some("Café €"));
-        assert_eq!(crate::ini::get(&text, "ServerSettings", "XPMultiplier").as_deref(), Some("3"));
-        assert_eq!(
-            crate::ini::get(&text, "ServerSettings", "ServerPassword").as_deref(),
-            Some("join-fixture")
-        );
+        assert!(apply_ini(&server, 0, 8765).is_err());
+        assert!(apply_ini(&edit, 0, 8765).is_err());
+        assert_eq!(std::fs::read(&user).unwrap(), original);
         std::fs::remove_dir_all(root).unwrap();
     }
 

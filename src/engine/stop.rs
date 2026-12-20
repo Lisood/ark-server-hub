@@ -244,7 +244,7 @@ impl Engine {
 
     /// Ends a stop's countdown in one hold with the cancel check, so a cancel either lands before
     /// the countdown is over or is refused, never in between. Returns whether the stop goes on.
-    fn close_countdown(&self, run: &RunKey, cancel: &Arc<AtomicBool>, counted: bool) -> bool {
+    pub(super) fn close_countdown(&self, run: &RunKey, cancel: &Arc<AtomicBool>, counted: bool) -> bool {
         self.with_session(run, |entry| {
             if !Arc::ptr_eq(&entry.cancel, cancel) {
                 return false;
@@ -1553,7 +1553,7 @@ impl Engine {
     /// Back to running after a stop that didn't go ahead, unless the server has gone. The token of that stop, which
     /// its cancel may have set, is given up with it: a later close from outside the app must not pass for a stop here.
     /// A successful resume reports whether the server is confirmed empty.
-    fn resume(&self, run: &RunKey, allowed: impl Fn(&Live) -> bool, message: &str) -> Option<bool> {
+    pub(super) fn resume(&self, run: &RunKey, allowed: impl Fn(&Live) -> bool, message: &str) -> Option<bool> {
         self.with_session(run, |entry| {
             if !allowed(entry) || !run.same_process(entry) || !entry.process.as_ref().is_some_and(Process::alive) {
                 return None;
@@ -1593,11 +1593,13 @@ impl Engine {
         after: After,
         allowed: impl Fn(&Live) -> bool,
     ) -> bool {
+        // Maps sharing a plugin installation must count down to the same deadline.
+        let maintenance = self.with_session(&run.key, |entry| entry.plugin_maintenance).unwrap_or(false);
         let (saved_reason, skip_if_empty, quiet_if_empty, chat, broadcast, texts) = {
             let config = self.config();
             (
                 config.shutdown_reason.clone(),
-                config.skip_countdown_if_empty,
+                config.skip_countdown_if_empty && !maintenance,
                 config.skip_messages_if_empty,
                 config.countdown_chat,
                 config.countdown_broadcast,

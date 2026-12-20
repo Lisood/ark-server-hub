@@ -20,14 +20,23 @@ impl Engine {
     }
 
     pub(crate) fn wipe_as(&self, index: usize, expected: &Server, pipe: bool) -> Result<(), String> {
+        let access = if pipe {
+            restore::RecoveryAccess::Pipe
+        } else {
+            restore::RecoveryAccess::Direct
+        };
+        self.wipe_with_access(index, expected, access)
+    }
+
+    pub(crate) fn wipe_with_access(&self, index: usize, expected: &Server, access: restore::RecoveryAccess) -> Result<(), String> {
+        use restore::RecoveryAccess;
         if !Path::new(&expected.folder).is_absolute() {
             return Err("Choose an install folder before wiping the server.".into());
         }
-        let check = || {
-            if pipe {
-                crate::ipc::write_access(self, expected, "wipe")?;
-            }
-            Ok(())
+        let check = || match access {
+            RecoveryAccess::Direct => Ok(()),
+            RecoveryAccess::Pipe => crate::ipc::write_access(self, expected, "wipe"),
+            RecoveryAccess::Legacy => crate::ipc::legacy_wipe_access(self, expected),
         };
         check()?;
         if !self.hold_listed(&[(index, expected.endpoint.clone())]) {
@@ -45,7 +54,7 @@ impl Engine {
         self.wipe_checked(
             index,
             Local::now().date_naive(),
-            |server, _| !pipe || crate::ipc::controls(server),
+            |server, _| access == RecoveryAccess::Direct || crate::ipc::controls(server),
             check,
         )?;
         self.note(index, "Server wipe: done, a backup was kept");

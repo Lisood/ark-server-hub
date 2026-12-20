@@ -515,6 +515,224 @@ pub fn ensure_lands_clear(dest: &Path, root: &Path, others: &[PathBuf]) -> io::R
     reject_reparse_beneath(dest, root)
 }
 
+/// Result of validating and opening a directory for read-only investigation scanning.
+/// Never follows symbolic links or Windows junctions at `dir`, `base`, or any component between them.
+pub(crate) enum ScanDir {
+    /// Directory is reachable, real (not a link/junction), and opened for listing.
+    Readable(Box<fs::ReadDir>),
+    /// Normal absent leaf (or uncreated subpath under a verified, readable `base`).
+    Absent,
+    /// Folder or its base is offline, unmounted, or unreachable.
+    Unreachable,
+    /// Symbolic link or Windows junction (live or dangling) encountered at `dir`, `base`, or in between.
+    Symlink,
+    /// Missing base/ancestor, non-directory ancestor/leaf, broken resolution, or I/O error.
+    Unreadable(io::Error),
+}
+
+fn clean_scan_path(path: &Path, label: &str) -> Result<PathBuf, ScanDir> {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty() {
+        return Err(ScanDir::Unreadable(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} path is empty"),
+        )));
+    }
+    if host::refused(path) {
+        return Err(ScanDir::Unreadable(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} path contains an invalid or parent traversal component"),
+        )));
+    }
+    let full = std::path::absolute(path).map_err(ScanDir::Unreadable)?;
+    if full.components().any(|part| matches!(part, Component::ParentDir)) {
+        return Err(ScanDir::Unreadable(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} path contains a parent traversal component"),
+        )));
+    }
+    Ok(full.components().filter(|part| !matches!(part, Component::CurDir)).collect())
+}
+
+fn check_existing_dir(path: &Path, missing_detail: &str) -> Result<PathBuf, ScanDir> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_reparse(&meta) => Err(ScanDir::Symlink),
+        Ok(meta) if !meta.is_dir() => Err(ScanDir::Unreadable(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "Expected a folder, found another type of file",
+        ))),
+        Ok(_) => {
+            if !reachable(path) {
+                return Err(ScanDir::Unreachable);
+            }
+            resolve(path).map_err(ScanDir::Unreadable)
+        }
+        Err(err) if host::missing(&err) => {
+            if !reachable(path) {
+                return Err(ScanDir::Unreachable);
+            }
+            Err(ScanDir::Unreadable(
+                resolve(path)
+                    .err()
+                    .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, missing_detail)),
+            ))
+        }
+        Err(err) => Err(ScanDir::Unreadable(err)),
+    }
+}
+
+/// Validates and opens `dir` for read-only scanning without following symbolic links or junctions.
+///
+/// When `base` is given, `dir` must lie within `base` both lexically and after resolution, `base`
+/// must exist as a reachable, real directory, and every existing component beneath `base` down to
+/// `dir` must be a real, non-reparse directory; uncreated components beneath that verified `base`
+/// return `ScanDir::Absent` once their deepest existing parent is confirmed readable and the
+/// resolved leaf matches its expected position under the resolved `base`. When `base` is `None`,
+/// `dir` may be `ScanDir::Absent` only when its immediate parent exists and is a reachable, real,
+/// readable directory whose resolved path matches the leaf's resolved parent.
+pub(crate) fn open_scan_dir(dir: &Path, base: Option<&Path>) -> ScanDir {
+    let clean_dir = match clean_scan_path(dir, "Folder") {
+        Ok(path) => path,
+        Err(outcome) => return outcome,
+    };
+
+    if let Some(base) = base {
+        let clean_base = match clean_scan_path(base, "Base folder") {
+            Ok(path) => path,
+            Err(outcome) => return outcome,
+        };
+        let dir_parts: Vec<_> = clean_dir.components().collect();
+        let base_parts: Vec<_> = clean_base.components().collect();
+        if !key_within(&key(&clean_dir), &key(&clean_base)) || dir_parts.len() < base_parts.len() {
+            return ScanDir::Unreadable(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Folder path is outside its base folder",
+            ));
+        }
+        let real_base = match check_existing_dir(&clean_base, "Base folder is missing or inaccessible") {
+            Ok(real) => real,
+            Err(outcome) => return outcome,
+        };
+        let suffix = &dir_parts[base_parts.len()..];
+        let expected_real_dir = suffix.iter().fold(real_base.clone(), |mut path, &part| {
+            path.push(part);
+            path
+        });
+        let real_base_id = Real::from_resolved(&real_base);
+        let expected_id = Real::from_resolved(&expected_real_dir);
+
+        let mut cursor = clean_base.clone();
+        for &part in suffix {
+            let parent = cursor.clone();
+            cursor.push(part);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if is_reparse(&meta) => return ScanDir::Symlink,
+                Ok(meta) if !meta.is_dir() => {
+                    return ScanDir::Unreadable(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "Expected a folder, found another type of file",
+                    ));
+                }
+                Ok(_) => {
+                    if !reachable(&cursor) {
+                        return ScanDir::Unreachable;
+                    }
+                }
+                Err(err) if host::missing(&err) => {
+                    if !reachable(&cursor) {
+                        return ScanDir::Unreachable;
+                    }
+                    if let Err(read_err) = fs::read_dir(&parent) {
+                        return ScanDir::Unreadable(read_err);
+                    }
+                    return match resolve(&clean_dir) {
+                        Ok(real_dir) => {
+                            let real_dir_id = Real::from_resolved(&real_dir);
+                            if real_dir_id.within(&real_base_id) && real_dir_id == expected_id {
+                                ScanDir::Absent
+                            } else {
+                                ScanDir::Symlink
+                            }
+                        }
+                        Err(resolve_err) => ScanDir::Unreadable(resolve_err),
+                    };
+                }
+                Err(err) => return ScanDir::Unreadable(err),
+            }
+        }
+        if !reachable(&clean_dir) {
+            return ScanDir::Unreachable;
+        }
+        let real_dir = match resolve(&clean_dir) {
+            Ok(real) => real,
+            Err(err) => return ScanDir::Unreadable(err),
+        };
+        let real_dir_id = Real::from_resolved(&real_dir);
+        if !real_dir_id.within(&real_base_id) || real_dir_id != expected_id {
+            return ScanDir::Symlink;
+        }
+        return match fs::read_dir(&clean_dir) {
+            Ok(entries) => ScanDir::Readable(Box::new(entries)),
+            Err(err) => ScanDir::Unreadable(err),
+        };
+    }
+
+    match fs::symlink_metadata(&clean_dir) {
+        Ok(meta) if is_reparse(&meta) => ScanDir::Symlink,
+        Ok(meta) if !meta.is_dir() => ScanDir::Unreadable(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "Expected a folder, found another type of file",
+        )),
+        Ok(_) => {
+            if !reachable(&clean_dir) {
+                return ScanDir::Unreachable;
+            }
+            if let Err(err) = resolve(&clean_dir) {
+                return ScanDir::Unreadable(err);
+            }
+            match fs::read_dir(&clean_dir) {
+                Ok(entries) => ScanDir::Readable(Box::new(entries)),
+                Err(err) => ScanDir::Unreadable(err),
+            }
+        }
+        Err(err) if host::missing(&err) => {
+            let Some(parent) = clean_dir.parent() else {
+                return if !reachable(&clean_dir) {
+                    ScanDir::Unreachable
+                } else {
+                    ScanDir::Unreadable(err)
+                };
+            };
+            let real_parent = match check_existing_dir(parent, "Parent folder is missing or inaccessible") {
+                Ok(real) => real,
+                Err(outcome) => return outcome,
+            };
+            if !reachable(&clean_dir) {
+                return ScanDir::Unreachable;
+            }
+            let real_dir = match resolve(&clean_dir) {
+                Ok(real) => real,
+                Err(resolve_err) => return ScanDir::Unreadable(resolve_err),
+            };
+            let Some(name) = clean_dir.file_name() else {
+                return ScanDir::Unreadable(err);
+            };
+            let real_parent_id = Real::from_resolved(&real_parent);
+            let real_dir_id = Real::from_resolved(&real_dir);
+            let expected_id = Real::from_resolved(&real_parent.join(name));
+            if !real_dir_id.within(&real_parent_id) || real_dir_id != expected_id {
+                return ScanDir::Symlink;
+            }
+            match fs::read_dir(parent) {
+                Ok(_) => ScanDir::Absent,
+                Err(read_err) => ScanDir::Unreadable(read_err),
+            }
+        }
+        Err(err) => ScanDir::Unreadable(err),
+    }
+}
+
 /// A unique temporary path, left absent until the test needs to create it.
 #[cfg(test)]
 pub(crate) struct TestDir(PathBuf);
@@ -738,5 +956,177 @@ mod tests {
             .to_string();
         assert!(err.contains("leads outside"), "{err}");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_scan_dir_preserves_absent_leaves_and_rejects_missing_or_file_ancestors() {
+        let dir = own_dir("paths-open-scan-dir");
+        let base = dir.join("base");
+        fs::create_dir_all(base.join("sub")).unwrap();
+
+        // Normal existing dir and absent normal leaf both behave as expected.
+        assert!(matches!(open_scan_dir(&base.join("sub"), Some(&base)), ScanDir::Readable(_)));
+        assert!(matches!(
+            open_scan_dir(&base.join("sub").join("leaf"), Some(&base)),
+            ScanDir::Absent
+        ));
+        assert!(matches!(
+            open_scan_dir(&base.join("uncreated").join("leaf"), Some(&base)),
+            ScanDir::Absent
+        ));
+        assert!(matches!(open_scan_dir(&base.join("sub").join("leaf"), None), ScanDir::Absent));
+
+        // Missing base or missing immediate parent (when no base is given) is Unreadable, never Absent.
+        let missing_base = dir.join("missing-base");
+        assert!(matches!(
+            open_scan_dir(&missing_base.join("sub").join("leaf"), Some(&missing_base)),
+            ScanDir::Unreadable(_)
+        ));
+        assert!(matches!(
+            open_scan_dir(&missing_base.join("sub").join("leaf"), None),
+            ScanDir::Unreadable(_) | ScanDir::Unreachable
+        ));
+
+        // A regular file at the leaf or at an intermediate ancestor is Unreadable, never Absent.
+        let file = base.join("blocker-file");
+        fs::write(&file, b"not-a-dir").unwrap();
+        assert!(matches!(open_scan_dir(&file, Some(&base)), ScanDir::Unreadable(_)));
+        assert!(matches!(open_scan_dir(&file.join("leaf"), Some(&base)), ScanDir::Unreadable(_)));
+        assert!(matches!(
+            open_scan_dir(&file.join("leaf"), None),
+            ScanDir::Unreadable(_) | ScanDir::Unreachable
+        ));
+
+        // Dangling and live symlinks on Unix are rejected without following.
+        #[cfg(unix)]
+        {
+            let target = dir.join("link-target");
+            fs::create_dir_all(target.join("leaf")).unwrap();
+            let link = base.join("sym");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(matches!(open_scan_dir(&link.join("leaf"), Some(&base)), ScanDir::Symlink));
+            fs::remove_dir_all(&target).unwrap();
+            assert!(matches!(open_scan_dir(&link.join("leaf"), Some(&base)), ScanDir::Symlink));
+            assert!(matches!(open_scan_dir(&link, Some(&base)), ScanDir::Symlink));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_scan_dir_rejects_live_and_dangling_windows_junctions_beneath_base() {
+        let dir = own_dir("paths-open-scan-dir-junction");
+        let base = dir.join("base");
+        let target = dir.join("target");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(target.join("leaf")).unwrap();
+        let link = base.join("redirect");
+        if !junction(&link, &target) {
+            eprintln!("skipped: couldn't make a junction");
+            return;
+        }
+        // Live junction at an intermediate ancestor or leaf is refused without following.
+        assert!(matches!(open_scan_dir(&link.join("leaf"), Some(&base)), ScanDir::Symlink));
+        assert!(matches!(open_scan_dir(&link.join("absent"), Some(&base)), ScanDir::Symlink));
+        assert!(matches!(open_scan_dir(&link, Some(&base)), ScanDir::Symlink));
+
+        // Dangling junction after its target is deleted is still refused, never treated as Absent.
+        fs::remove_dir_all(&target).unwrap();
+        assert!(matches!(open_scan_dir(&link.join("leaf"), Some(&base)), ScanDir::Symlink));
+        assert!(matches!(open_scan_dir(&link, Some(&base)), ScanDir::Symlink));
+
+        // Removing the junction and creating a real folder restores normal absent-leaf behavior.
+        fs::remove_dir(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        assert!(matches!(open_scan_dir(&link.join("leaf"), Some(&base)), ScanDir::Absent));
+    }
+
+    #[test]
+    fn open_scan_dir_rejects_dir_outside_base_and_enforces_root_and_linked_ancestor_boundaries() {
+        let dir = own_dir("paths-open-scan-dir-boundaries");
+        let base = dir.join("base");
+        let outside = dir.join("outside");
+        let prefix_sibling = dir.join("base2");
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&prefix_sibling).unwrap();
+
+        // Paths outside `base` (sibling, prefix-colliding sibling, parent, traversal, or empty base) must be rejected.
+        for (target, given_base) in [
+            (outside.clone(), base.as_path()),
+            (prefix_sibling.clone(), base.as_path()),
+            (dir.to_path_buf(), base.as_path()),
+            (base.join("..").join("outside"), base.as_path()),
+            (base.join("sub"), Path::new("")),
+        ] {
+            assert!(
+                matches!(open_scan_dir(&target, Some(given_base)), ScanDir::Unreadable(err) if err.kind() == io::ErrorKind::InvalidInput),
+                "expected InvalidInput for dir={} base={}",
+                target.display(),
+                given_base.display()
+            );
+        }
+
+        // A real `base` reached through a linked ancestor above `base` resolves as a trust root,
+        // while a link at `base` itself or strictly below `base` is still rejected as `Symlink`.
+        let real_mount = dir.join("real-mount");
+        fs::create_dir_all(real_mount.join("server").join("sub")).unwrap();
+        let linked_mount = dir.join("linked-mount");
+        let linked_base = dir.join("linked-base");
+        #[cfg(windows)]
+        let linked = junction(&linked_mount, &real_mount) && junction(&linked_base, &base);
+        #[cfg(unix)]
+        let linked =
+            std::os::unix::fs::symlink(&real_mount, &linked_mount).is_ok() && std::os::unix::fs::symlink(&base, &linked_base).is_ok();
+        if !linked {
+            eprintln!("skipped: couldn't create link");
+            return;
+        }
+
+        let mounted_base = linked_mount.join("server");
+        assert!(matches!(
+            open_scan_dir(&mounted_base.join("sub"), Some(&mounted_base)),
+            ScanDir::Readable(_)
+        ));
+        assert!(matches!(
+            open_scan_dir(&mounted_base.join("sub").join("absent"), Some(&mounted_base)),
+            ScanDir::Absent
+        ));
+
+        // Link below the mounted trust root is still refused.
+        let nested_link = mounted_base.join("sub").join("escape");
+        #[cfg(windows)]
+        assert!(junction(&nested_link, &outside));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &nested_link).unwrap();
+        assert!(matches!(open_scan_dir(&nested_link, Some(&mounted_base)), ScanDir::Symlink));
+        assert!(matches!(
+            open_scan_dir(&nested_link.join("leaf"), Some(&mounted_base)),
+            ScanDir::Symlink
+        ));
+
+        // Link at `base` itself (live or dangling) stays refused so linked backup/scan roots cannot alias.
+        assert!(matches!(open_scan_dir(&linked_base, Some(&linked_base)), ScanDir::Symlink));
+        assert!(matches!(
+            open_scan_dir(&linked_base.join("sub"), Some(&linked_base)),
+            ScanDir::Symlink
+        ));
+        assert!(matches!(
+            open_scan_dir(&linked_base.join("sub").join("absent"), Some(&linked_base)),
+            ScanDir::Symlink
+        ));
+
+        let doomed = dir.join("doomed-target");
+        fs::create_dir_all(&doomed).unwrap();
+        let dangling_root = dir.join("dangling-root");
+        #[cfg(windows)]
+        assert!(junction(&dangling_root, &doomed));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&doomed, &dangling_root).unwrap();
+        fs::remove_dir_all(&doomed).unwrap();
+        assert!(matches!(
+            open_scan_dir(&dangling_root.join("leaf"), Some(&dangling_root)),
+            ScanDir::Symlink
+        ));
+        assert!(matches!(open_scan_dir(&dangling_root.join("leaf"), None), ScanDir::Symlink));
     }
 }

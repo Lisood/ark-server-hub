@@ -773,6 +773,7 @@ impl App {
         let stopped = self.engine.state_of(index) == Some(State::Stopped);
         let Some(link) = self.client.as_mut() else { return };
         let host = link.host_name();
+        let host_os = lock(&link.session.view).os.clone();
         let key = format!("serverApi:{id}");
         let base = format!("/api/host/1/profiles/{}/server-api", segment(&id));
         link.read_now_and_then(key.clone(), "serverApi", base.clone());
@@ -832,6 +833,34 @@ impl App {
                     .on_hover_text("Checks every 30 minutes. Needs automatic game updates on too.")
                     .changed();
             }
+        });
+        let (subtitle, primary_note, boundary_note) = if host_os.eq_ignore_ascii_case("linux") {
+            (
+                format!("{host} is a Linux host."),
+                "ArkAPI server plugins are native Windows x64 DLLs and are only supported on local Windows hosts.".to_owned(),
+                "This connected view never reads or changes local plugin folders on this PC.".to_owned(),
+            )
+        } else if host_os.eq_ignore_ascii_case("windows") {
+            (
+                format!("Managed locally on {host}."),
+                format!(
+                    "Installing, updating, switching, removing and editing ArkAPI plugin packages stay on the local Windows desktop on {host}."
+                ),
+                format!(
+                    "Open Ark Server Hub directly on {host} to inspect Win64/ArkApi/Plugins and review package ZIPs. This connected view never falls back to local plugins on this PC."
+                ),
+            )
+        } else {
+            (
+                "Local Windows host only.".to_owned(),
+                "ArkAPI plugin management runs only on a local Windows host desktop and is unavailable over a remote host connection."
+                    .to_owned(),
+                "This connected view never falls back to local plugin folders on this PC.".to_owned(),
+            )
+        };
+        section(ui, "Server plugins", &subtitle, |ui| {
+            ui.label(primary_note);
+            ui.label(RichText::new(boundary_note).color(MUTED));
         });
         if install {
             if let Some(link) = self.client.as_ref() {
@@ -1858,5 +1887,38 @@ mod tests {
             admin_plan_lines(&json!({"name": "Alpha", "state": "stopped", "playersOnline": 0})),
             ["Alpha, stopped, 0 players online"]
         );
+    }
+
+    #[test]
+    fn client_server_api_explains_the_windows_host_boundary_for_plugins() {
+        let (mut app, _commands) = host("https://198.51.100.65:8443");
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+
+        lock(&app.client.as_ref().unwrap().session.view).os = "windows".into();
+        let windows = crate::ui::tests::draw_headless(&ctx, crate::ui::tests::TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
+        assert!(windows.text.contains("Server plugins"), "{}", windows.text);
+        assert!(windows.text.contains("Managed locally on Box."), "{}", windows.text);
+        assert!(windows.text.contains("local Windows desktop on Box"), "{}", windows.text);
+        assert!(
+            windows.text.contains("never falls back to local plugins on this PC"),
+            "{}",
+            windows.text
+        );
+        assert!(windows.named("Install from ZIP").is_none());
+
+        lock(&app.client.as_ref().unwrap().session.view).os = "linux".into();
+        let linux = crate::ui::tests::draw_headless(&ctx, crate::ui::tests::TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
+        assert!(linux.text.contains("Box is a Linux host."), "{}", linux.text);
+        assert!(linux.text.contains("native Windows x64 DLLs"), "{}", linux.text);
+        assert!(
+            linux.text.contains("never reads or changes local plugin folders on this PC"),
+            "{}",
+            linux.text
+        );
+
+        lock(&app.client.as_ref().unwrap().session.view).os.clear();
+        let unknown = crate::ui::tests::draw_headless(&ctx, crate::ui::tests::TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
+        assert!(unknown.text.contains("Local Windows host only."), "{}", unknown.text);
     }
 }

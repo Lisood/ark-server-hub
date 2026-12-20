@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { createHash, webcrypto } from 'node:crypto';
 
 const asset = name => readFileSync(new URL('../assets/' + name, import.meta.url), 'utf8');
-const html = asset('web.html').replace('/* HUB_OPERATIONS */',
+// Insert the scripts verbatim, as Rust does. A replacement string would
+// reinterpret JavaScript tokens such as $& inside the embedded scripts.
+const html = asset('web.html').replace('/* HUB_OPERATIONS */', () =>
   ['operations.js', 'breeding.js', 'calendar.js', 'recovery.js'].map(asset).join('\n'));
 const script = new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1], { filename: 'web.html' });
 const pause = () => new Promise(resolve => setImmediate(resolve));
@@ -27,6 +30,7 @@ class Element {
   removeAttribute(key) { this.attributes.delete(key); }
   get parentNode() { return this.parent; }
   get options() { return this.children.filter(c => c.tagName === 'option'); }
+  add(option) { this.append(option); }
   get nextSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null; }
   contains(node) { return node === this || this.children.some(child => child.contains(node)); }
   set textContent(text) { this.replaceChildren(); this.text = String(text); }
@@ -85,6 +89,13 @@ function harness() {
     document,
     window: { addEventListener: document.addEventListener },
     AbortController,
+    Option: class extends Element {
+      constructor(label, value) {
+        super('option', document);
+        this.textContent = label;
+        this.value = value;
+      }
+    },
     URLSearchParams,
     TextEncoder,
     confirm: () => true,
@@ -1540,6 +1551,87 @@ test('comparison uses the reviewed target revision, excludes secrets and never f
   assert.match(output.textContent,/refused|changed/);
 });
 
+test('sharing a comparison is explicit, scoped, and never retries a competing revision', async () => {
+  const page = harness();
+  const game = id => ({id, lines:['[/Script/ShooterGame.ShooterGameMode]', 'ServerPassword=private',
+    'EggHatchSpeedMultiplier=' + (id === 'north' ? '5' : '2')]});
+  page.reply(response([server('north'),server('south')]), response({id:'north',nextMods:[]}), response({id:'south',nextMods:[{id:42}]}),
+    response(game('north')), response(game('south')), response({id:'north', lines:[]}), response({id:'south', lines:[]}),
+    response({hostId:'host', profileId:'north', revision:'a'.repeat(64), version:1, writable:true, standard:null,
+      members:['north','south'],catalogue:[[0,'/script/shootergame.shootergamemode','egghatchspeedmultiplier','float']],settingExceptions:[],modExceptions:[]}), response({},409));
+  await page.connect();
+  const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+  await open(box);
+  await box.children[1].children[1].onclick();
+  const output = box.children[2], root = output.children[0];
+  root.children[0].value = 'south';
+  await root.children[1].onclick();
+  const shared = root.children[2].children[0].children[0];
+  await shared.children[0].onclick();
+  const choose = shared.children.find(b => b.textContent.startsWith('Share accepted difference · egghatch'));
+  await choose.onclick();
+  const approval = shared.children.at(-1);
+  await approval.children[1].onclick();
+  assert.equal(approval.children.length,0);
+  assert.ok(page.calls.every(c => c.options.method !== 'POST'));
+  await choose.onclick();
+  await approval.children.at(-1).onclick();
+  const writes=page.calls.filter(c => c.options.method === 'POST');
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].url,'/api/host/1/profiles/north/standard');
+  const sent = JSON.parse(writes[0].options.body);
+  assert.equal(sent.baseRevision,'a'.repeat(64));
+  assert.equal(sent.action,'acceptSetting');
+  assert.deepEqual(sent.exception,{reference:'north',target:'south',key:{file:0,section:'/script/shootergame.shootergamemode',
+    name:'egghatchspeedmultiplier'},values:[['5'],['2']]});
+  assert.doesNotMatch(writes[0].options.body,/private|ServerPassword/);
+  assert.match(output.textContent,/changed/);
+  assert.equal(shared.contains(choose),false);
+  await choose.onclick();
+  assert.equal(page.calls.filter(c => c.options.method === 'POST').length,1);
+});
+
+test('shared reviews use the host catalogue, operator rights and the stored direction of each exception', async () => {
+  for (const action of ['publish','forgetSetting','read','outside']) {
+    const page = harness();
+    const key = {file:1,section:'serversettings',name:'serverpve'};
+    const exception = {reference:'south',target:'north',key,values:[['False'],['True']]};
+    const headers = {'X-Hub-Access':'watch','X-Hub-Standard':'read'};
+    page.reply(response([server('north'),server('south')],200,headers),
+      response({id:'north',nextMods:[]}), response({id:'south',nextMods:[]}),
+      response({id:'north',lines:[]}),response({id:'south',lines:[]}),
+      response({id:'north',lines:['[ServerSettings]','ServerPVE=1','CustomModMultiplier=7']}),
+      response({id:'south',lines:['[ServerSettings]',action==='forgetSetting'?'ServerPVE=1':'ServerPVE=0']}),
+      response({hostId:'host',profileId:'north',revision:'c'.repeat(64),version:3,writable:action!=='read',
+        members:action==='outside'?['north']:['north','south'],catalogue:[[1,'serversettings','serverpve','bool']],
+        standard:null,settingExceptions:[exception],modExceptions:[]}),
+      response({hostId:'host',profileId:'north',version:4},202));
+    await page.connect();
+    const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+    await open(box);
+    await box.children[1].children[1].onclick();
+    const root = box.children[2].children[0];
+    root.children[0].value='south';
+    await root.children[1].onclick();
+    const shared = root.children[2].children[0].children[0];
+    await shared.children[0].onclick();
+    if (action==='read' || action==='outside') {
+      assert.match(shared.textContent, action==='outside'?/same cluster folder/:/Accepted difference.*True → False/);
+      assert.doesNotMatch(shared.textContent,/Publish reference|Reopen shared/);
+      assert.equal(page.calls.some(c=>c.options.method==='POST'),false);
+      continue;
+    }
+    if (action==='forgetSetting') assert.match(shared.textContent,/values changed/);
+    await shared.children.find(b=>b.textContent.startsWith(action==='publish'?'Publish reference':'Reopen shared')).onclick();
+    await shared.children.at(-1).children.at(-1).onclick();
+    const sent = JSON.parse(page.calls.find(c=>c.options.method==='POST').options.body);
+    assert.equal(sent.action,action);
+    if (action==='publish') assert.deepEqual(sent.standard,{fields:[[key,'True']],mods:[]});
+    else assert.deepEqual(sent.exception,exception);
+    assert.match(shared.textContent,/version 4 saved/);
+  }
+});
+
 test('mod comparison binds both reviewed revisions, skips ambiguous rates and respects read-only access', async () => {
   for (const access of ['watch', 'control']) {
     const page = harness();
@@ -1590,7 +1682,7 @@ async function breedingTrial() {
   await page.connect();
   const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
   await open(box);
-  await box.children[1].children.at(-1).onclick();
+  await box.children[1].children.find(b => b.textContent === 'Breeding').onclick();
   await pause();
   const panel = box.children[2].children[0].children[0];
   const form = panel.children[1], field = form.children[1].children[0].children[0];
@@ -1659,6 +1751,101 @@ test('breeding approval rechecks the full preview and writes only a still-curren
   }
 });
 
+test('ZIP download streams only ordered receipts and aborts on stale, cancelled or incomplete transfers', async () => {
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  for (const mode of ['pass', 'cancel', 'stale', 'wrong host', 'checksum', 'truncated', 'denied', 'exists', 'timeout']) {
+    const page = harness();
+    const hostId='host', profileId='north', fileName='world.zip', sizeBytes=4;
+    const first='123.'+'a'.repeat(64), second='124.'+'b'.repeat(64);
+    const row={fileName,sizeBytes,owner:'this_server',ownerEndpoint:profileId,verified:true,incomplete:false,downloadTicket:first};
+    const chunk=(ticket, offset, data, nextTicket)=>({hostId,profileId,fileName,sizeBytes,offset,nextTicket,data,
+      ticketDigest:hash(JSON.stringify(ticket)),sha256:hash(Buffer.from(data,'hex'))});
+    const a=chunk(first,0,'504b',second), b=chunk(second,2,'0304',null);
+    if (mode==='wrong host') b.hostId='other';
+    if (mode==='checksum') b.sha256='0'.repeat(64);
+    if (mode==='truncated') a.nextTicket=null;
+    let closed=false, aborted=false;
+    const received=[];
+    const pending=deferred();
+    page.page.window.crypto=webcrypto;
+    page.page.window.showSaveFilePicker=async()=>({
+      getFile:async()=>({size:mode==='exists'?10:0}),
+      createWritable:async()=>({write:async bytes=>received.push(...bytes),close:async()=>{closed=true;},abort:async()=>{aborted=true;}})
+    });
+    page.reply(response([server(profileId)],200,{'X-Hub-Backup-Download':'yes','X-Hub-Access':'watch'}),
+      response({hostId,profileId,backupGrants:{download:mode!=='denied'},backups:[row]}));
+    await page.connect();
+    const box=page.card(profileId).children.find(c=>c.children[0]?.textContent==='Server tools');
+    await open(box);
+    const button=box.children[1].children.find(c=>c.textContent==='Download backup');
+    assert.equal(button.hidden,false);
+    await button.onclick();
+    const [status,select,save,cancel]=box.children[2].children[0].children;
+    if (mode==='denied') { assert.equal(select,undefined); page.done(); continue; }
+    select.value='0';
+    select.onchange();
+    if (mode!=='exists') page.reply(()=>pending.promise);
+    if (['pass','wrong host','checksum'].includes(mode)) page.reply(response(b));
+    const done=save.onclick();
+    await pause();
+    if (mode==='stale') { box.open=false; box.ontoggle(); }
+    if (mode==='cancel') cancel.onclick();
+    pending.resolve(mode==='timeout' ? Promise.reject(Object.assign(Error('deadline'), {name:'AbortError'})) : response(a));
+    await done;
+    if (mode==='timeout') assert.match(status.textContent,/interrupted/);
+    assert.equal(closed,mode==='pass',mode+' '+status.textContent);
+    assert.equal(aborted,!['pass','exists'].includes(mode),mode);
+    if (mode==='pass') assert.deepEqual(received,[80,75,3,4]);
+    page.done();
+  }
+});
+
+test('host backup tests reject stale jobs, changed selections and partial checks and support cancellation', async () => {
+  const name = 'TheIsland_WP_01.01.2026_12.00.00_Manual.zip';
+  for (const mode of ['pass', 'wrong job', 'changed', 'partial', 'cancel', 'left']) {
+    const page = harness();
+    const started = {id:'north', jobId:'0123456789abcdef', status:'started', verified:false, message:'Starting'};
+    const finished = {...started, status:'completed', verified:true, files:2, checkedFiles:2, totalFiles:2, message:'Passed'};
+    if (mode === 'wrong job') finished.jobId = 'ffffffffffffffff';
+    if (mode === 'partial') finished.checkedFiles = 1;
+    if (mode === 'cancel') Object.assign(finished, {status:'cancelled', verified:false, message:'Cancelled'});
+    const final = deferred();
+    page.reply(response([server('north')]), response([{owner:'this_server', fileName:name}]),
+      response(started), () => final.promise);
+    await page.connect();
+    const root = page.dom.home;
+    root.isConnected = true;
+    await vm.runInContext('showRecovery("north", document.getElementById("home"))', page.page);
+    const [, label, run, , status, cancel] = root.children;
+    const select = label.children[0];
+    select.value = name;
+    select.onchange();
+    const done = run.onclick();
+    await pause();
+    if (mode === 'cancel') cancel.onclick();
+    if (mode === 'left') {
+      root.isConnected = false;
+      final.resolve(response({...started, status:'cancelling'}));
+      await page.fire(1000);
+      await done;
+      assert.ok(page.calls.at(-1).url.endsWith('/test?cancel=' + started.jobId));
+      page.done();
+      continue;
+    }
+    if (mode === 'wrong job') page.reply(response({...started, status:'cancelled'}));
+    await page.fire(1000);
+    await pause();
+    assert.ok(page.calls.at(-1).url.endsWith('/' + name + '/test?' + (mode === 'cancel' ? 'cancel=' : 'job=') + started.jobId));
+    if (mode === 'changed') select.value = 'other.zip';
+    final.resolve(response(finished));
+    await done;
+    if (mode === 'pass') assert.match(status.textContent, /Checked 2 files.*Passed/);
+    else if (mode === 'cancel') assert.equal(status.textContent, 'Cancelled');
+    else assert.match(status.textContent, /did not match|incomplete/);
+    page.done();
+  }
+});
+
 test('player search discards earlier sightings if another host answers or access is lost', async () => {
   for (const last of [response({hostId:'other',profileId:'south',players:[]}), response({},403)]) {
     const page = harness();
@@ -1701,6 +1888,54 @@ test('player search groups exact IDs, keeps names separate and sends only logica
   assert.equal(page.calls.at(-1).url, '/api/host/1/players/investigate');
   assert.deepEqual(JSON.parse(page.calls.at(-1).options.body), {hostId:'host',eosId:eos,scope:'all',sourceProfileId:'north'});
   assert.match(online.textContent,/Still running.*Stop North/);
+});
+
+test('guided survivor restoration requires the exact host review and explicit approval', async () => {
+  for (const mismatch of [false,true]) {
+    const page = harness(), eos = 'a'.repeat(32);
+    const copy = {source:'world_backup',profileId:'north',map:'Island',entryName:eos+'.arkprofile',
+      archiveName:'island.zip',profileCrc32:'1234abcd',recoveryRevision:'f'.repeat(64)};
+    const targets = {...copy,file:copy.entryName,ownerEndpoint:'north',backupFileName:copy.archiveName,
+      matchedFiles:[copy.entryName],scope:'survivor',replacesProfile:false,allowOtherOwner:false};
+    if (mismatch) targets.matchedFiles.push(eos+'.profilebak');
+    page.reply(response([server('north','North','Stopped')]),
+      response({hostId:'host',profileId:'north',players:[{name:'Alex',id:eos}]}),
+      response({hostId:'host',eosId:eos,profilesChecked:1,archivesInspected:1,
+        readiness:{blocked:false,blockers:[]},candidates:[copy],timeline:[]}),
+      response({hostId:'host',plan:{host:'host',id:'approved',operation:'backup_restore',targets,warnings:[]}}));
+    await page.connect();
+    const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+    await open(box);
+    await box.children[1].children[2].onclick();
+    const root = box.children[2].children[0];
+    root.children[0].value = 'alex';
+    await root.children[1].onclick();
+    const row = root.children[2].children[0].children[1].children[0];
+    const find = (node,label) => node.tagName === 'button' && node.textContent === label ? node :
+      node.children.map(child => find(child,label)).find(Boolean);
+    await find(row,'Find survivor').onclick();
+    await find(row,'Review recovery on host').onclick();
+    assert.deepEqual(JSON.parse(page.calls.at(-1).options.body), {hostId:'host',scope:'survivor',file:copy.entryName,
+      backupFileName:copy.archiveName,recoveryRevision:copy.recoveryRevision});
+    const approve = find(row,'Restore this survivor');
+    if (mismatch) { assert.equal(approve,undefined); page.done(); continue; }
+    page.page.confirm = () => false;
+    await approve.onclick();
+    assert.ok(page.calls.at(-1).url.endsWith('/restore/preview'));
+    page.page.confirm = () => true;
+    page.reply(response({hostId:'host',jobId:'job-1'},202),
+      response({hostId:'host',job:{id:'job-1',hostId:'host',state:'succeeded'}}),
+      response({hostId:'host',eosId:eos,profilesChecked:1,archivesInspected:1,
+        readiness:{blocked:false,blockers:[]},candidates:[copy],timeline:[]}));
+    await approve.onclick();
+    assert.ok(page.calls.at(-3).url.endsWith('/restore/execute'));
+    assert.equal(JSON.parse(page.calls.at(-3).options.body).planId,'approved');
+    assert.ok(page.calls.at(-2).url.endsWith('/jobs/job-1'));
+    assert.ok(page.calls.at(-1).url.endsWith('/players/investigate'));
+    assert.match(row.textContent,/Recovery completed.*verify the survivor/);
+    assert.equal(find(row,'Review recovery on host'),undefined);
+    page.done();
+  }
 });
 
 test('survivor transfer filters use logical IDs, discard superseded results and flag uncertain archives', async () => {
@@ -1900,4 +2135,302 @@ test('reg_vis_login_centers_note_separates_and_back_button_does_not_wrap', () =>
   assert.match(html, /main:has\(#login:not\(\[hidden\]\)\)\s*\{[^}]*margin:\s*72px auto 0;/);
   assert.match(html, /#login:not\(\[hidden\]\)\s*~\s*#note\s*\{[^}]*margin-top:\s*12px;/);
   assert.match(html, /#back\s*\{[^}]*white-space:\s*nowrap;[^}]*flex:\s*none;/);
+});
+
+async function openCommunityGuide(page, payload) {
+  let blobSeq = 0;
+  const blobs = new Map();
+  const copied = [];
+  const downloads = [];
+  const revoked = [];
+  const baseCreate = page.document.createElement;
+  page.document.createElement = tag => {
+    const el = baseCreate(tag);
+    if (tag === 'a') {
+      el.click = () => downloads.push({ href: el.href, download: el.download, ...blobs.get(el.href) });
+    }
+    return el;
+  };
+  page.page.navigator = { clipboard: { writeText: async text => { copied.push(text); } } };
+  page.page.Blob = class {
+    constructor(parts, opts) {
+      this.text = parts.join('');
+      this.type = opts?.type || '';
+    }
+  };
+  page.page.URL = {
+    createObjectURL: blob => {
+      const url = 'blob:guide-' + (++blobSeq);
+      blobs.set(url, { text: blob.text, type: blob.type });
+      return url;
+    },
+    revokeObjectURL: url => { revoked.push(url); },
+  };
+  page.reply(response([server('north', 'North', 'Running')]), response(payload));
+  await page.connect();
+  const box = page.card('north').children.find(c => c.children[0]?.textContent === 'Server tools');
+  await open(box);
+  const trigger = box.children[1].children.find(b => b.textContent === 'Calendar and guide');
+  await trigger.onclick();
+  await pause();
+  const panel = box.children[2].children[0].children[0];
+  const [, status, content] = panel.children;
+  const heading = content.children.findIndex(c => c.tagName === 'h3' && c.textContent === 'Community guide');
+  const choices = content.children[heading + 2];
+  const formats = content.children[heading + 3];
+  const preview = content.children[heading + 4];
+  const review = content.children[heading + 5];
+  const approved = review.children[0];
+  const actions = content.children[heading + 6];
+  const notice = content.children[heading + 7];
+  const toggleField = label => {
+    const item = choices.children.find(c => c.textContent.trim().startsWith(label));
+    assert.ok(item, `missing field ${label}`);
+    const boxEl = item.children[0];
+    assert.equal(boxEl.disabled, false, `field ${label} should be enabled`);
+    boxEl.checked = !boxEl.checked;
+    boxEl.onchange();
+    return boxEl;
+  };
+  const chooseFormat = label => {
+    const b = formats.children.find(c => c.textContent === label);
+    assert.ok(b, `missing format ${label}`);
+    b.onclick();
+    return b;
+  };
+  const approve = () => {
+    approved.checked = true;
+    approved.onchange();
+  };
+  const action = label => actions.children.find(c => c.textContent === label);
+  return { box, panel, status, content, choices, formats, preview, approved, actions, notice,
+    copied, downloads, revoked, toggleField, chooseFormat, approve, action };
+}
+
+test('community guide previews exact Markdown, Discord and standalone HTML and exports locally only', async () => {
+  const page = harness();
+  const base = {
+    id: 'north',
+    hostTime: '2026-12-19 23:55 +10:00',
+    map: 'TheIsland_WP',
+    rates: [{ label: 'XP', value: 2.5 }, { label: 'Harvest', value: 3 }],
+    events: [{ event: 'Winter Wonderland', from: '2026-12-19', until: '2027-01-05' }],
+    mods: ['1234'],
+    calendar: [{ at: '2026-12-20 02:00 +10:00', action: 'Temporary override expires' }],
+    partial: false,
+  };
+  const guide = await openCommunityGuide(page, base);
+  assert.equal(guide.preview.textContent, 'Select at least one field.');
+  assert.equal(guide.approved.disabled, true);
+
+  for (const label of ['Map', 'Delivered rates', 'Yearly events', 'Public mod links']) guide.toggleField(label);
+  assert.equal(guide.approved.disabled, false);
+  assert.equal(guide.action('Copy Markdown').disabled, true);
+  assert.equal(guide.action('Save Markdown').disabled, true);
+  assert.match(guide.preview.textContent, /Next planned live settings change at 2026\\-12\\-20 02\\:00 \\\+10\\:00/);
+
+  guide.approve();
+  const expectedMd = guide.preview.textContent;
+  page.reply(response({ ...base, hostTime: '2026-12-19 23:56 +10:00' }), response(base));
+  await guide.action('Copy Markdown').onclick();
+  assert.equal(guide.copied.at(-1), expectedMd);
+  await guide.action('Save Markdown').onclick();
+  assert.equal(guide.downloads.at(-1).download, 'asa-community-guide.md');
+  assert.equal(guide.downloads.at(-1).text, expectedMd);
+
+  guide.chooseFormat('Discord');
+  assert.equal(guide.approved.checked, false, 'switching format invalidates approval');
+  assert.equal(guide.action('Copy Discord 1/1').disabled, true);
+  guide.approve();
+  const expectedDiscord = guide.preview.textContent;
+  page.reply(response(base));
+  await guide.action('Copy Discord 1/1').onclick();
+  assert.equal(guide.copied.at(-1), expectedDiscord);
+
+  guide.chooseFormat('Standalone HTML');
+  assert.equal(guide.approved.checked, false, 'switching to HTML invalidates approval');
+  const expectedHtml = guide.preview.textContent;
+  assert.match(expectedHtml, /^<!doctype html>/);
+  assert.match(expectedHtml, /default-src 'none'; base-uri 'none'; form-action 'none'/);
+  assert.match(expectedHtml, /<p>Map · TheIsland_WP<\/p>/);
+  assert.match(expectedHtml, /<a rel="noreferrer" href="https:\/\/www\.curseforge\.com\/projects\/1234">Mod 1234<\/a>/);
+  guide.approve();
+  page.reply(response(base));
+  await guide.action('Save HTML').onclick();
+  assert.equal(guide.downloads.at(-1).download, 'asa-community-guide.html');
+  assert.equal(guide.downloads.at(-1).text, expectedHtml);
+  assert.ok(page.calls.every(c => (c.options.method || 'GET') === 'GET'), 'export never posts automatically');
+  page.done();
+});
+
+test('community guide neutralizes hostile markup, mentions, invalid fields and ignores extra secret fields', async () => {
+  const page = harness();
+  const hostile = {
+    id: 'north',
+    hostTime: '2026-12-19 12:00 +10:00',
+    map: 'TheIsland_WP <img src=x onerror=alert(1)> @everyone',
+    rates: [
+      { label: 'XP @here *bold*', value: 2.5 },
+      { label: 'Negative', value: -4 },
+      { label: 'Missing', value: null },
+    ],
+    events: [{
+      event: '<script>alert("x")</script> <@123> <@&456> <#789> "quoted" \'single\'',
+      from: '2026-12-31',
+      until: '2027-01-05',
+    }],
+    mods: ['1234', 'bad<script>', '0', '-5', '1234 @everyone'],
+    calendar: [],
+    partial: false,
+    rconPassword: 'SecretRconValue',
+    serverPassword: 'SecretJoinPassword',
+    webhookUrl: 'https://discord.com/api/webhooks/99/secret',
+  };
+  const guide = await openCommunityGuide(page, hostile);
+  for (const label of ['Map', 'Delivered rates', 'Yearly events', 'Public mod links']) guide.toggleField(label);
+  guide.approve();
+  page.reply(response(hostile));
+  await guide.action('Copy Markdown').onclick();
+  const md = guide.copied.at(-1);
+
+  guide.chooseFormat('Discord');
+  guide.approve();
+  page.reply(response(hostile));
+  await guide.action('Copy Discord 1/1').onclick();
+  const discord = guide.copied.at(-1);
+
+  guide.chooseFormat('Standalone HTML');
+  guide.approve();
+  page.reply(response(hostile));
+  await guide.action('Save HTML').onclick();
+  const htmlOut = guide.downloads.at(-1).text;
+
+  for (const text of [md, discord]) {
+    // An escaped \<img is visible text. An even number of backslashes
+    // before the opening bracket would allow the tag through.
+    assert.doesNotMatch(text, /(?:^|[^\\])(?:\\\\)*<(?:img|script)/i);
+    for (const raw of ['@everyone', '@here', '<@123>', '<@&456>', '<#789>']) {
+      assert.ok(!text.includes(raw), `unescaped ${raw} in Markdown/Discord`);
+    }
+  }
+  for (const text of [md, discord, htmlOut]) {
+    for (const leaked of ['SecretRconValue', 'SecretJoinPassword', 'webhooks/99', 'bad<script>', 'Negative', 'Missing']) {
+      assert.ok(!text.includes(leaked), `unexpected ${leaked} in output`);
+    }
+    assert.ok(text.includes('https://www.curseforge.com/projects/1234'));
+  }
+  assert.ok(!htmlOut.includes('<img') && !htmlOut.includes('<script'));
+  assert.ok(htmlOut.includes('&lt;img') && htmlOut.includes('&lt;script'));
+  assert.ok(htmlOut.includes('&quot;quoted&quot;') && htmlOut.includes('&#39;single&#39;'));
+  assert.ok(!htmlOut.includes('\u200b'), 'HTML should not contain Markdown zero-width mention spacers');
+  page.done();
+});
+
+test('community guide Discord chunks stay within 2000 UTF-16 units without splitting escapes, mentions or emoji', async () => {
+  const page = harness();
+  const hasLoneSurrogate = text => {
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+        i++;
+      } else if (code >= 0xdc00 && code <= 0xdfff) return true;
+    }
+    return false;
+  };
+  const longData = {
+    id: 'north',
+    hostTime: '2026-12-19 12:00 +10:00',
+    map: 'TheIsland_WP',
+    rates: [],
+    events: [
+      { event: 'a'.repeat(1999) + '# Heading', from: '2026-12-19', until: '2026-12-20' },
+      { event: 'b'.repeat(1999) + '@everyone', from: '2026-12-19', until: '2026-12-20' },
+      { event: '🦖'.repeat(1001), from: '2026-12-19', until: '2026-12-20' },
+    ],
+    mods: ['1001', '1002'],
+    calendar: [],
+    partial: false,
+  };
+  const guide = await openCommunityGuide(page, longData);
+  guide.toggleField('Yearly events');
+  guide.toggleField('Public mod links');
+  guide.chooseFormat('Discord');
+  guide.approve();
+  const buttons = [...guide.actions.children];
+  assert.ok(buttons.length >= 6, `expected chunked Discord parts, got ${buttons.length}`);
+  for (let i = 0; i < buttons.length; i++) {
+    assert.equal(buttons[i].textContent, `Copy Discord ${i + 1}/${buttons.length}`);
+    page.reply(response(longData));
+    await buttons[i].onclick();
+  }
+  assert.equal(guide.copied.length, buttons.length);
+  for (const chunk of guide.copied) {
+    assert.ok(chunk.length > 0 && chunk.length <= 2000, `chunk length ${chunk.length}`);
+    assert.equal(hasLoneSurrogate(chunk), false, 'chunk split a UTF-16 surrogate pair');
+    assert.equal(chunk.endsWith('\\'), false, 'chunk split a Markdown backslash escape');
+    assert.equal(chunk.endsWith('@'), false, 'chunk split a Discord mention neutralizer');
+    assert.equal(chunk.includes('@everyone'), false, 'chunk contains raw @everyone');
+    assert.equal(chunk.startsWith('# '), false, 'chunk starts with unescaped heading');
+  }
+  page.done();
+});
+
+test('community guide invalidates stale approvals across overnight changes, overrides, drift, access loss and detach', async () => {
+  const base = {
+    id: 'north',
+    hostTime: '2026-12-19 23:55 +10:00',
+    map: 'TheIsland_WP',
+    rates: [{ label: 'XP', value: 4 }],
+    events: [{ event: 'Winter Wonderland', from: '2026-12-19', until: '2027-01-05' }],
+    mods: ['1234'],
+    calendar: [{ at: '2026-12-20 02:00 +10:00', action: 'Temporary override expires' }],
+    partial: false,
+  };
+  const cases = [
+    ['overnight', response({ ...base, hostTime: '2026-12-20 00:01 +10:00' }), /Guide data changed/],
+    ['offset', response({ ...base, hostTime: '2026-12-19 23:55 +11:00' }), /Guide data changed/],
+    ['override', response({ ...base, calendar: [] }), /Guide data changed/],
+    ['rates', response({ ...base, rates: [{ label: 'XP', value: 2 }] }), /Guide data changed/],
+    ['restricted', response({ error: 'permission_required' }, 403), /Unable to verify access/],
+    ['wrong-id', response({ ...base, id: 'south' }), /Unable to verify access/],
+    ['signout', response({}, 401), null],
+  ];
+  for (const [name, freshReply, pattern] of cases) {
+    const page = harness();
+    const guide = await openCommunityGuide(page, base);
+    guide.toggleField('Map');
+    guide.approve();
+    assert.equal(guide.approved.checked, true, name);
+    guide.toggleField('Delivered rates');
+    assert.equal(guide.approved.checked, false, `changing selection must clear approval (${name})`);
+    guide.approve();
+    page.reply(freshReply);
+    await guide.action('Copy Markdown').onclick();
+    assert.equal(guide.copied.length, 0, `stale export must not copy (${name})`);
+    if (pattern) {
+      assert.equal(guide.approved.checked, false, name);
+      assert.equal(guide.content.children.length, 0, name);
+      assert.match(guide.status.textContent, pattern, name);
+    } else {
+      assert.equal(page.dom.login.hidden, false, '401 must sign out');
+    }
+    page.done();
+  }
+
+  // Closing the tools panel while recheck is in flight cancels export.
+  const page = harness();
+  const guide = await openCommunityGuide(page, base);
+  guide.toggleField('Map');
+  guide.approve();
+  const inflight = deferred();
+  page.reply(() => inflight.promise);
+  const clicking = guide.action('Copy Markdown').onclick();
+  guide.box.open = false;
+  guide.box.ontoggle();
+  inflight.resolve(response(base));
+  await clicking;
+  assert.equal(guide.copied.length, 0, 'detached panel must not copy after late reply');
+  page.done();
 });

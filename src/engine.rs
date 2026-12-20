@@ -32,6 +32,8 @@ mod api;
 pub(crate) mod api_health;
 mod api_recovery;
 #[cfg(feature = "desktop")]
+pub(crate) mod maintenance;
+#[cfg(feature = "desktop")]
 pub(crate) use api_recovery::plugin_reports;
 mod applog;
 mod backups;
@@ -66,6 +68,7 @@ mod startup;
 mod startup_history;
 mod startup_review;
 pub(crate) use startup::BatchMember;
+pub(crate) use startup_review::ModFinding;
 #[cfg(test)]
 mod startup_workflow_tests;
 mod stop;
@@ -511,6 +514,8 @@ impl BulkRestart {
 
 #[derive(Default)]
 pub struct Live {
+    /// One plugin review owns this profile across countdown, exit and commit.
+    pub(crate) plugin_maintenance: bool,
     pub state: State,
     /// The last try to reach the console failed. Each try connects afresh, so the next one can clear it.
     pub console_down: bool,
@@ -747,7 +752,7 @@ pub struct Live {
 impl Live {
     /// No backup, settings write or settings zip is using the server's files.
     fn free_of_file_work(&self) -> bool {
-        !self.backing_up && !self.writing_settings && !self.settings_zip
+        !self.plugin_maintenance && !self.backing_up && !self.writing_settings && !self.settings_zip
     }
 
     /// True when the latest roster observation was partial or unconfirmed whole.

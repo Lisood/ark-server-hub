@@ -171,7 +171,7 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
     text
 }
 
-fn from_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn from_hex(text: &str) -> Option<Vec<u8>> {
     let digits = text.as_bytes();
     if !digits.len().is_multiple_of(2) || !digits.iter().all(u8::is_ascii_hexdigit) {
         return None;
@@ -290,6 +290,108 @@ pub(crate) fn unseal_at(profile: Option<&str>, field: &str, text: &str) -> Optio
     unseal(text)
 }
 
+/// Only bodies larger than this try bounded compression inside versioned waiting-file / guard envelopes.
+pub(crate) const COMPRESS_THRESHOLD: usize = 64 * 1024;
+/// Prefix on compressed INI guard envelopes so older clients fail closed instead of misreading them.
+pub(crate) const ZIP_PREFIX: &str = "zip_v1:";
+
+/// Deflates `data` into a single-entry in-memory ZIP archive, aborting early if output exceeds `max_compressed`.
+pub(crate) fn compress_bytes(data: &[u8], max_compressed: usize) -> Option<Vec<u8>> {
+    use std::io::{Cursor, Seek, SeekFrom, Write};
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+    struct BoundedCursor {
+        inner: Cursor<Vec<u8>>,
+        limit: usize,
+    }
+    impl Write for BoundedCursor {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let pos = usize::try_from(self.inner.position()).map_err(|_| std::io::Error::from(std::io::ErrorKind::FileTooLarge))?;
+            if pos.saturating_add(buf.len()) > self.limit {
+                return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl Seek for BoundedCursor {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    let cursor = BoundedCursor {
+        inner: Cursor::new(Vec::new()),
+        limit: max_compressed,
+    };
+    let mut writer = ZipWriter::new(cursor);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(1));
+    writer.start_file("data", options).ok()?;
+    writer.write_all(data).ok()?;
+    let out = writer.finish().ok()?.inner.into_inner();
+    (out.len() <= max_compressed).then_some(out)
+}
+
+/// Inflates a single-entry archive produced by `compress_bytes`, enforcing a hard `max_plain` ceiling.
+pub(crate) fn decompress_bytes(compressed: &[u8], max_plain: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(compressed)).ok()?;
+    if archive.len() != 1 {
+        return None;
+    }
+    let entry = archive.by_index(0).ok()?;
+    if entry.name().ok()? != "data" || !entry.is_file() || entry.size() > max_plain as u64 {
+        return None;
+    }
+    let expected = entry.size();
+    let mut out = Vec::with_capacity(expected.min(1 << 20) as usize);
+    let limit = (max_plain as u64).saturating_add(1);
+    entry.take(limit).read_to_end(&mut out).ok()?;
+    if out.len() > max_plain || out.len() as u64 != expected {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn seal_zip_at(profile: Option<&str>, field: &str, compressed: &[u8]) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let profile = profile?;
+        linux_key(true)?
+            .seal_bytes(profile, field, compressed)
+            .ok()
+            .map(|sealed| format!("{ZIP_PREFIX}{sealed}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (profile, field);
+        protect(compressed).map(|cipher| format!("{ZIP_PREFIX}{}", to_hex(&cipher)))
+    }
+}
+
+pub(crate) fn unseal_zip_at(profile: Option<&str>, field: &str, sealed: &str, max_plain: usize) -> Option<Vec<u8>> {
+    let payload = sealed.strip_prefix(ZIP_PREFIX)?;
+    #[cfg(target_os = "linux")]
+    if is_linux_sealed(payload) {
+        let profile = profile?;
+        return linux_key(false)?
+            .open_with(profile, field, payload, |compressed| Ok(decompress_bytes(compressed, max_plain)))
+            .ok()?;
+    }
+    let _ = (profile, field);
+    if payload.is_empty() {
+        return None;
+    }
+    let cipher = from_hex(payload)?;
+    let compressed = unprotect(&cipher)?;
+    decompress_bytes(&compressed, max_plain)
+}
+
 pub(crate) fn seal_tagged_at(profile: Option<&str>, field: &str, value: &str) -> Option<serde_json::Value> {
     #[cfg(target_os = "linux")]
     {
@@ -313,6 +415,64 @@ pub(crate) fn open_tagged_at(profile: Option<&str>, field: &str, raw: &serde_jso
     DpapiV1::deserialize(raw).ok()?.open()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn seal_pending_file_with_linux_key(key: &crate::linux::sealer::Key, profile: &str, value: &str) -> Option<serde_json::Value> {
+    if value.len() as u64 > crate::ini::MAX_LOCAL_BYTES {
+        return None;
+    }
+    if value.len() > COMPRESS_THRESHOLD {
+        let max_compressed = value.len() - 1;
+        if let Some(compressed) = compress_bytes(value.as_bytes(), max_compressed) {
+            return key
+                .seal_bytes(profile, "pending_files_zip", &compressed)
+                .ok()
+                .map(|sealed| serde_json::json!({ LINUX_ZIP_TAG: sealed }));
+        }
+    }
+    key.seal_tagged(profile, "pending_files", value).ok()
+}
+
+/// Seals a whole queued INI file, using a versioned compressed envelope only for large bodies that shrink.
+pub(crate) fn seal_pending_file_at(profile: Option<&str>, value: &str) -> Option<serde_json::Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let profile = profile?;
+        let key = linux_key(true)?;
+        seal_pending_file_with_linux_key(&key, profile, value)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if value.len() as u64 > crate::ini::MAX_LOCAL_BYTES {
+            return None;
+        }
+        if value.len() > COMPRESS_THRESHOLD {
+            let max_compressed = value.len() - 1;
+            if let Some(compressed) = compress_bytes(value.as_bytes(), max_compressed) {
+                return serde_json::to_value(DpapiZipV1::protect_compressed(&compressed)?).ok();
+            }
+        }
+        seal_tagged_at(profile, "pending_files", value)
+    }
+}
+
+/// Opens a tagged queued INI file (either standard v1 or bounded compressed zip_v1).
+pub(crate) fn open_pending_file_at(profile: Option<&str>, raw: &serde_json::Value) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(text) = linux_zip_tagged_text(raw) {
+        let profile = profile?;
+        let plain = linux_key(false)?
+            .open_with(profile, "pending_files_zip", text, |compressed| {
+                Ok(decompress_bytes(compressed, crate::ini::MAX_LOCAL_BYTES as usize))
+            })
+            .ok()??;
+        return String::from_utf8(plain).ok();
+    }
+    if let Ok(zipped) = DpapiZipV1::deserialize(raw) {
+        return zipped.open(crate::ini::MAX_LOCAL_BYTES as usize);
+    }
+    open_tagged_at(profile, "pending_files", raw)
+}
+
 /// Marks a value to be written back as it was read, instead of sealed. No password or link starts with a NUL.
 const KEPT: &str = "\0kept:";
 
@@ -334,6 +494,8 @@ pub(crate) const DPAPI_HEADER: &str = "01000000d08c9ddf0115d1118c7a00c04fc297eb"
 /// the tagged shape below, where a plaintext string is structurally distinct from a Linux object.
 const LINUX_PREFIX: &str = "!ark-hub-linux:v1:aes-256-gcm:";
 const LINUX_TAG: &str = "linux_v1";
+const LINUX_ZIP_TAG: &str = "linux_zip_v1";
+const DPAPI_ZIP_TAG: &str = "dpapi_zip_v1";
 
 pub(crate) fn starts_linux_sealed(text: &str) -> bool {
     text.trim_start().starts_with(LINUX_PREFIX)
@@ -368,6 +530,24 @@ pub(crate) fn linux_tagged_text(value: &serde_json::Value) -> Option<&str> {
         return None;
     }
     fields.get(LINUX_TAG)?.as_str().filter(|text| is_linux_sealed(text))
+}
+
+/// The compressed Linux waiting-file wire form has exactly one property, `{"linux_zip_v1": "<bare Linux envelope>"}`.
+pub(crate) fn linux_zip_tagged_text(value: &serde_json::Value) -> Option<&str> {
+    let fields = value.as_object()?;
+    if fields.len() != 1 {
+        return None;
+    }
+    fields.get(LINUX_ZIP_TAG)?.as_str().filter(|text| is_linux_sealed(text))
+}
+
+/// The compressed Windows waiting-file wire form has exactly one property, `{"dpapi_zip_v1": "<DPAPI hex>"}`.
+pub(crate) fn dpapi_zip_tagged_text(value: &serde_json::Value) -> Option<&str> {
+    let fields = value.as_object()?;
+    if fields.len() != 1 {
+        return None;
+    }
+    fields.get(DPAPI_ZIP_TAG)?.as_str().filter(|text| is_dpapi_sealed(text))
 }
 
 /// Whether the value came from a supported envelope writer, even if this system cannot open it.
@@ -409,6 +589,14 @@ pub(crate) struct DpapiV1 {
     dpapi_v1: String,
 }
 
+/// Versioned compressed DPAPI envelope for large queued INI files. Older clients reject this
+/// unknown tag rather than overwriting an INI file with compressed bytes.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DpapiZipV1 {
+    dpapi_zip_v1: String,
+}
+
 #[cfg(all(test, windows))]
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -430,6 +618,25 @@ impl DpapiV1 {
             return None;
         }
         unseal(&self.dpapi_v1)
+    }
+}
+
+impl DpapiZipV1 {
+    #[cfg(not(target_os = "linux"))]
+    fn protect_compressed(compressed: &[u8]) -> Option<Self> {
+        Some(Self {
+            dpapi_zip_v1: to_hex(&protect(compressed)?),
+        })
+    }
+
+    fn open(self, max_plain: usize) -> Option<String> {
+        if self.dpapi_zip_v1.is_empty() {
+            return None;
+        }
+        let cipher = from_hex(&self.dpapi_zip_v1)?;
+        let compressed = unprotect(&cipher)?;
+        let plain = decompress_bytes(&compressed, max_plain)?;
+        String::from_utf8(plain).ok()
     }
 }
 
@@ -597,5 +804,82 @@ mod tests {
     fn rejects_bad_hex() {
         assert!(from_hex("abc").is_none());
         assert!(from_hex("zz").is_none());
+    }
+
+    #[test]
+    fn bounded_compression_enforces_size_and_entry_limits() {
+        let body = "[Section]\r\nKey=Value\r\n".repeat(4000);
+        let compressed = compress_bytes(body.as_bytes(), body.len() - 1).unwrap();
+        assert!(compressed.len() < body.len() / 10);
+        assert_eq!(decompress_bytes(&compressed, body.len()).unwrap(), body.as_bytes());
+        assert!(
+            decompress_bytes(&compressed, body.len() - 1).is_none(),
+            "decompression must refuse payloads above max_plain"
+        );
+        assert!(
+            compress_bytes(body.as_bytes(), 16).is_none(),
+            "compression must abort when output exceeds max_compressed"
+        );
+        assert!(decompress_bytes(b"not a zip", 1024).is_none());
+
+        // Archives with an unexpected entry name or multiple entries are rejected.
+        let make_zip = |entries: &[(&str, &[u8])]| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for &(name, bytes) in entries {
+                writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut writer, bytes).unwrap();
+            }
+            writer.finish().unwrap().into_inner()
+        };
+        assert!(decompress_bytes(&make_zip(&[("other", b"abc")]), 1024).is_none());
+        assert!(decompress_bytes(&make_zip(&[("data", b"a"), ("extra", b"b")]), 1024).is_none());
+        assert!(decompress_bytes(&make_zip(&[]), 1024).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compressed_linux_drafts_bind_to_the_profile_and_field_without_double_hex() {
+        let text = "Setting=Example\r\n".repeat(8000);
+        let raw = seal_pending_file_at(Some("server"), &text).unwrap();
+        let envelope = linux_zip_tagged_text(&raw).unwrap();
+        let compressed = compress_bytes(text.as_bytes(), text.len()).unwrap();
+        assert!(envelope.len() <= 2 * compressed.len() + 256);
+        assert_eq!(open_pending_file_at(Some("server"), &raw).as_deref(), Some(text.as_str()));
+        assert!(open_pending_file_at(Some("other"), &raw).is_none());
+        assert!(open_tagged_at(Some("server"), "pending_files", &raw).is_none());
+        let guard = seal_zip_at(Some("server"), "ini_guard_zip", &compressed).unwrap();
+        assert_eq!(
+            unseal_zip_at(Some("server"), "ini_guard_zip", &guard, text.len()).unwrap(),
+            text.as_bytes()
+        );
+        assert!(unseal_zip_at(Some("server"), "pending_files_zip", &guard, text.len()).is_none());
+        assert!(unseal_zip_at(Some("server"), "ini_guard_zip", &guard, text.len() - 1).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn large_pending_files_use_versioned_compressed_envelope_and_reject_legacy_open() {
+        let small = "[S]\r\nKey=1\r\n";
+        let small_sealed = seal_pending_file_at(None, small).unwrap();
+        assert!(small_sealed.get("dpapi_v1").is_some());
+        assert_eq!(open_pending_file_at(None, &small_sealed).as_deref(), Some(small));
+
+        let large = "[S]\r\nKey=RepeatedIniContent1234567890\r\n".repeat(4000);
+        assert!(large.len() > COMPRESS_THRESHOLD);
+        let large_sealed = seal_pending_file_at(None, &large).unwrap();
+        assert!(large_sealed.get(DPAPI_ZIP_TAG).is_some());
+        assert!(dpapi_zip_tagged_text(&large_sealed).is_some());
+        assert!(
+            open_tagged_at(None, "pending_files", &large_sealed).is_none(),
+            "older v1 readers must not open compressed envelopes as plaintext"
+        );
+        assert!(serde_json::from_value::<StoredText>(large_sealed.clone()).is_err());
+        assert_eq!(open_pending_file_at(None, &large_sealed).as_deref(), Some(large.as_str()));
+
+        // High-entropy data larger than COMPRESS_THRESHOLD still round-trips cleanly.
+        let noise = to_hex(&random_bytes((COMPRESS_THRESHOLD / 2) + 512));
+        let noise_sealed = seal_pending_file_at(None, &noise).unwrap();
+        assert!(noise_sealed.get("dpapi_v1").is_some() || noise_sealed.get(DPAPI_ZIP_TAG).is_some());
+        assert_eq!(open_pending_file_at(None, &noise_sealed).as_deref(), Some(noise.as_str()));
     }
 }

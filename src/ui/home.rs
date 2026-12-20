@@ -832,7 +832,7 @@ impl App {
                                     .on_disabled_hover_text(super::overview::LOOKING)
                                     .clicked()
                                 {
-                                    self.start_server(row.index);
+                                    self.request_start_server(row.index);
                                 }
                             }
                             State::Running => {

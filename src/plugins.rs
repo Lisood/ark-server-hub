@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod archive;
+mod lifecycle;
 mod metadata;
 mod private;
 #[cfg(feature = "desktop")]
@@ -17,6 +18,11 @@ mod tests;
 mod transaction;
 
 pub(crate) use archive::inspect_zip;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) use lifecycle::export_retained;
+pub(crate) use lifecycle::{lifecycle_guard, retained_store, Lifecycle};
+#[cfg(feature = "desktop")]
+pub(crate) use transaction::current;
 pub(crate) use transaction::{apply, recover};
 
 const STORE: &str = ".hub-plugins";
@@ -26,6 +32,10 @@ const MANIFEST: &str = ".hub-plugins/manifest.json";
 const JOURNAL: &str = ".hub-plugins/intent.json";
 const MAX_META: u64 = 256 << 10;
 const MAX_CONFIG: u64 = 4 << 20;
+const MAX_CHANGELOG: u64 = 64 << 10;
+const MAX_CHANGELOG_DISPLAY: usize = 16 << 10;
+const MAX_SIZE_ENTRIES: usize = 65_536;
+const MAX_SIZE_DEPTH: usize = 32;
 pub(crate) const MAX_UPDATES: usize = 16;
 const MAX_MANIFEST: u64 = 32 << 20;
 type Result<T> = std::result::Result<T, String>;
@@ -60,6 +70,21 @@ pub(crate) struct Plugin {
     pub rollback_binaries: bool,
     pub removed: bool,
     pub staged: Vec<String>,
+    pub changelog_file: Option<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DataSize {
+    pub total_bytes: u64,
+    pub owned_bytes: Option<u64>,
+    pub data_bytes: Option<u64>,
+    pub files: usize,
+    pub truncated: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changelog {
+    pub file: String,
+    pub text: String,
+    pub truncated: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Config {
@@ -77,6 +102,7 @@ pub(crate) struct Package {
     pub dependencies: Vec<String>,
     pub files: Vec<String>,
     pub size: u64,
+    pub changelog: Option<Changelog>,
 }
 /// A choice binds both the exact local bytes reviewed and the proposed result.
 /// The transaction reconstructs it from the three files without accepting UI text.
@@ -149,6 +175,10 @@ pub(crate) enum Action {
     Remove {
         name: String,
     },
+    DeleteRetained {
+        name: String,
+        export: PathBuf,
+    },
 }
 // Never include config values, local paths or installation details in
 // diagnostics from worker failures, even if an entire request is logged.
@@ -173,6 +203,7 @@ impl std::fmt::Debug for Action {
             Self::Rollback { .. } => "Rollback",
             Self::RollbackBinaries { .. } => "RollbackBinaries",
             Self::Remove { .. } => "Remove",
+            Self::DeleteRetained { .. } => "DeleteRetained",
         })
     }
 }
@@ -529,6 +560,74 @@ fn settings(name: &str) -> bool {
             .any(|key| lower.contains(key))
 }
 
+pub(super) fn changelog_rank(name: &str) -> Option<usize> {
+    const NAMES: [&str; 10] = [
+        "changelog.md",
+        "changelog.txt",
+        "changes.md",
+        "changes.txt",
+        "release_notes.md",
+        "release_notes.txt",
+        "releasenotes.md",
+        "releasenotes.txt",
+        "whatsnew.md",
+        "whatsnew.txt",
+    ];
+    if name.contains(['/', '\\']) || !valid(name) {
+        return None;
+    }
+    NAMES.iter().position(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+pub(super) fn decode_changelog(file: &str, bytes: &[u8], oversize: bool) -> Option<Changelog> {
+    let decoded = match crate::ini::decode_checked(bytes) {
+        Ok(text) => text,
+        Err(_) if oversize => {
+            // Bounded reads can slice the end of a multi-byte UTF-8 sequence.
+            let mut trimmed = bytes;
+            let mut found = None;
+            for _ in 0..3 {
+                if trimmed.is_empty() {
+                    break;
+                }
+                trimmed = &trimmed[..trimmed.len() - 1];
+                if let Ok(text) = crate::ini::decode_checked(trimmed) {
+                    found = Some(text);
+                    break;
+                }
+            }
+            found?
+        }
+        Err(_) => return None,
+    };
+    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let clean: String = normalized
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    let trimmed = clean.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (text, truncated) = if trimmed.len() > MAX_CHANGELOG_DISPLAY {
+        let mut end = MAX_CHANGELOG_DISPLAY;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        (trimmed[..end].trim_end().to_owned(), true)
+    } else {
+        (trimmed.to_owned(), oversize)
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(Changelog {
+        file: file.to_owned(),
+        text,
+        truncated,
+    })
+}
+
 /// Review exactly the transitive dependencies to enable or active dependants
 /// to disable. The engine derives it again from disk under the install lock.
 pub(crate) fn switch_group(inventory: &Inventory, name: &str, enabled: bool) -> Result<Vec<String>> {
@@ -619,7 +718,17 @@ fn scan(dir: &Path, name: &str, enabled: bool) -> Result<Plugin> {
                 .push("The Hub supports one DLL per plugin folder. Check this installation with the publisher.".into());
         }
         if settings(&file) {
-            p.configs.push(file)
+            p.configs.push(file.clone())
+        }
+        if let Some(rank) = changelog_rank(&file) {
+            let replace = p
+                .changelog_file
+                .as_deref()
+                .and_then(changelog_rank)
+                .is_none_or(|current| rank < current);
+            if replace {
+                p.changelog_file = Some(file);
+            }
         }
     }
     p.configs
@@ -941,4 +1050,114 @@ pub(crate) fn read_staged(root: &Path, name: &str, file: &str) -> Result<Config>
         return Err("The staged settings no longer match this plugin.".into());
     }
     Ok(draft.config)
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn data_size(root: &Path, name: &str, enabled: bool) -> Result<DataSize> {
+    root_id(root)?;
+    if !valid(name) || name.contains('.') {
+        return Err("Unsupported plugin name.".into());
+    }
+    let m = manifest(root)?;
+    let dir = folder(root, name, enabled);
+    check_path(root, &dir)?;
+    if !enabled {
+        private::verify(&root.join(STORE)).map_err(err)?;
+    }
+    let meta = fs::symlink_metadata(&dir).map_err(|_| "Plugin folder missing.")?;
+    if !meta.is_dir() || paths::is_reparse(&meta) {
+        return Err("A link or junction prevents measuring this plugin folder safely.".into());
+    }
+    let owned = m.managed.get(name).filter(|r| !r.removed && r.enabled == enabled).map(|r| &r.owned);
+    let mut pending = vec![(String::new(), 0usize)];
+    let mut total_bytes = 0u64;
+    let mut owned_bytes = 0u64;
+    let mut files = 0usize;
+    let mut entries = 0usize;
+    let mut truncated = false;
+    while let Some((prefix, depth)) = pending.pop() {
+        let current = dir.join(&prefix);
+        for entry in fs::read_dir(current).map_err(err)? {
+            entries += 1;
+            if entries > MAX_SIZE_ENTRIES {
+                truncated = true;
+                pending.clear();
+                break;
+            }
+            let entry = entry.map_err(err)?;
+            let meta = fs::symlink_metadata(entry.path()).map_err(err)?;
+            if paths::is_reparse(&meta) {
+                return Err("A link or junction prevents measuring this plugin folder safely.".into());
+            }
+            let leaf = entry.file_name().into_string().map_err(|_| "Unsupported filename.")?;
+            let rel = format!("{prefix}{leaf}");
+            if meta.is_dir() {
+                if depth >= MAX_SIZE_DEPTH {
+                    truncated = true;
+                    continue;
+                }
+                pending.push((format!("{rel}/"), depth + 1));
+            } else if meta.is_file() {
+                let len = meta.len();
+                total_bytes = total_bytes.saturating_add(len);
+                files += 1;
+                if owned.is_some_and(|map| map.contains_key(&rel)) {
+                    owned_bytes = owned_bytes.saturating_add(len);
+                }
+            }
+        }
+    }
+    Ok(DataSize {
+        total_bytes,
+        owned_bytes: owned.map(|_| owned_bytes),
+        data_bytes: owned.map(|_| total_bytes.saturating_sub(owned_bytes)),
+        files,
+        truncated,
+    })
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn read_changelog(root: &Path, name: &str, enabled: bool) -> Result<Option<Changelog>> {
+    root_id(root)?;
+    if !valid(name) || name.contains('.') {
+        return Err("Unsupported plugin name.".into());
+    }
+    let dir = folder(root, name, enabled);
+    check_path(root, &dir)?;
+    if !enabled {
+        private::verify(&root.join(STORE)).map_err(err)?;
+    }
+    let meta = fs::symlink_metadata(&dir).map_err(|_| "Plugin folder missing.")?;
+    if !meta.is_dir() || paths::is_reparse(&meta) {
+        return Err("A link or junction prevents reading this plugin folder safely.".into());
+    }
+    let mut best: Option<(usize, String)> = None;
+    for entry in fs::read_dir(&dir).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(err)?;
+        if paths::is_reparse(&meta) || !meta.is_file() {
+            continue;
+        }
+        let Ok(file) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Some(rank) = changelog_rank(&file) {
+            if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                best = Some((rank, file));
+            }
+        }
+    }
+    let Some((_, file)) = best else {
+        return Ok(None);
+    };
+    let path = dir.join(&file);
+    check_path(root, &path)?;
+    let reader = ordinary_file(&path)?;
+    let mut buf = Vec::new();
+    reader.take(MAX_CHANGELOG + 1).read_to_end(&mut buf).map_err(err)?;
+    let oversize = buf.len() as u64 > MAX_CHANGELOG;
+    if oversize {
+        buf.truncate(MAX_CHANGELOG as usize);
+    }
+    Ok(decode_changelog(&file, &buf, oversize))
 }

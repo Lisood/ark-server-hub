@@ -22,7 +22,7 @@ use crate::ui::players::investigate::{
     BackupCandidate, CandidateSource, IdentityLayer, InvestigationReport, InvestigationScope, LiveProfileFinding, LiveProfileKind,
     MapRelevance, RecoveryBlocker, RecoveryReadiness, SourceIssue, SourceIssueKind, TimelineEvent, TransferClue, UncertainLead,
 };
-use crate::ui::players::search::{OnlineReading, ProfileSnapshot};
+use crate::ui::players::search::{ClusterMembership, OnlineReading, ProfileSnapshot};
 use crate::ui::theme::when_text;
 
 const HISTORY_TTL: Duration = Duration::from_secs(30);
@@ -31,9 +31,16 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const INVESTIGATE_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_IN_FLIGHT_READS: usize = 4;
 
+struct RemoteHistory {
+    entries: Arc<Vec<HistoryEntry>>,
+    running_map: Option<String>,
+    cluster: Option<ClusterMembership>,
+}
+
 struct CachedHistory {
     at: Instant,
-    result: Result<Arc<Vec<HistoryEntry>>, String>,
+    state: State,
+    result: Result<RemoteHistory, String>,
 }
 
 struct RemoteRoster {
@@ -49,8 +56,18 @@ struct CachedRoster {
 
 struct PendingRead {
     sent_at: Instant,
+    sent_state: State,
     endpoint: String,
     kind: ReadKind,
+}
+
+struct ScheduleMembership {
+    cluster: Option<ClusterMembership>,
+    running_map: Option<String>,
+}
+
+fn is_active_state(state: State) -> bool {
+    matches!(state, State::Starting | State::Running | State::Stopping)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,7 +223,7 @@ pub(in crate::ui) enum RemoteInvestigationPoll {
     Failed,
 }
 
-fn parse_history_response(body: &Value, endpoint: &str, host: &str) -> Result<Arc<Vec<HistoryEntry>>, String> {
+fn parse_history_response(body: &Value, endpoint: &str, host: &str) -> Result<RemoteHistory, String> {
     if body["profileId"].as_str() != Some(endpoint) {
         return Err(format!("{host} returned player history for a different server."));
     }
@@ -229,7 +246,25 @@ fn parse_history_response(body: &Value, endpoint: &str, host: &str) -> Result<Ar
             sessions: u32::try_from(p["sessions"].as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?,
         });
     }
-    Ok(Arc::new(entries))
+    let running_map = match body.get("runningMap") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(map)) => {
+            let trimmed = map.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return Err(invalid()),
+    };
+    let cluster = match body.get("clusterId") {
+        None => None,
+        Some(Value::Null) => Some(ClusterMembership::Unknown),
+        Some(Value::String(id)) => Some(ClusterMembership::from_id(id)),
+        Some(_) => return Err(invalid()),
+    };
+    Ok(RemoteHistory {
+        entries: Arc::new(entries),
+        running_map,
+        cluster,
+    })
 }
 
 fn parse_roster_response(body: &Value, endpoint: &str, host: &str) -> Result<RemoteRoster, String> {
@@ -247,7 +282,16 @@ fn parse_roster_response(body: &Value, endpoint: &str, host: &str) -> Result<Rem
     }
     // The profile list and this roster can describe different moments in a restart.
     let partial = body["partial"] != false || body["state"] != "running";
-    let running_map = body["runningMap"].as_str().filter(|map| !map.is_empty()).map(str::to_owned);
+    let not_running = body.get("state").and_then(Value::as_str).is_some_and(|s| s != "running");
+    let running_map = if not_running {
+        None
+    } else {
+        body["runningMap"]
+            .as_str()
+            .map(str::trim)
+            .filter(|map| !map.is_empty())
+            .map(str::to_owned)
+    };
     Ok(RemoteRoster {
         players,
         partial,
@@ -306,6 +350,7 @@ fn parse_investigation_report(body: &Value, expected_eos: &str, host_name: &str)
             let file_name = safe_basename(item["fileName"].as_str().ok_or_else(invalid)?);
             let path_differs = item["pathDiffers"].as_bool().unwrap_or(false);
             Ok(LiveProfileFinding {
+                local_revision: None,
                 endpoints: item["profileIds"]
                     .as_array()
                     .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
@@ -378,6 +423,11 @@ fn parse_investigation_report(body: &Value, expected_eos: &str, host_name: &str)
                 entry_name: safe_basename(item["entryName"].as_str().unwrap_or_default()),
                 entry_size: item["entrySizeBytes"].as_u64().unwrap_or(0),
                 archive_size: item["archiveSizeBytes"].as_u64().unwrap_or(0),
+                archive_stamp: None,
+                recovery_revision: item["recoveryRevision"]
+                    .as_str()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_owned),
                 profile_crc32: item["profileCrc32"]
                     .as_str()
                     .map(str::trim)
@@ -566,20 +616,43 @@ impl App {
             return RemoteGlobalPlayers::Unavailable("Not connected to a host.".into());
         };
         let host_name = link.host_name();
-        let (host_id, conn_reason, has_history, has_players, clusters) = {
+        let (host_id, conn_reason, has_history, has_players, schedule_meta, loaded_cluster_ids) = {
             let view = lock(&link.session.view);
             let conn_reason = view.machine.conn.reason(Instant::now(), view.machine.last_ok);
             let host_id = view.host_id.clone().unwrap_or_else(|| host_name.clone());
+            let schedule_meta: HashMap<String, ScheduleMembership> = view
+                .schedule
+                .profiles
+                .iter()
+                .map(|(id, (_, grant))| {
+                    // Beta 3 sent the configured cluster alone, even for a running map.
+                    let cluster = match grant.get("clusterId").filter(|_| grant.get("runningMap").is_some()) {
+                        Some(Value::String(raw)) => Some(ClusterMembership::from_id(raw)),
+                        Some(Value::Null) => Some(ClusterMembership::Unknown),
+                        _ => None,
+                    };
+                    let running_map = grant
+                        .get("runningMap")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|map| !map.is_empty())
+                        .map(str::to_owned);
+                    (id.clone(), ScheduleMembership { cluster, running_map })
+                })
+                .collect();
+            let loaded_cluster_ids: HashSet<String> = view
+                .settings
+                .iter()
+                .filter(|(_, doc)| doc.pointer("/settings/launch_and_map/cluster_id").is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
             (
                 host_id,
                 conn_reason,
                 view.has_operation("playerHistory"),
                 view.has_operation("players"),
-                view.schedule
-                    .profiles
-                    .iter()
-                    .filter_map(|(id, (_, grant))| Some((id.clone(), grant["clusterId"].as_str()?.to_owned())))
-                    .collect::<std::collections::HashMap<_, _>>(),
+                schedule_meta,
+                loaded_cluster_ids,
             )
         };
         if let Some(reason) = conn_reason {
@@ -595,18 +668,24 @@ impl App {
             ));
         }
 
-        // Capture visible mirrored profiles from the client mirror engine (never local files).
-        let mirrored: Vec<(String, String, String, String, State)> = {
+        // Capture visible mirrored profiles from the client mirror engine (never local files or unsaved drafts).
+        let mirrored: Vec<(String, String, String, Option<ClusterMembership>, State)> = {
             let config = self.engine.config();
             let live = self.engine.live();
+            let host_copy = &self.client.as_ref().expect("client still connected").host_copy;
             config
                 .servers
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
                     let state = live.get(i).map_or(State::Stopped, |l| l.state);
-                    let cluster = clusters.get(&s.endpoint).unwrap_or(&s.cluster_id);
-                    (s.endpoint.clone(), s.name.clone(), s.map.clone(), cluster.clone(), state)
+                    let host_server = host_copy.get(&s.endpoint);
+                    let map = host_server.map_or_else(|| s.map.clone(), |h| h.map.clone());
+                    // Opening a legacy profile proves only its next-start settings.
+                    let opened_cluster = host_server
+                        .filter(|_| !is_active_state(state) && loaded_cluster_ids.contains(&s.endpoint))
+                        .map(|source| ClusterMembership::from_id(&crate::launch::cluster_place(source).0));
+                    (s.endpoint.clone(), s.name.clone(), map, opened_cluster, state)
                 })
                 .collect()
         };
@@ -688,6 +767,7 @@ impl App {
                         meta.endpoint,
                         CachedHistory {
                             at: fetched.at,
+                            state: meta.sent_state,
                             result: parsed,
                         },
                     );
@@ -715,6 +795,7 @@ impl App {
                         meta.endpoint,
                         CachedHistory {
                             at: Instant::now(),
+                            state: meta.sent_state,
                             result: Err("Timed out waiting for player history from host".into()),
                         },
                     );
@@ -741,19 +822,19 @@ impl App {
             if has_history && !link.player_ops.has_pending(endpoint, ReadKind::History) {
                 let at = link.player_ops.histories.get(endpoint).map(|c| c.at);
                 if at.is_none_or(|last| last.elapsed() >= HISTORY_TTL) {
-                    due.push((at, endpoint, ReadKind::History));
+                    due.push((at, endpoint, *state, ReadKind::History));
                 }
             }
             if has_players && *state == State::Running && !link.player_ops.has_pending(endpoint, ReadKind::Roster) {
                 let at = link.player_ops.rosters.get(endpoint).map(|c| c.at);
                 if at.is_none_or(|last| last.elapsed() >= ROSTER_TTL) {
-                    due.push((at, endpoint, ReadKind::Roster));
+                    due.push((at, endpoint, *state, ReadKind::Roster));
                 }
             }
         }
         due.sort_by_key(|(at, ..)| *at);
         let available = MAX_IN_FLIGHT_READS.saturating_sub(link.player_ops.pending_reads.len());
-        for (_, endpoint, kind) in due.into_iter().take(available) {
+        for (_, endpoint, sent_state, kind) in due.into_iter().take(available) {
             let (operation, resource) = match kind {
                 ReadKind::History => ("playerHistory", "players/history"),
                 ReadKind::Roster => ("players", "players"),
@@ -762,6 +843,7 @@ impl App {
             let key = link.player_ops.next_read_key(&host_id, endpoint, kind);
             let meta = PendingRead {
                 sent_at: Instant::now(),
+                sent_state,
                 endpoint: endpoint.clone(),
                 kind,
             };
@@ -777,10 +859,22 @@ impl App {
         }
 
         let empty_history = Arc::clone(&link.player_ops.empty_history);
-        for (endpoint, server_name, mut map, cluster_id, state) in mirrored {
+        for (endpoint, server_name, mut map, opened_cluster, state) in mirrored {
+            let mut history_running_map = None;
+            let mut history_cluster = None;
             let history = if has_history {
                 match link.player_ops.histories.get(&endpoint) {
-                    Some(CachedHistory { result: Ok(entries), .. }) => Arc::clone(entries),
+                    Some(CachedHistory {
+                        at,
+                        state: cached_state,
+                        result: Ok(remote),
+                    }) => {
+                        if at.elapsed() < HISTORY_TTL && is_active_state(*cached_state) == is_active_state(state) {
+                            history_running_map.clone_from(&remote.running_map);
+                            history_cluster.clone_from(&remote.cluster);
+                        }
+                        Arc::clone(&remote.entries)
+                    }
                     Some(CachedHistory { result: Err(why), .. }) => {
                         history_incomplete.push((server_name.clone(), why.clone()));
                         Arc::clone(&empty_history)
@@ -794,6 +888,7 @@ impl App {
                 Arc::clone(&empty_history)
             };
 
+            let mut roster_running_map = None;
             let mut observed_at = now;
             let (online_players, reading) = match state {
                 State::Stopped | State::Updating | State::Installing | State::Busy => (Vec::new(), OnlineReading::Stopped),
@@ -806,8 +901,8 @@ impl App {
                         match link.player_ops.rosters.get(&endpoint) {
                             Some(CachedRoster { result: Ok(roster), at }) => {
                                 let age = at.elapsed();
-                                if let Some(active) = &roster.running_map {
-                                    map.clone_from(active);
+                                if age < ROSTER_TTL {
+                                    roster_running_map.clone_from(&roster.running_map);
                                 }
                                 if let Ok(delay) = chrono::TimeDelta::from_std(age) {
                                     observed_at = now - delay;
@@ -828,11 +923,28 @@ impl App {
                 }
             };
 
+            let sched = schedule_meta.get(&endpoint);
+            if let Some(active) = is_active_state(state)
+                .then(|| {
+                    roster_running_map
+                        .or_else(|| sched.and_then(|s| s.running_map.clone()))
+                        .or(history_running_map)
+                })
+                .flatten()
+            {
+                map = active;
+            }
+            let cluster = sched
+                .and_then(|s| s.cluster.clone())
+                .or(history_cluster)
+                .or(opened_cluster)
+                .unwrap_or(ClusterMembership::Unknown);
+
             snapshots.push(ProfileSnapshot {
                 endpoint,
                 server_name,
                 map,
-                cluster_id,
+                cluster,
                 history,
                 online_players,
                 reading,
@@ -1126,10 +1238,10 @@ mod tests {
             );
         }
 
-        lock(&app.client.as_ref().unwrap().session.view)
-            .schedule
-            .profiles
-            .insert("one".into(), (json!({}), json!({"clusterId": "not-opened-yet"})));
+        lock(&app.client.as_ref().unwrap().session.view).schedule.profiles.insert(
+            "one".into(),
+            (json!({}), json!({"clusterId": "not-opened-yet", "runningMap": null})),
+        );
         let second = app.client_global_player_snapshots(Local::now(), false);
         let RemoteGlobalPlayers::Ready {
             snapshots,
@@ -1143,7 +1255,7 @@ mod tests {
         assert_eq!(loading_count, 0);
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[0].history.len(), 1);
-        assert_eq!(snapshots[0].cluster_id, "not-opened-yet");
+        assert_eq!(snapshots[0].cluster, ClusterMembership::Cluster("not-opened-yet".into()));
         assert_eq!(snapshots[0].map, "Ragnarok_WP");
         assert_eq!(snapshots[0].online_players.len(), 1);
         assert!(snapshots[0].reading.is_incomplete(), "partial roster must be marked incomplete");
@@ -1666,5 +1778,166 @@ mod tests {
             parsed.readiness.is_blocked(),
             "unreadable issue must block even with empty blockers"
         );
+    }
+
+    #[test]
+    fn connected_search_resolves_active_map_and_cluster_before_opening_profiles_without_extra_queries() {
+        let (mut app, commands) = live_host(&["playerHistory"], json!({}));
+        // Populate schedule metadata for both profiles (neither has cluster_id loaded in view.settings).
+        {
+            let mut view = lock(&app.client.as_ref().unwrap().session.view);
+            view.schedule.profiles.insert(
+                "one".into(),
+                (json!({}), json!({"clusterId": "live-alpha", "runningMap": "ScorchedEarth_WP"})),
+            );
+            view.schedule
+                .profiles
+                .insert("two".into(), (json!({}), json!({"clusterId": "", "runningMap": null})));
+        }
+        // Unsaved local draft edits in the client mirror must never override host metadata.
+        {
+            let mut config = app.engine.config();
+            config.servers[0].map = "LocalDraftMap_WP".into();
+            config.servers[0].cluster_id = "local-draft-cluster".into();
+        }
+
+        let RemoteGlobalPlayers::Ready { snapshots, .. } = app.client_global_player_snapshots(Local::now(), false) else {
+            panic!("expected Ready");
+        };
+        assert_eq!(snapshots[0].map, "ScorchedEarth_WP");
+        assert_eq!(snapshots[0].cluster, ClusterMembership::Cluster("live-alpha".into()));
+        assert_eq!(snapshots[1].map, "Ragnarok_WP");
+        assert_eq!(snapshots[1].cluster, ClusterMembership::Unclustered);
+
+        // Must issue only bounded playerHistory reads (never ?include=settings or unsupported roster reads).
+        let dispatched = sent(&commands);
+        assert_eq!(dispatched.len(), 2);
+        for cmd in &dispatched {
+            let Command::Read { operation, path, .. } = cmd else {
+                panic!("expected Read");
+            };
+            assert_eq!(*operation, "playerHistory");
+            assert!(!path.contains("include=settings"), "must never fetch full profile settings: {path}");
+        }
+
+        // If host explicitly reports null clusterId (guessed run), do not fall back to history or opened settings.
+        {
+            let mut view = lock(&app.client.as_ref().unwrap().session.view);
+            view.schedule
+                .profiles
+                .insert("one".into(), (json!({}), json!({"clusterId": null, "runningMap": null})));
+            for cmd in dispatched {
+                let Command::Read { key, path, .. } = cmd else { continue };
+                let body = if path.ends_with("/one/players/history") {
+                    json!({"profileId": "one", "clusterId": "stale-from-history", "players": []})
+                } else {
+                    json!({"profileId": "two", "clusterId": "from-history", "players": []})
+                };
+                view.reads.insert(
+                    key,
+                    Fetched {
+                        at: Instant::now(),
+                        result: Ok(body),
+                    },
+                );
+            }
+        }
+        let RemoteGlobalPlayers::Ready { snapshots, .. } = app.client_global_player_snapshots(Local::now(), false) else {
+            panic!("expected Ready");
+        };
+        assert_eq!(
+            snapshots[0].cluster,
+            ClusterMembership::Unknown,
+            "explicit null clusterId in schedule must stay Unknown"
+        );
+        assert_eq!(
+            snapshots[0].map, "TheIsland_WP",
+            "host_copy configured map used when no active runningMap exists, ignoring local draft"
+        );
+    }
+
+    #[test]
+    fn opening_a_legacy_profile_does_not_prove_running_cluster_membership() {
+        let (mut app, _commands) = live_host(&["playerHistory"], json!({}));
+        {
+            let link = app.client.as_mut().unwrap();
+            link.host_copy.get_mut("one").unwrap().cluster_id = "next-start".into();
+            let mut view = lock(&link.session.view);
+            view.schedule
+                .profiles
+                .insert("one".into(), (json!({}), json!({"clusterId": "next-start"})));
+            view.settings.get_mut("one").unwrap()["settings"]["launch_and_map"]["cluster_id"] = json!("next-start");
+        }
+        app.engine.config().servers[0].cluster_id = "unsaved-draft".into();
+        for (state, expected) in [
+            (State::Starting, ClusterMembership::Unknown),
+            (State::Running, ClusterMembership::Unknown),
+            (State::Stopping, ClusterMembership::Unknown),
+            (State::Stopped, ClusterMembership::Cluster("next-start".into())),
+        ] {
+            app.engine.live()[0].state = state;
+            let RemoteGlobalPlayers::Ready { snapshots, .. } = app.client_global_player_snapshots(Local::now(), false) else {
+                panic!("expected Ready");
+            };
+            assert_eq!(snapshots[0].cluster, expected, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn connected_search_uses_history_membership_and_keeps_older_unopened_profiles_unknown() {
+        let (mut app, commands) = live_host(&["playerHistory"], json!({}));
+        // Beta 3 schedule grants carry configured values without any active map.
+        // Only "one" gets better membership evidence from player history.
+        {
+            let mut view = lock(&app.client.as_ref().unwrap().session.view);
+            view.schedule
+                .profiles
+                .insert("one".into(), (json!({}), json!({"clusterId": "configured"})));
+            view.schedule.profiles.insert("two".into(), (json!({}), json!({"clusterId": ""})));
+        }
+        let _ = app.client_global_player_snapshots(Local::now(), false);
+        let dispatched = sent(&commands);
+        assert_eq!(dispatched.len(), 2);
+        {
+            let mut view = lock(&app.client.as_ref().unwrap().session.view);
+            let now = Instant::now();
+            for cmd in dispatched {
+                let Command::Read { key, path, .. } = cmd else { continue };
+                let body = if path.ends_with("/one/players/history") {
+                    json!({
+                        "profileId": "one",
+                        "map": "Aberration_WP",
+                        "runningMap": "Aberration_WP",
+                        "clusterId": "live-hist",
+                        "players": []
+                    })
+                } else {
+                    json!({
+                        "profileId": "two",
+                        "players": []
+                    })
+                };
+                view.reads.insert(key, Fetched { at: now, result: Ok(body) });
+            }
+        }
+
+        let RemoteGlobalPlayers::Ready { snapshots, .. } = app.client_global_player_snapshots(Local::now(), false) else {
+            panic!("expected Ready");
+        };
+        assert_eq!(snapshots[0].map, "Aberration_WP");
+        assert_eq!(snapshots[0].cluster, ClusterMembership::Cluster("live-hist".into()));
+        assert_eq!(
+            snapshots[1].cluster,
+            ClusterMembership::Unknown,
+            "unopened profile on older host must stay Unknown rather than Unclustered"
+        );
+
+        // When server "one" stops, stale active runningMap and cluster from its earlier running history must not persist.
+        app.engine.live()[0].state = State::Stopped;
+        let RemoteGlobalPlayers::Ready { snapshots, .. } = app.client_global_player_snapshots(Local::now(), false) else {
+            panic!("expected Ready");
+        };
+        assert_eq!(snapshots[0].map, "TheIsland_WP");
+        assert_eq!(snapshots[0].cluster, ClusterMembership::Unknown);
     }
 }

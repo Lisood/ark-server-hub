@@ -1081,7 +1081,8 @@ impl App {
         if std::mem::take(&mut self.update_restart) {
             self.reopen = false;
             let hidden = std::mem::take(&mut self.update_hidden) || title_bar::hidden_now(ctx);
-            if let Err(error) = self.app_install.restart(hidden) {
+            let reverting = crate::appupdate::newer(env!("CARGO_PKG_VERSION"), &self.app_install.progress().version);
+            if let Err(error) = title_bar::check_revert_data(&self.engine, reverting).and_then(|_| self.app_install.restart(hidden)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_confirmed = false;
                 // The app stays open, so a settings restore staged for the reopening is called off too.
@@ -2475,6 +2476,9 @@ impl App {
 
     /// Everything in the window, each frame; apart from eframe so tests can draw the whole app.
     fn draw(&mut self, ui: &mut Ui) {
+        if self.players.ops_scope.is_some() {
+            self.sync_player_ops_scope();
+        }
         let ctx = ui.ctx().clone();
         self.popup_open = egui::Popup::is_any_open(&ctx);
         self.fit_text_size(&ctx);
@@ -3165,7 +3169,9 @@ mod tests {
         let again = armed
             .nodes
             .iter()
-            .find(|node| node.0 == egui::accesskit::Role::Button && !known.contains(&node.1))
+            // A copy already in progress can finish between frames. Its background
+            // action is optional, and never a second confirmation.
+            .find(|node| node.0 == egui::accesskit::Role::Button && node.1 != "Run in background" && !known.contains(&node.1))
             .map(|node| node.1.clone());
         let again = again.filter(|_| app.dialog.is_some());
         if let Some(again) = &again {

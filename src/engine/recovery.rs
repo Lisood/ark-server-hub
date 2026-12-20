@@ -1,5 +1,6 @@
 //! Physical file admission for recovery jobs. Settings are sampled under the engine locks; disk
 //! lookups happen outside them. A reservation stays alive through the last write or removal.
+use super::restore::RecoveryAccess;
 use super::*;
 use crate::paths::{self, FileId, Real};
 
@@ -717,11 +718,49 @@ impl Engine {
         pick: Option<&backup::Pick>,
         allow_running: bool,
     ) -> Result<RestoreReservation, String> {
-        self.reserve_restore_with(endpoint, pick, allow_running, false)
+        self.reserve_restore_as(endpoint, pick, allow_running, RecoveryAccess::Direct)
+    }
+
+    pub(crate) fn reserve_restore_as(
+        self: &Arc<Self>,
+        endpoint: &str,
+        pick: Option<&backup::Pick>,
+        allow_running: bool,
+        access: RecoveryAccess,
+    ) -> Result<RestoreReservation, String> {
+        self.reserve_restore_with(endpoint, pick, allow_running, access, &[])
     }
 
     pub(crate) fn reserve_tool_restore(self: &Arc<Self>, endpoint: &str) -> Result<RestoreReservation, String> {
-        self.reserve_restore_with(endpoint, Some(&backup::Pick::World), false, true)
+        self.reserve_restore_as(endpoint, Some(&backup::Pick::World), false, RecoveryAccess::Pipe)
+    }
+
+    /// Retain only layout fingerprints in the Undo manifest. Never persist launch
+    /// arguments or absolute paths from sibling profiles there.
+    pub(crate) fn survivor_map_keys(&self, affected: &[&str]) -> Result<Vec<String>, String> {
+        let config = self.config();
+        let mut keys = config
+            .servers
+            .iter()
+            .filter(|s| affected.contains(&s.endpoint.as_str()))
+            .map(survivor_map_key)
+            .collect::<Vec<_>>();
+        if keys.len() != affected.len() {
+            return Err(LIST_MOVED.into());
+        }
+        keys.sort();
+        Ok(keys)
+    }
+
+    /// Keep all maps whose survivor evidence was reviewed stopped until the write ends.
+    pub(crate) fn reserve_survivor_restore(
+        self: &Arc<Self>,
+        endpoint: &str,
+        entry: &str,
+        affected: &[&str],
+        access: RecoveryAccess,
+    ) -> Result<RestoreReservation, String> {
+        self.reserve_restore_with(endpoint, Some(&backup::Pick::One(entry.to_owned())), false, access, affected)
     }
 
     fn reserve_restore_with(
@@ -729,8 +768,10 @@ impl Engine {
         endpoint: &str,
         pick: Option<&backup::Pick>,
         allow_running: bool,
-        pipe: bool,
+        access: RecoveryAccess,
+        affected: &[&str],
     ) -> Result<RestoreReservation, String> {
+        let restricted = access != RecoveryAccess::Direct;
         if endpoint.is_empty() {
             return Err(LIST_MOVED.into());
         }
@@ -760,10 +801,15 @@ impl Engine {
         if restore_roots(&targets, pick) != roots {
             return Err(LIST_MOVED.into());
         }
+        let guided = if pick.is_none() {
+            backup::guided_undo(&targets).map_err(|_| "Unable to read the Undo record. Check the host backup folder.")?
+        } else {
+            None
+        };
         // Read the undo under its file claim: a restore may have replaced it while this one waited.
         if pick.map_or_else(|| backup::undo_holds_saves(&targets), |_| roots.contains(&targets.saves)) {
             if let Some(why) = saves_refusal(&profiles, &server) {
-                return Err(if pipe {
+                return Err(if restricted {
                     "The world location is ambiguous. Check the server's save folder before restoring.".into()
                 } else {
                     why
@@ -785,7 +831,7 @@ impl Engine {
                     None => backup::undo_touches_tree(&targets, &protected),
                 };
                 if touches {
-                    if pipe && !crate::ipc::controls(planned) {
+                    if restricted && !crate::ipc::controls(planned) {
                         return Err(crate::ipc::AFFECTS_HIDDEN_SERVER.into());
                     }
                     return Err(format!(
@@ -829,7 +875,7 @@ impl Engine {
                     }
                 }
             }
-            if touches {
+            if touches || affected.contains(&other.endpoint.as_str()) || guided.is_some() {
                 peers.push((*i, other.endpoint.clone(), other.name.clone()));
             }
         }
@@ -851,10 +897,17 @@ impl Engine {
                 return Err(LIST_MOVED.into());
             }
             // Access may have been lowered while this waited for the files, so it is asked again where nothing can change it.
-            if pipe && (!config.cli_enabled || !config.cli_allow_risky || !crate::ipc::controls(&config.servers[*index])) {
+            if access == RecoveryAccess::Pipe && !config.cli_enabled {
                 return Err(crate::ipc::NO_LONGER_ALLOWED.into());
             }
-            if pipe && peers.iter().any(|(i, _, _)| !crate::ipc::controls(&config.servers[*i])) {
+            if restricted && (!config.cli_allow_risky || !crate::ipc::controls(&config.servers[*index])) {
+                return Err(if access == RecoveryAccess::Pipe {
+                    crate::ipc::NO_LONGER_ALLOWED.into()
+                } else {
+                    "Control access and permission for risky actions are required for recovery.".into()
+                });
+            }
+            if restricted && peers.iter().any(|(i, _, _)| !crate::ipc::controls(&config.servers[*i])) {
                 return Err(crate::ipc::AFFECTS_HIDDEN_SERVER.into());
             }
             let free = |i| {
@@ -894,15 +947,86 @@ impl Engine {
             }
             live[*index].job = Some(Job::new("Restoring the backup"));
         }
-        Ok(RestoreReservation {
+        let reservation = RestoreReservation {
             engine: self.clone(),
             held,
             _files: claim,
             index: *index,
             server,
             targets,
-        })
+        };
+        if let Some(record) = guided {
+            // Busy reservations stay alive through this check and the subsequent
+            // Undo. Any early return releases them through RestoreReservation.
+            let servers = profiles.iter().map(|(_, s, _)| s).collect::<Vec<_>>();
+            check_survivor_undo(&servers, &record, &reservation.targets)?;
+        }
+        Ok(reservation)
     }
+}
+
+fn survivor_map_key(server: &Server) -> String {
+    let (cluster, base) = launch::cluster_place(server);
+    crate::host::canonical_digest(&serde_json::json!([server.endpoint, server.map, server.saves_dir(), cluster, base]))
+}
+
+fn check_survivor_undo(servers: &[&Server], record: &backup::GuidedUndo, targets: &backup::Targets) -> Result<(), String> {
+    use crate::paths::{open_scan_dir, ScanDir};
+    const STOP: &str =
+        "Survivor Undo stopped. A map changed, storage is unavailable or a transfer may be in progress. Scan all servers before retrying.";
+    let eos = record
+        .entry
+        .strip_suffix(".arkprofile")
+        .filter(|id| crate::banlist::valid_id(id))
+        .ok_or(STOP)?;
+    let keys = servers
+        .iter()
+        .map(|s| survivor_map_key(s))
+        .collect::<std::collections::HashSet<_>>();
+    if record.maps.is_empty() || record.maps.iter().any(|k| !keys.contains(k)) {
+        return Err(STOP.into());
+    }
+    let start = std::time::Instant::now();
+    for server in servers {
+        let (cluster, base) = launch::cluster_place(server);
+        let invalid = !server.cluster_id.is_empty() && !launch::valid_cluster_id(&server.cluster_id);
+        if !server.safe_map() || invalid || (!cluster.is_empty() && !launch::valid_cluster_id(&cluster)) {
+            return Err(STOP.into());
+        }
+        let saves = server.saves_dir();
+        let transfers = base.join("clusters").join(&cluster);
+        for (dir, root, transfer) in [(&saves, Path::new(&server.folder), false), (&transfers, base.as_path(), true)] {
+            if transfer && cluster.is_empty() {
+                continue;
+            }
+            let listing = match open_scan_dir(dir, Some(root)) {
+                ScanDir::Readable(entries) => entries,
+                ScanDir::Absent => continue,
+                _ => return Err(STOP.into()),
+            };
+            for (index, item) in listing.enumerate() {
+                if index >= 50_000 || start.elapsed() >= std::time::Duration::from_secs(7) {
+                    return Err(STOP.into());
+                }
+                let item = item.map_err(|_| STOP)?;
+                let name = item.file_name().to_string_lossy().to_ascii_lowercase();
+                if transfer {
+                    if name.split('.').next().is_some_and(|stem| stem.eq_ignore_ascii_case(eos)) {
+                        return Err(STOP.into());
+                    }
+                } else if name.ends_with(".ark-journal")
+                    || name.ends_with(".ark-wal")
+                    || (name.eq_ignore_ascii_case(&record.entry)
+                        && (server.endpoint != targets.owner
+                            || item.path() != targets.saves.join(&record.entry)
+                            || !std::fs::symlink_metadata(item.path()).is_ok_and(|m| m.is_file() && !crate::paths::is_reparse(&m))))
+                {
+                    return Err(STOP.into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn file_work_in_progress(live: &Live) -> bool {
@@ -1219,6 +1343,39 @@ mod tests {
         backup::restore_owned(&archive, &targets, &backup::Pick::Cluster, false).unwrap();
         let why = engine.reserve_restore("own", None, false).err().unwrap();
         assert!(why.contains("one") && why.contains("two"), "{why}");
+    }
+
+    #[test]
+    fn legacy_recovery_rechecks_peers_and_risky_actions_without_requiring_the_cli() {
+        let root = Fixture::new();
+        let mut own = root.server("own");
+        own.tool_access = crate::config::CONTROL;
+        let mut peer = own.clone();
+        peer.endpoint = "peer".into();
+        peer.tool_access = crate::config::WATCH_ONLY;
+        fs::create_dir_all(own.saves_dir()).unwrap();
+        let engine = root.engine(vec![own.clone(), peer]);
+        {
+            let mut cfg = engine.config();
+            cfg.cli_enabled = false;
+            cfg.cli_allow_risky = true;
+        }
+        let reserve = || engine.reserve_restore_as("own", Some(&backup::Pick::World), false, RecoveryAccess::Legacy);
+        assert_eq!(reserve().err().as_deref(), Some(crate::ipc::AFFECTS_HIDDEN_SERVER));
+        assert_eq!(
+            engine.wipe_with_access(0, &own, RecoveryAccess::Legacy).unwrap_err(),
+            crate::ipc::AFFECTS_HIDDEN_SERVER
+        );
+        engine.config().servers[1].tool_access = crate::config::CONTROL;
+        let held = reserve();
+        assert!(held.is_ok(), "{:?}", held.err());
+        drop(held);
+        assert!(engine.reserve_tool_restore("own").is_err());
+        engine.config().cli_allow_risky = false;
+        assert!(reserve().is_err());
+        engine.config().cli_allow_risky = true;
+        engine.config().servers[0].tool_access = crate::config::WATCH_ONLY;
+        assert!(reserve().is_err());
     }
 
     #[test]

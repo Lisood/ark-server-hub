@@ -365,9 +365,17 @@ fn protect_snapshot(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
             text.to_owned()
         };
         #[cfg(target_os = "linux")]
-        let sealed = snapshot_key.seal_tagged(endpoint, field, &plain).ok();
+        let sealed = if field == "pending_files" {
+            crate::secure::seal_pending_file_with_linux_key(&snapshot_key, endpoint, &plain)
+        } else {
+            snapshot_key.seal_tagged(endpoint, field, &plain).ok()
+        };
         #[cfg(not(target_os = "linux"))]
-        let sealed = crate::secure::seal_tagged_at(profile, field, &plain);
+        let sealed = if field == "pending_files" {
+            crate::secure::seal_pending_file_at(profile, &plain)
+        } else {
+            crate::secure::seal_tagged_at(profile, field, &plain)
+        };
         *slot = sealed.ok_or_else(|| io::Error::other("a legacy secret could not be protected"))?;
         Ok(true)
     };
@@ -536,7 +544,10 @@ impl WaitingIni {
 }
 
 /// The rows `open` can read. One it can't is left out and noted, as the rest of the file must still load.
-fn readable_rows<'de, D: serde::Deserializer<'de>, T>(from: D, open: impl Fn(serde_json::Value) -> Option<T>) -> Result<Vec<T>, D::Error> {
+fn readable_rows<'de, D: serde::Deserializer<'de>, T>(
+    from: D,
+    mut open: impl FnMut(serde_json::Value) -> Option<T>,
+) -> Result<Vec<T>, D::Error> {
     let serde_json::Value::Array(rows) = serde_json::Value::deserialize(from)? else {
         crate::secure::unreadable_value();
         return Ok(Vec::new());
@@ -619,7 +630,7 @@ fn sealed_files<S: serde::Serializer>(files: &[[String; 2]], to: S) -> Result<S:
             continue;
         }
         let file = WaitingIni::parse(name).ok_or_else(|| S::Error::custom("invalid waiting settings filename"))?;
-        let sealed = crate::secure::with_current_endpoint(|profile| crate::secure::seal_tagged_at(profile, "pending_files", text))
+        let sealed = crate::secure::with_current_endpoint(|profile| crate::secure::seal_pending_file_at(profile, text))
             .ok_or_else(|| S::Error::custom(crate::secure::seal_failure("could not encrypt a waiting settings file")))?;
         list.serialize_element(&(file, sealed))?;
     }
@@ -627,7 +638,27 @@ fn sealed_files<S: serde::Serializer>(files: &[[String; 2]], to: S) -> Result<S:
 }
 
 fn opened_files<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<[String; 2]>, D::Error> {
-    crate::secure::with_current_endpoint(|profile| readable_rows(from, |row| opened_file(&row, profile)))
+    // Bound standalone Server reads too. Refuse the whole document on overflow rather
+    // than quietly removing a draft from the next save.
+    let mut remaining = MAX_SETTINGS;
+    let mut overflow = false;
+    let files = crate::secure::with_current_endpoint(|profile| {
+        readable_rows(from, |row| {
+            if overflow {
+                return None;
+            }
+            let file = opened_file(&row, profile)?;
+            if !take_draft_bytes(&mut remaining, &file) {
+                overflow = true;
+                return None;
+            }
+            Some(file)
+        })
+    })?;
+    if overflow {
+        return Err(serde::de::Error::custom(TOO_LARGE));
+    }
+    Ok(files)
 }
 
 fn opened_file(row: &serde_json::Value, profile: Option<&str>) -> Option<[String; 2]> {
@@ -637,7 +668,7 @@ fn opened_file(row: &serde_json::Value, profile: Option<&str>) -> Option<[String
         // The legacy writer saved an emptied file this way, and wrote a blank for nothing else.
         Some("") => Some(String::new()),
         Some(text) => open_legacy_waiting_file(text.to_owned(), profile),
-        None => crate::secure::open_tagged_at(profile, "pending_files", text),
+        None => crate::secure::open_pending_file_at(profile, text),
     };
     Some([file.name().into(), opened?])
 }
@@ -756,6 +787,12 @@ fn sealed_text(value: &serde_json::Value) -> Option<&str> {
     }
 }
 
+fn sealed_waiting_text(value: &serde_json::Value) -> Option<&str> {
+    sealed_text(value)
+        .or_else(|| crate::secure::dpapi_zip_tagged_text(value))
+        .or_else(|| crate::secure::linux_zip_tagged_text(value))
+}
+
 fn waiting_change(key: &str) -> String {
     format!("The waiting change to {}", key.trim())
 }
@@ -822,13 +859,17 @@ const PASSWORDS: [(&str, &str, &str); 2] = [
 
 /// The target of a well-formed Linux waiting row. Keep the whole row so its original fields survive a save or undo.
 fn foreign_waiting_file(row: &serde_json::Value) -> Option<&str> {
-    let (file, value) = match row.as_array()?.as_slice() {
-        [file, value] => (file, value),
-        [file, section, key, value] if section.is_string() && key.is_string() => (file, value),
+    let (file, value, is_file_row) = match row.as_array()?.as_slice() {
+        [file, value] => (file, value, true),
+        [file, section, key, value] if section.is_string() && key.is_string() => (file, value, false),
         _ => return None,
     };
-    let recognized = is_bare_linux_secret(value) || crate::secure::linux_tagged_text(value).is_some();
-    if !(recognized || cfg!(target_os = "linux") && is_sealed(value)) {
+    let recognized = is_bare_linux_secret(value)
+        || crate::secure::linux_tagged_text(value).is_some()
+        || (is_file_row && crate::secure::linux_zip_tagged_text(value).is_some());
+    let foreign_dpapi =
+        cfg!(target_os = "linux") && (is_sealed(value) || (is_file_row && crate::secure::dpapi_zip_tagged_text(value).is_some()));
+    if !(recognized || foreign_dpapi) {
         return None;
     }
     let file = file.as_str()?;
@@ -946,7 +987,7 @@ fn retain_waiting<const N: usize>(
 // A lost whole file doesn't hold a server: a start writes the admin and join passwords over it anyway, and what else it
 // held isn't known. A lost edit of another password, such as the spectator's, does while the game has none, as nothing
 // found says what ASA does without one.
-fn reopen_waiting(saved: &serde_json::Value, endpoint: &str) -> (QueuedEdits, LostEdits) {
+fn reopen_waiting(saved: &serde_json::Value, endpoint: &str, remaining: &mut u64) -> (QueuedEdits, LostEdits) {
     let profile = Some(endpoint).filter(|endpoint| !endpoint.is_empty());
     let text = |row: &serde_json::Value, at: usize| row.get(at).and_then(serde_json::Value::as_str).map(str::to_string);
     let mut edits = QueuedEdits::default();
@@ -959,7 +1000,11 @@ fn reopen_waiting(saved: &serde_json::Value, endpoint: &str) -> (QueuedEdits, Lo
         };
         for row in rows.iter().filter(|row| **row != hold_mark()) {
             let opened = if length == 2 {
-                opened_file(row, profile).map(|row| edits.files.push(row))
+                (*remaining > 0)
+                    .then(|| opened_file(row, profile))
+                    .flatten()
+                    .filter(|file| take_draft_bytes(remaining, file))
+                    .map(|row| edits.files.push(row))
             } else {
                 opened_entry(row, profile).map(|row| edits.ini.push(row))
             };
@@ -2646,9 +2691,47 @@ pub struct PluginChecks {
     pub skipped: BTreeMap<String, String>,
 }
 
+fn take_draft_bytes(remaining: &mut u64, file: &[String; 2]) -> bool {
+    match remaining.checked_sub(file[1].len() as u64) {
+        Some(left) if left > 0 => {
+            *remaining = left;
+            true
+        }
+        _ => {
+            *remaining = 0;
+            false
+        }
+    }
+}
+
+// Compressed rows can be small even when their plaintext is large. Charge each server
+// as it is decoded, before serde accumulates the rest of a potentially long list.
+fn bounded_servers<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Server>, D::Error> {
+    struct Servers;
+    impl<'de> serde::de::Visitor<'de> for Servers {
+        type Value = Vec<Server>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a list of servers")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<Self::Value, A::Error> {
+            let mut servers = Vec::new();
+            let mut remaining = MAX_SETTINGS;
+            while let Some(server) = rows.next_element::<Server>()? {
+                if !server.pending_files.iter().all(|file| take_draft_bytes(&mut remaining, file)) {
+                    return Err(serde::de::Error::custom(TOO_LARGE));
+                }
+                servers.push(server);
+            }
+            Ok(servers)
+        }
+    }
+    from.deserialize_seq(Servers)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(deserialize_with = "bounded_servers")]
     pub servers: Vec<Server>,
     pub steamcmd_path: String,
     pub servers_folder: String,
@@ -3296,14 +3379,30 @@ impl SaveOutcome {
 }
 
 fn settings_bytes(config: &Config, limit: u64) -> io::Result<Vec<u8>> {
-    // Hex DPAPI is never smaller than twice the input. Don't allocate a large ciphertext
-    // for a queue which already cannot possibly fit, even before the rest of the JSON.
-    let queued = config
+    let mut remaining = MAX_SETTINGS;
+    if !config
         .servers
         .iter()
-        .flat_map(|s| s.pending_files.iter())
-        .fold(0u64, |bytes, [_, text]| bytes.saturating_add(text.len() as u64));
-    if queued.saturating_mul(2) >= limit {
+        .flat_map(|s| &s.pending_files)
+        .all(|file| take_draft_bytes(&mut remaining, file))
+    {
+        return Err(io::Error::other(TOO_LARGE));
+    }
+    // Existing INI guards are already serialized and small queued files stay uncompressed (hex
+    // ciphertext is at least twice the input). Reject queues that already cannot fit before sealing.
+    let fixed = config.servers.iter().fold(0u64, |bytes, s| {
+        let guards = s
+            .ini_guards
+            .values()
+            .fold(0u64, |total, guard| total.saturating_add(guard.len() as u64));
+        let uncompressed = s
+            .pending_files
+            .iter()
+            .filter(|[_, text]| text.len() <= crate::secure::COMPRESS_THRESHOLD && crate::secure::kept(text).is_none())
+            .fold(0u64, |total, [_, text]| total.saturating_add((text.len() as u64).saturating_mul(2)));
+        bytes.saturating_add(guards).saturating_add(uncompressed)
+    });
+    if fixed >= limit {
         return Err(io::Error::other(TOO_LARGE));
     }
     struct Bounded(Vec<u8>, u64);
@@ -3338,6 +3437,23 @@ fn settings_bytes(config: &Config, limit: u64) -> io::Result<Vec<u8>> {
     Ok(written.0)
 }
 
+/// Reads a settings file as text, rejecting links/reparse points and enforcing `limit` when given.
+fn read_settings_text(file: &Path, limit: Option<u64>) -> io::Result<String> {
+    use std::io::Read;
+    // Recovery can clean an oversized settings file, but must still bound memory.
+    let limit = limit.unwrap_or(2 * MAX_SETTINGS);
+    let opened = crate::ini::open_regular(file)?;
+    if opened.metadata()?.len() >= limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    opened.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 >= limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(crate::ini::decode(&bytes))
+}
+
 impl Config {
     pub(crate) fn startup_parallelism(&self) -> u32 {
         if self.one_start_at_a_time && self.start_memory_gib > 0 {
@@ -3370,11 +3486,15 @@ impl Config {
         if fs::metadata(file).is_ok_and(|m| m.len() >= MAX_SETTINGS) {
             return None;
         }
-        Self::parse_any_size(file).ok()
+        Self::parse_bounded(file, Some(MAX_SETTINGS)).ok()
     }
 
     fn parse_any_size(file: &Path) -> io::Result<Self> {
-        let mut config: Self = serde_json::from_str(&crate::ini::read_text(file)?)?;
+        Self::parse_bounded(file, None)
+    }
+
+    fn parse_bounded(file: &Path, limit: Option<u64>) -> io::Result<Self> {
+        let mut config: Self = serde_json::from_str(&read_settings_text(file, limit)?)?;
         config.start_memory_gib = config.start_memory_gib.min(MAX_START_MEMORY_GIB);
         config.max_parallel_starts = config.max_parallel_starts.clamp(1, MAX_PARALLEL_STARTS);
         config.servers.iter_mut().for_each(Server::after_load);
@@ -4015,9 +4135,13 @@ impl Config {
     /// The copy kept earlier of a file that held every sealed value that can't be opened now.
     fn copy_holding_kept(&self, target: &Path) -> Option<PathBuf> {
         let servers = self.servers.iter().flat_map(|server| {
-            let secrets = server.kept.iter().map(|kept| &kept.raw);
-            let edits = server.foreign_pending.iter().filter_map(|row| row.row.as_array()?.last());
-            secrets.chain(edits).filter_map(sealed_text)
+            let secrets = server.kept.iter().map(|kept| &kept.raw).filter_map(sealed_text);
+            let edits = server
+                .foreign_pending
+                .iter()
+                .filter_map(|row| row.row.as_array()?.last())
+                .filter_map(sealed_waiting_text);
+            secrets.chain(edits)
         });
         let wanted: Vec<&str> = self.kept_texts().chain(servers).collect();
         let folder = folder_of(target);
@@ -4182,7 +4306,7 @@ impl Config {
     /// is taken from the settings file its own game uses meanwhile, so it can start and the start doesn't write a blank
     /// one over it; without one there, its starts are held.
     fn refill_lost(&mut self, source: &Path) -> Lost {
-        let saved = crate::ini::read_text(source)
+        let saved = read_settings_text(source, None)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
         let mut lost = Lost {
@@ -4197,6 +4321,7 @@ impl Config {
             .cloned()
             .unwrap_or_else(|| vec![serde_json::json!({"rcon_password": null, "server_password": null}); self.servers.len()]);
         let folders: Vec<PathBuf> = self.servers.iter().map(Server::ini_dir).collect();
+        let mut remaining = MAX_SETTINGS;
         for (index, (server, row)) in self.servers.iter_mut().zip(&rows).enumerate() {
             let name = if server.name.trim().is_empty() {
                 server.folder.clone()
@@ -4244,7 +4369,7 @@ impl Config {
                     lost.damaged = true;
                 }
             }
-            let (mut edits, waiting) = reopen_waiting(row, &server.endpoint);
+            let (mut edits, waiting) = reopen_waiting(row, &server.endpoint, &mut remaining);
             let dropped = !waiting.is_empty();
             lost.damaged |= dropped;
             let dropped_keys = waiting.into_iter().filter_map(|(what, key)| {
@@ -4457,7 +4582,7 @@ impl Config {
                 "Your settings file is unusually large ({}), so it wasn't loaded.",
                 crate::process::format_bytes(size)
             )
-        } else if crate::ini::read_text(target).is_err() {
+        } else if read_settings_text(target, Some(MAX_SETTINGS)).is_err() {
             "Your settings file couldn't be opened. Another program may be using it, or Windows may be blocking it.".to_string()
         } else if let Some(config) = Self::recovered(target, "Your settings file was damaged, so the last good copy was loaded.")
             .filter(|_| set_aside(target).is_ok())
@@ -9132,5 +9257,288 @@ mod tests {
         held(&own);
         assert_eq!(free.new_ports_for(0, &own, &own), (27505, 27040, Some(27030)));
         held(&[]);
+    }
+
+    #[test]
+    fn read_settings_text_enforces_exact_limit_boundary() {
+        let (dir, target) = settings_in("read-settings-limit");
+        let payload = "{\"dynamic_port\":8765}";
+        fs::write(&target, payload).unwrap();
+        let len = payload.len() as u64;
+        assert_eq!(read_settings_text(&target, Some(len + 1)).unwrap(), payload);
+        assert_eq!(
+            read_settings_text(&target, Some(len)).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(read_settings_text(&target, None).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_reads_charge_all_servers_to_one_draft_budget() {
+        let row = serde_json::json!({"pending_files":[["Game.ini","X=1"]]});
+        let mut remaining = 6;
+        let (first, lost) = reopen_waiting(&row, "one", &mut remaining);
+        assert!(lost.is_empty());
+        assert_eq!(first.files[0][1], "X=1");
+        let (second, lost) = reopen_waiting(&row, "two", &mut remaining);
+        assert!(second.files.is_empty());
+        assert_eq!(lost.len(), 1);
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn compressed_pending_files_preserve_foreign_rows_and_enforce_capacity() {
+        let (dir, target) = settings_in("compressed-foreign-and-cap");
+        let foreign_linux_zip = serde_json::json!({
+            "servers": [{
+                "name": "Foreign",
+                "endpoint": "foreign",
+                "pending_files": [["Game.ini", {"linux_zip_v1": crate::secure::linux_secret_fixture("pending_files_zip")}]]
+            }]
+        });
+        fs::write(&target, serde_json::to_vec(&foreign_linux_zip).unwrap()).unwrap();
+        let loaded = Config::read(&target);
+        assert!(loaded.servers[0].pending_files.is_empty());
+        assert_eq!(loaded.servers[0].foreign_pending.len(), 1);
+        assert!(loaded.load_problem.is_some());
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            #[cfg(target_os = "linux")]
+            crate::secure::TEST_KEY_DIR.set(Some(dir.clone()));
+            loaded.save_for_test(&target).unwrap().require_persisted().unwrap();
+            let saved = saved_json(&target);
+            assert_eq!(
+                saved["servers"][0]["pending_files"],
+                foreign_linux_zip["servers"][0]["pending_files"]
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let foreign_dpapi_zip = serde_json::json!({
+                    "servers": [{
+                        "name": "ForeignWin",
+                        "endpoint": "foreign-win",
+                        "pending_files": [["Game.ini", {"dpapi_zip_v1": format!("{}01", crate::secure::DPAPI_HEADER)}]]
+                    }]
+                });
+                fs::write(&target, serde_json::to_vec(&foreign_dpapi_zip).unwrap()).unwrap();
+                let win_loaded = Config::read(&target);
+                assert!(win_loaded.servers[0].pending_files.is_empty());
+                assert_eq!(win_loaded.servers[0].foreign_pending.len(), 1);
+                win_loaded.save_for_test(&target).unwrap().require_persisted().unwrap();
+                assert_eq!(
+                    saved_json(&target)["servers"][0]["pending_files"],
+                    foreign_dpapi_zip["servers"][0]["pending_files"]
+                );
+                crate::secure::TEST_KEY_DIR.set(None);
+            }
+        }
+
+        // An oversized pre-serialized ini_guard is rejected before touching existing files.
+        let before = fs::read(&target).unwrap();
+        let mut oversized = Config::default();
+        let mut server = Server::default();
+        server.ini_guards.insert("Game.ini".into(), "x".repeat(4096));
+        oversized.servers.push(server);
+        assert!(oversized.save_at(&target, 2048).is_err());
+        assert_eq!(fs::read(&target).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compressed_waiting_files_quarantine_unreadable_and_reject_malformed_envelopes() {
+        let (dir, target) = settings_in("compressed-quarantine");
+        let large = "[Section]\r\nKey=RepeatedIniLineForCompression\r\n".repeat(3000);
+        assert!(large.len() > crate::secure::COMPRESS_THRESHOLD);
+        let config = Config {
+            servers: vec![Server {
+                name: "Big".into(),
+                endpoint: new_id(),
+                pending_files: vec![["Game.ini".into(), large.clone()]],
+                ..Server::default()
+            }],
+            ..Config::default()
+        };
+        config.save_for_test(&target).unwrap().require_persisted().unwrap();
+        let saved = saved_json(&target);
+        let raw_entry = &saved["servers"][0]["pending_files"][0][1];
+        assert!(raw_entry.get("dpapi_zip_v1").is_some());
+        assert!(serde_json::from_value::<crate::secure::StoredText>(raw_entry.clone()).is_err());
+        assert!(crate::secure::open_tagged_at(None, "pending_files", raw_entry).is_none());
+
+        // When DPAPI cannot unseal, the original file is quarantined and no garbage is queued.
+        let quarantined = unsealing_fails(|| Config::read_for_test(&target));
+        assert!(quarantined.servers[0].pending_files.is_empty());
+        assert!(quarantined.load_problem.is_some());
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("config.unreadable-")));
+
+        // Malformed compressed tags are rejected cleanly.
+        for bad in [
+            serde_json::json!({"dpapi_zip_v1": ""}),
+            serde_json::json!({"dpapi_zip_v1": format!("{}01", crate::secure::DPAPI_HEADER), "extra": 1}),
+            serde_json::json!({"linux_zip_v1": "not-valid"}),
+        ] {
+            let doc = serde_json::json!({"servers": [{"pending_files": [["Game.ini", bad]]}]});
+            fs::write(&target, serde_json::to_vec(&doc).unwrap()).unwrap();
+            let loaded = Config::read_for_test(&target);
+            assert!(loaded.servers[0].pending_files.is_empty());
+            assert!(loaded.servers[0].foreign_pending.is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Allocates two ~63.9 MiB INIs to verify guarded queue save, unrelated edit, reopen, and launch::apply_ini within MAX_SETTINGS"]
+    fn two_near_limit_guarded_inis_survive_save_unrelated_edit_reopen_and_apply_ini() {
+        const TARGET_BYTES: usize = 67_000_000; // ~63.9 MiB (below 64 MiB MAX_LOCAL_BYTES)
+        let root = crate::paths::TestDir::new("beta4-q3-near-64mib");
+        let target = root.join("state").join("config.json");
+        let install = root.join("install");
+        let endpoint = new_id();
+        let mut server = Server {
+            name: "NearLimit".into(),
+            folder: install.to_string_lossy().into_owned(),
+            endpoint: endpoint.clone(),
+            rcon_enabled: true,
+            rcon_port: 27020,
+            rcon_password: "admin-fixture-pass".into(),
+            server_password: "join-fixture-pass".into(),
+            session_name: "NearLimit Server".into(),
+            ..Server::default()
+        };
+        let ini_dir = server.ini_dir();
+        fs::create_dir_all(&ini_dir).unwrap();
+
+        let build_ini = |header: &str, entry_prefix: &str, marker: &str, value: &str| {
+            use std::fmt::Write as _;
+            let mut text = String::with_capacity(TARGET_BYTES + 4096);
+            text.push_str(header);
+            let tail = format!("\r\n[TailCheck]\r\nTailMarker={marker}-{value}\r\n");
+            let mid_at = TARGET_BYTES / 2;
+            let mut mid_written = false;
+            let mut index = 0u32;
+            while text.len() + tail.len() + 512 < TARGET_BYTES {
+                if !mid_written && text.len() >= mid_at {
+                    let _ = write!(text, "[MidCheck]\r\nMidMarker={marker}-mid-{value}\r\n");
+                    mid_written = true;
+                }
+                let _ = write!(
+                    text,
+                    "{entry_prefix}=(SupplyCrateClassString=\"SupplyCrate_Level03_C\",MinItemSets=1,MaxItemSets=2,NumItemSetsPower=1.0,bSetsRandomWithoutReplacement=true,ItemSets=((SetName=\"Set{index:06}\",MinNumItems=1,MaxNumItems=2,NumItemsPower=1.0,SetWeight=1.0,bItemsRandomWithoutReplacement=true,ItemEntries=((EntryWeight=1.0,ItemClassStrings=(\"PrimalItemResource_Stone_C\"),ItemsWeights=(1.0),MinQuantity=10.0,MaxQuantity=20.0,MinQuality=1.0,MaxQuality=1.0,bForceBlueprint=false,ChanceToBeBlueprintOverride=0.0)))))\r\n"
+                );
+                index += 1;
+            }
+            text.push_str(&tail);
+            text
+        };
+
+        let game_base = build_ini(
+            "[/Script/ShooterGame.ShooterGameMode]\r\nMatingIntervalMultiplier=1.0\r\n",
+            "ConfigOverrideSupplyCrateItems",
+            "game",
+            "base",
+        );
+        let game_queued = build_ini(
+            "[/Script/ShooterGame.ShooterGameMode]\r\nMatingIntervalMultiplier=0.5\r\n",
+            "ConfigOverrideSupplyCrateItems",
+            "game",
+            "queued",
+        );
+        let user_header = |harvest: &str| {
+            format!(
+                "[ServerSettings]\r\nRCONEnabled=True\r\nRCONPort=27020\r\nServerAdminPassword=admin-fixture-pass\r\nServerPassword=join-fixture-pass\r\nHarvestAmountMultiplier={harvest}\r\n\r\n[SessionSettings]\r\nSessionName=NearLimit Server\r\n\r\n[MessageOfTheDay]\r\nMessage=\r\n\r\n[CustomLargeSection]\r\n"
+            )
+        };
+        let user_base = build_ini(&user_header("2.0"), "CustomLargeEntry", "user", "base");
+        let user_queued = build_ini(&user_header("5.0"), "CustomLargeEntry", "user", "queued");
+
+        for (label, text) in [
+            ("game_base", &game_base),
+            ("game_queued", &game_queued),
+            ("user_base", &user_base),
+            ("user_queued", &user_queued),
+        ] {
+            assert!(
+                text.len() >= 66_900_000 && (text.len() as u64) < crate::ini::MAX_LOCAL_BYTES,
+                "{label} length {} not near 63.9 MiB",
+                text.len()
+            );
+        }
+
+        let game_path = ini_dir.join("Game.ini");
+        let user_path = ini_dir.join("GameUserSettings.ini");
+        fs::write(&game_path, &game_base).unwrap();
+        fs::write(&user_path, &user_base).unwrap();
+
+        let game_guard = crate::ini_guard::capture(&server, "Game.ini", &game_queued, Some(game_base.as_bytes())).unwrap();
+        let user_guard = crate::ini_guard::capture(&server, "GameUserSettings.ini", &user_queued, Some(user_base.as_bytes())).unwrap();
+        assert!(game_guard.starts_with(crate::secure::ZIP_PREFIX));
+        assert!(user_guard.starts_with(crate::secure::ZIP_PREFIX));
+        server.queue_file("Game.ini", game_queued.clone(), true);
+        server.queue_file("GameUserSettings.ini", user_queued.clone(), true);
+        server.ini_guards.insert("Game.ini".into(), game_guard);
+        server.ini_guards.insert("GameUserSettings.ini".into(), user_guard);
+
+        let mut config = Config {
+            servers: vec![server],
+            ..Config::default()
+        };
+        config.save_for_test(&target).unwrap().require_persisted().unwrap();
+        assert!(fs::metadata(&target).unwrap().len() < MAX_SETTINGS);
+
+        // Unrelated edit and second save (also exercises spare + settings-history snapshot paths).
+        config.dynamic_port = 8777;
+        config.servers[0].motd = "Scheduled maintenance soon".into();
+        config.save_for_test(&target).unwrap().require_persisted().unwrap();
+        assert!(fs::metadata(&target).unwrap().len() < MAX_SETTINGS);
+        assert!(fs::metadata(target.with_extension("bak")).unwrap().len() < MAX_SETTINGS);
+
+        // Reopen and verify the queued bodies, guards, and unrelated edit survived intact.
+        let reopened = Config::read_for_test(&target);
+        assert!(reopened.load_problem.is_none(), "{:?}", reopened.load_problem);
+        assert!(!reopened.lost_secrets && !reopened.no_save && reopened.recovery.is_none());
+        assert_eq!(reopened.dynamic_port, 8777);
+        assert_eq!(reopened.servers[0].motd, "Scheduled maintenance soon");
+        assert_eq!(reopened.servers[0].pending_files.len(), 2);
+        assert_eq!(reopened.servers[0].ini_guards.len(), 2);
+        assert_eq!(reopened.servers[0].pending_files[0][1], game_queued);
+        assert_eq!(reopened.servers[0].pending_files[1][1], user_queued);
+
+        // Actually apply via launch::apply_ini and prove lengths and intact contents for both files.
+        let expected_user =
+            crate::launch::preview_ini(&reopened.servers[0], "GameUserSettings.ini", &user_queued, 0, reopened.dynamic_port).unwrap();
+        crate::launch::apply_ini(&reopened.servers[0], 0, reopened.dynamic_port).unwrap();
+
+        let applied_game = fs::read_to_string(&game_path).unwrap();
+        let applied_user = fs::read_to_string(&user_path).unwrap();
+        assert_eq!(applied_game.len(), game_queued.len());
+        assert!(applied_game.len() >= 66_900_000 && (applied_game.len() as u64) <= crate::ini::MAX_LOCAL_BYTES);
+        assert!(applied_game == game_queued, "Game.ini did not match its reviewed draft");
+
+        assert_eq!(applied_user.len(), expected_user.len());
+        assert!(applied_user.len() >= 66_900_000 && (applied_user.len() as u64) <= crate::ini::MAX_LOCAL_BYTES);
+        assert!(
+            applied_user == expected_user,
+            "GameUserSettings.ini did not match the launch preview"
+        );
+        assert_eq!(
+            crate::ini::get(&applied_user, "ServerSettings", "HarvestAmountMultiplier").as_deref(),
+            Some("5.0")
+        );
+        assert_eq!(
+            crate::ini::get(&applied_user, "MessageOfTheDay", "Message").as_deref(),
+            Some("Scheduled maintenance soon")
+        );
+        assert!(applied_user.contains("MidMarker=user-mid-queued"));
+        assert!(applied_user.contains("TailMarker=user-queued"));
+
+        // Clean up receipts and large safety revisions written under test LOCALAPPDATA.
+        crate::ini_guard::forget_receipts(&reopened.servers[0]);
+        let _ = fs::remove_dir_all(data_dir().join("IniHistory").join(crate::host::sha256_hex(endpoint.as_bytes())));
     }
 }

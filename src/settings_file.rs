@@ -94,11 +94,23 @@ pub(crate) fn store_ini_with(
         // Held, with the other servers on its install, for the whole write and queue, so a restore, update
         // or move can't run underneath it. Refused while one of those is under way.
         let (held, running) = engine.hold_for_settings(index, &endpoint)?;
-        let stored = write_held_ini(engine, index, file, running, None, &commit, kept, wrote, &|| {}, |old, written| {
-            // An unreadable file was never sent as a download, so an upload is its replacement.
-            let old = old.unwrap_or_else(|_| crate::ini::decode(written));
-            keep_passwords(text, &old).map_err(|why| format!("{file} was not replaced: {why}"))
-        });
+        let stored = write_held_ini(
+            engine,
+            index,
+            file,
+            running,
+            None,
+            false,
+            &commit,
+            kept,
+            wrote,
+            &|| {},
+            |old, written| {
+                // An unreadable file was never sent as a download, so an upload is its replacement.
+                let old = old.unwrap_or_else(|_| crate::ini::decode(written));
+                keep_passwords(text, &old).map_err(|why| format!("{file} was not replaced: {why}"))
+            },
+        );
         engine.release_settings(&held);
         stored
     })
@@ -246,12 +258,22 @@ pub(crate) fn edit_setting_with(
     copied: &dyn Fn(),
     written: &dyn Fn(),
 ) -> Result<String, String> {
-    edit_file_with(engine, index, chosen, file, edit.force, pipe, copied, written, |old, _| {
-        let old = old.map_err(|error| format!("Could not read {file}: {error}"))?;
-        let next = apply_key(old, file, &edit.section, &edit.key, Some(&edit.value))?;
-        check_ini(file, &next)?;
-        Ok(next)
-    })
+    edit_file_with(
+        engine,
+        index,
+        chosen,
+        file,
+        edit.force,
+        if pipe { EditSource::Pipe } else { EditSource::Direct },
+        copied,
+        written,
+        |old, _| {
+            let old = old.map_err(|error| format!("Could not read {file}: {error}"))?;
+            let next = apply_key(old, file, &edit.section, &edit.key, Some(&edit.value))?;
+            check_ini(file, &next)?;
+            Ok(next)
+        },
+    )
 }
 
 /// Sets `key` in `section` of `text` to `value`, or removes it with `None`, as a tool's edit may: never a line
@@ -281,6 +303,13 @@ pub(crate) fn apply_key(mut text: String, file: &str, section: &str, key: &str, 
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum EditSource {
+    Direct,
+    Pipe,
+    Host,
+}
+
 /// A tool's edit of one settings file of the server at `index`, as `edit_setting_with` makes it: kept in the
 /// settings backups first, then written while the server and the others on its files are held, and queued for
 /// the next start of a running one. `change` gets the file's text, with what waits for it, and the bytes on
@@ -292,7 +321,7 @@ pub(crate) fn edit_file_with(
     chosen: &Server,
     file: &str,
     force: bool,
-    pipe: bool,
+    source: EditSource,
     copied: &dyn Fn(),
     written: &dyn Fn(),
     change: impl FnOnce(std::io::Result<String>, &[u8]) -> Result<String, String>,
@@ -304,7 +333,7 @@ pub(crate) fn edit_file_with(
         {
             return Err(crate::engine::LIST_MOVED.into());
         }
-        if pipe {
+        if source == EditSource::Pipe {
             crate::ipc::write_access(engine, chosen, "settings")?;
         }
         Ok(())
@@ -325,7 +354,19 @@ pub(crate) fn edit_file_with(
         let stored = if waiting_elsewhere {
             Err(PENDING_ELSEWHERE.to_string())
         } else {
-            write_held_ini(engine, index, file, running, Some(&peers), &commit, kept, wrote, written, change)
+            write_held_ini(
+                engine,
+                index,
+                file,
+                running,
+                Some(&peers),
+                source == EditSource::Host,
+                &commit,
+                kept,
+                wrote,
+                written,
+                change,
+            )
         };
         engine.release_settings(&held);
         stored
@@ -341,6 +382,7 @@ fn write_held_ini(
     file: &str,
     running: bool,
     tool: Option<&[usize]>,
+    guarded_host: bool,
     commit: &impl Fn() -> Result<(), String>,
     kept: &Kept,
     wrote: &Cell<bool>,
@@ -349,7 +391,7 @@ fn write_held_ini(
 ) -> Result<String, String> {
     // Read again now that it's held, as its folder can't change any more.
     let current = engine.server(index).ok_or("That server is gone")?;
-    if current.ini_guards.contains_key(file) {
+    if !guarded_host && current.ini_guards.contains_key(file) {
         return Err(format!(
             "{file} has a protected edit waiting. Apply or discard it in the desktop app first."
         ));
@@ -361,7 +403,17 @@ fn write_held_ini(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         old => old.map_err(|e| e.to_string())?,
     };
-    let text = edit(crate::launch::text_with_waiting(&current, file), &written)?;
+    let old = if guarded_host {
+        let disk = (!written.is_empty() || path.is_file()).then_some(written.as_slice());
+        match crate::ini_guard::guarded_text(&current, file, disk) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => crate::launch::text_with_waiting(&current, file),
+            Err(why) => Err(why),
+        }
+    } else {
+        crate::launch::text_with_waiting(&current, file)
+    };
+    let text = edit(old, &written)?;
     // The reads are done; the bot may have been switched off meanwhile, so asked again right before
     // anything on disk changes.
     commit()?;
@@ -384,6 +436,11 @@ fn write_held_ini(
     let mut queue = crate::config::QueuedEdits::default();
     if running {
         queue.files.push([file.to_string(), text.clone()]);
+        if guarded_host {
+            let bytes = ini::encode_like(&written, &text);
+            let guard = crate::ini_guard::capture(&current, file, &text, Some(&bytes)).map_err(|e| e.to_string())?;
+            queue.ini_guards.insert(file.to_owned(), guard);
+        }
     }
     wrote.set(true);
     crate::ini::rollback_on_error(&dir, &[file], || {
@@ -625,6 +682,10 @@ pub(crate) fn read_files(server: &Server) -> Read {
                     match ini::decode_checked(&bytes) {
                         Ok(text) if !text.contains('\0') => text,
                         _ => {
+                            // Named, never read as such: only a reviewed conversion decodes it.
+                            if ini::is_legacy(&bytes) {
+                                encodings[slot(file)] = ini::LEGACY;
+                            }
                             error = Some(format!(
                                 "{file} contains invalid text or unsupported encoding. Saving is off to prevent data loss."
                             ));
@@ -653,6 +714,321 @@ pub(crate) fn read_files(server: &Server) -> Read {
 /// Where a file's flags and times are kept.
 pub(crate) fn slot(file: &str) -> usize {
     usize::from(file == FILES[1])
+}
+
+/// Shown in place of any sensitive row in a legacy conversion preview.
+pub(crate) const LEGACY_REDACTED: &str = "Sensitive line hidden";
+const LEGACY_PREVIEW_CHARS: usize = 240;
+
+/// One legacy file as an explicit conversion would leave it, bound to the bytes that were read.
+pub(crate) struct LegacyPreview {
+    pub(crate) file: &'static str,
+    pub(crate) revision: String,
+    pub(crate) legacy: ini::Legacy,
+}
+
+fn legacy_path(server: &Server, file: &str) -> Result<std::path::PathBuf, String> {
+    if server.folder.trim().is_empty() {
+        return Err("Choose an install folder first".into());
+    }
+    let (root, path) = (Path::new(&server.folder), server.ini_dir().join(file));
+    crate::paths::ensure_inside(&path, root)
+        .and_then(|()| crate::paths::reject_reparse_beneath(&path, root))
+        .map_err(|e| format!("{file}: {e}"))?;
+    Ok(path)
+}
+
+/// Splits raw bytes into rows matching `ini::rows`: CRLF is one ending, and lone CR or LF each end a row.
+fn byte_rows(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        match bytes.iter().position(|&b| b == b'\r' || b == b'\n') {
+            Some(at) => {
+                let row = &bytes[..at];
+                let step = 1 + usize::from(bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n'));
+                bytes = &bytes[at + step..];
+                Some(row)
+            }
+            None => {
+                let row = bytes;
+                bytes = &[];
+                Some(row)
+            }
+        }
+    })
+}
+
+fn is_undefined_win1252(byte: u8) -> bool {
+    matches!(byte, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d)
+}
+
+fn focus_char(raw_row: &[u8]) -> usize {
+    raw_row
+        .iter()
+        .position(|&b| is_undefined_win1252(b))
+        .or_else(|| raw_row.iter().position(|&b| !b.is_ascii()))
+        .unwrap_or(0)
+}
+
+fn excerpt_legacy_row(content: &str, raw_row: &[u8]) -> String {
+    let total = raw_row.len();
+    debug_assert_eq!(content.chars().count(), total);
+    if total <= LEGACY_PREVIEW_CHARS {
+        return content.to_string();
+    }
+    let focus = focus_char(raw_row);
+    let start = if focus < LEGACY_PREVIEW_CHARS - 60 {
+        0
+    } else {
+        focus.saturating_sub(60).min(total - LEGACY_PREVIEW_CHARS)
+    };
+    let end = start + LEGACY_PREVIEW_CHARS;
+    let has_prefix = start > 0;
+    let has_suffix = end < total;
+    let body_start = start + usize::from(has_prefix);
+    let body_end = end - usize::from(has_suffix);
+    let mut out = String::new();
+    if has_prefix {
+        out.push('…');
+    }
+    out.extend(content.chars().skip(body_start).take(body_end - body_start));
+    if has_suffix {
+        out.push('…');
+    }
+    out
+}
+
+fn legacy_sensitive_row(row: &str) -> bool {
+    crate::backup::credential_line(row)
+        || match row.split_once('=') {
+            Some((key, value)) => is_secret(key.trim(), value.trim()),
+            None => is_secret("", row),
+        }
+}
+
+fn build_legacy_preview(bytes: &[u8]) -> Option<ini::Legacy> {
+    if !ini::is_legacy(bytes) {
+        return None;
+    }
+    let decoded = ini::decode_ansi(bytes).ok()?;
+    let mut count = 0;
+    let mut undefined_count = 0;
+    let mut utf8_count = 0;
+    let mut undefined_lines = Vec::new();
+    let mut utf8_lines = Vec::new();
+    let mut regular_lines = Vec::new();
+    for (at, (raw_row, text_row)) in byte_rows(bytes).zip(ini::rows(&decoded)).enumerate() {
+        if raw_row.is_ascii() {
+            continue;
+        }
+        let undefined = raw_row.iter().any(|&b| is_undefined_win1252(b));
+        let utf8 = std::str::from_utf8(raw_row).is_ok();
+        count += 1;
+        undefined_count += usize::from(undefined);
+        utf8_count += usize::from(utf8);
+        let bucket = if undefined {
+            &mut undefined_lines
+        } else if utf8 {
+            &mut utf8_lines
+        } else {
+            &mut regular_lines
+        };
+        if bucket.len() < ini::LEGACY_LINES {
+            let content = text_row.trim_end_matches(['\r', '\n']);
+            // Redact on the full row before excerpting so a secret past the window cannot hide itself.
+            let text = if legacy_sensitive_row(content) {
+                LEGACY_REDACTED.to_string()
+            } else {
+                excerpt_legacy_row(content, raw_row)
+            };
+            bucket.push(ini::LegacyLine {
+                line: at + 1,
+                text,
+                undefined,
+                utf8,
+            });
+        }
+    }
+    let mut lines = undefined_lines;
+    for extra in [utf8_lines, regular_lines] {
+        let space = ini::LEGACY_LINES.saturating_sub(lines.len());
+        if space == 0 {
+            break;
+        }
+        lines.extend(extra.into_iter().take(space));
+    }
+    Some(ini::Legacy {
+        text: String::new(),
+        count,
+        undefined: undefined_count,
+        utf8: utf8_count,
+        lines,
+    })
+}
+
+fn legacy_pending_error(server: &Server, file: &str, own: bool, staged: bool) -> Option<String> {
+    if !(waiting_for(server, file) || server.ini_guards.contains_key(file) || staged) {
+        return None;
+    }
+    Some(if own {
+        format!("{file} has pending changes waiting for this server's next start. Apply or discard them before converting.")
+    } else {
+        format!(
+            "{file} was not converted because {} has pending changes waiting for its next start on the same settings files.",
+            server.name
+        )
+    })
+}
+
+/// Reads `file` as Windows-1252 for review. Nothing is written.
+pub(crate) fn preview_legacy(server: &Server, file: &'static str) -> Result<LegacyPreview, String> {
+    let bytes = ini::read_local(&legacy_path(server, file)?).map_err(|e| format!("{file} couldn't be read: {e}"))?;
+    let legacy = build_legacy_preview(&bytes).ok_or_else(|| format!("{file} doesn't need converting. Read the settings again."))?;
+    Ok(LegacyPreview {
+        file,
+        revision: sha256_hex(&bytes),
+        legacy,
+    })
+}
+
+/// Guarded conversion of a previewed Windows-1252 settings file to UTF-8.
+/// Holds the files turn and every server sharing this install or INI directory (refusing if any is running
+/// or busy), refuses if any held server has pending changes for `file`, and keeps a private byte-exact backup.
+pub(crate) fn convert_legacy_guarded(
+    engine: &Engine,
+    index: usize,
+    endpoint: &str,
+    folder: &str,
+    file: &'static str,
+    revision: &str,
+) -> Result<std::path::PathBuf, String> {
+    let _turn = engine.files_turn();
+    let held = engine.hold_for_legacy_conversion(index, endpoint, folder)?;
+    let (server, candidates) = {
+        let config = engine.config();
+        let mut candidates = Vec::with_capacity(held.len());
+        for &at in &*held {
+            let Some(candidate) = config.servers.get(at) else {
+                return Err(crate::engine::LIST_MOVED.into());
+            };
+            candidates.push((at == index, candidate.clone()));
+        }
+        let server = config
+            .servers
+            .get(index)
+            .filter(|now| now.endpoint == endpoint && now.folder == folder)
+            .cloned()
+            .ok_or_else(|| format!("{file} was not converted, as its server changed or is running. Preview it again."))?;
+        (server, candidates)
+    };
+    for (own, candidate) in &candidates {
+        let staged = engine.has_staged_ini(&candidate.endpoint, file);
+        if let Some(error) = legacy_pending_error(candidate, file, *own, staged) {
+            return Err(error);
+        }
+    }
+    convert_legacy(&server, file, revision)
+}
+
+/// Rewrites the previewed Windows-1252 bytes as UTF-8 and returns the private byte-exact backup kept beside the file.
+/// The caller holds the files turn and every server sharing this install or INI directory.
+pub(crate) fn convert_legacy(server: &Server, file: &'static str, revision: &str) -> Result<std::path::PathBuf, String> {
+    convert_legacy_with(
+        server,
+        file,
+        revision,
+        |copy, original| {
+            use io::Write;
+            let mut out = crate::backup::protected_file(copy)?;
+            out.write_all(original)?;
+            out.sync_all()
+        },
+        |path, new, original| {
+            ini::write_unlocked_with(path, new, || {
+                crate::config::atomic_write_once(path, new, true, || match ini::read_local(path) {
+                    Ok(now) if now == original => Ok(()),
+                    Ok(_) => Err(io::Error::other("the settings file changed before replacement")),
+                    Err(error) => Err(error),
+                })
+            })
+        },
+    )
+}
+
+/// `backup` writes the copy and `publish` replaces the file with the new bytes, given the original ones to recheck.
+fn convert_legacy_with(
+    server: &Server,
+    file: &'static str,
+    revision: &str,
+    backup: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
+    publish: impl FnOnce(&Path, &[u8], &[u8]) -> io::Result<()>,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(error) = legacy_pending_error(server, file, true, false) {
+        return Err(error);
+    }
+    let path = legacy_path(server, file)?;
+    let original = ini::read_local(&path).map_err(|e| format!("{file} couldn't be read: {e}"))?;
+    if sha256_hex(&original) != revision {
+        return Err(format!(
+            "{file} changed after the preview, so it was not converted. Preview it again."
+        ));
+    }
+    let legacy = ini::legacy_preview(&original).ok_or_else(|| format!("{file} doesn't need converting. Read the settings again."))?;
+    if legacy.undefined > 0 {
+        return Err(format!(
+            "{file} has bytes that Windows-1252 gives no character, so it was not converted."
+        ));
+    }
+    let new = legacy.text.into_bytes();
+    if new.len() as u64 > ini::MAX_LOCAL_BYTES {
+        return Err(format!("{file} would exceed the size limit as UTF-8, so it was not converted."));
+    }
+    let copy = path.with_file_name(format!(
+        "{}.windows-1252-{}.ini",
+        file.trim_end_matches(".ini"),
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    let kept = backup(&copy, &original).and_then(|()| match ini::read_local(&copy) {
+        Ok(kept) if kept == original => Ok(()),
+        Ok(_) => Err(io::Error::other("the backup does not match the file")),
+        Err(error) => Err(error),
+    });
+    if let Err(error) = kept {
+        // A name already taken is someone else's file.
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&copy);
+        }
+        return Err(format!("{file} was not converted, as its backup could not be saved: {error}"));
+    }
+    let published = publish(&path, &new, &original);
+    let now = ini::read_local(&path).ok();
+    match (published, now.as_deref()) {
+        (Ok(()), Some(now)) if now == new.as_slice() => Ok(copy),
+        (Err(error), Some(now)) if now == original.as_slice() => {
+            let _ = fs::remove_file(&copy);
+            Err(format!("{file} was not converted: {error}"))
+        }
+        // Only bytes this conversion wrote are put back. Anything else is another program's and stays.
+        (Err(error), Some(now)) if now == new.as_slice() => {
+            match ini::write_unlocked(&path, &original).and_then(|()| ini::read_local(&path)) {
+                Ok(back) if back == original => {
+                    let _ = fs::remove_file(&copy);
+                    Err(format!("{file} was not converted and is as it was: {error}"))
+                }
+                _ => Err(format!(
+                    "{file} could not be put back after a failed conversion: {error}. The original is kept as {}",
+                    copy.display()
+                )),
+            }
+        }
+        (result, _) => Err(format!(
+            "{file} could not be verified after converting{}. The original is kept as {}",
+            result.err().map_or_else(String::new, |error| format!(": {error}")),
+            copy.display()
+        )),
+    }
 }
 
 /// What a save of the edited files did.
@@ -932,6 +1308,319 @@ mod tests {
         };
         std::fs::create_dir_all(server.ini_dir()).unwrap();
         (root, server)
+    }
+
+    #[test]
+    fn legacy_conversion_is_explicit_exact_and_backed_up() {
+        use super::*;
+        let (_root, server) = ini_server("legacy-convert");
+        let path = server.ini_dir().join(FILES[1]);
+        let original = b"[ServerSettings]\r\nSessionName=Caf\xe9 \x93Ark\x94\r\n; plain\r\nB=1".to_vec();
+        fs::write(&path, &original).unwrap();
+        let read = read_files(&server);
+        assert_eq!(read.encodings[1], ini::LEGACY);
+        assert!(read.error.is_some() && read.texts[1].1.is_empty(), "nothing is guessed on a read");
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(server.ini_dir()).unwrap().flatten().map(|e| e.file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = names();
+        let preview = preview_legacy(&server, FILES[1]).unwrap();
+        assert_eq!((preview.legacy.count, preview.legacy.undefined, preview.legacy.utf8), (1, 0, 0));
+        assert_eq!(
+            (preview.legacy.lines[0].line, preview.legacy.lines[0].text.as_str()),
+            (2, "SessionName=Café “Ark”")
+        );
+        assert_eq!(names(), before, "a cancelled preview leaves nothing");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let copy = convert_legacy(&server, FILES[1], &preview.revision).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), original, "the backup is byte-exact");
+        #[cfg(windows)]
+        crate::backup::private_archive::verify(&fs::File::open(&copy).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            "[ServerSettings]\r\nSessionName=Café “Ark”\r\n; plain\r\nB=1".as_bytes(),
+            "only the encoding changes"
+        );
+        let read = read_files(&server);
+        assert!(read.error.is_none() && read.encodings[1] == "UTF-8");
+        assert!(preview_legacy(&server, FILES[1]).is_err(), "UTF-8 is never converted");
+    }
+
+    #[test]
+    fn a_failed_legacy_conversion_leaves_the_original_bytes() {
+        use super::*;
+        let (_root, server) = ini_server("legacy-fail");
+        let path = server.ini_dir().join(FILES[0]);
+        let original = b"[S]\nName=Caf\xe9\n".to_vec();
+        fs::write(&path, &original).unwrap();
+        let revision = sha256_hex(&original);
+        let full = || io::Error::from(io::ErrorKind::StorageFull);
+        let alone = || fs::read_dir(server.ini_dir()).unwrap().count() == 1 && fs::read(&path).unwrap() == original;
+        // The drive fills while the backup is written.
+        let error = convert_legacy_with(
+            &server,
+            FILES[0],
+            &revision,
+            |copy, bytes| {
+                fs::write(copy, &bytes[..3])?;
+                Err(full())
+            },
+            |_, _, _| panic!("nothing is replaced without a backup"),
+        )
+        .unwrap_err();
+        assert!(error.contains("backup") && alone(), "{error}");
+        // It fills before the replacement is published.
+        let error = convert_legacy_with(
+            &server,
+            FILES[0],
+            &revision,
+            |copy, bytes| fs::write(copy, bytes),
+            |_, _, _| Err(full()),
+        )
+        .unwrap_err();
+        assert!(alone(), "{error}");
+        // The replacement lands and the write still fails: the original is put back.
+        let error = convert_legacy_with(
+            &server,
+            FILES[0],
+            &revision,
+            |copy, bytes| fs::write(copy, bytes),
+            |path, new, _| {
+                fs::write(path, new)?;
+                Err(full())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("as it was") && alone(), "{error}");
+        // Bytes with no Windows-1252 character are shown, not converted.
+        let odd = b"[S]\nName=\x81\n";
+        fs::write(&path, odd).unwrap();
+        let preview = preview_legacy(&server, FILES[0]).unwrap();
+        assert_eq!(preview.legacy.undefined, 1);
+        assert!(convert_legacy(&server, FILES[0], &preview.revision).is_err());
+        assert_eq!(fs::read(&path).unwrap(), odd);
+        // Another program's bytes are never rolled over, and a stale preview converts nothing.
+        fs::write(&path, &original).unwrap();
+        let error = convert_legacy_with(
+            &server,
+            FILES[0],
+            &revision,
+            |copy, bytes| fs::write(copy, bytes),
+            |path, _, _| {
+                fs::write(path, "[S]\nName=other\n")?;
+                Err(full())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), b"[S]\nName=other\n", "{error}");
+        assert!(convert_legacy(&server, FILES[0], &revision)
+            .unwrap_err()
+            .contains("changed after the preview"));
+    }
+
+    #[test]
+    fn legacy_preview_handles_cr_only_rows_and_redacts_before_truncation() {
+        use super::*;
+        let (_root, server) = ini_server("legacy-cr-redact");
+        let path = server.ini_dir().join(FILES[1]);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"[ServerSettings]\r");
+        raw.extend_from_slice(b"SessionName=Caf\xe9\r");
+        raw.extend_from_slice(b"ServerAdminPassword=topsecret\xe9\r");
+        raw.extend_from_slice(b"MixedUtf8=Caf\xc3\xa9\r");
+        raw.extend_from_slice(b"LongMod=Caf\xe9");
+        raw.extend_from_slice(&[b'x'; 250]);
+        raw.extend_from_slice(b"?token=late-secret\r");
+        raw.extend_from_slice(b"; Caf\xe9 ");
+        raw.extend_from_slice(&[b'y'; 250]);
+        raw.extend_from_slice(b" https://user:pass@example.invalid");
+        fs::write(&path, &raw).unwrap();
+
+        let preview = preview_legacy(&server, FILES[1]).unwrap();
+        assert!(preview.legacy.text.is_empty(), "preview does not retain raw unredacted file text");
+        assert_eq!((preview.legacy.count, preview.legacy.undefined, preview.legacy.utf8), (5, 0, 1));
+        assert_eq!(preview.legacy.lines.len(), 5);
+        // The UTF-8 row on line 4 is detected despite CR-only separators and prioritized first.
+        assert_eq!(
+            (
+                preview.legacy.lines[0].line,
+                preview.legacy.lines[0].utf8,
+                preview.legacy.lines[0].text.as_str()
+            ),
+            (4, true, "MixedUtf8=CafÃ©")
+        );
+        let by_line = |n: usize| preview.legacy.lines.iter().find(|row| row.line == n).unwrap();
+        assert_eq!(by_line(2).text, "SessionName=Café");
+        for sensitive_line in [3, 5, 6] {
+            assert_eq!(by_line(sensitive_line).text, LEGACY_REDACTED, "line {sensitive_line}");
+        }
+        for row in &preview.legacy.lines {
+            for leaked in ["topsecret", "late-secret", "user:pass", "xxxx", "yyyy"] {
+                assert!(!row.text.contains(leaked), "leaked {leaked:?} in {:?}", row.text);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_preview_prioritizes_uncertain_lines_and_characters() {
+        use super::*;
+        let (_root, server) = ini_server("legacy-priority");
+        let path = server.ini_dir().join(FILES[0]);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"[S]\n");
+        for i in 0..205 {
+            raw.extend_from_slice(format!("Plain{i:03}=Caf").as_bytes());
+            raw.push(0xe9);
+            raw.push(b'\n');
+        }
+        raw.extend_from_slice(b"LateUtf8=Caf\xc3\xa9\n");
+        raw.extend_from_slice(b"LateUndefined=Caf\x81\n");
+        fs::write(&path, &raw).unwrap();
+
+        let preview = preview_legacy(&server, FILES[0]).unwrap();
+        assert_eq!((preview.legacy.count, preview.legacy.undefined, preview.legacy.utf8), (207, 1, 1));
+        assert_eq!(preview.legacy.lines.len(), ini::LEGACY_LINES);
+        assert_eq!((preview.legacy.lines[0].line, preview.legacy.lines[0].undefined), (208, true));
+        assert_eq!((preview.legacy.lines[1].line, preview.legacy.lines[1].utf8), (207, true));
+
+        // Within a single long line, excerpting centers on uncertain/non-ASCII characters past column 240.
+        let mut long = Vec::new();
+        long.extend_from_slice(b"LongPlain=");
+        long.extend_from_slice(&[b'a'; 260]);
+        long.extend_from_slice(b"Caf\xe9End\n");
+        long.extend_from_slice(b"LongUndefined=Caf\xe9");
+        long.extend_from_slice(&[b'b'; 260]);
+        long.extend_from_slice(b"Bad\x81End\n");
+        fs::write(&path, &long).unwrap();
+
+        let preview = preview_legacy(&server, FILES[0]).unwrap();
+        assert_eq!(preview.legacy.lines.len(), 2);
+        assert!(preview.legacy.lines[0].undefined && preview.legacy.lines[0].line == 2);
+        assert!(preview.legacy.lines[0].text.chars().count() <= LEGACY_PREVIEW_CHARS);
+        assert!(
+            preview.legacy.lines[0].text.contains("Bad\u{81}End"),
+            "expected undefined byte window, got {:?}",
+            preview.legacy.lines[0].text
+        );
+        assert_eq!(preview.legacy.lines[1].line, 1);
+        assert!(preview.legacy.lines[1].text.chars().count() <= LEGACY_PREVIEW_CHARS);
+        assert!(
+            preview.legacy.lines[1].text.contains("CaféEnd"),
+            "expected non-ASCII window, got {:?}",
+            preview.legacy.lines[1].text
+        );
+    }
+
+    #[test]
+    fn guarded_legacy_conversion_blocks_shared_install_and_pending_changes() {
+        use super::*;
+        use crate::config::Config;
+        use crate::engine::State;
+
+        let (root, base) = ini_server("legacy-guarded");
+        let folder = root.to_string_lossy().into_owned();
+        let path = base.ini_dir().join(FILES[1]);
+        let original = b"[ServerSettings]\r\nSessionName=Caf\xe9\r\n".to_vec();
+        fs::write(&path, &original).unwrap();
+        let preview = preview_legacy(&base, FILES[1]).unwrap();
+
+        let make_engine = |primary: Server, peer: Server| {
+            Engine::new(
+                Config {
+                    no_save: true,
+                    servers: vec![primary, peer],
+                    ..Default::default()
+                },
+                false,
+            )
+        };
+        let profile = |endpoint: &str, name: &str| Server {
+            endpoint: endpoint.into(),
+            name: name.into(),
+            folder: folder.clone(),
+            ..Server::default()
+        };
+
+        // Peer running on the same install blocks conversion.
+        let engine = make_engine(profile("primary", "Primary"), profile("peer", "Peer"));
+        engine.live()[1].state = State::Running;
+        let err = convert_legacy_guarded(&engine, 0, "primary", &folder, FILES[1], &preview.revision).unwrap_err();
+        assert!(err.contains("Peer"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(engine.state_of(0), Some(State::Stopped));
+
+        // Peer busy with file work blocks conversion.
+        engine.live()[1].state = State::Stopped;
+        engine.live()[1].backing_up = true;
+        let err = convert_legacy_guarded(&engine, 0, "primary", &folder, FILES[1], &preview.revision).unwrap_err();
+        assert!(err.contains("Peer"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        engine.live()[1].backing_up = false;
+
+        // Pending file, pending INI, or INI guard on primary blocks conversion.
+        let mut p = profile("primary", "Primary");
+        p.pending_files.push([FILES[1].into(), "[ServerSettings]\n".into()]);
+        let engine = make_engine(p, profile("peer", "Peer"));
+        assert!(convert_legacy_guarded(&engine, 0, "primary", &folder, FILES[1], &preview.revision)
+            .unwrap_err()
+            .contains("pending changes"));
+
+        let mut p = profile("primary", "Primary");
+        p.pending_ini
+            .push([FILES[1].into(), "ServerSettings".into(), "X".into(), "1".into()]);
+        let engine = make_engine(p, profile("peer", "Peer"));
+        assert!(convert_legacy_guarded(&engine, 0, "primary", &folder, FILES[1], &preview.revision)
+            .unwrap_err()
+            .contains("pending changes"));
+
+        let mut p = profile("primary", "Primary");
+        p.ini_guards.insert(FILES[1].into(), "guard".into());
+        let engine = make_engine(p, profile("peer", "Peer"));
+        assert!(convert_legacy_guarded(&engine, 0, "primary", &folder, FILES[1], &preview.revision)
+            .unwrap_err()
+            .contains("pending changes"));
+
+        // Pending file or in-memory staged edit on a peer sharing the install blocks conversion.
+        let mut peer = profile("peer", "Peer");
+        peer.pending_files.push([FILES[1].into(), "[ServerSettings]\n".into()]);
+        let engine = make_engine(profile("primary", "Primary"), peer);
+        let err = convert_legacy_guarded(&engine, 0, "primary", &folder, FILES[1], &preview.revision).unwrap_err();
+        assert!(err.contains("Peer") && err.contains("pending changes"), "{err}");
+
+        let engine = make_engine(profile("primary", "Primary"), profile("peer", "Peer"));
+        engine.stage_ini(
+            std::time::Instant::now(),
+            "peer",
+            FILES[1],
+            "[ServerSettings]\n".into(),
+            Revisions::default(),
+            false,
+        );
+        let err = convert_legacy_guarded(&engine, 0, "primary", &folder, FILES[1], &preview.revision).unwrap_err();
+        assert!(err.contains("Peer") && err.contains("pending changes"), "{err}");
+
+        // Wrong endpoint or folder is refused.
+        assert!(convert_legacy_guarded(&engine, 0, "other", &folder, FILES[1], &preview.revision).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        // When both servers are stopped and idle (pending edit only on the other file), conversion succeeds and releases holds.
+        let mut other_pending = profile("peer", "Peer");
+        other_pending.pending_files.push([FILES[0].into(), "[S]\n".into()]);
+        let engine = make_engine(profile("primary", "Primary"), other_pending);
+        let copy = convert_legacy_guarded(&engine, 0, "primary", &folder, FILES[1], &preview.revision).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), original);
+        assert_eq!(fs::read(&path).unwrap(), "[ServerSettings]\r\nSessionName=Café\r\n".as_bytes());
+        assert_eq!(
+            (engine.state_of(0), engine.state_of(1)),
+            (Some(State::Stopped), Some(State::Stopped))
+        );
     }
 
     #[test]

@@ -29,10 +29,12 @@ use zeroize::{Zeroize, Zeroizing};
 const LIMIT: usize = 256;
 const STORE_ERROR: &str = "Couldn't save the protected upload queue. Check local storage and account permissions.";
 const DESTINATION: &str = "Set up a remote destination first.";
+const FULL: &str = "The upload queue is full. Your local backups are unchanged.";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Settings {
+    pub folder_id: Option<crate::paths::FileId>,
     pub remote: String,
     pub prefix: String,
     pub region: String,
@@ -52,6 +54,7 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            folder_id: None,
             remote: String::new(),
             prefix: "ark".into(),
             region: "us-east-1".into(),
@@ -97,6 +100,35 @@ fn inside(hour: u8, start: u8, end: u8) -> bool {
 }
 
 impl Settings {
+    // An unmounted directory may still exist on the host disk. Never learn a
+    // replacement identity during a retry, browse or unattended upload.
+    fn check_folder(&self) -> Result<(), &'static str> {
+        if let Some(expected) = &self.folder_id {
+            let current = crate::paths::FileId::directory(Path::new(&self.remote))
+                .map_err(|_| "Cannot identify the saved backup folder. Check the share and its permissions.")?;
+            if current != *expected {
+                return Err("The backup folder changed. Reconnect the original share or disconnect and configure a new destination.");
+            }
+        }
+        Ok(())
+    }
+
+    fn identify_folder(&mut self) -> Result<(), String> {
+        if self.region.is_empty() && !self.remote.is_empty() {
+            // Allow timing changes and disabling automatic copies during an outage.
+            // Transfers and browsing still verify the saved identity at use time.
+            if self.folder_id.is_none() {
+                self.folder_id = Some(
+                    crate::paths::FileId::directory(Path::new(&self.remote))
+                        .map_err(|_| "Cannot identify this folder. Choose an existing, accessible folder with stable file IDs.")?,
+                );
+            }
+        } else {
+            self.folder_id = None;
+        }
+        Ok(())
+    }
+
     pub(crate) fn quiet_now(&self) -> bool {
         inside(Local::now().hour() as u8, self.quiet_start, self.quiet_end)
     }
@@ -202,6 +234,30 @@ impl Item {
         // Check the folder last. A share that drops between the two calls keeps the job.
         matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) && path.parent().is_some_and(Path::is_dir)
     }
+    /// The server a copy is reported under. Hub settings history shares one record.
+    fn owner(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::World { endpoint, map, .. } => Some((endpoint, map)),
+            Self::Hub(_) => Some(("", "Server Hub")),
+            Self::Disaster | Self::Test => None,
+        }
+    }
+}
+
+/// What the current destination last confirmed for one server. Display only: it never queues,
+/// retries or removes anything.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ServerCopies {
+    pub endpoint: String,
+    pub map: String,
+    /// Local time and name of the most recently confirmed upload. Not necessarily the newest backup.
+    pub confirmed: Option<String>,
+    /// Automatic copies that were never queued since a later copy was last confirmed.
+    pub skipped: u32,
+    pub last_skipped: String,
+    // Sorts after every job ID created in the same second, so only a later job clears the count.
+    pub skipped_at: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -226,6 +282,7 @@ struct Saved {
     recent: Vec<String>,
     #[serde(default)]
     latest_upload: Option<String>,
+    servers: Vec<ServerCopies>,
 }
 
 impl Saved {
@@ -245,7 +302,7 @@ impl Saved {
             return Err("This backup is already queued.".into());
         }
         if self.jobs.len() >= LIMIT {
-            return Err("The upload queue is full. Your local backups are unchanged.".into());
+            return Err(FULL.into());
         }
         let id = transfer::id()?;
         self.jobs.push(Job {
@@ -256,6 +313,92 @@ impl Saved {
             retry_at: 0,
         });
         Ok(())
+    }
+
+    fn server(&mut self, item: &Item) -> Option<&mut ServerCopies> {
+        let (endpoint, map) = item.owner()?;
+        let pos = self.servers.iter().position(|c| c.endpoint == endpoint && c.map == map);
+        let pos = pos.unwrap_or_else(|| {
+            // Bounded like the queue so stale profiles can never outgrow the protected store.
+            if self.servers.len() >= LIMIT {
+                self.servers.remove(0);
+            }
+            self.servers.push(ServerCopies {
+                endpoint: endpoint.into(),
+                map: map.into(),
+                ..Default::default()
+            });
+            self.servers.len() - 1
+        });
+        self.servers.get_mut(pos)
+    }
+    /// Only call this after the destination accepted the published copy.
+    fn confirm(&mut self, job: &Job, key: &str) {
+        if job.item == Item::Test {
+            return;
+        }
+        let when = Local::now().format("%Y-%m-%d %H:%M");
+        self.latest_upload = Some(format!("{when}  {key}"));
+        let label = job.item.label();
+        if let Some(copies) = self.server(&job.item) {
+            copies.confirmed = Some(format!("{when}  {label}"));
+            if job.auto && job.id > copies.skipped_at {
+                copies.skipped = 0;
+                copies.last_skipped.clear();
+                copies.skipped_at.clear();
+            }
+        }
+    }
+    fn skip(&mut self, item: &Item, why: &str) {
+        let label = item.label();
+        if let Some(copies) = self.server(item) {
+            copies.skipped = copies.skipped.saturating_add(1);
+            copies.last_skipped = format!("{}  {label}. {why}", Local::now().format("%Y-%m-%d %H:%M"));
+            let stamp = format!("{}~", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"));
+            if stamp > copies.skipped_at {
+                copies.skipped_at = stamp;
+            }
+        }
+    }
+    fn after_save(&mut self, items: Vec<Item>, resume: bool) -> bool {
+        if self.settings.remote.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for item in items {
+            let enabled = match &item {
+                Item::World { .. } => self.settings.auto_worlds,
+                Item::Hub(_) => self.settings.auto_hub,
+                _ => false,
+            };
+            if !enabled {
+                continue;
+            }
+            changed = true;
+            if resume {
+                self.enqueue_auto(item);
+            } else {
+                self.skip(&item, "Destination settings were being saved.");
+            }
+        }
+        if changed && !resume {
+            self.note("Automatic copies were skipped while saving the destination. Queue them manually.".into());
+        }
+        changed
+    }
+    /// Queue an automatic copy or record that it was skipped. A full queue is noted once so
+    /// repeats cannot push cleanup warnings out of recent activity.
+    fn enqueue_auto(&mut self, item: Item) {
+        let Err(why) = self.enqueue(item.clone(), true) else {
+            return;
+        };
+        if why == FULL {
+            self.skip(&item, "The upload queue was full.");
+            if self.recent.iter().any(|r| r.ends_with(FULL)) {
+                return;
+            }
+        }
+        self.note(why);
     }
 
     fn waiting_auto(&self, active: Option<&String>) -> Vec<Job> {
@@ -325,6 +468,8 @@ pub(crate) struct Status {
     pub checking: bool,
     pub testing_archive: bool,
     pub latest_upload: Option<String>,
+    pub servers: Vec<ServerCopies>,
+    pub full: bool,
     pub last_test: Option<String>,
     pub test_details: Option<String>,
     pub check_error: Option<String>,
@@ -343,7 +488,7 @@ struct State {
     written: u64,
     last_finish: Option<Instant>,
     recovering: bool,
-    skipped_during_save: bool,
+    skipped_during_save: Vec<Item>,
     browsing: bool,
     cancel_test: Option<Arc<std::sync::atomic::AtomicBool>>,
     closing: bool,
@@ -416,9 +561,7 @@ impl Service {
                 s.status.checking = false;
                 if s.saved.settings.auto_hub && !pending.is_empty() {
                     for path in pending.drain(..) {
-                        if let Err(why) = s.saved.enqueue(Item::Hub(path), true) {
-                            s.saved.note(why);
-                        }
+                        s.saved.enqueue_auto(Item::Hub(path));
                     }
                     worker.changed(&mut s);
                 }
@@ -448,6 +591,8 @@ impl Service {
             paused: s.saved.paused,
             recent: s.saved.recent.clone(),
             latest_upload: s.saved.latest_upload.clone(),
+            servers: s.saved.servers.clone(),
+            full: s.saved.jobs.len() >= LIMIT,
             ..s.status.clone()
         }
     }
@@ -461,8 +606,13 @@ impl Service {
         s.generation != s.written && s.status.check_error.as_deref() == Some(STORE_ERROR)
     }
 
-    pub(crate) fn apply(&self, settings: Settings, mut secrets: Secrets) -> Result<(), String> {
+    pub(crate) fn apply(&self, mut settings: Settings, mut secrets: Secrets) -> Result<(), String> {
         let s = self.0.lock();
+        settings.folder_id = if settings.region.is_empty() && s.saved.settings.remote == settings.remote {
+            s.saved.settings.folder_id.clone()
+        } else {
+            None
+        };
         let same = settings.same_target(&s.saved.settings);
         if !same && !s.saved.jobs.is_empty() {
             return Err("Finish or cancel queued uploads before changing the destination or encryption.".into());
@@ -504,7 +654,9 @@ impl Service {
         next.secrets = secrets;
         if !same {
             next.last_daily.clear();
+            next.recent.clear();
             next.latest_upload = None;
+            next.servers.clear();
             next.paused = false;
         }
         self.replace(s, next)
@@ -518,15 +670,17 @@ impl Service {
         self.replace(s, Saved::default())
     }
 
-    fn replace(&self, mut s: MutexGuard<'_, State>, next: Saved) -> Result<(), String> {
+    fn replace(&self, mut s: MutexGuard<'_, State>, mut next: Saved) -> Result<(), String> {
         if s.status.checking || s.active.is_some() || s.recovering || s.written != s.generation {
             return Err("Wait for the current operation to finish or pause uploads before saving.".into());
         }
         s.status.checking = true;
         s.status.check_error = None;
+        let same = next.settings.same_target(&s.saved.settings);
         let shared = self.0.clone();
         thread::spawn(move || {
-            let result = next.persist();
+            let result = next.settings.identify_folder().and_then(|()| next.persist());
+            let resume = same && result.is_ok();
             let mut s = shared.lock();
             match result {
                 Ok(()) => {
@@ -536,9 +690,8 @@ impl Service {
                 }
                 Err(e) => s.status.check_error = Some(e),
             }
-            if std::mem::take(&mut s.skipped_during_save) {
-                s.saved
-                    .note("An automatic copy was skipped while changing destinations. Queue it manually.".into());
+            let skipped = std::mem::take(&mut s.skipped_during_save);
+            if s.saved.after_save(skipped, resume) {
                 shared.changed(&mut s);
             }
             s.status.checking = false;
@@ -569,12 +722,13 @@ impl Service {
             return;
         }
         if s.status.checking && !s.recovering {
-            s.skipped_during_save = true;
+            if s.skipped_during_save.len() < LIMIT {
+                let item = item();
+                s.skipped_during_save.push(item);
+            }
             return;
         }
-        if let Err(why) = s.saved.enqueue(item(), true) {
-            s.saved.note(why);
-        }
+        s.saved.enqueue_auto(item());
         self.0.changed(&mut s);
     }
     pub(crate) fn after_world(&self, server: &config::Server, path: &Path) {

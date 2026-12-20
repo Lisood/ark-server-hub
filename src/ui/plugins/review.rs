@@ -50,6 +50,7 @@ fn description(action: &Action) -> (String, &'static str) {
         Action::Rollback{name}=>(format!("Roll back {name}"),"Restore the eligible snapshot after verifying its contents and current state. Check compatibility first."),
         Action::RollbackBinaries{name,..}=>(format!("Restore the previous package for {name}"),"Keep current settings and player data. External migrations are separate."),
         Action::Remove{name}=>(format!("Remove {name}"),"Remove the plugin from use for every listed profile. Review dependencies, permissions and economy protection. External data stays in place."),
+        Action::DeleteRetained{name,..}=>(format!("Delete retained data for {name}"),"Forget this removed plugin and delete its recovery snapshot, previous package and saved defaults. The export contains the last removed folder only. Any original adoption baseline stays in the private store. This cannot be undone in the Hub."),
     }
 }
 
@@ -74,15 +75,10 @@ fn package_review(
                 ui.colored_label(WARN, "Version pinned. Unpin this plugin in Updates before changing it.");
                 blocked = true;
             }
-            let downgrade = plugin
-                .version
-                .parse::<f32>()
-                .ok()
-                .zip(pkg.version.parse::<f32>().ok())
-                .is_some_and(|(old, new)| new < old);
+            let downgrade = plugin_feed::may_downgrade(&plugin.version, &pkg.version);
             ui.strong(format!(
                 "{} {} from {} to {}",
-                if downgrade { "Downgrade" } else { "Update" },
+                if downgrade { "Possible downgrade of" } else { "Update" },
                 pkg.name,
                 version(&plugin.version),
                 version(&pkg.version)
@@ -103,7 +99,7 @@ fn package_review(
             if downgrade {
                 ui.colored_label(
                     WARN,
-                    "An older plugin may not understand settings or player data written by the installed version.",
+                    "An older plugin may not understand current settings or player data. If the Hub finds a SQLite database during preparation, it will refuse this ZIP. Review compatibility under Versions first.",
                 );
                 tick(
                     ui,
@@ -172,10 +168,34 @@ fn package_review(
                     }
                 });
         });
+        if let Some(notes) = &pkg.changelog {
+            egui::CollapsingHeader::new(format!("Package changelog ({})", notes.file))
+                .id_salt(("package-changelog", &pkg.name, &pkg.sha256))
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| {
+                        ui.add(egui::Label::new(&notes.text).wrap());
+                    });
+                    if notes.truncated {
+                        ui.colored_label(MUTED, "Showing the first 16 KiB of this changelog.");
+                    }
+                });
+        } else {
+            ui.colored_label(MUTED, "Package changelog: None included in this ZIP.");
+        }
         ui.label("SHA-256");
         ui.monospace(&pkg.sha256);
         if let Some(url) = &archive.source {
             ui.label(format!("Approved release from {url}"));
+            if let Some(release) = &archive.release {
+                ui.label(format!("Reviewed source: {}", release.reviewed_source));
+                ui.label(format!("Migration risk: {}", release.migration_risk));
+                ui.label(format!("Review expires: {}", release.expiry_label()));
+                if release.is_expired() {
+                    ui.colored_label(WARN, "This reviewed release has expired. Cancel and check for updates again.");
+                    blocked = true;
+                }
+            }
         } else {
             ui.colored_label(
                 WARN,
@@ -190,6 +210,16 @@ fn package_review(
 
 impl Manager {
     pub(super) fn review_ui(&mut self, ui: &mut Ui, index: usize, engine: Arc<Engine>, scan: &Arc<Scan>, local: bool) {
+        let release_valid = self
+            .review
+            .as_ref()
+            .and_then(|review| review.archive.as_ref())
+            .is_none_or(|archive| {
+                archive
+                    .release
+                    .as_ref()
+                    .is_none_or(|release| self.release_still_qualified(&archive.package.name, release))
+            });
         let Some(review) = &mut self.review else { return };
         let mut confirm = false;
         let mut cancel = false;
@@ -197,12 +227,43 @@ impl Manager {
         let (title, help) = description(&review.action);
         section(ui, &title, help, |ui| {
             let stage = matches!(review.action, Action::StageConfig { .. } | Action::DiscardConfig { .. });
-            let destructive = matches!(review.action, Action::Remove { .. } | Action::DiscardConfig { .. });
-            if !stage {
-                ui.colored_label(
-                    WARN,
-                    "Stop all listed servers and their loaders first. The Hub won’t stop or restart them for you.",
+            let destructive = matches!(
+                review.action,
+                Action::Remove { .. } | Action::DiscardConfig { .. } | Action::DeleteRetained { .. }
+            );
+            if let Action::DeleteRetained { export, .. } = &review.action {
+                ui.label("Keep all maps and loaders stopped. The Hub will verify this export again before cleanup.");
+                ui.monospace(export.display().to_string());
+                tick(
+                    ui,
+                    &mut review.trusted,
+                    "I have kept the exported data and no longer need the Hub's rollback copies",
                 );
+                let running = scan.maintenance.as_ref().is_some_and(|p| p.running().next().is_some());
+                if running {
+                    ui.colored_label(WARN, "Stop all running maps on this installation before cleanup.");
+                }
+                blocked |= !review.trusted || running;
+            } else if !stage {
+                if let Some(plan) = scan.maintenance.as_ref().filter(|plan| plan.running().next().is_some()) {
+                    ui.strong("Running maps on this installation");
+                    for map in plan.running() {
+                        ui.label(map);
+                    }
+                    ui.label("The Hub checks packages, announces a five-minute countdown on every running map, saves them all and requests a graceful exit.");
+                    ui.colored_label(WARN, "A failed stop cancels the change. Some maps may already be stopped.");
+                    tick(ui, &mut review.maintenance, "Save and stop the running maps listed above");
+                    blocked |= !review.maintenance;
+                    if review.maintenance {
+                        tick(
+                            ui,
+                            &mut review.restart_maps,
+                            "Restart those maps in order and check plugin loads after each start",
+                        );
+                    }
+                } else {
+                    ui.label("Keep every map and loader on this installation stopped until the change finishes.");
+                }
             }
             if let Action::Readopt {
                 dll, metadata, symbols, ..
@@ -252,6 +313,13 @@ impl Manager {
                 }
             }
             if review.archive.is_some() || !review.additional.is_empty() {
+                if !release_valid {
+                    blocked = true;
+                    ui.colored_label(
+                        WARN,
+                        "This approved release expired or is no longer qualified. Cancel and check for updates again.",
+                    );
+                }
                 if !review.additional.is_empty() {
                     let bytes: u64 = review
                         .additional
@@ -326,7 +394,14 @@ impl Manager {
             let scan = scan.clone();
             let root = self.root.clone();
             self.writing = true;
-            self.start(ui.ctx(), "Rechecking the installation and applying the change…", move || {
+            let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let progress = if review.maintenance {
+                self.maintenance_cancel = Some(signal.clone());
+                "Plugin maintenance in progress. Check each map in Overview."
+            } else {
+                "Rechecking the installation and applying the change…"
+            };
+            self.start(ui.ctx(), progress, move || {
                 if Instant::now() >= review.expires || engine.plugin_profiles(&root)? != scan.profiles {
                     return Err("The review expired or affected profiles changed. Refresh and review again.".into());
                 }
@@ -334,12 +409,34 @@ impl Manager {
                     // Keep downloaded bytes alive until the engine has finished with the exact reviewed path.
                     if archive.download.is_some() {
                         let release = plugin_feed::check(&archive.package.name)?;
-                        if Some(&release.url) != archive.source.as_ref() || release.sha256 != archive.package.sha256 {
+                        let expected_mismatch = archive.release.as_ref() != Some(&release);
+                        if expected_mismatch
+                            || Some(&release.url) != archive.source.as_ref()
+                            || !release.sha256.eq_ignore_ascii_case(&archive.package.sha256)
+                            || release.version.trim_start_matches('v') != archive.package.version
+                        {
                             return Err("The approved release changed. Check for updates again.".into());
                         }
                     }
                 }
-                let result = engine.commit_plugin(index, &root, &scan.inventory.revision, action.as_ref().unwrap_or(&review.action));
+                let change = action.as_ref().unwrap_or(&review.action);
+                if review.maintenance {
+                    let plan = scan.maintenance.as_ref().ok_or("Refresh the list of running maps.")?;
+                    return engine
+                        .maintain_plugins(
+                            (index, plan),
+                            &scan.inventory.revision,
+                            change,
+                            review.restart_maps,
+                            signal,
+                            review.archive.as_ref().and_then(|a| a.release.as_ref()),
+                        )
+                        .map(|completed| match completed {
+                            crate::engine::maintenance::Completed::Applied(message) => Outcome::Applied(message),
+                            crate::engine::maintenance::Completed::CheckRestart(message) => Outcome::CheckRestart(message),
+                        });
+                }
+                let result = engine.commit_plugin(index, &root, &scan.inventory.revision, change);
                 Ok(match result {
                     Ok(message) => Outcome::Applied(message),
                     Err(error) => {
@@ -349,6 +446,204 @@ impl Manager {
                 })
             });
         }
+    }
+
+    pub(super) fn download_review_ui(&mut self, ui: &mut Ui, scan: &Arc<Scan>, local: bool) {
+        let Some(item) = self.download_review.as_ref() else { return };
+        let name = item.name.clone();
+        let installed = item.installed.clone();
+        let release = item.release.clone();
+        let checked = item.checked.clone();
+        let review_expires = item.expires;
+
+        let mut start_download = false;
+        let mut cancel = false;
+        let mut blocked = !scan.inventory.warnings.is_empty();
+        let plugin = scan.inventory.plugins.iter().find(|p| p.name == name && !p.removed);
+        let qualified = self.check_qualified(&name);
+        let qualification_valid = qualified.as_ref().is_ok_and(|current| current == &release);
+
+        section(
+            ui,
+            &format!("Review download for {name}"),
+            "Review the catalogue evidence before downloading. Nothing is downloaded or installed until you continue.",
+            |ui| {
+                if let Some(p) = plugin {
+                    if self.checks.pinned.get(&p.name) == Some(&p.version) {
+                        ui.colored_label(WARN, "Version pinned. Unpin this plugin in Updates before updating it.");
+                        blocked = true;
+                    }
+                    let downgrade = plugin_feed::may_downgrade(&p.version, &release.version);
+                    ui.strong(format!(
+                        "{} {} from {} to {}",
+                        if downgrade { "Possible downgrade of" } else { "Download" },
+                        p.name,
+                        version(&p.version),
+                        version(&release.version)
+                    ));
+                    if downgrade {
+                        ui.colored_label(
+                            WARN,
+                            "This catalogue version appears older than the installed version. Review compatibility before continuing.",
+                        );
+                    }
+                    if !p.managed || !p.staged.is_empty() || !p.warnings.is_empty() {
+                        blocked = true;
+                        ui.colored_label(WARN, "Resolve local warnings and staged settings before downloading an update.");
+                    }
+                    if p.version != installed {
+                        blocked = true;
+                        ui.colored_label(WARN, "The installed version changed. Cancel and check for updates again.");
+                    }
+                    dependencies(ui, &scan.inventory, &p.name, &p.dependencies);
+                } else {
+                    blocked = true;
+                    ui.colored_label(WARN, "This plugin is no longer installed. Cancel and refresh.");
+                }
+
+                ui.label(format!("Reviewed source: {}", release.reviewed_source));
+                ui.label(format!("Release changes: {}", release.release_changes));
+                ui.label(format!("Dependency impact: {}", release.dependency_impact));
+                ui.label(format!("Migration risk: {}", release.migration_risk));
+                ui.label(format!("Package size: {}", crate::process::format_bytes(release.size)));
+                ui.label("Expected SHA-256");
+                ui.monospace(&release.sha256);
+                ui.label(format!("Review expires: {}", release.expiry_label()));
+                if !checked.is_empty() {
+                    ui.colored_label(MUTED, format!("Catalogue checked at {checked}"));
+                }
+
+                if !release.review_metadata_complete() {
+                    blocked = true;
+                    ui.colored_label(WARN, "This catalogue entry is incomplete. Check for a Hub update.");
+                }
+                if release.is_expired() {
+                    blocked = true;
+                    ui.colored_label(WARN, "This reviewed release has expired. Check for updates again.");
+                } else if Instant::now() >= review_expires {
+                    blocked = true;
+                    ui.colored_label(WARN, "Review expired. Cancel and review again.");
+                } else if !qualification_valid {
+                    blocked = true;
+                    let reason = match &qualified {
+                        Ok(_) => "The approved release changed. Check for updates again.",
+                        Err(error) => error.as_str(),
+                    };
+                    ui.colored_label(WARN, reason);
+                }
+
+                ui.colored_label(
+                    MUTED,
+                    "Downloading saves a verified temporary ZIP for inspection only. Nothing is installed until you review and confirm the package.",
+                );
+
+                ui.horizontal_wrapped(|ui| {
+                    start_download = ui
+                        .add_enabled(
+                            !blocked && local && !self.stale && self.job.is_none(),
+                            styled("Download and review", Look::Primary),
+                        )
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked()
+                        || (ui.is_enabled() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
+                });
+            },
+        );
+
+        if cancel {
+            self.download_review = None;
+            if !qualification_valid || release.is_expired() {
+                let reason = if release.is_expired() {
+                    "This reviewed release has expired. Check for updates again.".into()
+                } else {
+                    match qualified {
+                        Ok(_) => "The approved release changed. Check for updates again.".into(),
+                        Err(error) => error,
+                    }
+                };
+                self.clear_obsolete_feed(&name, reason);
+            }
+            return;
+        }
+        if start_download {
+            self.begin_staged_download(ui.ctx(), scan);
+        }
+    }
+
+    pub(super) fn begin_staged_download(&mut self, ctx: &egui::Context, scan: &Arc<Scan>) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(item) = self.download_review.take() else { return };
+        let valid_plugin = scan.inventory.warnings.is_empty()
+            && scan.inventory.plugins.iter().any(|p| {
+                !p.removed
+                    && p.name == item.name
+                    && p.version == item.installed
+                    && p.managed
+                    && p.staged.is_empty()
+                    && p.warnings.is_empty()
+                    && self.checks.pinned.get(&p.name) != Some(&p.version)
+            });
+        if !valid_plugin || Instant::now() >= item.expires {
+            self.error = "The plugin state or review changed. Refresh and review again.".into();
+            return;
+        }
+        match self.check_qualified(&item.name) {
+            Ok(current) if current == item.release && !current.is_expired() && current.review_metadata_complete() => {}
+            Ok(_) => {
+                let reason = "The approved release changed. Check for updates again.".to_owned();
+                self.clear_obsolete_feed(&item.name, reason.clone());
+                self.error = reason;
+                return;
+            }
+            Err(error) => {
+                self.clear_obsolete_feed(&item.name, error.clone());
+                self.error = error;
+                return;
+            }
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.download_cancel = Some(cancel.clone());
+        let name = item.name;
+        let release = item.release;
+        #[cfg(test)]
+        let fake_download = self.test_download.clone();
+        self.start(ctx, "Downloading and verifying package…", move || {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(Outcome::DownloadCancelled);
+            }
+            #[cfg(test)]
+            let result = if let Some(run) = fake_download {
+                run(&release, &cancel)
+            } else {
+                plugin_feed::download(&release, &cancel)
+            };
+            #[cfg(not(test))]
+            let result = plugin_feed::download(&release, &cancel);
+
+            let path = match result {
+                Ok(path) => path,
+                Err(plugin_feed::DownloadError::Cancelled) => return Ok(Outcome::DownloadCancelled),
+                Err(plugin_feed::DownloadError::Failed(error)) => return Err(error),
+            };
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&path);
+                return Ok(Outcome::DownloadCancelled);
+            }
+            let archive = match Archive::inspect(path, Some((&name, &release))) {
+                Ok(archive) => archive,
+                Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                    return Ok(Outcome::DownloadCancelled);
+                }
+                Err(error) => return Err(error),
+            };
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                archive.discard_now();
+                return Ok(Outcome::DownloadCancelled);
+            }
+            Ok(Outcome::Archive(Some(Box::new(archive))))
+        });
     }
 
     pub(super) fn updates(&mut self, ui: &mut Ui, inventory: &Inventory) {
@@ -364,7 +659,7 @@ impl Manager {
             .collect::<Vec<_>>();
         let names = installed
             .clone()
-            .filter(|p| plugin_feed::qualified(&p.name))
+            .filter(|p| self.is_qualified_name(&p.name))
             .map(|p| p.name.clone())
             .collect::<Vec<_>>();
         let catalogue = !names.is_empty();
@@ -401,11 +696,20 @@ impl Manager {
                         .on_disabled_hover_text("No supported projects are installed.");
                 }
                 if catalogue && ui.add_enabled(self.ready(), styled("Check for updates", Look::Plain)).clicked() {
+                    #[cfg(test)]
+                    let test_check = self.test_release_check.clone();
                     self.start(ui.ctx(), "Checking release versions…", move || {
                         Ok(Outcome::Checked(
                             names
                                 .into_iter()
                                 .map(|name| {
+                                    #[cfg(test)]
+                                    let result = if let Some(check) = &test_check {
+                                        check(&name)
+                                    } else {
+                                        plugin_feed::check(&name)
+                                    };
+                                    #[cfg(not(test))]
                                     let result = plugin_feed::check(&name);
                                     (name, result)
                                 })
@@ -506,8 +810,11 @@ impl Manager {
                                 } else if !p.warnings.is_empty() {
                                     ui.colored_label(WARN, "Resolve warnings in Installed before updating.");
                                 }
-                                if plugin_feed::source(&p.name).is_some() || plugin_feed::qualified(&p.name) {
-                                    self.feed_ui(ui, p);
+                                if plugin_feed::source(&p.name).is_some()
+                                    || self.is_qualified_name(&p.name)
+                                    || self.feeds.contains_key(&p.name)
+                                {
+                                    self.feed_ui(ui, p, inventory.warnings.is_empty());
                                 } else if p.managed && p.staged.is_empty() && p.warnings.is_empty() {
                                     ui.colored_label(MUTED, "Manual update from a publisher ZIP");
                                 }
@@ -536,7 +843,7 @@ impl Manager {
         }
     }
 
-    pub(super) fn feed_ui(&mut self, ui: &mut Ui, p: &Plugin) {
+    pub(super) fn feed_ui(&mut self, ui: &mut Ui, p: &Plugin, inventory_ok: bool) {
         let source = plugin_feed::source(&p.name);
         if let Some(src) = source {
             ui.horizontal_wrapped(|ui| {
@@ -565,13 +872,30 @@ impl Manager {
                 );
             }
         }
+        let qualified_now = self.is_qualified_name(&p.name);
+        let stale_reason = self.feeds.get(&p.name).and_then(|feed| {
+            let release = feed.release.as_ref()?;
+            if release.is_expired() {
+                Some("This reviewed release has expired. Check for updates again.".to_owned())
+            } else if !self.release_still_qualified(&p.name, release) {
+                Some(match self.check_qualified(&p.name) {
+                    Ok(_) => "The approved release changed. Check for updates again.".to_owned(),
+                    Err(error) => error,
+                })
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = stale_reason {
+            self.clear_obsolete_feed(&p.name, reason);
+        }
         let Some(feed) = self.feeds.get(&p.name) else {
-            if source.is_some() && !plugin_feed::qualified(&p.name) {
+            if source.is_some() && !qualified_now {
                 return;
             }
             ui.colored_label(
                 MUTED,
-                if plugin_feed::qualified(&p.name) {
+                if qualified_now {
                     "Check the catalogue in Updates."
                 } else {
                     "Manual updates from a local ZIP."
@@ -582,22 +906,39 @@ impl Manager {
         if !feed.error.is_empty() {
             ui.colored_label(WARN, &feed.error);
         }
-        let Some(release) = &feed.release else { return };
-        ui.label(format!("Catalogue version {} checked at {}", release.version, feed.checked));
+        let Some(release) = feed.release.clone() else { return };
+        let checked = feed.checked.clone();
+        ui.label(format!("Catalogue version {} checked at {}", release.version, checked));
         if self.available(p).is_some()
             && ui
                 .add_enabled(
-                    self.ready() && p.managed && p.staged.is_empty(),
-                    styled("Download and review", Look::Primary),
+                    self.ready() && inventory_ok && !p.removed && p.managed && p.staged.is_empty() && p.warnings.is_empty(),
+                    styled("Review download", Look::Primary),
                 )
+                .on_hover_text("Review the source, changes, dependencies, migration risk, checksum, size and expiry before downloading.")
                 .clicked()
         {
-            let release = release.clone();
-            let name = p.name.clone();
-            self.start(ui.ctx(), "Downloading and verifying package…", move || {
-                let path = plugin_feed::download(&release)?;
-                Ok(Outcome::Archive(Some(Box::new(Archive::inspect(path, Some((&name, &release)))?))))
-            });
+            match self.check_qualified(&p.name) {
+                Ok(current) if current == release && !current.is_expired() && current.review_metadata_complete() => {
+                    self.error.clear();
+                    self.download_review = Some(DownloadReview {
+                        name: p.name.clone(),
+                        installed: p.version.clone(),
+                        release: current,
+                        checked,
+                        expires: Instant::now() + Duration::from_secs(300),
+                    });
+                }
+                Ok(_) => {
+                    let reason = "The approved release changed. Check for updates again.".to_owned();
+                    self.clear_obsolete_feed(&p.name, reason.clone());
+                    self.error = reason;
+                }
+                Err(error) => {
+                    self.clear_obsolete_feed(&p.name, error.clone());
+                    self.error = error;
+                }
+            }
         }
     }
 }
@@ -636,6 +977,7 @@ mod tests {
         manager.advisory.insert("Permissions".into(), Ok("1.2".into()));
         let result = draw(&mut manager, &inventory);
         assert!(result.text.contains("Source version: 1.2") && result.text.contains("Published versions may differ"));
+        assert!(result.named("Review download").is_none());
         assert!(result.named("Download and review").is_none());
         assert!(manager.available(&inventory.plugins[0]).is_none());
         inventory.plugins[0].staged.push("config.json".into());

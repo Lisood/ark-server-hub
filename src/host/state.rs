@@ -24,6 +24,19 @@ const VERSION: i64 = 1;
 const MAX_BYTES: u32 = 256 * 1024 * 1024;
 
 const ADDITIVE_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS cluster_standards (
+        scope TEXT PRIMARY KEY NOT NULL,
+        record TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS job_origins (
+        job TEXT PRIMARY KEY NOT NULL,
+        caller TEXT NOT NULL,
+        operation TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS forget_job_origin AFTER DELETE ON jobs
+    BEGIN
+        DELETE FROM job_origins WHERE job = OLD.id;
+    END;
     CREATE TABLE IF NOT EXISTS questions (
         id TEXT PRIMARY KEY NOT NULL,
         server TEXT NOT NULL,
@@ -192,12 +205,12 @@ impl HostState {
             let existing: i64 = db
                 .query_row(
                     "SELECT count(*) FROM sqlite_schema WHERE type='table'
-                     AND name IN ('questions', 'question_notices', 'intents', 'audit_pending')",
+                     AND name IN ('questions', 'question_notices', 'intents', 'audit_pending', 'job_origins', 'cluster_standards')",
                     [],
                     |r| r.get(0),
                 )
                 .map_err(state_sql)?;
-            if existing < 4 {
+            if existing < 6 {
                 let tx = db.transaction().map_err(state_sql)?;
                 tx.execute_batch(ADDITIVE_SCHEMA).map_err(state_sql)?;
                 tx.commit().map_err(state_sql)?;
@@ -784,12 +797,17 @@ mod tests {
     #[test]
     fn state_file_stays_under_injected_size_limit() {
         let dir = own_dir("host-state-limit");
-        let limit = 64 * 1024;
+        // Leave two spare pages regardless of the current additive schema.
+        let (initial, _) = HostState::open(&dir, &TestClock::new(123)).unwrap();
+        let pages: u32 = initial.db.pragma_query_value(None, "page_count", |row| row.get(0)).unwrap();
+        let page_size: u32 = initial.db.pragma_query_value(None, "page_size", |row| row.get(0)).unwrap();
+        drop(initial);
+        let limit = (pages + 2) * page_size + 1;
         let (state, _) = HostState::open_with_limit(&dir, &TestClock::new(123), limit).unwrap();
         let failure = state.db.execute(
             "INSERT INTO requests (id, caller, host, operation, digest, finished_ms, result)
-             VALUES ('id', 'caller', 'host', 'op', 'digest', 123, hex(zeroblob(65536)))",
-            [],
+             VALUES ('id', 'caller', 'host', 'op', 'digest', 123, hex(zeroblob(?1)))",
+            [page_size * 4],
         );
         assert_eq!(failure.unwrap_err().sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
         assert!(fs::metadata(dir.join(DB)).unwrap().len() < u64::from(limit));

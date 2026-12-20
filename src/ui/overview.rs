@@ -161,6 +161,27 @@ impl App {
         }
     }
 
+    /// Local desktop start with mod launch review: routine safe starts proceed immediately,
+    /// while mod warnings or an active empty-list hold open the review dialog first.
+    pub(super) fn request_start_server(&mut self, index: usize) {
+        if self.on_client() {
+            self.start_server(index);
+            return;
+        }
+        let Some(server) = self.engine.server(index) else { return };
+        if server.start_hold().is_some() {
+            self.start_server(index);
+            return;
+        }
+        let findings = self.engine.mod_launch_warnings(&server);
+        if findings.is_empty() {
+            self.start_server(index);
+            return;
+        }
+        let revision = self.engine.mod_review_revision(&server);
+        self.dialog = Some(Dialog::mod_warning(index, &server, findings, revision));
+    }
+
     /// Start, stop and the rest, on the bar over every page of a server. It sits in a row that
     /// fills from the right, so the main action comes first.
     pub(super) fn server_controls(&mut self, ui: &mut Ui, index: usize) {
@@ -220,7 +241,7 @@ impl App {
                     .on_disabled_hover_text(LOOKING)
                     .clicked()
                 {
-                    self.start_server(index);
+                    self.request_start_server(index);
                 }
                 let check = if ui.data(|d| d.get_temp::<bool>(egui::Id::unique(super::TIGHT_HEAD))) == Some(true) {
                     ui.add_enabled(known, egui::Button::new("Check files"))
@@ -1266,5 +1287,62 @@ mod tests {
         app.touched();
         let drawn = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.basics(ui, 0, false, false));
         assert!(drawn.text.contains("222"), "{}", drawn.text);
+    }
+
+    #[test]
+    fn routine_safe_start_proceeds_without_warning_while_mod_changes_open_review_dialog() {
+        let ctx = egui::Context::default();
+        let dir = crate::paths::own_dir("overview-start-mod-review");
+        let folder = dir.0.join("srv");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        // 1. No baseline yet: routine safe start is not obstructed by a mod warning dialog.
+        let mut safe_app = crate::ui::tests::test_app(&ctx);
+        safe_app.engine.config().servers[0].folder = folder.display().to_string();
+        safe_app.request_start_server(0);
+        assert!(safe_app.dialog.is_none());
+
+        // 2. Baseline matches (or only adds a new mod): routine safe start is not obstructed.
+        let mut same_app = crate::ui::tests::test_app(&ctx);
+        same_app.engine.config().servers[0].folder = folder.display().to_string();
+        same_app.engine.config().servers[0].mods = vec![18, 25];
+        let server = same_app.engine.server(0).unwrap();
+        same_app.engine.seed_modded_ready_run(&server);
+        same_app.request_start_server(0);
+        assert!(same_app.dialog.is_none());
+
+        // 3. Removing an active mod opens the local desktop mod warning dialog with a bound revision.
+        let mut warn_app = crate::ui::tests::test_app(&ctx);
+        warn_app.engine.config().servers[0].folder = folder.display().to_string();
+        warn_app.engine.config().servers[0].mods = vec![25];
+        let server = warn_app.engine.server(0).unwrap();
+        warn_app.engine.seed_modded_ready_run(&server);
+        warn_app.request_start_server(0);
+        assert!(matches!(
+            &warn_app.dialog,
+            Some(Dialog::ModWarning {
+                index: 0,
+                findings,
+                revision: Some(_),
+                hold_empty_mods: false,
+                ..
+            }) if findings.iter().any(|f| f.code == "removed" && f.severity == "warning")
+        ));
+
+        // 4. Opt-in empty-list hold opens the dialog with a problem-severity empty finding.
+        warn_app.dialog = None;
+        warn_app.engine.config().servers[0].mods.clear();
+        warn_app.engine.config().servers[0].hold_empty_mods = true;
+        warn_app.request_start_server(0);
+        assert!(matches!(
+            &warn_app.dialog,
+            Some(Dialog::ModWarning {
+                index: 0,
+                findings,
+                revision: Some(_),
+                hold_empty_mods: true,
+                ..
+            }) if findings.iter().any(|f| f.code == "empty" && f.severity == "problem")
+        ));
     }
 }

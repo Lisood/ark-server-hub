@@ -6,6 +6,7 @@ const SCREEN: egui::Vec2 = egui::vec2(1120., 1300.);
 #[test]
 fn a_report_never_survives_a_stopped_or_replaced_run() {
     let ctx = egui::Context::default();
+    let app = test_app(&ctx);
     let mut manager = Manager::default();
     let server = Arc::new(crate::config::Server::default());
     let first = Launch {
@@ -26,7 +27,7 @@ fn a_report_never_survives_a_stopped_or_replaced_run() {
         let (send, rx) = mpsc::sync_channel(1);
         send.send(Ok(manager.reports.clone())).unwrap();
         manager.reading = Some(rx);
-        manager.observe(&ctx, next, server.clone());
+        manager.observe(&ctx, next, server.clone(), &app.engine);
         assert!(manager.reports.is_empty() && manager.reading.is_none());
     }
 }
@@ -72,9 +73,11 @@ fn batch_confirmation_requires_every_package_and_respects_version_holds() {
                 dependencies: vec![],
                 files: vec![],
                 size: 123,
+                changelog: None,
             },
             path: PathBuf::from(format!("{}.zip", p.name)),
             source: None,
+            release: None,
             download: None,
         })
         .collect();
@@ -133,6 +136,7 @@ fn checks_are_opt_in_and_version_holds_are_specific() {
 
 fn scan() -> Arc<Scan> {
     Arc::new(Scan {
+        maintenance: None,
         recovery: None,
         inventory: Inventory {
             revision: "revision".into(),
@@ -150,6 +154,35 @@ fn scan() -> Arc<Scan> {
         profiles: vec!["Island".into(), "Center".into()],
         time: "12:30".into(),
     })
+}
+
+#[test]
+fn a_removed_plugin_offers_export_and_a_separate_cleanup_that_deletes_nothing() {
+    let ctx = egui::Context::default();
+    apply(&ctx);
+    let scan = scan();
+    let mut p = scan.inventory.plugins[0].clone();
+    let mut manager = Manager {
+        detail: 2,
+        ..Default::default()
+    };
+    // An installed plugin has no retained data to export or clean up.
+    let installed = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.details(ui, &scan.inventory, &p));
+    assert!(installed.named("Export retained data").is_none());
+    p.removed = true;
+    p.enabled = false;
+    p.can_rollback = true;
+    let removed = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.details(ui, &scan.inventory, &p));
+    assert!(!removed.named("Export retained data").unwrap().2);
+    assert!(!removed.named("Review cleanup").unwrap().2);
+    assert!(removed.named("Confirm change").is_none());
+    assert!(removed.text.contains("Nothing is deleted"));
+    assert!(manager.job.is_none() && manager.review.is_none() && !manager.writing);
+    // A running task or open review holds export back too.
+    manager.stale = true;
+    let busy = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.details(ui, &scan.inventory, &p));
+    assert!(busy.named("Export retained data").unwrap().2);
+    assert!(busy.named("Review cleanup").unwrap().2);
 }
 
 #[test]
@@ -201,9 +234,11 @@ fn a_zip_needs_specific_trust_and_a_recovery_decision() {
             dependencies: vec![],
             files: vec!["Shop.dll".into()],
             size: 99,
+            changelog: None,
         },
         path: PathBuf::from("Shop.zip"),
         source: None,
+        release: None,
         download: None,
     });
     let mut manager = Manager {
@@ -224,7 +259,7 @@ fn a_zip_needs_specific_trust_and_a_recovery_decision() {
     assert!(!draw(&mut manager).named("Confirm change").unwrap().2);
     manager.review.as_mut().unwrap().archive.as_mut().unwrap().package.version = "2.01".into();
     let older = draw(&mut manager);
-    assert!(older.text.contains("Downgrade"));
+    assert!(older.text.contains("Possible downgrade of"));
     assert!(older.named("Confirm change").unwrap().2);
     manager.review.as_mut().unwrap().downgrade = true;
     assert!(!draw(&mut manager).named("Confirm change").unwrap().2);
@@ -519,4 +554,525 @@ fn plugin_task_destinations_follow_the_profile_and_never_advertise_remote_writes
         assert_eq!(app.plugins.profile, app.engine.config().servers[index].endpoint);
         assert!(app.plugins.job.is_none());
     }
+}
+
+#[test]
+fn details_separate_installed_enabled_and_observed_load_states_and_show_unknowns() {
+    let ctx = egui::Context::default();
+    apply(&ctx);
+    let mut inventory = scan().inventory.clone();
+    inventory.plugins[0].changelog_file = Some("CHANGELOG.md".into());
+    let mut manager = Manager {
+        run_state: State::Running,
+        run_mode: ApiMode::Loader,
+        use_server_api: true,
+        drill: true,
+        detail: 0,
+        filtered: Some(vec![0].into()),
+        selected: Some("Shop".into()),
+        ..Default::default()
+    };
+
+    // Running under ArkAPI without attributable loader log: observed load and last working stay unknown.
+    let unknown = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.installed(ui, &inventory));
+    assert!(unknown.text.contains("Installed state: Installed (managed, v2.1)"));
+    assert!(unknown.text.contains("Enabled state: Enabled for ArkAPI starts"));
+    assert!(unknown.text.contains("Unknown (missing or ambiguous loader evidence)"));
+    assert!(unknown
+        .text
+        .contains("Last known working version: Unknown (no verified loader pass recorded)"));
+    assert!(unknown.named("Measure data size").is_some());
+    assert!(unknown.named("Read CHANGELOG.md").is_some());
+
+    // Verified load report + last working version + measured data size + loaded changelog render distinctly.
+    manager.reports.insert("Shop".into(), "Loaded");
+    manager.verified.insert("Shop".into(), ("2.0".into(), "2026-12-19 10:00:00".into()));
+    manager.sizes.insert(
+        "Shop".into(),
+        Ok(plugins::DataSize {
+            total_bytes: 2048,
+            owned_bytes: Some(512),
+            data_bytes: Some(1536),
+            files: 4,
+            truncated: false,
+        }),
+    );
+    manager.changelogs.insert(
+        "Shop".into(),
+        Ok(Some(plugins::Changelog {
+            file: "CHANGELOG.md".into(),
+            text: "Fixed shop balance sync".into(),
+            truncated: false,
+        })),
+    );
+    let verified = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.installed(ui, &inventory));
+    assert!(verified.text.contains("Observed loaded (verified from this run’s ArkAPI log)"));
+    assert!(verified
+        .text
+        .contains("Last known working version: v2.0 (verified loaded 2026-12-19 10:00:00)"));
+    assert!(verified.text.contains("Folder total:"));
+    assert!(verified.text.contains("Local data and settings:"));
+    assert!(verified.text.contains("Fixed shop balance sync"));
+
+    // Crash marker keeps observed load unknown/check-log even if a Loaded line exists.
+    inventory.plugins[0].crash_marker = true;
+    let crashed = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.installed(ui, &inventory));
+    assert!(crashed.text.contains("OffsetCrash.json is present; check the ArkAPI log"));
+    assert!(!crashed.text.contains("Observed loaded (verified"));
+
+    // Bypassed run reports Bypassed instead of Loaded or Unknown.
+    manager.run_mode = ApiMode::Bypassed;
+    let bypassed = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.installed(ui, &inventory));
+    assert!(bypassed.text.contains("Bypassed (started without ArkAPI for this run)"));
+}
+
+#[test]
+fn package_review_displays_changelog_when_present_and_reports_absence_honestly() {
+    let ctx = egui::Context::default();
+    let app = test_app(&ctx);
+    let scan = scan();
+    let archive = Box::new(Archive {
+        package: Package {
+            name: "Shop".into(),
+            version: "2.2".into(),
+            sha256: "a".repeat(64),
+            min_api_version: "2.11".into(),
+            dependencies: vec![],
+            files: vec!["Shop.dll".into(), "CHANGELOG.md".into()],
+            size: 120,
+            changelog: Some(plugins::Changelog {
+                file: "CHANGELOG.md".into(),
+                text: "v2.2: added safe migration check".into(),
+                truncated: false,
+            }),
+        },
+        path: PathBuf::from("Shop.zip"),
+        source: None,
+        release: None,
+        download: None,
+    });
+    let mut manager = Manager {
+        review: Some(Review::archive(archive)),
+        ..Default::default()
+    };
+    let with_notes = draw_headless(&ctx, SCREEN, vec![], &mut |ui| {
+        manager.review_ui(ui, 0, app.engine.clone(), &scan, true)
+    });
+    assert!(with_notes.text.contains("Package changelog (CHANGELOG.md)"));
+    assert!(with_notes.text.contains("v2.2: added safe migration check"));
+
+    manager.review.as_mut().unwrap().archive.as_mut().unwrap().package.changelog = None;
+    let without_notes = draw_headless(&ctx, SCREEN, vec![], &mut |ui| {
+        manager.review_ui(ui, 0, app.engine.clone(), &scan, true)
+    });
+    assert!(without_notes.text.contains("Package changelog: None included in this ZIP."));
+}
+
+fn fake_plugin_zip(name: &str, version: &str) -> (Vec<u8>, String, u64) {
+    use std::io::Write;
+    let mut dll = vec![0u8; 90];
+    dll[0..2].copy_from_slice(b"MZ");
+    dll[60..64].copy_from_slice(&64u32.to_le_bytes());
+    dll[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+    dll[64 + 23] = 0x20;
+    dll[64 + 24..64 + 26].copy_from_slice(&[0x0b, 0x02]);
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer.start_file(format!("{name}/{name}.dll"), opts).unwrap();
+    writer.write_all(&dll).unwrap();
+    writer.start_file(format!("{name}/PluginInfo.json"), opts).unwrap();
+    let info = format!(r#"{{"FullName":"{name}","Version":{version},"MinApiVersion":2.11}}"#);
+    writer.write_all(info.as_bytes()).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let (sha256, size) = crate::hashing::sha256_of(&mut std::io::Cursor::new(&bytes)).unwrap();
+    (bytes, sha256, size)
+}
+
+fn future_expiry() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600
+}
+
+fn wait_for_job(manager: &mut Manager, ctx: &egui::Context, engine: &Arc<Engine>) {
+    for _ in 0..400 {
+        manager.finish(ctx, engine.clone());
+        if manager.job.is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("background plugin job did not finish in time");
+}
+
+fn wait_removed(path: &std::path::Path) {
+    for _ in 0..400 {
+        if !path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("temporary download was not removed: {}", path.display());
+}
+
+#[test]
+fn staged_download_review_shows_required_metadata_before_any_download() {
+    let ctx = egui::Context::default();
+    apply(&ctx);
+    let scan = scan();
+    let (_, sha256, size) = fake_plugin_zip("Shop", "2.2");
+    let release = plugin_feed::Release::test_fixture("Shop", "2.2", size, sha256, future_expiry());
+    let expected = release.clone();
+    let mut manager = Manager {
+        tab: 1,
+        test_release_check: Some(Arc::new(move |name| {
+            if name.eq_ignore_ascii_case("Shop") {
+                Ok(expected.clone())
+            } else {
+                Err("No independently verified package for this plugin.".into())
+            }
+        })),
+        ..Default::default()
+    };
+    manager.feeds.insert(
+        "Shop".into(),
+        Feed {
+            release: Some(release.clone()),
+            checked: "12:00:00".into(),
+            error: String::new(),
+        },
+    );
+
+    let updates = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.updates(ui, &scan.inventory));
+    assert!(!updates.named("Review download").unwrap().2);
+    assert!(updates.named("Download and review").is_none());
+
+    click_named(&ctx, SCREEN, "Review download", &mut |ui| manager.updates(ui, &scan.inventory));
+    assert!(manager.download_review.is_some());
+    assert!(manager.job.is_none() && manager.review.is_none() && !manager.writing);
+
+    let review = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.download_review_ui(ui, &scan, true));
+    assert!(review.text.contains(&format!("Reviewed source: {}", release.reviewed_source)));
+    assert!(review.text.contains(&format!("Release changes: {}", release.release_changes)));
+    assert!(review.text.contains(&format!("Dependency impact: {}", release.dependency_impact)));
+    assert!(review.text.contains(&format!("Migration risk: {}", release.migration_risk)));
+    assert!(review
+        .text
+        .contains(&format!("Package size: {}", crate::process::format_bytes(release.size))));
+    assert!(review.text.contains("Expected SHA-256"));
+    assert!(review.text.contains(&release.sha256));
+    assert!(review.text.contains(&format!("Review expires: {}", release.expiry_label())));
+    assert!(!review.named("Download and review").unwrap().2);
+    assert!(manager.job.is_none() && manager.review.is_none());
+
+    click_named(&ctx, SCREEN, "Cancel", &mut |ui| manager.download_review_ui(ui, &scan, true));
+    assert!(manager.download_review.is_none() && manager.job.is_none() && manager.review.is_none());
+}
+
+#[test]
+fn cancellable_fake_download_stops_during_transfer_and_never_installs() {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BlockingFakeReader<'a> {
+        bytes: Vec<u8>,
+        pos: usize,
+        started: Option<mpsc::Sender<()>>,
+        cancel: &'a AtomicBool,
+    }
+
+    impl Read for BlockingFakeReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos == 0 {
+                let take = 1.min(buf.len()).min(self.bytes.len());
+                buf[..take].copy_from_slice(&self.bytes[..take]);
+                self.pos = take;
+                if let Some(tx) = self.started.take() {
+                    let _ = tx.send(());
+                }
+                return Ok(take);
+            }
+            for _ in 0..400 {
+                if self.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let take = 1.min(buf.len()).min(self.bytes.len() - self.pos);
+            buf[..take].copy_from_slice(&self.bytes[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    let ctx = egui::Context::default();
+    apply(&ctx);
+    let app = test_app(&ctx);
+    let scan = scan();
+    let (zip_bytes, sha256, size) = fake_plugin_zip("Shop", "2.2");
+    let release = plugin_feed::Release::test_fixture("Shop", "2.2", size, sha256, future_expiry());
+    let expected = release.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let started_tx = std::sync::Mutex::new(Some(started_tx));
+    let mut manager = Manager {
+        download_review: Some(DownloadReview {
+            name: "Shop".into(),
+            installed: "2.1".into(),
+            release: release.clone(),
+            checked: "12:00:00".into(),
+            expires: Instant::now() + Duration::from_secs(300),
+        }),
+        test_release_check: Some(Arc::new(move |_| Ok(expected.clone()))),
+        test_download: Some(Arc::new(move |rel, cancel| {
+            let reader = BlockingFakeReader {
+                bytes: zip_bytes.clone(),
+                pos: 0,
+                started: started_tx.lock().unwrap().take(),
+                cancel,
+            };
+            plugin_feed::stage_reader(rel, reader, cancel)
+        })),
+        ..Default::default()
+    };
+
+    click_named(&ctx, SCREEN, "Download and review", &mut |ui| {
+        manager.download_review_ui(ui, &scan, true)
+    });
+    assert!(manager.job.is_some());
+    assert!(manager.download_cancel.is_some());
+    assert!(manager.maintenance_cancel.is_none());
+    assert!(!manager.writing);
+
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let progress = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.job_progress_ui(ui));
+    assert!(!progress.named("Cancel download").unwrap().2);
+    assert!(progress.named("Cancel maintenance").is_none());
+
+    click_named(&ctx, SCREEN, "Cancel download", &mut |ui| manager.job_progress_ui(ui));
+    assert!(manager.download_cancel.as_ref().unwrap().load(Ordering::Relaxed));
+
+    wait_for_job(&mut manager, &ctx, &app.engine);
+    assert!(manager.review.is_none());
+    assert!(manager.download_cancel.is_none());
+    assert!(!manager.writing);
+    assert!(manager.error.is_empty());
+    assert!(manager.notice.contains("Download cancelled"));
+}
+
+#[test]
+fn late_cancellation_before_accepting_archive_discards_temp_file_without_review() {
+    use std::sync::atomic::AtomicBool;
+
+    let ctx = egui::Context::default();
+    let app = test_app(&ctx);
+    let (zip_bytes, sha256, size) = fake_plugin_zip("Shop", "2.2");
+    let release = plugin_feed::Release::test_fixture("Shop", "2.2", size, sha256, future_expiry());
+    let path = plugin_feed::stage_reader(&release, zip_bytes.as_slice(), &AtomicBool::new(false)).unwrap();
+    assert!(path.exists());
+    let archive = Archive::inspect(path.clone(), Some(("Shop", &release))).unwrap();
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.send(Ok(Outcome::Archive(Some(Box::new(archive))))).unwrap();
+    let mut manager = Manager {
+        job: Some(rx),
+        download_cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+
+    manager.finish(&ctx, app.engine.clone());
+    assert!(manager.job.is_none());
+    assert!(manager.download_cancel.is_none());
+    assert!(manager.review.is_none());
+    assert!(manager.notice.contains("Download cancelled"));
+    wait_removed(&path);
+}
+
+#[test]
+fn fake_staged_download_opens_archive_review_without_installing_and_cleans_up_on_cancel() {
+    let ctx = egui::Context::default();
+    apply(&ctx);
+    let app = test_app(&ctx);
+    let scan = scan();
+    let (zip_bytes, sha256, size) = fake_plugin_zip("Shop", "2.2");
+    let release = plugin_feed::Release::test_fixture("Shop", "2.2", size, sha256, future_expiry());
+    let expected = release.clone();
+    let mut manager = Manager {
+        download_review: Some(DownloadReview {
+            name: "Shop".into(),
+            installed: "2.1".into(),
+            release: release.clone(),
+            checked: "12:00:00".into(),
+            expires: Instant::now() + Duration::from_secs(300),
+        }),
+        test_release_check: Some(Arc::new(move |_| Ok(expected.clone()))),
+        test_download: Some(Arc::new(move |rel, cancel| {
+            plugin_feed::stage_reader(rel, zip_bytes.as_slice(), cancel)
+        })),
+        ..Default::default()
+    };
+
+    click_named(&ctx, SCREEN, "Download and review", &mut |ui| {
+        manager.download_review_ui(ui, &scan, true)
+    });
+    wait_for_job(&mut manager, &ctx, &app.engine);
+    assert!(manager.review.is_some());
+    assert!(!manager.writing);
+    let staged_path = manager.review.as_ref().unwrap().archive.as_ref().unwrap().path.clone();
+    assert!(staged_path.exists());
+
+    let stage2 = draw_headless(&ctx, SCREEN, vec![], &mut |ui| {
+        manager.review_ui(ui, 0, app.engine.clone(), &scan, true)
+    });
+    assert!(stage2.text.contains(&format!("Approved release from {}", release.url)));
+    assert!(stage2.text.contains(&format!("Reviewed source: {}", release.reviewed_source)));
+    assert!(stage2.text.contains(&format!("Migration risk: {}", release.migration_risk)));
+    assert!(stage2.named("Confirm change").unwrap().2);
+
+    click_named(&ctx, SCREEN, "Cancel", &mut |ui| {
+        manager.review_ui(ui, 0, app.engine.clone(), &scan, true)
+    });
+    assert!(manager.review.is_none());
+    wait_removed(&staged_path);
+}
+
+#[test]
+fn qualification_recheck_blocks_download_and_clears_obsolete_states() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ctx = egui::Context::default();
+    apply(&ctx);
+    let app = test_app(&ctx);
+    let scan = scan();
+    let (_, sha256, size) = fake_plugin_zip("Shop", "2.2");
+
+    // With real empty PINS, an obsolete cached release is rejected and cleared immediately.
+    let stale_release = plugin_feed::Release::test_fixture("Shop", "2.2", size, sha256.clone(), future_expiry());
+    let mut manager = Manager::default();
+    manager.feeds.insert(
+        "Shop".into(),
+        Feed {
+            release: Some(stale_release),
+            checked: "11:00:00".into(),
+            error: String::new(),
+        },
+    );
+    let updates = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.updates(ui, &scan.inventory));
+    assert!(updates.named("Review download").is_none());
+    assert!(manager.feeds["Shop"].release.is_none());
+    assert!(!manager.feeds["Shop"].error.is_empty());
+    assert!(manager.available(&scan.inventory.plugins[0]).is_none());
+
+    // Losing qualification while the pre-download review is open disables Download and clears stale state.
+    let release = plugin_feed::Release::test_fixture("Shop", "2.2", size, sha256, future_expiry());
+    let qualified = Arc::new(AtomicBool::new(true));
+    let qualified_flag = qualified.clone();
+    let expected = release.clone();
+    let mut manager = Manager {
+        download_review: Some(DownloadReview {
+            name: "Shop".into(),
+            installed: "2.1".into(),
+            release: release.clone(),
+            checked: "12:00:00".into(),
+            expires: Instant::now() + Duration::from_secs(300),
+        }),
+        test_release_check: Some(Arc::new(move |_| {
+            if qualified_flag.load(Ordering::Relaxed) {
+                Ok(expected.clone())
+            } else {
+                Err("No independently verified package for this plugin.".into())
+            }
+        })),
+        ..Default::default()
+    };
+    manager.feeds.insert(
+        "Shop".into(),
+        Feed {
+            release: Some(release.clone()),
+            checked: "12:00:00".into(),
+            error: String::new(),
+        },
+    );
+    qualified.store(false, Ordering::Relaxed);
+    let blocked = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.download_review_ui(ui, &scan, true));
+    assert!(blocked.named("Download and review").unwrap().2);
+
+    manager.begin_staged_download(&ctx, &scan);
+    assert!(manager.job.is_none());
+    assert!(manager.download_review.is_none());
+    assert!(manager.feeds["Shop"].release.is_none());
+    assert!(!manager.error.is_empty());
+
+    // Outcome::Checked with Err clears previous release and any matching download_review.
+    manager.feeds.insert(
+        "Shop".into(),
+        Feed {
+            release: Some(release.clone()),
+            checked: "12:00:00".into(),
+            error: String::new(),
+        },
+    );
+    manager.download_review = Some(DownloadReview {
+        name: "Shop".into(),
+        installed: "2.1".into(),
+        release,
+        checked: "12:00:00".into(),
+        expires: Instant::now() + Duration::from_secs(300),
+    });
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.send(Ok(Outcome::Checked(vec![(
+        "Shop".into(),
+        Err("This catalogue entry is incomplete or expired.".into()),
+    )])))
+    .unwrap();
+    manager.job = Some(rx);
+    manager.finish(&ctx, app.engine.clone());
+    assert!(manager.feeds["Shop"].release.is_none());
+    assert!(manager.download_review.is_none());
+    assert!(manager.feeds["Shop"].error.contains("expired"));
+
+    // Outcome::Scan removes obsolete feeds for plugins that were removed.
+    let mut removed_scan = scan.inventory.clone();
+    removed_scan.plugins[0].removed = true;
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.send(Ok(Outcome::Scan(Arc::new(Scan {
+        maintenance: None,
+        inventory: removed_scan,
+        profiles: scan.profiles.clone(),
+        recovery: None,
+        time: "12:31".into(),
+    }))))
+    .unwrap();
+    manager.job = Some(rx);
+    manager.finish(&ctx, app.engine.clone());
+    assert!(!manager.feeds.contains_key("Shop"));
+}
+
+#[test]
+fn maintenance_cancel_remains_unaffected_by_download_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ctx = egui::Context::default();
+    apply(&ctx);
+    let (_tx, rx) = mpsc::sync_channel(1);
+    let maintenance = Arc::new(AtomicBool::new(false));
+    let mut manager = Manager {
+        job: Some(rx),
+        progress: "Plugin maintenance in progress. Check each map in Overview.",
+        maintenance_cancel: Some(maintenance.clone()),
+        download_cancel: None,
+        ..Default::default()
+    };
+
+    let ui_out = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.job_progress_ui(ui));
+    assert!(!ui_out.named("Cancel maintenance").unwrap().2);
+    assert!(ui_out.named("Cancel download").is_none());
+
+    click_named(&ctx, SCREEN, "Cancel maintenance", &mut |ui| manager.job_progress_ui(ui));
+    assert!(maintenance.load(Ordering::Relaxed));
+    assert!(manager.download_cancel.is_none());
 }

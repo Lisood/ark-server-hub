@@ -5,7 +5,11 @@ type Tree = BTreeMap<String, String>;
 /// Walk only regular files. Hash the original while copying into a private, new
 /// directory so a snapshot never inherits the source's possibly shared ACL.
 fn tree(root: &Path, dest: Option<&Path>) -> Result<Tree> {
+    walk_tree(root, dest).map(|(tree, _)| tree)
+}
+pub(super) fn walk_tree(root: &Path, dest: Option<&Path>) -> Result<(Tree, u64)> {
     let mut free = dest.map(space).transpose()?.unwrap_or(u64::MAX);
+    let mut bytes = 0u64;
     let mut pending = vec![String::new()];
     let mut seen = BTreeSet::new();
     let mut result = Tree::new();
@@ -56,16 +60,17 @@ fn tree(root: &Path, dest: Option<&Path>) -> Result<Tree> {
                 if len != meta.len() {
                     return Err("A file changed while the Hub copied it. Close any external editors or database writers and retry.".into());
                 }
+                bytes = bytes.saturating_add(len);
                 result.insert(name, hash);
             }
         }
     }
-    Ok(result)
+    Ok((result, bytes))
 }
 fn digest(dir: &Path) -> Result<String> {
     Ok(sha(&encode(&tree(dir, None)?)?))
 }
-fn verify(dir: &Path, expected: &str) -> Result<()> {
+pub(super) fn verify(dir: &Path, expected: &str) -> Result<()> {
     if digest(dir)? != expected {
         return Err("Plugin contents changed. Keep all copies and review before continuing.".into());
     }
@@ -292,6 +297,9 @@ fn recover_inner(root: &Path) -> Result<()> {
                     return Err("The previous location still contains a plugin. Check both folders against the manifest.".into());
                 }
             }
+            if source.is_none() && target.is_none() {
+                finish_retained_cleanup(root, &intent, member)?;
+            }
             let marker = root.join(STORE).join("managed");
             check_path(root, &marker)?;
             if !marker.try_exists().map_err(err)? {
@@ -384,6 +392,70 @@ fn recover_inner(root: &Path) -> Result<()> {
     }
     Ok(())
 }
+// Move verified items under this committed transaction before deleting.
+// If deletion stops midway, replay can finish it without accepting a
+// partial tree as a valid snapshot. Leave the journal until then.
+fn finish_retained_cleanup(root: &Path, intent: &Intent, member: &Member) -> Result<()> {
+    let old = intent
+        .old
+        .managed
+        .get(&member.name)
+        .filter(|p| p.removed && p.staged.is_empty() && p.backup.is_some())
+        .filter(|_| !intent.new.managed.contains_key(&member.name))
+        .ok_or("Invalid retained data cleanup. Preserve the original plugin store.")?;
+    let dir = stage(root, &member.id)?;
+    let discard = |id: &str, leaf: &str, file: bool, expected: &str| -> Result<()> {
+        if id == member.id {
+            return Err("The cleanup folder overlaps retained plugin data.".into());
+        }
+        let parent = stage(root, id)?;
+        let src = parent.join(leaf);
+        let pending = dir.join(format!("removing-{id}-{leaf}"));
+        check_path(root, &src)?;
+        check_path(root, &pending)?;
+        if src.try_exists().map_err(err)? {
+            if file {
+                if sha(&read(&src, MAX_CONFIG)?) != expected {
+                    return Err("Saved plugin settings changed before cleanup.".into());
+                }
+            } else {
+                verify(&src, expected)?;
+            }
+            paths::rename_new(&src, &pending).map_err(err)?;
+            #[cfg(test)]
+            interrupt(11);
+        }
+        if pending.try_exists().map_err(err)? {
+            if file {
+                fs::remove_file(&pending).map_err(err)?;
+            } else {
+                fs::remove_dir_all(&pending).map_err(err)?;
+            }
+            #[cfg(test)]
+            interrupt(12);
+        }
+        let _ = fs::remove_dir(parent);
+        Ok(())
+    };
+    for backup in old.backup.iter().chain(&old.previous_package) {
+        if !intent
+            .new
+            .managed
+            .values()
+            .flat_map(|p| p.backup.iter().chain(&p.previous_package))
+            .any(|b| b.id == backup.id)
+        {
+            discard(&backup.id, "snapshot", backup.settings_file.is_some(), &backup.hash)?;
+        }
+    }
+    for defaults in originals(old) {
+        if !intent.new.managed.values().flat_map(originals).any(|d| d.id == defaults.id) {
+            discard(&defaults.id, "defaults", false, &sha(&encode(&defaults.hashes)?))?;
+        }
+    }
+    Ok(())
+}
+
 fn originals(record: &Record) -> impl Iterator<Item = &Defaults> {
     record.defaults.iter().chain(
         record
@@ -578,7 +650,7 @@ fn merge_choices(root: &Path, name: &str, candidate: &Path, package: &Path, choi
     Ok(())
 }
 
-fn current(fresh: &str, reviewed: &str) -> bool {
+pub(crate) fn current(fresh: &str, reviewed: &str) -> bool {
     let Some((when, digest)) = reviewed.split_once(':') else {
         return false;
     };
@@ -790,6 +862,7 @@ fn prepare(
         | Action::ApplyConfig { name, .. }
         | Action::DiscardConfig { name, .. }
         | Action::Remove { name }
+        | Action::DeleteRetained { name, .. }
         | Action::RollbackBinaries { name, .. }
         | Action::Rollback { name } => name.clone(),
     };
@@ -808,6 +881,52 @@ fn prepare(
         }
     }
     let mut record = new.managed.get(&name).cloned();
+    if let Action::DeleteRetained { export, .. } = action {
+        let removed = record
+            .as_ref()
+            .filter(|p| p.removed && p.staged.is_empty())
+            .ok_or("Only a removed plugin with no pending edits can be cleaned up.")?;
+        let backup = removed
+            .backup
+            .as_ref()
+            .filter(|b| b.settings_file.is_none())
+            .ok_or("This plugin has no removal snapshot.")?;
+        if !plugin.is_some_and(|p| p.removed)
+            || folder(root, &name, true).try_exists().map_err(err)?
+            || folder(root, &name, false).try_exists().map_err(err)?
+        {
+            return Err("The plugin is present again. Refresh before continuing.".into());
+        }
+        let saved = stage(root, &backup.id)?.join("snapshot");
+        check_path(root, &saved)?;
+        verify(&saved, &backup.hash)?;
+        if !fs::symlink_metadata(export).is_ok_and(|m| m.is_dir() && !paths::is_reparse(&m)) {
+            return Err("Choose the verified export folder outside the server installation.".into());
+        }
+        let export = lifecycle::export_location(root, export)?;
+        private::verify(&export).map_err(err)?;
+        verify(&export, &backup.hash).map_err(|_| "The export does not match the removal snapshot. Export a fresh copy before cleanup.")?;
+        // A manifest-only transaction. There is no live source or destination.
+        // Recovery prunes only unreferenced, matching snapshots after durable commit.
+        new.managed.remove(&name);
+        return Ok(Prepared {
+            message: format!("Removed {name} from recovery history. The verified export and any original adoption baseline are unchanged."),
+            swap: Some((
+                Member {
+                    settings_file: None,
+                    move_only: false,
+                    baseline_only: false,
+                    id,
+                    name,
+                    source: None,
+                    target: None,
+                    before: String::new(),
+                    after: String::new(),
+                },
+                stage_guard,
+            )),
+        });
+    }
     if update.is_some_and(|u| u.name != name || record.is_none() || plugin.is_none()) {
         return Err("A selected update does not match an installed, managed plugin.".into());
     }
@@ -1123,7 +1242,11 @@ fn prepare(
             target = None;
             "Removed"
         }
-        Action::StageConfig { .. } | Action::DiscardConfig { .. } | Action::SwitchGroup { .. } | Action::UpdateSelected { .. } => {
+        Action::DeleteRetained { .. }
+        | Action::StageConfig { .. }
+        | Action::DiscardConfig { .. }
+        | Action::SwitchGroup { .. }
+        | Action::UpdateSelected { .. } => {
             unreachable!()
         }
     };
@@ -1144,6 +1267,29 @@ fn prepare(
         let p = scan(if baseline_only { &dst } else { &candidate }, &name, enabled)?;
         if let Some(warning) = p.warnings.first() {
             return Err(warning.clone());
+        }
+        // A local ZIP bypasses the Versions compatibility confirmation. Check the
+        // pre-overlay snapshot, including files the package drops or replaces.
+        if matches!(action, Action::Install { .. }) && crate::plugin_feed::may_downgrade(&r.version, &p.version) {
+            let original = if r.removed {
+                let backup = r.backup.as_ref().ok_or("No removal snapshot available.")?;
+                stage(root, &backup.id)?.join("snapshot")
+            } else {
+                snapshot.clone()
+            };
+            for (leaf, hash) in &prior {
+                if hash.is_empty() {
+                    continue;
+                }
+                let mut header = Vec::with_capacity(16);
+                ordinary_file(&original.join(leaf))?
+                    .take(16)
+                    .read_to_end(&mut header)
+                    .map_err(err)?;
+                if header == b"SQLite format 3\0" {
+                    return Err("This older package may not read the current database. Check compatibility with the publisher before using Versions to roll back the program, or recover a matching package and data backup together.".into());
+                }
+            }
         }
         r.version = p.version.clone();
         r.enabled = enabled;

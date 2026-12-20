@@ -426,6 +426,22 @@ fn decrypt_with(source: &mut dyn Read, output: &mut dyn Write, password: &str, m
     output.flush()
 }
 
+/// Records that the destination failed, so a full disk is never reported as a wrong password.
+pub(super) struct Sink<W>(pub(super) W, pub(super) bool);
+
+impl<W: Write> Write for Sink<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.0.write(buf);
+        self.1 |= matches!(&result, Err(e) if e.kind() != ErrorKind::Interrupted);
+        result
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.0.flush();
+        self.1 |= result.is_err();
+        result
+    }
+}
+
 /// Exact byte length produced by [`encrypt`] for a plaintext stream of `plain` bytes.
 pub(super) fn encrypted_size(plain: u64) -> io::Result<u64> {
     encrypted_size_with_chunk_size(plain, DEFAULT_CHUNK_SIZE)

@@ -67,8 +67,35 @@ class DocumentationTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "manifest"):
             release_docs.check(read, "wrong")
 
+    def test_notes_validate_the_candidate_revision(self):
+        repo = "https://github.com/Lisood/ark-server-hub/"
+        guide = repo + "blob/v2.0.0/GUIDE.md"
+        compare = repo + "compare/v1.0.0...v2.0.0"
+
+        def check(link):
+            changes = f"## v2.0.0\n\n[Details]({link})\n\n## v1.0.0\n\nEarlier."
+            page, _ = release_docs.render("<!-- release --><!-- /release -->", changes, "2.0.0")
+            files = {"Cargo.toml": '[package]\nversion = "2.0.0"', "README.md": page,
+                     "GUIDE.md": "## What's new?\n## What's new?", "CHANGELOG.md": changes}
+            return release_docs.check(lambda name: files[name].encode())
+
+        check(guide + "#whats-new-1")
+        check(compare)
+        self.assertEqual(release_docs.heading_ids("~~~text\n# Hidden\n~~~\n## Visible"), {"visible"})
+        for notes in ("[Guide][g]\n\n[g]: GUIDE.md", "<http://example.org>", "[Guide](https://[broken)"):
+            with self.subTest(notes=notes), self.assertRaises(SystemExit):
+                release_docs.check_links(notes, lambda name: "", "v2.0.0", "v1.0.0")
+        for link in ("GUIDE.md", guide + "#whats-new-2", guide.replace("v2.0.0", "main"),
+                     guide.replace("GUIDE", "MISSING"), guide.replace("GUIDE", "../outside"),
+                     compare.replace("v1.", "v0."), compare.replace("v2.", "v3.")):
+            with self.subTest(link=link), self.assertRaises(SystemExit):
+                check(link)
+        with self.assertRaisesRegex(SystemExit, "subheadings"):
+            release_docs.render("<!-- release --><!-- /release -->", "## v2.0.0\nA\n## More\nB", "2.0.0")
+
     def test_documentation_links(self):
-        docs = ("README.md", "GUIDE.md", "SECURITY.md", "CONTRIBUTING.md", "packaging/RELEASING.md")
+        docs = ("README.md", "GUIDE.md", "SECURITY.md", "CONTRIBUTING.md", "packaging/RELEASING.md",
+                "CHANGELOG.md", "DISASTER_RECOVERY.md", "REMOTE_BACKUP_UX.md")
         package.check_import_references([(name, (package.APP / name).read_bytes()) for name in docs])
         for name in docs:
             path = package.APP / name
@@ -79,8 +106,7 @@ class DocumentationTests(unittest.TestCase):
                 with self.subTest(name=name, link=link):
                     self.assertTrue(target.is_file(), link)
                     if anchor:
-                        headings = re.findall(r"^#+ (.+)$", target.read_text("utf-8"), re.M)
-                        self.assertIn(anchor, [h.lower().replace(" ", "-") for h in headings])
+                        self.assertIn(anchor, release_docs.heading_ids(target.read_text("utf-8")))
         readme = (package.APP / "README.md").read_text("utf-8")
         self.assertTrue((package.APP / "assets/icon.png").is_file())
         for image in ("stats-running", "restore", "game-settings", "mod-updates"):
@@ -178,6 +204,8 @@ class PackageTests(unittest.TestCase):
     def test_tracked_review_notes_are_not_published_either(self):
         private_paths = (
             "BETA_3_PLAN.md",
+            "BETA_4_PLAN.md",
+            "BETA_10_PLAN.md",
             "FINDINGS.md",
             "MECHANICS.md",
             "mechanics.json",

@@ -49,6 +49,7 @@ struct PublicMap {
 #[derive(PartialEq, Default)]
 struct Guide {
     connected: bool,
+    host_day: Option<(NaiveDate, String)>,
     maps: Vec<PublicMap>,
     rules: String,
     joining: String,
@@ -68,11 +69,21 @@ struct Output {
 fn suspect(value: &str) -> bool {
     if value.chars().any(|c| {
         (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{034f}'
+                    | '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+            )
     }) {
         return true;
     }
     let lower = value.to_lowercase();
+    let folded: String = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
     [
         "password",
@@ -84,7 +95,15 @@ fn suspect(value: &str) -> bool {
         "authorization",
         "authkey",
         "accesskey",
+        "access_key",
+        "access-key",
         "x-api-key",
+        "client_secret",
+        "secret_key",
+        "secret-key",
+        "private_key",
+        "private-key",
+        "-----begin ",
         "ghp_",
         "github_pat_",
         "token=",
@@ -97,6 +116,9 @@ fn suspect(value: &str) -> bool {
         "pwd=",
         "://",
         "file:",
+        "javascript:",
+        "vbscript:",
+        "data:text/",
         "\\",
         "/home/",
         "/users/",
@@ -111,7 +133,7 @@ fn suspect(value: &str) -> bool {
         "discordapp.com/api",
     ]
     .iter()
-    .any(|word| lower.contains(word) || compact.contains(word))
+    .any(|word| lower.contains(word) || folded.contains(word) || compact.contains(word))
         || lower.split(|c: char| !c.is_ascii_hexdigit()).any(|s| s.len() >= 24)
         || compact.split(|c: char| !c.is_ascii_digit()).any(|s| s.len() >= 15)
         || compact
@@ -120,12 +142,14 @@ fn suspect(value: &str) -> bool {
         || lower.split_whitespace().any(|word| {
             let token = word.trim_matches(|c: char| matches!(c, ',' | '.' | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\''));
             let host = token.split([':', '/']).next().unwrap_or_default();
+            let v6_head = token.split(']').next().unwrap_or(token);
             (token.starts_with("eyj") && token.matches('.').count() == 2)
                 || token.starts_with('/')
                 || token.contains(":/")
                 || token.contains("::")
                 || token.parse::<std::net::Ipv6Addr>().is_ok()
-                || token.starts_with('-') && token.contains('=')
+                || v6_head.parse::<std::net::Ipv6Addr>().is_ok()
+                || ((token.starts_with('-') || token.starts_with('?')) && token.contains('='))
                 || host
                     .rsplit_once('.')
                     .is_some_and(|(name, suffix)| !name.is_empty() && suffix.len() >= 2 && suffix.bytes().all(|b| b.is_ascii_alphabetic()))
@@ -168,6 +192,10 @@ fn public_address(host: &str, port: u16) -> Option<String> {
 
 use crate::web::calendar::delivered;
 
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn contains_credential(config: &crate::config::Config, text: &str) -> bool {
     if text.is_empty() {
         return false;
@@ -180,27 +208,42 @@ fn contains_credential(config: &crate::config::Config, text: &str) -> bool {
             return false;
         }
         let secret = secret.to_lowercase();
-        if secret.len() < 4 {
-            return lower.split(|c: char| !c.is_alphanumeric()).any(|word| word == secret);
+        let secret_compact: String = secret.chars().filter(|c| !c.is_whitespace()).collect();
+        if secret_compact.len() < 4 {
+            return lower.split(|c: char| !c.is_alphanumeric()).any(|word| word == secret_compact);
         }
-        lower.contains(&secret) || compact.contains(&secret)
+        lower.contains(&secret) || compact.contains(&secret_compact)
     };
     [
         &config.curseforge_key,
         &config.discord_token,
+        &config.eos_client_id,
         &config.eos_client_secret,
+        &config.eos_deployment,
         &config.web_password,
     ]
     .into_iter()
     .chain(config.api_keys.iter().map(|key| &key.key))
     .chain(config.hooks.iter().map(|hook| &hook.url))
-    .chain(config.rcon_profiles.iter().map(|rcon| &rcon.password))
-    .chain(
-        config
-            .servers
-            .iter()
-            .flat_map(|s| [&s.rcon_password, &s.server_password, &s.webhook_url, &s.multihome_ip]),
-    )
+    .chain(config.rcon_profiles.iter().flat_map(|rcon| [&rcon.password, &rcon.host]))
+    .chain(config.servers.iter().flat_map(|s| {
+        [
+            &s.rcon_password,
+            &s.server_password,
+            &s.webhook_url,
+            &s.multihome_ip,
+            &s.admin_list_written,
+        ]
+    }))
+    .chain(config.servers.iter().flat_map(|s| s.admins.iter()))
+    .chain(config.servers.iter().flat_map(|s| {
+        s.pending_ini.iter().filter_map(|row| {
+            ["serverpassword", "serveradminpassword", "spectatorpassword"]
+                .iter()
+                .any(|key| row[2].trim().eq_ignore_ascii_case(key))
+                .then_some(&row[3])
+        })
+    }))
     .any(matches)
 }
 
@@ -212,8 +255,9 @@ fn collect(draft: &Draft, config: &crate::config::Config, live: &[Live], now: Da
     }
     let mut guide = Guide {
         connected: false,
-        rules: draft.rules.clone(),
-        joining: draft.joining.clone(),
+        host_day: None,
+        rules: normalize_newlines(&draft.rules),
+        joining: normalize_newlines(&draft.joining),
         show_missing: draft.unknown,
         maps: Vec::new(),
     };
@@ -222,13 +266,17 @@ fn collect(draft: &Draft, config: &crate::config::Config, live: &[Live], now: Da
         if choice.name.trim().is_empty() {
             return Err("Enter a public name for each selected map.");
         }
-        if reject(&choice.name) || crate::web::calendar::public_map(s).is_none() || reject(&s.map) {
+        if choice.name.chars().any(char::is_control)
+            || reject(&choice.name)
+            || crate::web::calendar::public_map(s).is_none()
+            || reject(&s.map)
+        {
             return Err(warning);
         }
         let mut map = PublicMap {
             name: choice.name.trim().to_string(),
             map: s.map.clone(),
-            mode: (choice.mode != 0).then(|| MODES[choice.mode]),
+            mode: MODES.get(choice.mode).copied().filter(|_| choice.mode != 0),
             ..Default::default()
         };
         if choice.include {
@@ -300,8 +348,9 @@ fn collect_connected(draft: &Draft, saved: &connected::Snapshot) -> Result<Guide
     }
     let mut guide = Guide {
         connected: true,
-        rules: draft.rules.clone(),
-        joining: draft.joining.clone(),
+        host_day: saved.clock.as_ref().map(|(at, zone)| (at.date(), zone.clone())),
+        rules: normalize_newlines(&draft.rules),
+        joining: normalize_newlines(&draft.joining),
         show_missing: draft.unknown,
         maps: vec![],
     };
@@ -311,6 +360,7 @@ fn collect_connected(draft: &Draft, saved: &connected::Snapshot) -> Result<Guide
             return Err("Enter a public name for each selected map.");
         }
         if choice.include
+            || choice.name.chars().any(char::is_control)
             || suspect(&choice.name)
             || !server.public_map
             || server.map.is_empty()
@@ -323,7 +373,7 @@ fn collect_connected(draft: &Draft, saved: &connected::Snapshot) -> Result<Guide
         let mut map = PublicMap {
             name: choice.name.trim().into(),
             map: server.map.clone(),
-            mode: (choice.mode != 0).then(|| MODES[choice.mode]),
+            mode: MODES.get(choice.mode).copied().filter(|_| choice.mode != 0),
             ..Default::default()
         };
         if draft.mods {
@@ -345,6 +395,14 @@ fn collect_connected(draft: &Draft, saved: &connected::Snapshot) -> Result<Guide
                     .push(format!("{label}, {from} until {until} (host dates, planned on launch)"));
             }
         }
+        if draft.rates.contains(&true) {
+            if let Some(at) = server.next_live_change {
+                map.events.push(format!(
+                    "Next planned live settings change at {}. New rates await confirmation.",
+                    at.format("%Y-%m-%d %H:%M %:z")
+                ));
+            }
+        }
         for (((label, _), rate), include) in RATES.into_iter().zip(server.rates).zip(draft.rates) {
             if include && (rate.is_some() || draft.unknown) {
                 map.rates.push((label, rate));
@@ -358,17 +416,24 @@ fn collect_connected(draft: &Draft, saved: &connected::Snapshot) -> Result<Guide
     Ok(guide)
 }
 
-fn still_current(app: &App, remote: Option<&connected::Snapshot>, draft: &Draft, output: &Output) -> bool {
+fn still_current_at(app: &App, remote: Option<&connected::Snapshot>, draft: &Draft, output: &Output, now: DateTime<Local>) -> bool {
+    if now.date_naive() != output.made.date_naive() || now.offset() != output.made.offset() {
+        return false;
+    }
     let Some(saved) = remote else {
         if app.on_client() {
             return false;
         }
         let config = app.engine.config();
         let live = app.engine.live();
-        return collect(draft, &config, &live, Local::now()).is_ok_and(|guide| guide == output.guide);
+        return collect(draft, &config, &live, now).is_ok_and(|guide| guide == output.guide);
     };
     connected::snapshot(app)
         .is_ok_and(|fresh| fresh.scope == saved.scope && collect_connected(draft, &fresh).is_ok_and(|g| g == output.guide))
+}
+
+fn still_current(app: &App, remote: Option<&connected::Snapshot>, draft: &Draft, output: &Output) -> bool {
+    still_current_at(app, remote, draft, output, Local::now())
 }
 
 fn html(text: &str) -> String {
@@ -381,16 +446,57 @@ fn html(text: &str) -> String {
 
 fn markdown(text: &str) -> String {
     let mut safe = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_punctuation() && ch != '@' {
-            safe.push('\\');
+    for (line_idx, raw_line) in text.split('\n').enumerate() {
+        if line_idx > 0 {
+            safe.push('\n');
         }
-        safe.push(ch);
-        if ch == '@' {
-            safe.push('\u{200b}');
+        // Prevent CommonMark indented code blocks (4+ spaces or leading tab),
+        // where backslash escapes would not be processed.
+        let trimmed = raw_line.trim_start_matches([' ', '\t']);
+        let leading = &raw_line[..raw_line.len() - trimmed.len()];
+        let line = if leading.contains('\t') || leading.len() >= 4 {
+            trimmed
+        } else {
+            raw_line
+        };
+        for ch in line.chars() {
+            if ch.is_ascii_punctuation() && ch != '@' {
+                safe.push('\\');
+            }
+            safe.push(ch);
+            if ch == '@' {
+                safe.push('\u{200b}');
+            }
         }
     }
     safe
+}
+
+fn push_atomic(out: &mut Vec<String>, current: &mut String, units: &mut usize, text: &str) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let pair = match (ch, chars.peek().copied()) {
+            ('\\', Some(next)) => {
+                chars.next();
+                Some(next)
+            }
+            ('@', Some('\u{200b}')) => {
+                chars.next();
+                Some('\u{200b}')
+            }
+            _ => None,
+        };
+        let need = ch.len_utf16() + pair.map_or(0, char::len_utf16);
+        if *units > 0 && *units + need > 2000 {
+            out.push(std::mem::take(current));
+            *units = 0;
+        }
+        current.push(ch);
+        if let Some(next) = pair {
+            current.push(next);
+        }
+        *units += need;
+    }
 }
 
 fn chunks(blocks: &[String]) -> Vec<String> {
@@ -398,17 +504,28 @@ fn chunks(blocks: &[String]) -> Vec<String> {
     let mut current = String::new();
     let mut units = 0;
     for block in blocks {
-        if units > 0 && units + block.encode_utf16().count() > 2000 {
+        let block_units = block.encode_utf16().count();
+        if units > 0 && units + block_units > 2000 {
             out.push(std::mem::take(&mut current));
             units = 0;
         }
-        for ch in block.chars() {
-            if units + ch.len_utf16() > 2000 {
+        if units + block_units <= 2000 {
+            current.push_str(block);
+            units += block_units;
+            continue;
+        }
+        for line in block.split_inclusive('\n') {
+            let line_units = line.encode_utf16().count();
+            if line_units <= 2000 && units > 0 && units + line_units > 2000 {
                 out.push(std::mem::take(&mut current));
                 units = 0;
             }
-            current.push(ch);
-            units += ch.len_utf16();
+            if units + line_units <= 2000 {
+                current.push_str(line);
+                units += line_units;
+            } else {
+                push_atomic(&mut out, &mut current, &mut units, line);
+            }
         }
     }
     if !current.is_empty() {
@@ -422,7 +539,7 @@ impl Output {
         let stamp = if guide.connected { "exporting computer time" } else { "host time" };
         let date = format!("{} ({stamp})", made.format("%Y-%m-%d %H:%M %:z"));
         let mut blocks = vec![format!("# ASA community guide\nGenerated {date}\n\n")];
-        let mut page = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>ASA community guide</title><style>body{{max-width:48rem;margin:auto;padding:2rem;font:1rem/1.6 system-ui;color:#17364a}}h2{{border-bottom:1px solid #bdcdce}}p{{white-space:pre-wrap;overflow-wrap:anywhere}}a{{color:#156358}}</style><body><h1>ASA community guide</h1><p>Generated {date}</p>");
+        let mut page = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'\"><title>ASA community guide</title><style>body{{max-width:48rem;margin:auto;padding:2rem;font:1rem/1.6 system-ui;color:#17364a}}h2{{border-bottom:1px solid #bdcdce}}p{{white-space:pre-wrap;overflow-wrap:anywhere}}a{{color:#156358}}</style><body><h1>ASA community guide</h1><p>Generated {date}</p>");
         for (title, body) in [("Rules", &guide.rules), ("How to join", &guide.joining)] {
             if !body.trim().is_empty() {
                 blocks.push(format!("## {title}\n{}\n\n", markdown(body)));
@@ -431,7 +548,7 @@ impl Output {
         }
         for map in &guide.maps {
             let location = map_name(&map.map);
-            let title = if map.name.eq_ignore_ascii_case(&location) || map.name == map.map {
+            let title = if map.name.eq_ignore_ascii_case(&location) || map.name.eq_ignore_ascii_case(&map.map) {
                 location
             } else {
                 format!("{} ({location})", map.name)
@@ -461,7 +578,7 @@ impl Output {
                 blocks.push(format!("{}\n\n", markdown(&text)));
                 page.push_str(&format!("<p>{}</p>", html(&text)));
             }
-            for &id in &map.mods {
+            for &id in map.mods.iter().filter(|&&id| id > 0) {
                 let link = mods::page_link(id, None);
                 let item = mods::MarkdownMod {
                     id,
@@ -713,11 +830,16 @@ pub(super) fn render(app: &mut App, ui: &mut Ui, index: usize, remote: Option<&c
                 if draft.maps.values().any(|c| c.include) {
                     ui.colored_label(WARN, "Public join addresses are included. Finishing the export clears them.");
                 }
-                crate::ui::theme::tick(
+                if crate::ui::theme::tick(
                     ui,
                     &mut draft.approved,
                     "I reviewed these public fields and any join addresses for this export.",
-                );
+                )
+                .changed()
+                    && !draft.approved
+                {
+                    draft.clear_review();
+                }
             });
             if draft.format == 0 {
                 for (i, block) in output.discord.iter().enumerate() {
@@ -767,12 +889,11 @@ pub(super) fn render(app: &mut App, ui: &mut Ui, index: usize, remote: Option<&c
                     draft.path = None;
                 }
                 if let Some(path) = chosen {
-                    if draft.approved
-                        && draft
-                            .saving
-                            .as_ref()
-                            .is_some_and(|(saved, kind)| *kind == draft.format && Arc::ptr_eq(&output, saved))
-                    {
+                    let matches_saved = draft
+                        .saving
+                        .take()
+                        .is_some_and(|(saved, kind)| kind == draft.format && Arc::ptr_eq(&output, &saved));
+                    if draft.approved && matches_saved {
                         if path
                             .extension()
                             .and_then(|e| e.to_str())
@@ -850,6 +971,34 @@ mod tests {
             },
         );
         draft
+    }
+
+    #[test]
+    fn connected_guide_uses_the_host_offset_and_drops_stale_transition_approval() {
+        let app = connected::tests::setup();
+        let shared = &app.client.as_ref().unwrap().session.view;
+        {
+            let mut view = crate::remote_host::lock(shared);
+            let grant = &mut view.schedule.profiles.get_mut("one").unwrap().1;
+            grant["weekClock"] = serde_json::json!({"current":36000,"periods":[[0,36000]]});
+            grant["nextLiveChange"] = serde_json::json!(1798732800_i64);
+        }
+        let saved = connected::snapshot(&app).unwrap();
+        let mut draft = Draft::default();
+        draft.maps.insert(
+            "one".into(),
+            Choice {
+                name: "Island".into(),
+                ..Default::default()
+            },
+        );
+        draft.rates[0] = true;
+        let guide = collect_connected(&draft, &saved).unwrap();
+        assert!(guide.maps[0].events.iter().any(|line| line.contains("2027-01-01 02:00 +10:00")));
+        let output = Output::new(guide, Local::now());
+        assert!(still_current(&app, Some(&saved), &draft, &output));
+        crate::remote_host::lock(shared).schedule.profiles.get_mut("one").unwrap().1["nextLiveChange"] = serde_json::Value::Null;
+        assert!(!still_current(&app, Some(&saved), &draft, &output));
     }
 
     #[test]
@@ -1040,5 +1189,423 @@ mod tests {
         assert_eq!(parts[0], blocks[0]);
         assert_eq!(parts.concat(), blocks.concat());
         assert!(parts.iter().all(|s| s.encode_utf16().count() <= 2000));
+    }
+
+    #[test]
+    fn every_private_config_and_server_field_stays_out_of_all_formats_and_cannot_be_pasted() {
+        let now = Local::now();
+        let secrets = [
+            ["Mint", "Lantern"].concat(),
+            ["Cobalt", "Harbor"].concat(),
+            ["Amber", "Spindle"].concat(),
+            ["Quartz", "Meadow"].concat(),
+            ["Velvet", "Orchard"].concat(),
+            ["Copper", "Thistle"].concat(),
+            ["Saffron", "Ledger"].concat(),
+            ["Garnet", "Canopy"].concat(),
+            ["Beryl", "Trellis"].concat(),
+            ["Onyx", "Quarry"].concat(),
+            ["Linen", "Compass"].concat(),
+            ["Cedar", "Kettle"].concat(),
+            ["Ivory", "Bramble"].concat(),
+            ["Coral", "Spire"].concat(),
+            ["Ochre", "Vesper"].concat(),
+            ["Indigo", "Ferry"].concat(),
+            ["Pewter", "Loom"].concat(),
+            ["Sable", "Cairn"].concat(),
+            ["Russet", "Anvil"].concat(),
+            ["Slate", "Beacon"].concat(),
+            ["Topaz", "Marrow"].concat(),
+            ["Willow", "Cinder"].concat(),
+            ["Juniper", "Vault"].concat(),
+            ["Flint", "Sceptre"].concat(),
+            ["Tallow", "Pillar"].concat(),
+            ["Hazel", "Tether"].concat(),
+            ["Bramble", "Chisel"].concat(),
+            ["Marble", "Goblet"].concat(),
+            ["Jasper", "Rudder"].concat(),
+            ["Maple", "Casket"].concat(),
+        ];
+        let mut custom_events = events::defaults();
+        for event in &mut custom_events {
+            event.name = secrets[19].clone();
+        }
+        let mut mod_names = BTreeMap::new();
+        mod_names.insert(1234, secrets[20].clone());
+        let server = Server {
+            name: secrets[10].clone(),
+            endpoint: secrets[11].clone(),
+            folder: format!("C:/Private/{}", secrets[12]),
+            backup_dir: format!("D:/Backups/{}", secrets[13]),
+            cluster_id: secrets[14].clone(),
+            cluster_dir: format!("E:/Cluster/{}", secrets[15]),
+            map: "TheIsland_WP".into(),
+            port: 7777,
+            rcon_port: 27020,
+            rcon_password: secrets[16].clone(),
+            server_password: secrets[17].clone(),
+            webhook_url: format!("https://discord.com/api/webhooks/1/{}", secrets[18]),
+            multihome_ip: "10.20.30.40".into(),
+            extra_args: format!("-SecretFlag={}", secrets[21]),
+            countdown_command: secrets[22].clone(),
+            shutdown_command: secrets[23].clone(),
+            broadcast_command: secrets[24].clone(),
+            motd: secrets[25].clone(),
+            session_name: secrets[26].clone(),
+            admin_list_written: format!("https://internal.local/{}", secrets[27]),
+            admins: vec![secrets[28].clone()],
+            mods: vec![1234, 9999, 7890],
+            mod_names,
+            disabled_mods: vec![9999],
+            dev_mods: vec![7890],
+            messages: vec![Message {
+                text: secrets[29].clone(),
+                ..Default::default()
+            }],
+            schedule_events: true,
+            events: custom_events,
+            dynamic_enabled: true,
+            dynamic_base: format!("XPMultiplier=2 ; {}", secrets[25]),
+            dynamic_tuning: format!("; {}", secrets[26]),
+            dynamic_profiles: vec![crate::config::DynamicProfile {
+                name: secrets[24].clone(),
+                ini: format!("XPMultiplier=3 ; {}", secrets[23]),
+                days: schedule::ALL_DAYS,
+                from: "00:00".into(),
+                to: "23:59".into(),
+                ..Default::default()
+            }],
+            pending_ini: vec![[
+                "GameUserSettings.ini".into(),
+                "ServerSettings".into(),
+                "SpectatorPassword".into(),
+                ["Pine", "Grove"].concat(),
+            ]],
+            ..Default::default()
+        };
+        let config = crate::config::Config {
+            servers: vec![server],
+            curseforge_key: secrets[0].clone(),
+            discord_token: ["Spruce", "Hollow"].concat(),
+            eos_client_id: secrets[1].clone(),
+            eos_client_secret: secrets[2].clone(),
+            eos_deployment: secrets[3].clone(),
+            web_password: secrets[4].clone(),
+            api_keys: vec![crate::config::ApiKey {
+                key: secrets[5].clone(),
+                ..Default::default()
+            }],
+            hooks: vec![crate::config::NamedHook {
+                name: secrets[6].clone(),
+                url: format!("https://hooks.example.org/{}", secrets[7]),
+                ..Default::default()
+            }],
+            rcon_profiles: vec![crate::config::RconProfile {
+                name: "admin-rcon".into(),
+                host: secrets[8].clone(),
+                port: 27020,
+                password: secrets[9].clone(),
+                ..Default::default()
+            }],
+            steamcmd_path: format!("C:/Tools/{}", secrets[6]),
+            servers_folder: format!("C:/Servers/{}", secrets[7]),
+            hide_public_ip: false,
+            ..Default::default()
+        };
+        let mut draft = Draft {
+            mods: true,
+            events: true,
+            rates: [true; 5],
+            unknown: true,
+            rules: "Be kind and build respectfully.".into(),
+            joining: "Search for Island PvE in the server browser.".into(),
+            ..Default::default()
+        };
+        draft.maps.insert(
+            secrets[11].clone(),
+            Choice {
+                name: "Island PvE".into(),
+                mode: 1,
+                ..Default::default()
+            },
+        );
+        let guide = collect(&draft, &config, &[], now).unwrap();
+        let out = Output::new(guide, now);
+        assert!(out.html.contains("default-src 'none'"));
+        assert!(out.html.contains("base-uri 'none'"));
+        assert!(out.html.contains("form-action 'none'"));
+        for text in [&out.markdown, &out.html, &out.discord.concat()] {
+            for secret in &secrets {
+                assert!(!text.contains(secret.as_str()), "leaked {secret}");
+            }
+            for hidden in ["SpruceHollow", "PineGrove", "10.20.30.40", "/9999", "/7890"] {
+                assert!(!text.contains(hidden), "leaked {hidden}");
+            }
+            assert!(text.contains("https://www.curseforge.com/projects/1234"));
+        }
+
+        // Configured credentials (including spaced/compact variants, EOS IDs, RCON host,
+        // admin IDs and queued INI passwords) are rejected in prose, public name and join host.
+        for pasted in [
+            secrets[0].as_str(),
+            secrets[1].as_str(),
+            secrets[2].as_str(),
+            secrets[3].as_str(),
+            secrets[4].as_str(),
+            secrets[5].as_str(),
+            secrets[8].as_str(),
+            secrets[9].as_str(),
+            secrets[16].as_str(),
+            secrets[17].as_str(),
+            secrets[28].as_str(),
+            "Spruce  Hollow",
+            "sprucehollow",
+            "Pine Grove",
+            "pinegrove",
+        ] {
+            let mut probe = draft.clone();
+            probe.rules = format!("Read this: {pasted}");
+            assert!(collect(&probe, &config, &[], now).is_err(), "rules accepted {pasted}");
+            let mut probe = draft.clone();
+            probe.joining = format!("Join with {pasted}");
+            assert!(collect(&probe, &config, &[], now).is_err(), "joining accepted {pasted}");
+            let mut probe = draft.clone();
+            probe.maps.get_mut(&secrets[11]).unwrap().name = pasted.into();
+            assert!(collect(&probe, &config, &[], now).is_err(), "name accepted {pasted}");
+            let mut probe = draft.clone();
+            let c = probe.maps.get_mut(&secrets[11]).unwrap();
+            c.include = true;
+            c.address = format!("{}.example.org", pasted.replace(' ', ""));
+            assert!(collect(&probe, &config, &[], now).is_err(), "address accepted {pasted}");
+        }
+    }
+
+    #[test]
+    fn discord_chunks_preserve_escapes_mentions_and_lines_at_2000_unit_boundary() {
+        let escaped_heading = format!("{}{}", "a".repeat(1999), markdown("# Fake heading"));
+        let parts = chunks(std::slice::from_ref(&escaped_heading));
+        assert_eq!(parts.concat(), escaped_heading);
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|s| s.encode_utf16().count() <= 2000));
+        assert!(!parts[0].ends_with('\\'), "escape split across chunk boundary");
+        assert!(parts[1].starts_with("\\#"), "second chunk lost heading escape: {:?}", parts[1]);
+
+        let escaped_mention = format!("{}{}", "a".repeat(1999), markdown("@everyone <@123> <@&456> <#789>"));
+        let parts = chunks(std::slice::from_ref(&escaped_mention));
+        assert_eq!(parts.concat(), escaped_mention);
+        assert!(parts.iter().all(|s| s.encode_utf16().count() <= 2000));
+        assert!(!parts[0].ends_with('@'), "mention neutralizer split across chunk boundary");
+        for part in &parts {
+            for raw in ["@everyone", "@here", "<@123>", "<@&456>", "<#789>"] {
+                assert!(!part.contains(raw), "raw mention {raw} in chunk");
+            }
+        }
+
+        let escaped_backslash = format!("{}{}", "a".repeat(1999), markdown("\\<script>"));
+        let parts = chunks(std::slice::from_ref(&escaped_backslash));
+        assert_eq!(parts.concat(), escaped_backslash);
+        assert!(!parts[0].ends_with('\\'));
+        assert!(parts[1].starts_with("\\\\\\<script\\>"));
+
+        let emoji_parts = chunks(&["🦖".repeat(1001)]);
+        assert_eq!(emoji_parts.len(), 2);
+        assert_eq!(emoji_parts[0].encode_utf16().count(), 2000);
+        assert_eq!(emoji_parts[1], "🦖");
+
+        let guide = Guide {
+            rules: format!("{} @everyone @here <img src=x onerror=alert(1)>", "Rule text. ".repeat(220)),
+            maps: vec![PublicMap {
+                name: "Island".into(),
+                map: "TheIsland_WP".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = Output::new(guide, Local::now());
+        assert!(out.discord.len() >= 2);
+        assert_eq!(out.discord.concat(), out.markdown);
+        for chunk in &out.discord {
+            assert!(chunk.encode_utf16().count() <= 2000);
+            assert!(!chunk.contains("@everyone"));
+            assert!(!chunk.contains("@here"));
+            for (at, _) in chunk.match_indices("<img") {
+                let escapes = chunk[..at].chars().rev().take_while(|&ch| ch == '\\').count();
+                assert_eq!(escapes % 2, 1, "image tag lost its Markdown escape");
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_markup_control_chars_and_code_block_injection_are_neutralized_or_rejected() {
+        let now = Local::now();
+        let config = crate::config::Config {
+            servers: vec![Server {
+                endpoint: "private-endpoint".into(),
+                port: 7777,
+                rcon_port: 27020,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut d = choice();
+        d.rules = "Line 1\r\n    # Indented code\r\t*Tabbed* \"quoted\" 'single' & <tag>".into();
+        let guide = collect(&d, &config, &[], now).unwrap();
+        assert!(!guide.rules.contains('\r'));
+        let out = Output::new(guide, now);
+        assert!(!out.markdown.contains('\r'));
+        assert!(!out.html.contains('\r'));
+        assert!(!out.markdown.contains("\n    "));
+        assert!(!out.markdown.contains("\n\t"));
+        assert!(out.markdown.contains("\\# Indented code"));
+        assert!(out.markdown.contains("\\*Tabbed\\*"));
+        assert!(out.html.contains("&quot;quoted&quot;"));
+        assert!(out.html.contains("&#39;single&#39;"));
+        assert!(out.html.contains("&amp; &lt;tag&gt;"));
+
+        // Control characters in single-line public names cannot split Markdown headings.
+        for bad_name in ["Island\n## Injected", "Island\rFake", "Island\tTab"] {
+            let mut bad = choice();
+            bad.maps.get_mut("private-endpoint").unwrap().name = bad_name.into();
+            assert!(collect(&bad, &config, &[], now).is_err(), "accepted name {bad_name:?}");
+        }
+
+        for hostile in [
+            "javascript:alert(1)",
+            "data:text/html,<b>x</b>",
+            "Bearer\tsecretvalue",
+            "Token\nsecretvalue",
+            "pass\u{00ad}word",
+            "pass\u{061c}word",
+            "?QueryPort=27015",
+            "[2001:0db8:0000:0000:0000:0000:0000:0001]:7777",
+            "client_secret=abc",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            let mut bad = choice();
+            bad.rules = hostile.into();
+            assert!(collect(&bad, &config, &[], now).is_err(), "accepted {hostile:?}");
+        }
+    }
+
+    #[test]
+    fn overnight_date_override_and_connected_host_day_invalidate_approvals() {
+        use chrono::TimeZone;
+
+        let ctx = egui::Context::default();
+        let app = crate::ui::tests::test_app(&ctx);
+        let base_day = Local::now().date_naive();
+        let morning = Local
+            .from_local_datetime(&base_day.and_hms_opt(10, 0, 0).unwrap())
+            .earliest()
+            .unwrap();
+        let endpoint = {
+            let mut config = app.engine.config();
+            config.hide_public_ip = false;
+            let s = &mut config.servers[0];
+            s.port = 7777;
+            s.rcon_port = 27020;
+            s.dynamic_enabled = true;
+            s.dynamic_profiles = vec![crate::config::DynamicProfile {
+                name: "WeekendBoost".into(),
+                days: 0,
+                ..Default::default()
+            }];
+            s.dynamic_override = "WeekendBoost".into();
+            s.dynamic_override_until = Some((morning + TimeDelta::hours(1)).timestamp());
+            s.endpoint.clone()
+        };
+        let mut local_draft = Draft {
+            rates: [true, false, false, false, false],
+            ..Default::default()
+        };
+        local_draft.maps.insert(
+            endpoint.clone(),
+            Choice {
+                name: "Island".into(),
+                mode: 1,
+                include: true,
+                address: "ark.example.org".into(),
+            },
+        );
+        let guide = {
+            let config = app.engine.config();
+            let live = app.engine.live();
+            collect(&local_draft, &config, &live, morning).unwrap()
+        };
+        assert!(guide.maps[0]
+            .events
+            .iter()
+            .any(|line| line.contains("Next planned live settings change")));
+        let output = Output::new(guide, morning);
+        assert!(still_current_at(&app, None, &local_draft, &output, morning));
+        assert!(still_current_at(&app, None, &local_draft, &output, morning + TimeDelta::minutes(5)));
+        // After the override expires, the reviewed preview is stale even on the same day.
+        assert!(!still_current_at(&app, None, &local_draft, &output, morning + TimeDelta::hours(2)));
+        // Crossing midnight invalidates approval even without events or overrides.
+        let mut plain_draft = Draft::default();
+        plain_draft.maps.insert(
+            endpoint,
+            Choice {
+                name: "Island".into(),
+                ..Default::default()
+            },
+        );
+        let plain_guide = {
+            let config = app.engine.config();
+            let live = app.engine.live();
+            collect(&plain_draft, &config, &live, morning).unwrap()
+        };
+        plain_draft.review(plain_guide, morning);
+        plain_draft.approved = true;
+        plain_draft.path = Some("asa-guide.md".into());
+        let plain_out = plain_draft.preview.clone().unwrap();
+        assert!(still_current_at(&app, None, &plain_draft, &plain_out, morning));
+        assert!(!still_current_at(
+            &app,
+            None,
+            &plain_draft,
+            &plain_out,
+            morning + TimeDelta::days(1)
+        ));
+        let next_day_guide = {
+            let config = app.engine.config();
+            let live = app.engine.live();
+            collect(&plain_draft, &config, &live, morning + TimeDelta::days(1)).unwrap()
+        };
+        plain_draft.review(next_day_guide, morning + TimeDelta::days(1));
+        assert!(!plain_draft.approved && plain_draft.path.is_none());
+
+        // Connected mode: host crossing midnight or changing zone invalidates approval even when events are unchecked.
+        let remote_app = connected::tests::setup();
+        let saved = connected::snapshot(&remote_app).unwrap();
+        let mut remote_draft = Draft::default();
+        remote_draft.maps.insert(
+            "one".into(),
+            Choice {
+                name: "Island".into(),
+                ..Default::default()
+            },
+        );
+        let remote_guide = collect_connected(&remote_draft, &saved).unwrap();
+        let remote_out = Output::new(remote_guide, morning);
+        assert!(still_current_at(&remote_app, Some(&saved), &remote_draft, &remote_out, morning));
+        let shared = &remote_app.client.as_ref().unwrap().session.view;
+        let orig_clock = crate::remote_host::lock(shared).schedule.clock.clone().unwrap();
+        // Minute tick on the same host day stays valid so multi-part Discord copy succeeds.
+        crate::remote_host::lock(shared).schedule.clock = Some((orig_clock.0 + TimeDelta::minutes(1), orig_clock.1.clone()));
+        assert!(still_current_at(&remote_app, Some(&saved), &remote_draft, &remote_out, morning));
+        // Host crossing midnight invalidates the approval.
+        crate::remote_host::lock(shared).schedule.clock = Some((orig_clock.0 + TimeDelta::days(1), orig_clock.1.clone()));
+        assert!(!still_current_at(&remote_app, Some(&saved), &remote_draft, &remote_out, morning));
+        // Host timezone/offset change also invalidates the approval.
+        crate::remote_host::lock(shared).schedule.clock = Some((orig_clock.0, "Australia/Sydney".into()));
+        assert!(!still_current_at(&remote_app, Some(&saved), &remote_draft, &remote_out, morning));
+        // Connected mode always refuses opt-in join addresses and single-line control chars.
+        let mut with_addr = remote_draft.clone();
+        with_addr.maps.get_mut("one").unwrap().include = true;
+        assert!(collect_connected(&with_addr, &saved).is_err());
+        let mut with_newline = remote_draft;
+        with_newline.maps.get_mut("one").unwrap().name = "Island\nInjected".into();
+        assert!(collect_connected(&with_newline, &saved).is_err());
     }
 }

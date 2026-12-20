@@ -7,10 +7,10 @@ use super::planner::{
 use super::*;
 use crate::remote_host::{lock, APP_SETTINGS};
 use crate::web::calendar::WeekClock;
-use chrono::{FixedOffset, NaiveDateTime};
+use chrono::{Days, FixedOffset, NaiveDateTime};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[derive(Deserialize)]
 struct Restarts {
@@ -48,12 +48,15 @@ pub(super) struct Profile {
     pub public_map: bool,
     pub rates: [Option<f64>; 5],
     cluster: String,
+    install: String,
     edit: bool,
     edit_shared: bool,
     edit_commands: bool,
     slots: Vec<(Action, u8, NaiveTime)>,
     notes: Vec<(Action, String)>,
     wipe: Option<NaiveDate>,
+    override_expiry: Option<(i64, crate::config::DynamicProfile)>,
+    pub(super) next_live_change: Option<DateTime<FixedOffset>>,
 }
 
 pub(super) struct Snapshot {
@@ -71,6 +74,33 @@ fn public_mods(group: &Value) -> Option<Vec<u64>> {
     list.mods
         .retain(|id| *id > 0 && !list.dev_mods.contains(id) && !list.disabled_mods.contains(id));
     Some(list.mods)
+}
+
+fn install_key(folder: &str) -> String {
+    let trimmed = folder.trim().trim_end_matches(['/', '\\']);
+    if trimmed.starts_with("\\\\") || trimmed.as_bytes().get(1) == Some(&b':') {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        trimmed.into()
+    }
+}
+
+fn active_override(live: &Value) -> Option<(i64, crate::config::DynamicProfile)> {
+    if live["dynamic_enabled"] != true {
+        return None;
+    }
+    let until = live["dynamic_override_until"].as_i64()?;
+    let override_id = live["dynamic_override_id"].as_str().unwrap_or_default();
+    let override_name = live["dynamic_override"].as_str().unwrap_or_default();
+    let profiles = Vec::<crate::config::DynamicProfile>::deserialize(&live["dynamic_profiles"]).ok()?;
+    let matched = profiles.into_iter().find(|p| {
+        if !override_id.is_empty() {
+            p.id == override_id
+        } else {
+            !override_name.is_empty() && p.name == override_name
+        }
+    })?;
+    Some((until, matched))
 }
 
 impl Profile {
@@ -96,29 +126,49 @@ impl Profile {
             }
         }
         if let Some(hours) = rules["restart_every_hours"].as_u64().filter(|h| *h > 0) {
+            let hours = hours.min(u64::from(TIMED_HOURS_MOST));
             self.notes
                 .push((Action::Restart, format!("After {hours} h of uptime, timer unavailable")));
         }
         let backups = &settings["backups"];
+        let settings_min = backups["settings_backup_minutes"].as_u64().map(|v| {
+            v.clamp(
+                u64::from(*crate::backup::SETTINGS_MINUTES.start()),
+                u64::from(*crate::backup::SETTINGS_MINUTES.end()),
+            )
+        });
+        let dino_min = rules["dino_wipe_minutes"]
+            .as_u64()
+            .map(|v| v.clamp(1, u64::from(schedule::DINO_WIPE_MOST)));
+        let check_min = rules["update_check_minutes"].as_u64().map(|v| {
+            if rules["auto_update"] == true && v > 0 {
+                v.clamp(60, 1440)
+            } else {
+                10
+            }
+        });
         for (action, label, minutes, enabled) in [
-            (Action::Backup, "World backup", &schedule["backupMinutes"], true),
             (
                 Action::Backup,
-                "Settings backup",
-                &backups["settings_backup_minutes"],
-                backups["settings_backup"] == true,
+                "World backup",
+                schedule["backupMinutes"].as_u64().filter(|v| *v > 0),
+                true,
             ),
-            (Action::Dinos, "Wild dinos", &rules["dino_wipe_minutes"], rules["dino_wipe"] == true),
-            (Action::Check, "Steam check", &rules["update_check_minutes"], true),
+            (Action::Backup, "Settings backup", settings_min, backups["settings_backup"] == true),
+            (Action::Dinos, "Wild dinos", dino_min, rules["dino_wipe"] == true),
+            (Action::Check, "Steam check", check_min, true),
         ] {
-            if let Some(min) = minutes.as_u64().filter(|v| enabled && *v > 0) {
+            if let Some(min) = minutes.filter(|v| enabled && *v > 0) {
                 self.notes
                     .push((action, format!("{label}, configured every {min} min, next due unknown")));
             }
         }
         if settings["live_settings"]["dynamic_enabled"] == true {
-            self.notes
-                .push((Action::Profile, "Live settings enabled, next transition unavailable".into()));
+            self.override_expiry = active_override(&settings["live_settings"]);
+            if self.next_live_change.is_none() && self.override_expiry.is_none() {
+                self.notes
+                    .push((Action::Profile, "Live settings enabled, next transition unavailable".into()));
+            }
         }
         let messages = &settings["messages"];
         if messages["pause_messages"] != false {
@@ -215,6 +265,7 @@ pub(super) fn snapshot(app: &App) -> Result<Snapshot, &'static str> {
             name: s.name.clone(),
             map: s.map.clone(),
             cluster: settings["launch_and_map"]["cluster_id"].as_str().unwrap_or_default().to_string(),
+            install: install_key(settings["identity_and_network"]["folder"].as_str().unwrap_or_default()),
             events: match rules["schedule_events"].as_bool() {
                 Some(false) => Some(vec![]),
                 Some(true) => Vec::deserialize(&rules["events"]).ok(),
@@ -239,6 +290,13 @@ pub(super) fn snapshot(app: &App) -> Result<Snapshot, &'static str> {
             wipe: grant["nextWipe"]
                 .as_str()
                 .and_then(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok()),
+            override_expiry: None,
+            next_live_change: grant["nextLiveChange"].as_i64().and_then(|ts| {
+                let (now, _) = view.schedule.clock.as_ref()?;
+                let week = week.as_ref()?;
+                let at = week.at(ts)?;
+                (at > week.sample(*now)? && at.date_naive() < now.date().checked_add_days(Days::new(7))?).then_some(at)
+            }),
         };
         scope = scope.with((&s.id, &s.map, profile.edit, profile.edit_shared, profile.edit_commands));
         if let Some(left) = view.countdowns.get(&s.id) {
@@ -276,9 +334,11 @@ struct Filters {
 struct Entry {
     target: usize,
     action: Action,
+    start: Option<DateTime<FixedOffset>>,
     at: Option<DateTime<FixedOffset>>,
     until: Option<NaiveDate>,
     detail: String,
+    conflict: bool,
 }
 
 impl Snapshot {
@@ -299,17 +359,19 @@ impl Snapshot {
     fn entries(&self) -> Vec<Entry> {
         let mut rows = vec![];
         for (target, p) in self.maps.iter().enumerate() {
-            let mut add = |action, at, detail| {
+            let mut add = |action, start, at, detail| {
                 rows.push(Entry {
                     target,
                     action,
+                    start,
                     at,
                     until: None,
                     detail,
+                    conflict: false,
                 })
             };
             for (action, note) in &p.notes {
-                add(*action, None, note.clone());
+                add(*action, None, None, note.clone());
             }
             let Some((now, _)) = &self.clock else {
                 for (action, mask, time) in &p.slots {
@@ -320,7 +382,7 @@ impl Snapshot {
                         .collect::<Vec<_>>()
                         .join(", ");
                     if !days.is_empty() {
-                        add(*action, None, format!("{days} at {} host time", time.format("%H:%M")));
+                        add(*action, None, None, format!("{days} at {} host time", time.format("%H:%M")));
                     }
                 }
                 continue;
@@ -333,8 +395,9 @@ impl Snapshot {
                 Some(w) => w.resolve(wall),
                 None => Some(wall.and_utc().fixed_offset()),
             };
+            let end_day = now.date().checked_add_days(Days::new(7)).unwrap_or(now.date());
+            let mut restarts = std::collections::BTreeSet::new();
             for day in now.date().iter_days().take(7) {
-                let mut restarts = std::collections::BTreeSet::new();
                 for &(action, mask, time) in &p.slots {
                     let Some(at) = resolve(day.and_time(time)) else { continue };
                     if !schedule::allowed(day.weekday(), mask) {
@@ -348,37 +411,104 @@ impl Snapshot {
                     if at <= sample {
                         continue;
                     }
-                    let detail = if action == Action::Restart {
+                    let (start, detail) = if action == Action::Restart {
                         match self.countdown.map(schedule::round_countdown) {
-                            None => "Countdown unknown".into(),
-                            Some(0) => "No countdown".into(),
+                            None => (at, "Countdown unknown".into()),
+                            Some(0) => (at, "No countdown".into()),
                             Some(n) => week.and_then(|w| w.at(at.timestamp() - i64::from(n) * 60)).map_or_else(
-                                || format!("Configured countdown {n} min"),
-                                |start| format!("Planned countdown from {}", start.format("%a %d %H:%M %:z")),
+                                || (at, format!("Configured countdown {n} min")),
+                                |begin| (begin, format!("Planned countdown from {}", begin.format("%a %d %H:%M %:z"))),
                             ),
                         }
                     } else if self.shared == Some(true) {
-                        "Shared, if running".into()
+                        (at, "Shared, if running".into())
                     } else {
-                        "Server, if running".into()
+                        (at, "Server, if running".into())
                     };
-                    add(action, Some(at), detail);
+                    add(action, Some(start.max(sample)), Some(at), detail);
                 }
-                if let Some(at) = restarts.iter().copied().find(|at| *at > sample && Some(day) == p.wipe) {
-                    add(Action::Wipe, Some(at), "Only if the scheduled restart runs".into());
+            }
+            if let Some(at) = restarts.iter().copied().find(|at| *at > sample && Some(at.date_naive()) == p.wipe) {
+                add(Action::Wipe, Some(at), Some(at), "Only if the scheduled restart runs".into());
+            }
+            if let Some(at) = p
+                .next_live_change
+                .filter(|t| p.override_expiry.as_ref().is_none_or(|(ts, _)| *ts != t.timestamp()))
+            {
+                add(Action::Profile, Some(at), Some(at), "Next planned live settings change".into());
+            }
+            if let Some((ts, ref profile)) = p.override_expiry {
+                if let Some(expiry) = week.and_then(|w| w.at(ts)).filter(|at| *at > sample && at.date_naive() < end_day) {
+                    let finished_by_expiry = profile.kind == crate::dynamic::KIND_ONE_OFF
+                        && profile.delete_when_done
+                        && !profile.paused
+                        && profile.start_date.trim().len() == 10
+                        && profile.end_date.trim().len() == 10
+                        && NaiveDate::parse_from_str(profile.start_date.trim(), "%Y-%m-%d")
+                            .ok()
+                            .zip(NaiveTime::parse_from_str(profile.from.trim(), "%H:%M").ok())
+                            .zip(
+                                NaiveDate::parse_from_str(profile.end_date.trim(), "%Y-%m-%d")
+                                    .ok()
+                                    .zip(NaiveTime::parse_from_str(profile.to.trim(), "%H:%M").ok()),
+                            )
+                            .is_some_and(|((sd, st), (ed, et))| {
+                                let start = sd.and_time(st);
+                                let stop = ed.and_time(et);
+                                stop > start && stop <= expiry.naive_local()
+                            });
+                    if !finished_by_expiry {
+                        add(
+                            Action::Profile,
+                            Some(expiry),
+                            Some(expiry),
+                            "Temporary override expires, schedule resumes".into(),
+                        );
+                    }
                 }
             }
             for (from, until, event) in planner::season_days(p.events.as_deref().unwrap_or_default(), now.date()) {
+                let at = resolve(from.and_time(NaiveTime::MIN));
                 rows.push(Entry {
                     target,
                     action: Action::Yearly,
-                    at: resolve(from.and_time(NaiveTime::MIN)),
+                    start: at,
+                    at,
                     until: Some(until),
                     detail: format!("{}, until {until}, applies on launch", event.name),
+                    conflict: false,
                 });
             }
         }
-        rows.sort_by_key(|r| (r.at.is_none(), r.at));
+        rows.sort_by_key(|r| (r.at.is_none(), r.at, r.action != Action::Restart));
+        #[derive(PartialEq, Eq, Hash)]
+        enum InstallKey<'a> {
+            Install(&'a str),
+            Target(usize),
+        }
+        let mut order: Vec<usize> = (0..rows.len())
+            .filter(|&i| rows[i].at.is_some() && matches!(rows[i].action, Action::Restart | Action::Command | Action::Message))
+            .collect();
+        order.sort_by_key(|&i| (rows[i].start.or(rows[i].at), rows[i].action != Action::Restart));
+        let mut latest = HashMap::<InstallKey<'_>, usize>::new();
+        for i in order {
+            let Some(end) = rows[i].at else { continue };
+            let (action, target_idx, start) = (rows[i].action, rows[i].target, rows[i].start.unwrap_or(end));
+            let p = &self.maps[target_idx];
+            let key = if !p.install.is_empty() {
+                InstallKey::Install(&p.install)
+            } else {
+                InstallKey::Target(target_idx)
+            };
+            let previous = latest.get(&key).copied();
+            if action == Action::Restart && previous.is_none_or(|j| rows[j].at.is_none_or(|at| at <= end)) {
+                latest.insert(key, i);
+            }
+            if let Some(j) = previous.filter(|j| rows[*j].at.is_some_and(|at| at >= start)) {
+                rows[i].conflict = true;
+                rows[j].conflict = true;
+            }
+        }
         rows
     }
 }
@@ -576,7 +706,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, index: usize) {
                         map: &p.map,
                         cluster: &p.cluster,
                         detail: &row.detail,
-                        conflict: None,
+                        conflict: row
+                            .conflict
+                            .then_some("Overlaps a restart on this installation. Execution order and downtime are uncertain."),
                         edit_denial: saved.edit_denial(p, row.action),
                     };
                     if schedule_row(ui, &display) {
@@ -861,5 +993,138 @@ pub(super) mod tests {
         assert!(clockless.text.contains("Host clock unavailable"), "{}", clockless.text);
         assert!(clockless.text.contains("Recurring rules"), "{}", clockless.text);
         assert!(!clockless.text.contains("All 7 days"), "{}", clockless.text);
+    }
+
+    #[test]
+    fn connected_calendar_detects_shared_install_conflicts_and_clamps_intervals() {
+        let mut saved = snapshot(&setup()).unwrap();
+        let day = NaiveDate::from_ymd_opt(2028, 2, 28).unwrap();
+        saved.clock = Some((day.and_hms_opt(12, 0, 0).unwrap(), "UTC".into()));
+        saved.week = Some(serde_json::from_value(json!({"current":0,"periods":[[0,0]]})).unwrap());
+        saved.countdown = Some(15);
+        saved.maps[0].install = install_key("C:/Shared/ASA/");
+        saved.maps[0].wipe = Some(NaiveDate::from_ymd_opt(2028, 2, 29).unwrap());
+        saved.maps[0].slots = vec![(Action::Restart, 127, NaiveTime::from_hms_opt(4, 0, 0).unwrap())];
+        let sibling = Profile {
+            id: "two".into(),
+            name: "Sibling".into(),
+            map: "ScorchedEarth_WP".into(),
+            events: Some(vec![]),
+            mods: Some(vec![]),
+            public_map: true,
+            rates: [None; 5],
+            cluster: String::new(),
+            install: install_key("c:\\shared\\asa"),
+            edit: false,
+            edit_shared: false,
+            edit_commands: false,
+            slots: vec![(Action::Restart, 127, NaiveTime::from_hms_opt(4, 10, 0).unwrap())],
+            notes: vec![],
+            wipe: None,
+            override_expiry: None,
+            next_live_change: None,
+        };
+        saved.maps.push(sibling);
+        let rows = saved.entries();
+        assert!(rows.iter().any(|r| r.target == 0 && r.action == Action::Restart && r.conflict));
+        assert!(rows.iter().any(|r| r.target == 1 && r.action == Action::Restart && r.conflict));
+        let wipe = rows.iter().find(|r| r.action == Action::Wipe).unwrap();
+        assert_eq!(wipe.at.unwrap().format("%Y-%m-%d %H:%M").to_string(), "2028-02-29 04:00");
+
+        // Clamped scheduler intervals: auto_update=false uses 10 min, uptime clamps at 24 h.
+        let mut profile = Profile {
+            id: "three".into(),
+            name: "Rules".into(),
+            map: "TheIsland_WP".into(),
+            events: None,
+            mods: None,
+            public_map: true,
+            rates: [None; 5],
+            cluster: String::new(),
+            install: String::new(),
+            edit: false,
+            edit_shared: false,
+            edit_commands: false,
+            slots: vec![],
+            notes: vec![],
+            wipe: None,
+            override_expiry: None,
+            next_live_change: None,
+        };
+        profile.read_slots(
+            &json!({
+                "schedule": {
+                    "restart_enabled": false,
+                    "restart_every_hours": 48,
+                    "dino_wipe": true,
+                    "dino_wipe_minutes": 0,
+                    "auto_update": false,
+                    "update_check_minutes": 180
+                },
+                "backups": {
+                    "settings_backup": true,
+                    "settings_backup_minutes": 1
+                },
+                "live_settings": { "dynamic_enabled": false },
+                "messages": { "pause_messages": true }
+            }),
+            &json!({ "backupMinutes": 30 }),
+            Some(false),
+            &Value::Null,
+        );
+        assert!(profile.notes.iter().any(|(_, n)| n.contains("After 24 h of uptime")));
+        assert!(profile
+            .notes
+            .iter()
+            .any(|(_, n)| n.contains("Steam check, configured every 10 min")));
+        assert!(profile
+            .notes
+            .iter()
+            .any(|(_, n)| n.contains("Settings backup, configured every 5 min")));
+        assert!(profile.notes.iter().any(|(_, n)| n.contains("Wild dinos, configured every 1 min")));
+    }
+
+    #[test]
+    fn connected_override_expiry_uses_host_clock_and_skips_finished_one_off() {
+        let mut saved = snapshot(&setup()).unwrap();
+        let day = NaiveDate::from_ymd_opt(2027, 1, 9).unwrap();
+        let sample = day.and_hms_opt(12, 0, 0).unwrap();
+        let expiry_ts = day.and_hms_opt(13, 30, 0).unwrap().and_utc().timestamp();
+        saved.clock = Some((sample, "UTC".into()));
+        saved.week = Some(serde_json::from_value(json!({"current":0,"periods":[[0,0]]})).unwrap());
+        saved.maps[0].override_expiry = Some((
+            expiry_ts,
+            crate::config::DynamicProfile {
+                id: "ov-1".into(),
+                name: "Weekend".into(),
+                ..Default::default()
+            },
+        ));
+        let rows = saved.entries();
+        let expiry = rows
+            .iter()
+            .find(|r| r.action == Action::Profile && r.detail.contains("Temporary override expires"))
+            .unwrap();
+        assert_eq!(expiry.at.unwrap().format("%Y-%m-%d %H:%M").to_string(), "2027-01-09 13:30");
+
+        // A one-off profile with delete_when_done that already ended before expiry does not emit expiry.
+        saved.maps[0].override_expiry = Some((
+            expiry_ts,
+            crate::config::DynamicProfile {
+                id: "ov-2".into(),
+                name: "DoneOnce".into(),
+                kind: crate::dynamic::KIND_ONE_OFF,
+                delete_when_done: true,
+                start_date: "2027-01-09".into(),
+                end_date: "2027-01-09".into(),
+                from: "10:00".into(),
+                to: "11:00".into(),
+                ..Default::default()
+            },
+        ));
+        let rows = saved.entries();
+        assert!(!rows
+            .iter()
+            .any(|r| r.action == Action::Profile && r.detail.contains("Temporary override expires")));
     }
 }

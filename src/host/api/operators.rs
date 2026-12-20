@@ -22,6 +22,12 @@ static ACTIVITY: Mutex<Activity> = Mutex::new(Activity { file: None, until: None
 pub(super) enum Set {
     Read,
     Operate,
+    BackupList,
+    BackupDownload,
+    BackupVerify,
+    BackupRestore,
+    BackupPrune,
+    BackupWipe,
     Configure,
     Files,
     Credentials,
@@ -110,6 +116,10 @@ impl Key {
 
     pub(crate) fn reads(&self) -> bool {
         self.allows(Set::Read)
+    }
+
+    pub(crate) fn downloads_backups(&self) -> bool {
+        self.allows(Set::BackupDownload)
     }
 
     pub(crate) fn operates(&self) -> bool {
@@ -378,6 +388,10 @@ pub(super) fn rotate(
 }
 
 impl KeyBinding {
+    pub(super) fn bind_ticket(&self, mac: &mut ring::hmac::Context) {
+        mac.update(self.sha256.as_bytes());
+    }
+
     pub(super) fn verify(&self, dir: &Path, required: &[Set], now: DateTime<Utc>) -> bool {
         let Ok(Some(store)) = load(dir, true) else {
             return false;

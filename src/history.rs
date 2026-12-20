@@ -142,6 +142,7 @@ pub(crate) struct Chart {
     pub step: i64,
     pub points: Vec<Point>,
     pub samples: u64,
+    /// The highest of the samples, taken a minute apart: a shorter rise between two of them isn't seen.
     pub peak: [f64; 3],
     pub average: [f64; 3],
     /// The newest sample in the range.
@@ -163,8 +164,12 @@ impl Chart {
             && self.markers.len() <= 501
             && self.markers.iter().all(|m| {
                 (self.to - seconds..=self.to).contains(&m.at)
-                    && m.burst
-                        .is_none_or(|(first, count)| (2..=12000).contains(&count) && (self.to - seconds..=m.at).contains(&first))
+                    && m.burst.is_none_or(|(first, count)| {
+                        matches!(m.kind, Kind::Unresponsive | Kind::BackupIncomplete | Kind::UnexpectedExit)
+                            && (2..=12000).contains(&count)
+                            && (self.to - seconds..=m.at).contains(&first)
+                    })
+                    && (m.kind != Kind::PlayerPeak || self.peak[0] > 0.0)
                     && m.duration.is_none_or(|s| m.kind == Kind::Ready && s <= KEEP_FOR as u64)
             })
             && self.markers.windows(2).all(|pair| pair[0].at >= pair[1].at)
@@ -229,6 +234,8 @@ pub(crate) struct History {
     failing: AtomicBool,
     /// The file has reached its size cap this run, which was logged once.
     full: AtomicBool,
+    // Serialise the minute pass and the exit flush, including queue drain and retry.
+    writer: Mutex<()>,
     store: Mutex<Store>,
     /// Where readers find the file, apart from the writer's lock.
     path: Mutex<Option<PathBuf>>,
@@ -288,13 +295,22 @@ impl History {
         !self.failing.load(Ordering::Acquire) && !lock(&self.forget).is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn record(&self, at: i64, samples: &[(String, Sample)]) {
+        self.record_configured(at, samples, || |_| true);
+    }
+
     /// Writes the samples taken at `at` (Unix seconds), deletes the history of removed servers and trims
     /// what is too old or too much, a bounded step at a time. A failure is logged once and never passed on.
-    pub(crate) fn record(&self, at: i64, samples: &[(String, Sample)]) {
+    pub(crate) fn record_configured<F: Fn(&str) -> bool>(&self, at: i64, samples: &[(String, Sample)], configured: impl FnOnce() -> F) {
+        let _writer = lock(&self.writer);
         let forget = std::mem::take(&mut *lock(&self.forget));
-        let samples: Vec<_> = samples.iter().filter(|(id, _)| !forget.contains(id)).collect();
         let mut pending = std::mem::take(&mut *lock(&self.pending));
-        pending.retain(|(endpoint, _)| !forget.contains(endpoint));
+        // Take membership after draining, so events from a new profile cannot be filtered by an older snapshot.
+        let present = configured();
+        let samples: Vec<_> = samples.iter().filter(|(id, _)| !forget.contains(id) && present(id)).collect();
+        // A worker may report its result after the last deletion pass already finished.
+        pending.retain(|(endpoint, _)| !forget.contains(endpoint) && present(endpoint));
         if samples.is_empty() && forget.is_empty() && pending.is_empty() {
             return;
         }
@@ -510,13 +526,7 @@ fn make_room(tx: &Connection) -> rusqlite::Result<bool> {
     if used * 10 < most * 9 {
         return Ok(false);
     }
-    tx.execute(
-        "DELETE FROM markers WHERE rowid IN (SELECT rowid FROM markers ORDER BY at LIMIT ?1)",
-        [STEP],
-    )?;
-    if (pages("page_count")? - pages("freelist_count")?) * 10 < most * 9 {
-        return Ok(false);
-    }
+    // Events aren't given up for samples: they keep to their own count and age, and are small beside them.
     let ids: Vec<i64> = tx
         .prepare_cached("SELECT id FROM servers")?
         .query_map([], |row| row.get(0))?

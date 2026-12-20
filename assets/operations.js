@@ -44,12 +44,15 @@ function operationDetails(id) {
   async function read(root, path, body, host = false) {
     if (!selected(root) || listStale) throw Error('Refresh the server list first.');
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), FETCH_LIMIT);
+    const timeout = setTimeout(() => controller.abort(), path.endsWith("/backups/download") ? 60000 : FETCH_LIMIT);
     try {
       const r = await api(path, controller.signal, body, host);
       if (!selected(root)) throw Error('Selection changed.');
       if (r.status === 401) { signOut('Access refused. Connect again.'); throw Error('Session ended.'); }
-      if (r.status === 409) throw Error('Settings changed. Refresh and review again before applying.');
+      if (r.status === 409 && path.endsWith('/backups/download')) throw Error('The archive changed or the selection expired. Refresh and choose it again.');
+      if (r.status === 409) throw Error(path.includes('/backups/restore/')
+        ? 'Recovery evidence changed. Test the archive and scan again.'
+        : 'Settings changed. Refresh and review again before applying.');
       if (!r.ok) throw Object.assign(Error(r.status === 403 ? 'This action requires additional host permissions.' : 'The host refused this request. Refresh and check the server state.'), {status:r.status});
       const data = await r.json();
       if (!selected(root) || listStale) throw Error('Refresh the server list first.');
@@ -86,7 +89,12 @@ function operationDetails(id) {
         const report = await read(notes, 'profiles/' + encodeURIComponent(key) + '/stats/mod-requirements', undefined, true);
         if (report.profileId !== key) throw Error('Server changed.');
         notes.replaceChildren();
-        for (const note of report.notes) add(notes, 'p', note);
+        for (const [index, note] of report.notes.entries()) {
+          const finding = report.findings?.[index];
+          const severity = finding?.message === note ? finding.severity : '';
+          const prefix = severity === 'problem' ? 'Problem · ' : severity === 'warning' ? 'Warning · ' : '';
+          add(notes, prefix ? 'strong' : 'p', prefix + note);
+        }
       });
     }
     button(root, data.holdEmptyMods ? 'Turn off hold' : 'Hold starts on empty mod list', async () => {
@@ -117,6 +125,8 @@ function operationDetails(id) {
       if (watchOnly) return;
       const host = await read(review, path + '?file=' + file, undefined, true);
       checkTarget();
+      if ('installationRevision' in host && !/^[0-9a-f]{64}$/.test(host.installationRevision))
+        throw Error('The host could not identify this installation. Check the server folder before editing.');
       const current = host.file;
       if (!host.hostId || host.profileId !== key || !current?.revision || typeof current.content !== 'string' ||
           (file === 'gus' && !current.content.trim())) throw Error('Cannot review this settings file.');
@@ -151,13 +161,15 @@ function operationDetails(id) {
         checkTarget();
         if (validate) {
           const latest = await read(review, path + '?file=' + file, undefined, true);
-          if (latest.hostId !== host.hostId || latest.profileId !== key || latest.file?.revision !== current.revision)
+          if (latest.hostId !== host.hostId || latest.profileId !== key || latest.file?.revision !== current.revision ||
+              latest.installationRevision !== host.installationRevision)
             throw Error('Settings changed. Reload the breeding rates and compare again.');
           await validate(latest.file, latest.hostId);
           checkTarget();
         }
         const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
         await read(review, path, {hostId:host.hostId, requestId, file, baseRevision:current.revision,
+          installationRevision:host.installationRevision,
           edits:rows.map(({key,value}) => ({section,key,value}))}, true);
         review.textContent = 'Changes submitted. Refresh to check the next launch.';
       });
@@ -203,6 +215,126 @@ function operationDetails(id) {
     }
   }
 
+  // A shared review is an explicit host operation. It never sends a whole INI or a private exception list.
+  function sharing(root, key, other, rows, mods, valid) {
+    const allowed = () => !watchOnly || operatorStandards;
+    if (!allowed()) return;
+    const panel = add(root, 'div', '');
+    const path = 'profiles/' + encodeURIComponent(key) + '/standard';
+    const check = () => {
+      if (!valid() || !allowed() || !selected(panel)) throw Error('The comparison changed. Compare again.');
+    };
+    const current = mods.map(list => Array.isArray(list) && list.every(m => Number.isSafeInteger(m.id) && m.id > 0)
+      ? list.map(m => ({id:m.id,passive:!!m.passive,dev:!!m.dev})) : null);
+    button(panel, 'Review shared cluster standard', async () => {
+      check();
+      const data = await read(panel, path, undefined, true);
+      check();
+      if (data.profileId !== key || !data.hostId || !/^[a-f0-9]{64}$/.test(data.revision) || !Number.isSafeInteger(data.version))
+        throw Error('Unavailable standard. Compare again.');
+      panel.replaceChildren();
+      if (!Array.isArray(data.members) || ![key,other].every(id => data.members.includes(id))) {
+        add(panel,'p','Choose two servers in the same cluster folder to review shared differences.');
+        return;
+      }
+      const catalogue = new Map(data.catalogue.map(([file,section,name,kind]) => [
+        (file === 0 ? 'game' : 'gus') + ' [' + section + '] ' + name, kind]));
+      function scalar(field, raw) {
+        if (raw == null) return null;
+        const kind = catalogue.get(field);
+        if (kind === 'bool') return /^(true|1|yes)$/i.test(raw) ? 'True' : /^(false|0|no)$/i.test(raw) ? 'False' : null;
+        if (kind !== 'float' && kind !== 'int') return null;
+        if (kind === 'int' && (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))) return null;
+        const value = Number(raw);
+        if (!Number.isFinite(value) || /e/i.test(String(value))) return null;
+        return Object.is(value,-0) ? '-0' : String(value);
+      }
+      const fields = [], differences = [];
+      for (const [field, raw] of rows[0]) {
+        const a = scalar(field,raw);
+        if (a == null) continue;
+        const [file, section, name] = field.split(' ');
+        const k = {file:file === 'game' ? 0 : 1, section:section.slice(1,-1), name};
+        fields.push([k,a]);
+        const b = scalar(field,rows[1].get(field));
+        if (b != null && a !== b) differences.push({reference:key,target:other,key:k,values:[[a],[b]]});
+      }
+      add(panel, 'strong', 'Shared cluster standard · version ' + data.version);
+      if (!data.standard) add(panel, 'p', 'No shared standard for this cluster.');
+      for (const [k,v] of data.standard?.fields ?? []) {
+        const field = (k.file === 0 ? 'game' : 'gus') + ' [' + k.section + '] ' + k.name;
+        add(panel, 'p', k.name + ' · standard ' + v + ' · reference ' + (rows[0].get(field) ?? 'Unknown') +
+          ' · target ' + (rows[1].get(field) ?? 'Unknown'));
+      }
+      if (data.standard?.mods) add(panel, 'p', 'Standard mod order · ' + showMods(data.standard.mods));
+      const accepted = [];
+      const describe = (kind,e) => (kind === 'Mods' ? e.values.map(showMods).join(' → ') :
+        e.key.name + ' ' + e.values[0][0] + ' → ' + e.values[1][0]);
+      if (current.every(Boolean) && showMods(current[0]) !== showMods(current[1]))
+        differences.push({reference:key,target:other,values:current});
+      for (const [kind,list] of [['Setting',data.settingExceptions],['Mods',data.modExceptions]]) {
+        for (const stored of list ?? []) {
+          const reverse = stored.reference === other && stored.target === key;
+          if (!reverse && !(stored.reference === key && stored.target === other)) continue;
+          const e = reverse ? {...stored,values:[...stored.values].reverse()} : stored;
+          const at = differences.findIndex(d => (kind === 'Mods' ? !d.key &&
+            d.values.every((mods,i) => showMods(mods) === showMods(e.values[i])) :
+            d.key && ['file','section','name'].every(k => d.key[k] === e.key[k]) &&
+            JSON.stringify(d.values) === JSON.stringify(e.values)));
+          const label = describe(kind,e);
+          add(panel,'p',(at < 0 ? 'Saved exception (values changed or unavailable) · ' : 'Accepted difference · ') + label);
+          if (at >= 0) differences.splice(at,1);
+          accepted.push([kind,stored,label]);
+        }
+      }
+      if (data.writable !== true) { add(panel,'p','Read only. Sharing requires control of this cluster.'); return; }
+      const approval = document.createElement('div');
+      let saving = false;
+      function propose(label, action, payload, detail) {
+        button(panel, label, () => {
+          check();
+          if (saving) return;
+          approval.replaceChildren();
+          add(approval, 'p', detail + ' This changes the shared review for other operators. No settings are written.');
+          button(approval, 'Cancel', () => { if (!saving) approval.replaceChildren(); });
+          button(approval, 'Confirm sharing', async () => {
+            check();
+            const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
+            if (saving) return;
+            saving = true;
+            let saved;
+            try {
+              saved = await read(approval,path,{hostId:data.hostId,requestId,baseRevision:data.revision,action,...payload},true);
+            } catch (err) {
+              if (selected(panel)) {
+                panel.replaceChildren();
+                add(panel,'p',err.message + ' Compare again to reload the shared review.');
+              }
+              return;
+            }
+            check();
+            panel.replaceChildren();
+            if (saved.hostId !== data.hostId || saved.profileId !== key || saved.version !== data.version+1) {
+              add(panel,'p','Shared result unconfirmed. Compare again.');
+              return;
+            }
+            add(panel,'p','Shared version ' + saved.version + ' saved. Compare again to refresh.');
+          });
+        });
+      }
+      if (fields.length || current[0]) propose('Publish reference as standard', 'publish', {standard:{fields,mods:current[0]}},
+        'Replace the standard and clear shared exceptions with these reference values · ' +
+        fields.map(([k,v]) => k.name + '=' + v).join(', ') + (current[0] ? ' · Mods ' + showMods(current[0]) : ''));
+      for (const [kind,exception,label] of accepted)
+        propose('Reopen shared difference · ' + label,'forget' + kind,{exception},'Reopen ' + label + '.');
+      for (const exception of differences) {
+        const kind = exception.key ? 'Setting' : 'Mods';
+        const label = describe(kind,exception);
+        propose('Share accepted difference · ' + label,'accept' + kind,{exception},'Accept ' + label + '.');
+      }
+      panel.append(approval);
+    });
+  }
   async function compare(key, root) {
     const choose = add(root, 'select', '');
     choose.setAttribute('aria-label', 'Compare with server');
@@ -215,10 +347,13 @@ function operationDetails(id) {
       const other = choose.value;
       const request = document.createElement('div');
       result.replaceChildren(request);
-      const names = new Map();
-      const rows = await Promise.all([key, other].map(async item => {
+      const names = new Map(), mods = [];
+      const source = cards.get(key), target = cards.get(other);
+      const valid = () => choose.value === other && !!target && cards.get(key) === source && cards.get(other) === target;
+      const rows = await Promise.all([key, other].map(async (item, index) => {
         const data = await read(request, profile(item, 'startup'));
         if (data.id !== item) throw Error('Server changed.');
+        mods[index] = data.nextMods;
         const row = new Map([['Mod load order', showMods(data.nextMods)]]);
         for (const file of ['game', 'gus']) {
           const ini = await read(request, profile(item, 'settings?file=' + file));
@@ -237,7 +372,8 @@ function operationDetails(id) {
         }
         return row;
       }));
-      if (!selected(request) || choose.value !== other || !cards.has(other)) return;
+      if (!selected(request) || !valid()) return;
+      sharing(request, key, other, rows, mods, valid);
       add(request, 'p', 'Selected numeric rates, rules and mods · ' + cards.get(key).serverName + ' → ' + cards.get(other).serverName);
       let count = 0;
       for (const field of new Set([...rows[0].keys(), ...rows[1].keys()])) {
@@ -264,6 +400,63 @@ function operationDetails(id) {
     root.append(result);
   }
 
+  function reviewSurvivor(root, copy, hostId, eos, incident, changed, rescan) {
+    const endpoint = copy.profileId, target = cards.get(endpoint);
+    const valid = () => !watchOnly && !changed() && cards.get(endpoint) === target &&
+      selected(root) && !listStale && target.snapshot.state === 'Stopped';
+    if (!target || !valid() || !/^[0-9a-f]{64}$/.test(copy.recoveryRevision) ||
+        copy.entryName?.toLowerCase() !== eos + '.arkprofile' || !/^[0-9a-f]{8}$/.test(copy.profileCrc32)) return;
+    const panel = add(root, 'div', '');
+    const path = 'profiles/' + encodeURIComponent(endpoint) + '/backups/restore/';
+    button(panel, 'Review recovery on host', async () => {
+      if (!valid()) throw Error('Server state changed. Scan again.');
+      const reply = await read(panel, path + 'preview', {hostId, scope:'survivor', backupFileName:copy.archiveName,
+        file:copy.entryName, recoveryRevision:copy.recoveryRevision}, true);
+      const plan = reply.plan, t = plan?.targets;
+      if (!valid() || reply.hostId !== hostId || plan?.host !== hostId || !plan.id ||
+          plan.operation !== 'backup_restore' || t?.scope !== 'survivor' || t.profileId !== endpoint ||
+          t.map !== copy.map || t.ownerEndpoint !== endpoint || t.backupFileName !== copy.archiveName ||
+          t.file !== copy.entryName || t.profileCrc32 !== copy.profileCrc32 || t.recoveryRevision !== copy.recoveryRevision ||
+          t.allowOtherOwner !== false || t.matchedFiles?.length !== 1 || t.matchedFiles[0] !== copy.entryName ||
+          typeof t.replacesProfile !== 'boolean') throw Error('Recovery details changed. Scan again.');
+      panel.replaceChildren();
+      const summary = (t.replacesProfile ? 'Replace ' : 'Create ') + t.file + ' on ' + target.serverName + ' · ' + t.map;
+      add(panel, 'strong', summary);
+      add(panel, 'p', t.backupFileName + ' · CRC32 ' + t.profileCrc32 + (incident ? ' · Transfer ' + incident : ''));
+      for (const warning of plan.warnings) add(panel, 'p', warning);
+      button(panel, 'Cancel review', () => root.replaceChildren());
+      button(panel, 'Restore this survivor', async () => {
+        if (!valid()) throw Error('Server state changed. Scan again.');
+        if (!confirm(summary + '?\nOnly this profile will change. Keep affected maps stopped. Undo requires an unchanged survivor.')) return;
+        const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+        root.replaceChildren();
+        const status = add(root, 'p', 'Submitting recovery. Check the host job before retrying.');
+        try {
+          const job = await read(status, path + 'execute', {hostId, requestId, planId:plan.id}, true);
+          if (job.hostId !== hostId || !job.jobId || changed()) throw Error('Host or server changed.');
+          status.textContent = 'Recovery submitted. Checking job ' + job.jobId + ' on the host.';
+          for (let i = 0; i < 60; ++i) {
+            if (i) await new Promise(resolve => setTimeout(resolve, 2000));
+            if (!selected(status) || watchOnly || changed()) return;
+            const result = await read(status, 'jobs/' + encodeURIComponent(job.jobId), undefined, true);
+            const current = result.job;
+            if (changed() || result.hostId !== hostId || current?.hostId !== hostId || current.id !== job.jobId)
+              throw Error('Recovery job changed.');
+            if (current.state === 'succeeded') {
+              status.textContent = 'Recovery completed. Checking survivor records again…';
+              await rescan();
+              return;
+            }
+            if (current.state !== 'accepted' && current.state !== 'running') break;
+          }
+          status.textContent = 'Recovery was not confirmed. Check job ' + job.jobId + ' on the host before retrying.';
+        } catch (e) {
+          if (selected(status)) status.textContent = (e instanceof Error ? e.message : 'No confirmation received.') +
+            ' Check the original host before retrying.';
+        }
+      });
+    });
+  }
   function players(key, root) {
     if (watchOnly) return add(root, 'p', 'Cross-server search requires host API access. A Watch only key cannot use this tool.');
     const search = add(root, 'input', '');
@@ -360,7 +553,7 @@ function operationDetails(id) {
               incident = field('Transfer time on this device', 'input', 'datetime-local');
               cluster = field('Search the selected cluster when available', 'input', 'checkbox');
             };
-            button(row, 'Find survivor', async () => {
+            async function scan(afterRestore = false) {
               report.replaceChildren();
               const changed = () => scope.length !== cards.size || scope.some(([key, entry]) => cards.get(key) !== entry);
               if (changed()) throw Error('Server list changed. Search again.');
@@ -386,6 +579,7 @@ function operationDetails(id) {
               report.replaceChildren();
               if (changed()) throw Error('Server list changed. Search again.');
               if (response.hostId !== hostId || response.eosId.toLowerCase() !== id) throw Error('Identity changed.');
+              if (afterRestore) add(report, 'p', 'Recovery completed. Review this new scan, then verify the survivor and ownership in game.');
               add(report, 'strong', 'Read-only investigation · ' + response.profilesChecked + ' servers · ' + response.archivesInspected + ' archives');
               if (response.truncated || response.timedOut || response.unreadableArchives)
                 add(report, 'p', 'Results are incomplete. Resolve the issues and rescan before recovery.');
@@ -394,15 +588,30 @@ function operationDetails(id) {
               for (const blocker of response.readiness.blockers) add(report, 'p', typeof blocker === 'string' ? blocker :
                 [blocker.title,blocker.detail].filter(Boolean).join(' · ') || 'Recovery blocked. Review in the Hub.');
               for (const issue of response.issues || []) add(report, 'p', [issue.scope,issue.detail].filter(Boolean).join(' · '));
-              for (const copy of response.candidates || []) add(report, 'p', [copy.serverName,copy.archiveName,copy.timestampUtc,
-                copy.selectionReason,copy.progressNote].filter(Boolean).join(' · '));
+              for (const copy of response.candidates || []) {
+                add(report, 'p', [copy.serverName,copy.archiveName,copy.timestampUtc,
+                  copy.selectionReason,copy.progressNote].filter(Boolean).join(' · '));
+                if (response.readiness.blocked === false && !response.readiness.blockers.length &&
+                    !response.truncated && !response.timedOut && !response.unreadableArchives &&
+                    copy.source === 'world_backup') {
+                  if (afterRestore) continue;
+                  if (copy.recoveryRevision) reviewSurvivor(report, copy, hostId, id, request.incidentTimeUtc, changed, async () => {
+                    try { await scan(true); }
+                    catch {
+                      if (selected(report)) add(report, 'p', 'Recovery completed but the follow-up scan failed. Search again before making any changes.');
+                    }
+                  });
+                  else if ('recoveryRevision' in copy) add(report, 'p', 'For guided recovery, stop the cluster, clear transfer blockers, test this ZIP on the host and rescan within five minutes. You need recovery access on every affected map.');
+                }
+              }
               if (response.uncertainLeads?.length) {
                 const leads = add(report, 'details', '');
                 add(leads, 'summary', 'Unverified leads (' + response.uncertainLeads.length + ')');
                 for (const item of response.uncertainLeads) add(leads, 'p', [item.serverName,item.archiveName,item.timestampUtc,item.reason].filter(Boolean).join(' · '));
               }
               for (const event of response.timeline) add(report, 'p', [event.timestampUtc, event.serverName, event.summary, event.detail].filter(Boolean).join(' · '));
-            });
+            }
+            button(row, 'Find survivor', () => scan());
             row.append(report);
           }
         }
@@ -421,6 +630,15 @@ function operationDetails(id) {
       await show(id, root, reviewRates);
     });
   }
-  box.ontoggle = () => { if (!box.open) output.replaceChildren(); };
+  const download = button(buttons, 'Download backup', async () => {
+    if (!backupDownload) return;
+    const root = document.createElement('div');
+    output.replaceChildren(root);
+    await showBackupDownload(id, root, read, selected);
+  });
+  box.ontoggle = () => {
+    download.hidden = !backupDownload;
+    if (!box.open) output.replaceChildren();
+  };
   return box;
 }

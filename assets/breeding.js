@@ -39,8 +39,8 @@ function showBreeding(id, root, reviewRates) {
   compare.type = 'submit';
   actions.append(compare, reset);
   form.append(creatures, fields, actions);
-  panel.append(node('p', 'Estimates for standard creatures. Assumes immediate care and constant rates. Game builds and mods can change results.'),
-    form, status, results);
+  const intro = node('p', 'Estimates for standard creatures. Assumes immediate care and constant rates. Game builds and mods can change results.');
+  panel.append(intro, form, status, results);
   root.replaceChildren(panel);
 
   let mask = 15, request, baseline, inputs = [];
@@ -65,7 +65,9 @@ function showBreeding(id, root, reviewRates) {
         toggle.setAttribute('aria-pressed', String(!!(mask & bit)));
         invalidate();
       });
-      toggle.title = species.class;
+      const variant = species.variant ? species.variant + ' variant · ' : '';
+      const build = species.verifiedBuild ? 'ASA build ' + species.verifiedBuild : 'ASA build unverified';
+      toggle.title = variant + (species.class || species.name) + ' · ' + build;
       toggle.setAttribute('aria-pressed', String(!!(mask & bit)));
       creatures.append(toggle);
     });
@@ -104,13 +106,20 @@ function showBreeding(id, root, reviewRates) {
         if (tuningSeen || !/^(?:false|0)$/i.test(value)) return false;
         tuningSeen = true;
       } else if (expected.has(key)) {
-        if (!value || Number(value) !== expected.get(key)) return false;
+        if (!/^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value) || Number(value) !== expected.get(key)) return false;
         expected.set(key, null);
       }
     }
     return [...expected.values()].every(n => n === null || n === 1);
   }
   function draw(data, reviewPath) {
+    const version = data.referenceVersion ? 'Dataset v' + data.referenceVersion +
+      (data.referenceChecked ? ' (' + data.referenceChecked + ')' : '') + ' · ' : '';
+    const build = data.verifiedGameBuild ? 'Verified ASA build ' + data.verifiedGameBuild : 'No ASA build verified yet';
+    const source = data.referenceSource ? ' · Source: ' + data.referenceSource + '.' : '.';
+    const limits = Array.isArray(data.limitations) && data.limitations.length ? ' ' + data.limitations.join(' ') :
+      ' Estimates for standard creatures. Assumes immediate care and constant rates. Game builds and mods can change results.';
+    intro.textContent = version + build + source + limits;
     const change = data.transition ? ' Profile changes ' + new Date(data.transition).toLocaleString() +
       '. The two schedules are separate estimates. Mid-growth effects are unknown.' : '';
     status.textContent = data.limiting + ' matures first. The suggestion allows at least 5% of growth after first care.' +
@@ -124,7 +133,7 @@ function showBreeding(id, root, reviewRates) {
     const reviewed = signature(data);
     async function validate(current) {
       const stale = () => Error('Breeding settings changed or could not be verified. Reload saved rates and compare again.');
-      if (!active() || !matchesGame(current, saved)) throw stale();
+      if (!active() || data.queued !== false || !matchesGame(current, saved)) throw stale();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), FETCH_LIMIT);
       try {

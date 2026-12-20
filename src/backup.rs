@@ -2681,6 +2681,17 @@ fn matches_search(name: &str, words: &[String]) -> bool {
 /// Looks through every backup, newest first, for player and tribe files named with these lower case words,
 /// until `stop` is set.
 pub fn find_player(dir: &Path, words: &[String], stop: &std::sync::atomic::AtomicBool) -> Search {
+    find_player_among(dir, words, stop, |_| true)
+}
+
+/// As `find_player`, but only in backups whose recorded owner `permitted` accepts. The others are skipped before
+/// their names are read, so they neither fill the result limit nor count as unreadable.
+pub fn find_player_among(
+    dir: &Path,
+    words: &[String],
+    stop: &std::sync::atomic::AtomicBool,
+    permitted: impl Fn(Option<&str>) -> bool,
+) -> Search {
     let mut search = Search::default();
     for (backup, when) in list(dir) {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2691,6 +2702,9 @@ pub fn find_player(dir: &Path, words: &[String], stop: &std::sync::atomic::Atomi
             search.unreadable += 1;
             continue;
         };
+        if !permitted(owner_of(zip.comment())) {
+            continue;
+        }
         let Ok(names) = zip_names(&zip) else {
             search.unreadable += 1;
             continue;
@@ -3194,7 +3208,95 @@ pub(crate) fn restore_owned_with(
     allow_other: bool,
     save_queue: impl FnOnce(&[&str], usize) -> io::Result<()>,
 ) -> io::Result<usize> {
-    let mut archive = open_zip(backup)?;
+    restore_open_archive(open_zip(backup)?, targets, pick, None, allow_other, save_queue)
+}
+
+/// Keep the same opened file from the survivor evidence check through extraction.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ArchiveStamp(crate::paths::FileId, i64, u64);
+
+impl ArchiveStamp {
+    pub(crate) fn read(file: &File) -> io::Result<Self> {
+        Ok(Self(
+            crate::paths::FileId::of(file)?,
+            crate::paths::change_time(file)?,
+            file.metadata()?.len(),
+        ))
+    }
+
+    pub(crate) fn reopen(&self, path: &Path) -> io::Result<File> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1); // No writes or replacement while restoring.
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() || crate::paths::is_reparse(&metadata) {
+            return Err(io::Error::other("The backup path changed. Scan and verify it again."));
+        }
+        let file = options.open(path)?;
+        if Self::read(&file)? != *self {
+            return Err(io::Error::other("The backup changed. Scan and verify it again."));
+        }
+        Ok(file)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct GuidedUndo {
+    pub entry: String,
+    pub size: u64,
+    pub crc: u32,
+    pub maps: Vec<String>,
+}
+
+pub(crate) fn guided_undo(targets: &Targets) -> io::Result<Option<GuidedUndo>> {
+    let Some(path) = targets.found_undo() else { return Ok(None) };
+    targets.check_physical(&path)?;
+    let mut manifest = read_undo_manifest(&mut open_zip(&path)?)?;
+    Ok(serde_json::from_value(
+        manifest.get_mut("guided").map(serde_json::Value::take).unwrap_or_default(),
+    )?)
+}
+
+pub(crate) fn restore_survivor(file: File, targets: &Targets, entry: &str, size: u64, crc: u32, maps: Vec<String>) -> io::Result<()> {
+    let mut archive = checked_zip(file)?;
+    {
+        let profile = archive.by_name(entry)?;
+        if !has_suffix_ci(entry, ".arkprofile")
+            || !crate::paths::valid_transfer_component(entry)
+            || size == 0
+            || size > 64 * 1024 * 1024
+            || profile.size() != size
+            || profile.crc32() != crc
+            || io::copy(&mut profile.take(size + 1), &mut io::sink())? != size
+        {
+            return Err(io::Error::other("The reviewed survivor entry changed. Scan again."));
+        }
+    }
+    let guided = GuidedUndo {
+        entry: entry.into(),
+        size,
+        crc,
+        maps,
+    };
+    let count = restore_open_archive(archive, targets, &Pick::One(entry.into()), Some(&guided), false, |_, _| Ok(()))?;
+    if count != 1 {
+        return Err(io::Error::other("The selected survivor was not restored."));
+    }
+    Ok(())
+}
+
+fn restore_open_archive(
+    mut archive: zip::ZipArchive<File>,
+    targets: &Targets,
+    pick: &Pick,
+    guided: Option<&GuidedUndo>,
+    allow_other: bool,
+    save_queue: impl FnOnce(&[&str], usize) -> io::Result<()>,
+) -> io::Result<usize> {
     check_expansion(&mut archive)?;
     if !allow_other && owner_of(archive.comment()) != Some(targets.owner.as_str()) {
         return Err(io::Error::new(
@@ -3226,7 +3328,9 @@ pub(crate) fn restore_owned_with(
                 "The world may need {name} for recovery. Choose a backup made after a clean save."
             )));
         }
-        if picked(&name, pick) && !is_undo_name(&name) {
+        // Normal Backups restores include companion spares. Guided recovery has
+        // approval for just the one reviewed, checksum-verified archive member.
+        if guided.map_or_else(|| picked(&name, pick), |exact| entry.name().is_ok_and(|raw| raw == exact.entry)) && !is_undo_name(&name) {
             if *pick == Pick::World && !name.eq_ignore_ascii_case(&world) {
                 continue;
             }
@@ -3299,7 +3403,7 @@ pub(crate) fn restore_owned_with(
             chosen.iter().any(|(_, path)| *path == dest)
         })
         .collect();
-    let made = write_undo(&replaced, targets, &unfinished).and_then(|()| {
+    let made = write_undo(&replaced, targets, &unfinished, guided).and_then(|()| {
         if settings.is_empty() {
             fs::rename(&unfinished, &undo_file)?;
             let _ = fs::remove_file(&note);
@@ -3443,7 +3547,7 @@ fn put_back(aside: &[Vec<(PathBuf, PathBuf)>]) {
 }
 
 /// Zips the files a restore would replace, with a list of where each came from.
-fn write_undo(replaced: &[&PathBuf], targets: &Targets, unfinished: &Path) -> io::Result<()> {
+fn write_undo(replaced: &[&PathBuf], targets: &Targets, unfinished: &Path, guided: Option<&GuidedUndo>) -> io::Result<()> {
     // A fresh file, never one already there, as a link left under that name would take the write elsewhere.
     let _ = fs::remove_file(unfinished);
     let mut undo = ZipWriter::new(File::options().write(true).create_new(true).open(unfinished)?);
@@ -3471,7 +3575,10 @@ fn write_undo(replaced: &[&PathBuf], targets: &Targets, unfinished: &Path) -> io
     } else {
         None
     };
-    let manifest = serde_json::json!({ "owner": targets.owner, "cluster": targets.cluster, "clusterPath": cluster_path, "clusterId": targets.cluster_id, "files": manifest });
+    let mut manifest = serde_json::json!({ "owner": targets.owner, "cluster": targets.cluster, "clusterPath": cluster_path, "clusterId": targets.cluster_id, "files": manifest });
+    if let Some(record) = guided {
+        manifest["guided"] = serde_json::to_value(record)?;
+    }
     undo.start_file("manifest.json", zip_options())?;
     undo.write_all(serde_json::to_string(&manifest)?.as_bytes())?;
     undo.finish()?.sync_all()
@@ -3650,6 +3757,19 @@ fn undo_in_turn(targets: &Targets, with_cluster: bool) -> io::Result<Option<Vec<
             }
         }
         targets.check_physical(path)?;
+    }
+    if let Some(value) = manifest.get("guided") {
+        let guided: GuidedUndo = serde_json::from_value(value.clone())?;
+        let current = targets.saves.join(&guided.entry);
+        if places.len() != 1 || places[0] != current || !crate::paths::valid_transfer_component(&guided.entry) {
+            return Err(io::Error::other("The survivor Undo no longer matches this map."));
+        }
+        let mut profile = File::open(current)?;
+        if profile.metadata()?.len() != guided.size || checksum(&mut profile)? != guided.crc {
+            return Err(io::Error::other(
+                "The recovered survivor has changed. Investigate again before replacing it.",
+            ));
+        }
     }
     // Any journal there now goes with the world being taken away again.
     let aside = set_aside(places.iter())?;

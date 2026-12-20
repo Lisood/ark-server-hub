@@ -23,6 +23,52 @@ struct Intent {
     desired: String,
 }
 
+const MAX_GUARD_META: usize = 64 * 1024;
+// A 64 MiB UTF-16 file can expand up to 1.5x when decoded to UTF-8.
+const MAX_GUARD_BASE: usize = (ini::MAX_LOCAL_BYTES as usize) + (ini::MAX_LOCAL_BYTES as usize) / 2;
+const MAX_GUARD_PLAIN: usize = 4 + MAX_GUARD_META + MAX_GUARD_BASE;
+
+fn pack_compressed_intent(intent: &Intent, base: &str) -> io::Result<Vec<u8>> {
+    let meta = serde_json::to_vec(intent)?;
+    if meta.len() > MAX_GUARD_META {
+        return Err(io::Error::other("Guard metadata exceeds size limit"));
+    }
+    let meta_len = u32::try_from(meta.len()).map_err(|_| io::Error::other("Guard metadata exceeds size limit"))?;
+    let mut plain = Vec::with_capacity(4 + meta.len() + base.len());
+    plain.extend_from_slice(&meta_len.to_le_bytes());
+    plain.extend_from_slice(&meta);
+    plain.extend_from_slice(base.as_bytes());
+    Ok(plain)
+}
+
+fn unpack_compressed_intent(plain: &[u8]) -> Option<Intent> {
+    let (header, rest) = plain.split_first_chunk::<4>()?;
+    let meta_len = u32::from_le_bytes(*header) as usize;
+    if meta_len > MAX_GUARD_META || meta_len > rest.len() {
+        return None;
+    }
+    let (meta, base_bytes) = rest.split_at(meta_len);
+    if base_bytes.len() > MAX_GUARD_BASE {
+        return None;
+    }
+    let mut intent: Intent = serde_json::from_slice(meta).ok()?;
+    if intent.version != 2 || intent.base.is_some() {
+        return None;
+    }
+    intent.base = Some(String::from_utf8(base_bytes.to_vec()).ok()?);
+    Some(intent)
+}
+
+fn unseal_intent(endpoint: &str, sealed: &str) -> Option<Intent> {
+    if sealed.starts_with(secure::ZIP_PREFIX) {
+        let plain = secure::unseal_zip_at(Some(endpoint), "ini_guard_zip", sealed, MAX_GUARD_PLAIN)?;
+        return unpack_compressed_intent(&plain);
+    }
+    let text = secure::unseal_at(Some(endpoint), "ini_guard", sealed)?;
+    let intent: Intent = serde_json::from_str(&text).ok()?;
+    (intent.version == 1).then_some(intent)
+}
+
 fn conflict() -> io::Error {
     io::Error::other("A queued INI edit conflicts with the current file. Review the waiting changes before starting.")
 }
@@ -41,7 +87,6 @@ pub(crate) fn read(s: &Server, file: &str) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) fn history(s: &Server, file: &str) -> Result<Vec<(String, String)>, String> {
     if config::WaitingIni::parse(file).is_none() {
         return Err("Unknown settings file".into());
@@ -136,15 +181,40 @@ pub(crate) fn capture(s: &Server, file: &str, text: &str, bytes: Option<&[u8]>) 
     {
         return Err(io::Error::other("Invalid or oversized settings file"));
     }
+    let base = bytes.map(ini::decode_checked).transpose()?;
+    let generation = config::new_id();
+    let endpoint = s.endpoint.clone();
+    let path = s.ini_dir().join(file);
+    let digest = bytes.map(sha256_hex);
+    let encoding: String = ini::encoding(original).into();
+    let desired = sha256_hex(text.as_bytes());
+    if let Some(base_text) = base.as_deref().filter(|b| b.len() > secure::COMPRESS_THRESHOLD) {
+        let meta = Intent {
+            version: 2,
+            generation: generation.clone(),
+            endpoint: endpoint.clone(),
+            path: path.clone(),
+            base: None,
+            digest: digest.clone(),
+            encoding: encoding.clone(),
+            desired: desired.clone(),
+        };
+        let plain = pack_compressed_intent(&meta, base_text)?;
+        let max_compressed = plain.len().saturating_sub(1);
+        if let Some(compressed) = secure::compress_bytes(&plain, max_compressed) {
+            return secure::seal_zip_at(Some(&s.endpoint), "ini_guard_zip", &compressed)
+                .ok_or_else(|| io::Error::other("Could not protect the original settings. Nothing was queued."));
+        }
+    }
     let intent = Intent {
         version: 1,
-        generation: config::new_id(),
-        endpoint: s.endpoint.clone(),
-        path: s.ini_dir().join(file),
-        base: bytes.map(ini::decode_checked).transpose()?,
-        digest: bytes.map(sha256_hex),
-        encoding: ini::encoding(original).into(),
-        desired: sha256_hex(text.as_bytes()),
+        generation,
+        endpoint,
+        path,
+        base,
+        digest,
+        encoding,
+        desired,
     };
     secure::seal_at(Some(&s.endpoint), "ini_guard", &serde_json::to_string(&intent)?)
         .ok_or_else(|| io::Error::other("Could not protect the original settings. Nothing was queued."))
@@ -270,9 +340,7 @@ impl Prepared {
 // Keep crash recovery available until the queue acknowledgement is durable.
 pub(crate) fn forget_receipts(s: &Server) {
     for sealed in s.ini_guards.values() {
-        if let Some(intent) =
-            secure::unseal_at(Some(&s.endpoint), "ini_guard", sealed).and_then(|text| serde_json::from_str::<Intent>(&text).ok())
-        {
+        if let Some(intent) = unseal_intent(&s.endpoint, sealed) {
             let _ = std::fs::remove_file(
                 config::data_dir()
                     .join("IniReceipts")
@@ -282,12 +350,21 @@ pub(crate) fn forget_receipts(s: &Server) {
     }
 }
 
+/// Read the guarded view only if it belongs to the same disk revision as the caller's snapshot.
+pub(crate) fn guarded_text(s: &Server, file: &str, disk: Option<&[u8]>) -> io::Result<Option<String>> {
+    let Some(prepared) = prepare(s, file)? else { return Ok(None) };
+    if prepared.revision != disk.map(sha256_hex) {
+        return Err(conflict());
+    }
+    let kind = config::WaitingIni::parse(file).ok_or_else(conflict)?;
+    Ok(Some(crate::launch::waiting_entries(prepared.text, kind, &s.pending_ini)))
+}
+
 pub(crate) fn prepare(s: &Server, file: &str) -> io::Result<Option<Prepared>> {
     let Some(sealed) = s.ini_guards.get(file) else { return Ok(None) };
-    let guard: Intent =
-        serde_json::from_str(&secure::unseal_at(Some(&s.endpoint), "ini_guard", sealed).ok_or_else(conflict)?).map_err(|_| conflict())?;
+    let guard = unseal_intent(&s.endpoint, sealed).ok_or_else(conflict)?;
     let mine = &s.pending_files.iter().rfind(|r| r[0] == file).ok_or_else(conflict)?[1];
-    if guard.version != 1
+    if !matches!(guard.version, 1 | 2)
         || guard.endpoint != s.endpoint
         || guard.path != s.ini_dir().join(file)
         || guard.desired != sha256_hex(mine.as_bytes())
@@ -386,5 +463,49 @@ mod tests {
         assert!(s.ini_guards.is_empty());
         s.put_queued_back(note);
         assert_eq!(s.ini_guards["Game.ini"], "new");
+    }
+
+    #[test]
+    fn large_guard_uses_compressed_v2_envelope_and_rebases_cleanly() {
+        let root = crate::paths::TestDir::new("guarded-compressed");
+        let mut s = Server {
+            folder: root.to_string_lossy().into_owned(),
+            endpoint: config::new_id(),
+            ..Server::default()
+        };
+        std::fs::create_dir_all(s.ini_dir()).unwrap();
+        let small_guard = capture(&s, "Game.ini", "[S]\r\nRate=2\r\n", Some(b"[S]\r\nRate=1\r\n")).unwrap();
+        assert!(!small_guard.starts_with(secure::ZIP_PREFIX));
+
+        let mut base = String::from("[S]\r\nRate=1\r\nOther=2\r\n");
+        for i in 0..2500 {
+            use std::fmt::Write as _;
+            let _ = write!(base, "PaddingKey{i:04}=RepeatingValueForCompressionTest\r\n");
+        }
+        assert!(base.len() > secure::COMPRESS_THRESHOLD);
+        let mine = base.replacen("Rate=1", "Rate=4", 1);
+        let path = s.ini_dir().join("Game.ini");
+        std::fs::write(&path, &base).unwrap();
+        let guard = capture(&s, "Game.ini", &mine, Some(base.as_bytes())).unwrap();
+        assert!(guard.starts_with(secure::ZIP_PREFIX));
+        assert!(guard.len() < base.len());
+        assert!(
+            secure::unseal_at(Some(&s.endpoint), "ini_guard", &guard).is_none(),
+            "older v1 readers must fail closed on compressed guards"
+        );
+        s.queue_file("Game.ini", mine.clone(), true);
+        s.ini_guards.insert("Game.ini".into(), guard);
+
+        let direct = prepare(&s, "Game.ini").unwrap().unwrap();
+        assert_eq!(direct.text, mine);
+        direct.record(&direct.text).unwrap();
+        assert!(direct.receipt.exists());
+        forget_receipts(&s);
+        assert!(!direct.receipt.exists());
+
+        let shutdown = base.replacen("Other=2", "Other=8", 1);
+        std::fs::write(&path, &shutdown).unwrap();
+        let rebased = prepare(&s, "Game.ini").unwrap().unwrap();
+        assert_eq!(rebased.text, shutdown.replacen("Rate=1", "Rate=4", 1));
     }
 }

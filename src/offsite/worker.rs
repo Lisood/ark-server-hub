@@ -284,20 +284,30 @@ pub(super) fn run(shared: Arc<Shared>) {
         s.status.active = None;
         s.last_finish = Some(Instant::now());
         shared.wake.notify_all();
-        let Some(pos) = s.saved.jobs.iter().position(|j| j.id == job.id) else {
+        let label = job.item.label();
+        let pos = s.saved.jobs.iter().position(|j| j.id == job.id);
+        let stopped = pos.is_none() || control.interrupted.load(std::sync::atomic::Ordering::Relaxed) || s.closing;
+        // A pause or cancel explains the stop, but not what it left behind. A cancelled job is
+        // already off the queue, so report before leaving.
+        if let Some(why) = result
+            .as_ref()
+            .err()
+            .filter(|why| stopped && (transfer::leftover(why) || s3::check_bucket(why)))
+        {
+            s.saved.note(format!("{label}. {why}"));
+            shared.changed(&mut s);
+        }
+        let Some(pos) = pos else {
             continue;
         };
-        let label = job.item.label();
-        if result.is_err() && (control.interrupted.load(std::sync::atomic::Ordering::Relaxed) || s.closing) {
+        if result.is_err() && stopped {
             s.last_finish = None;
             continue;
         }
         let message = match result {
             Ok(key) => {
                 s.saved.jobs.remove(pos);
-                if !matches!(job.item, Item::Test) {
-                    s.saved.latest_upload = Some(format!("{}  {key}", Local::now().format("%Y-%m-%d %H:%M")));
-                }
+                s.saved.confirm(&job, &key);
                 format!("Saved {label} as {key}")
             }
             Err(why)

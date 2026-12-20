@@ -79,7 +79,124 @@ pub struct Setting {
     mode: Option<Play>,
 }
 
+/// Per-setting provenance shared across guided controls, insertion, inspection and diagnostics.
+/// Unknown source, build, date and default facts remain `None` / absent instead of being guessed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provenance {
+    pub source: Option<&'static str>,
+    pub reference: Option<&'static str>,
+    pub applicable_build: Option<&'static str>,
+    pub evidence_date: Option<&'static str>,
+    pub note: Option<&'static str>,
+    pub documented_default: bool,
+}
+
+impl Provenance {
+    pub const UNDOCUMENTED: Self = Self {
+        source: None,
+        reference: None,
+        applicable_build: None,
+        evidence_date: None,
+        note: Some("Behaviour not documented."),
+        documented_default: false,
+    };
+
+    pub fn source_label(&self) -> &'static str {
+        self.source.unwrap_or("Not documented")
+    }
+
+    pub fn build_label(&self) -> &'static str {
+        self.applicable_build.unwrap_or("Not documented")
+    }
+
+    pub fn evidence_date_label(&self) -> &'static str {
+        self.evidence_date.unwrap_or("Not documented")
+    }
+
+    pub fn default_policy(&self) -> &'static str {
+        if self.documented_default {
+            "The Hub default is an explicit value. Omit the line to use ARK’s own default."
+        } else {
+            "Default not documented. Remove the override to let ARK use its own default."
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "Source: {}   Tested build: {}   Evidence date: {}{}{}",
+            self.source_label(),
+            self.build_label(),
+            self.evidence_date_label(),
+            if self.note.is_some() { "   " } else { "" },
+            self.note.unwrap_or_default()
+        )
+    }
+}
+
 impl Setting {
+    /// Structured provenance for this setting. Keep observations pinned to the exact
+    /// keys exercised by the drill; a new setting in the same group must not inherit them.
+    pub fn provenance(&self) -> Provenance {
+        let source_name = self.reference_name();
+        let source = (source_name != "Not documented").then_some(source_name);
+        let (applicable_build, evidence_date, note) = match self.key {
+            "ElementalIslandShutdownDurationMultiplier"
+            | "ElementalIslandShutdownFrequencyMultiplier"
+            | "MaxActiveDTGoldIslands"
+            | "MaxActiveDTDragonNestOutposts"
+            | "MaxActiveDTTrenchDragonNestOutposts"
+            | "MaxActiveDTAttackOutposts"
+            | "MaxActiveDTDefendOutposts"
+            | "LimitSkyPlatformGeneratorsPerTribe" => (
+                Some("ASA 103.5 (build 27513674)"),
+                Some("19 Dec 2026"),
+                Some("Saved after shutdown. Gameplay effect unverified."),
+            ),
+            "HexagonRewardMultiplier" | "MaxHexagonsToAward" | "MaxHexagonsPerCharacter" | "bDisableGenesisMissions" => {
+                (None, None, Some("DevKit reference only. Live ASA behaviour unverified."))
+            }
+            _ => (None, None, None),
+        };
+        Provenance {
+            source,
+            reference: self.help.reference,
+            applicable_build,
+            evidence_date,
+            note,
+            documented_default: !self.implicit_default(),
+        }
+    }
+
+    /// Keep observations pinned to the exact keys exercised by the drill. A new
+    /// setting in the same group must not inherit evidence from that test.
+    pub fn evidence(&self) -> &'static str {
+        match self.key {
+            "ElementalIslandShutdownDurationMultiplier"
+            | "ElementalIslandShutdownFrequencyMultiplier"
+            | "MaxActiveDTGoldIslands"
+            | "MaxActiveDTDragonNestOutposts"
+            | "MaxActiveDTTrenchDragonNestOutposts"
+            | "MaxActiveDTAttackOutposts"
+            | "MaxActiveDTDefendOutposts"
+            | "LimitSkyPlatformGeneratorsPerTribe" => {
+                "Saved after shutdown on ASA 103.5 (build 27513674), 19 Dec 2026. Gameplay effect unverified."
+            }
+            "HexagonRewardMultiplier" | "MaxHexagonsToAward" | "MaxHexagonsPerCharacter" | "bDisableGenesisMissions" => {
+                "DevKit reference only. ASA build and test date not documented."
+            }
+            _ => "ASA build and test date not documented.",
+        }
+    }
+
+    pub fn reference_name(&self) -> &'static str {
+        self.help
+            .reference
+            .and_then(|url| url.strip_prefix("https://"))
+            .and_then(|s| s.split('/').next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Not documented")
+    }
+
     /// No value was published for these limits or the memorial. Absence delegates to ARK.
     /// Empty text (for example an admin list URL) remains a valid explicit value.
     pub fn implicit_default(&self) -> bool {
@@ -201,6 +318,13 @@ pub fn all() -> &'static [Setting] {
             })
             .collect()
     })
+}
+
+/// Look up a catalogue entry by file, section and key without matching wrong sections.
+pub fn find(file: &str, section: &str, key: &str) -> Option<&'static Setting> {
+    all()
+        .iter()
+        .find(|s| s.file.eq_ignore_ascii_case(file) && s.section.eq_ignore_ascii_case(section) && s.key.eq_ignore_ascii_case(key))
 }
 
 /// The four per-stat creature multipliers. The Game data page's Dino stats chip edits them, all
@@ -446,6 +570,84 @@ pub const PRESETS: [Preset; 4] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_is_limited_to_the_tested_dragontopia_keys() {
+        let verified: Vec<_> = all().iter().filter(|s| s.evidence().contains("27513674")).collect();
+        assert_eq!(verified.len(), 8);
+        assert!(verified
+            .iter()
+            .all(|s| s.group == "dragontopia" && s.evidence().contains("Gameplay effect unverified")));
+        assert_eq!(all().iter().filter(|s| s.evidence().starts_with("DevKit")).count(), 4);
+        assert!(all()
+            .iter()
+            .all(|s| !s.reference_name().is_empty() && !s.reference_name().contains('/')));
+    }
+
+    #[test]
+    fn provenance_pins_build_and_date_to_recorded_evidence_and_preserves_unknowns() {
+        let with_build: Vec<_> = all().iter().filter(|s| s.provenance().applicable_build.is_some()).collect();
+        let with_date: Vec<_> = all().iter().filter(|s| s.provenance().evidence_date.is_some()).collect();
+        assert_eq!(with_build.len(), 8);
+        assert_eq!(with_date.len(), 8);
+        for s in &with_build {
+            let p = s.provenance();
+            assert_eq!(s.group, "dragontopia", "{}", s.key);
+            assert_eq!(p.source, Some("hypernatrema.com"));
+            assert_eq!(p.applicable_build, Some("ASA 103.5 (build 27513674)"));
+            assert_eq!(p.evidence_date, Some("19 Dec 2026"));
+            assert!(p.note.is_some_and(|n| n.contains("Gameplay effect unverified")));
+            assert_eq!(p.documented_default, !s.implicit_default());
+        }
+
+        let devkit: Vec<_> = all()
+            .iter()
+            .filter(|s| s.provenance().note.is_some_and(|n| n.starts_with("DevKit")))
+            .collect();
+        assert_eq!(devkit.len(), 4);
+        for s in devkit {
+            let p = s.provenance();
+            assert_eq!(p.source, Some("hypernatrema.com"));
+            assert_eq!(p.applicable_build, None);
+            assert_eq!(p.evidence_date, None);
+            assert_eq!(p.build_label(), "Not documented");
+            assert_eq!(p.evidence_date_label(), "Not documented");
+        }
+
+        let no_source = all().iter().find(|s| s.key == "bChatShowSteamName").unwrap();
+        let p = no_source.provenance();
+        assert_eq!(p.source, None);
+        assert_eq!(p.reference, None);
+        assert_eq!(p.source_label(), "Not documented");
+        assert_eq!(p.build_label(), "Not documented");
+        assert_eq!(p.evidence_date_label(), "Not documented");
+
+        let no_default: Vec<_> = all().iter().filter(|s| !s.provenance().documented_default).collect();
+        assert_eq!(no_default.len(), 10);
+        assert!(no_default.iter().all(|s| {
+            s.implicit_default() && s.default.is_empty() && s.provenance().default_policy().contains("Default not documented")
+        }));
+        assert!(
+            all()
+                .iter()
+                .find(|s| s.key == "AdminListURL")
+                .unwrap()
+                .provenance()
+                .documented_default
+        );
+
+        assert_eq!(Provenance::UNDOCUMENTED.source_label(), "Not documented");
+        assert_eq!(Provenance::UNDOCUMENTED.build_label(), "Not documented");
+        assert_eq!(Provenance::UNDOCUMENTED.evidence_date_label(), "Not documented");
+        const { assert!(!Provenance::UNDOCUMENTED.documented_default) };
+
+        assert_eq!(
+            find("gameusersettings.ini", "serversettings", "harvestamountmultiplier").map(|s| s.key),
+            Some("HarvestAmountMultiplier")
+        );
+        assert!(find("GameUserSettings.ini", "Custom", "HarvestAmountMultiplier").is_none());
+        assert!(find("Game.ini", "/script/shootergame.shootergamemode", "CustomUnknownKey").is_none());
+    }
 
     #[test]
     fn guidance_covers_the_catalogue_and_searches_effects_and_units() {

@@ -280,7 +280,7 @@ fn axis_times(chart: &Chart, range: i64) -> [String; 3] {
 /// Lay out the three values as a single label. Its actual width varies with the numbers and units.
 fn chart_summary(latest: &str, peak: &str, average: &str) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
-    for (label, value) in [("Latest ", latest), ("    Peak ", peak), ("    Average ", average)] {
+    for (label, value) in [("Latest ", latest), ("    Sampled peak ", peak), ("    Average ", average)] {
         job.append(label, 0.0, egui::TextFormat::simple(FontId::proportional(scale::SMALL), MUTED));
         job.append(value, 0.0, egui::TextFormat::simple(FontId::new(scale::SMALL, semibold()), TEXT));
     }
@@ -305,7 +305,7 @@ fn draw_chart(
     let latest = chart.latest.map_or_else(|| "none".into(), |latest| shown(metric, latest[metric]));
     let peak = shown(metric, chart.peak[metric]);
     let average = shown(metric, chart.average[metric]);
-    let summary = format!("Latest {latest}, peak {peak}, average {average}");
+    let summary = format!("Latest {latest}, sampled peak {peak}, average {average}");
     if dashboard {
         ui.horizontal(|ui| {
             ui.label(RichText::new(name).family(semibold()).color(colour));
@@ -473,7 +473,7 @@ fn draw_chart(
             let value = shown(metric, point.values[metric]);
             let label = if chart.step > 60 {
                 let end = when(point.at.saturating_add(chart.step).min(chart.to), "%-d %b %H:%M");
-                format!("{time} to {end}\n{name} peak: {value}")
+                format!("{time} to {end}\n{name} sampled peak: {value}")
             } else {
                 format!("{time}\n{name}: {value}")
             };

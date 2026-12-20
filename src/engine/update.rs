@@ -404,7 +404,19 @@ impl Engine {
                     return;
                 }
             };
+            // Held until the files are at rest, so no plugin change runs beside rollback.
+            // Nothing has been touched yet, so an unfinished plugin change refuses the rollback.
+            let plugin_store = match removal::plugin_store_guard(&server) {
+                Ok(store) => store,
+                Err(reason) => {
+                    let message = format!("{} was not rolled back. {reason}", server.name);
+                    engine.fail(Some(index), &message);
+                    engine.set_stopped(index);
+                    return;
+                }
+            };
             if let Err(reason) = engine.protect_install(index, &server, &held, false) {
+                drop(plugin_store);
                 let message = format!("{} was not rolled back, as the backup before it failed. {reason}", server.name);
                 engine.toast(message.clone());
                 engine.note(index, message);
@@ -441,6 +453,7 @@ impl Engine {
                 |line| noted.steam_line(index, line),
                 |stage| staged.apply_stage(index, stage),
             );
+            let plugin_drift = check_plugin_store_after(&server, plugin_store);
             let message = match &result {
                 Ok(()) => format!("{} was rolled back to manifest {manifest}", server.name),
                 Err(_) if cancel.load(Ordering::Relaxed) => "Rollback cancelled".to_string(),
@@ -468,9 +481,14 @@ impl Engine {
             };
             if result.is_err() && !cancel.load(Ordering::Relaxed) {
                 engine.fail(Some(index), &message);
-            } else {
+            } else if plugin_drift.is_none() {
                 engine.toast(message.clone());
                 engine.note(index, message);
+            } else {
+                engine.note(index, message);
+            }
+            if let Some(why) = plugin_drift {
+                engine.fail(Some(index), &format!("Review Server plugins before starting. {why}"));
             }
             // The whole older version is in place, so the install is one version again. Ended before the
             // server can be started again, so nothing waits on a mark about to go.
@@ -1768,13 +1786,32 @@ impl Engine {
             .and_then(|cache| update.acquire_cache(cache))
             .filter(|(cache, _)| keeps_public(cache));
         if cancel.load(Ordering::Relaxed) {
-            return update.finish(Err(io::Error::other("cancelled")), "");
+            return update.finish(Err(io::Error::other("cancelled")), "", None);
         }
         if !permitted() {
             return (false, false);
         }
+        // Held until the files are at rest, so no plugin change runs beside SteamCMD or the copy.
+        // Nothing has been touched yet, so an unfinished plugin change refuses the whole update.
+        let plugin_store = match removal::plugin_store_guard(server) {
+            Ok(store) => store,
+            Err(reason) => {
+                self.fail(Some(index), &format!("The update did not start. {reason}"));
+                let cancelled = cancel.load(Ordering::Relaxed);
+                if let Some(entry) = self.live().get_mut(index) {
+                    entry.state = State::Stopped;
+                    entry.job = None;
+                    if !cancelled {
+                        entry.next_update_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
+                    }
+                }
+                // As for an update that could not begin: the install is as whole as it was, so it
+                // may start, and a start makes its own plugin recovery and checks.
+                return (!cancelled, false);
+            }
+        };
         let mut remedy = "";
-        let result = match &cache {
+        let result = match cache {
             None => {
                 let result = update.download(server.folder.as_ref(), validate);
                 // Nothing to do with this install, so the next in Update all's line would fail the same way.
@@ -1784,28 +1821,41 @@ impl Engine {
                 result
             }
             Some((cache, claim)) => {
-                let fetched = update.fetch_into_cache(cache);
+                let fetched = update.fetch_into_cache(&cache);
                 if !cancel.load(Ordering::Relaxed) {
                     // As for a download ahead of time.
-                    if !fetched.as_ref().is_err_and(steam::hung) && !self.remember_stale_steam_target(cache, &fetched) {
-                        self.count_cache_result(index, cache, fetched.is_ok(), claim);
+                    if !fetched.as_ref().is_err_and(steam::hung) && !self.remember_stale_steam_target(&cache, &fetched) {
+                        self.count_cache_result(index, &cache, fetched.is_ok(), &claim);
                     }
                     if fetched.is_err() {
                         remedy = self.download_remedy();
                         self.give_up_queued_updates();
                     } else {
-                        self.clear_stale_steam_target(cache);
+                        self.clear_stale_steam_target(&cache);
                         self.download_worked();
                     }
                 }
-                if fetched.is_ok() && !permitted() {
-                    return (false, false);
+                if fetched.is_ok() {
+                    if let Some(grant) = auth {
+                        if let Err(reason) = grant.check() {
+                            drop(plugin_store);
+                            drop(claim);
+                            self.fail(Some(index), &format!("The update was refused. {reason}"));
+                            grant.notify_denied(&reason);
+                            if let Some(entry) = self.live().get_mut(index) {
+                                entry.state = State::Stopped;
+                                entry.job = None;
+                            }
+                            return (false, false);
+                        }
+                    }
                 }
-                fetched.and_then(|()| update.apply_to_install(cache))
+                fetched.and_then(|()| update.apply_to_install(&cache))
             }
         };
-        drop(cache);
-        update.finish(result, remedy)
+        // Steam and the copy leave the store alone. Say so if either did not, before any start.
+        let plugin_drift = check_plugin_store_after(server, plugin_store);
+        update.finish(result, remedy, plugin_drift)
     }
 
     /// A line of a job's SteamCMD, in the server's console. That it has got slow reaches someone while it
@@ -2419,8 +2469,9 @@ impl UpdateRun<'_> {
     }
 
     /// What follows the update, however it went, up to giving the server back. Returns as `run_update_job`.
-    fn finish(&self, result: io::Result<()>, remedy: &str) -> (bool, bool) {
+    fn finish(&self, result: io::Result<()>, remedy: &str, plugin_drift: Option<String>) -> (bool, bool) {
         let finished = result.is_ok();
+        let drifted = plugin_drift.is_some();
         if finished {
             self.engine.clear_stale_steam_target(self.install);
         } else {
@@ -2432,7 +2483,17 @@ impl UpdateRun<'_> {
         if finished && self.engine.same_server(self.index, self.server) {
             self.end_rollbacks();
         }
-        self.tell_result(result, remedy);
+        if let Some(why) = plugin_drift {
+            if !finished {
+                self.tell_result(result, remedy);
+            }
+            self.engine.fail(
+                Some(self.index),
+                &format!("The server was not started. Review Server plugins before starting. {why}"),
+            );
+        } else {
+            self.tell_result(result, remedy);
+        }
         // Only a real game update makes old mod files stale, and only automanaged mods come back.
         let updated = steam::installed_build(self.server.folder.as_ref()) != self.build_before;
         if finished && updated && self.redownload {
@@ -2445,24 +2506,31 @@ impl UpdateRun<'_> {
             if let Some(release) = steam::installed_release(self.install) {
                 lock(&self.engine.updated_installs).insert(folder_key(&self.server.folder), (Instant::now(), release));
             }
-            self.engine.settle_sibling_updates(self.held);
+            if !drifted {
+                self.engine.settle_sibling_updates(self.held);
+            }
         }
         if let Some(entry) = self.engine.live().get_mut(self.index) {
             entry.state = State::Stopped;
             entry.job = None;
-            entry.update_failed = !finished;
+            entry.update_failed = !finished || drifted;
             // Only an update or file check that works ends it; one that fails without writing leaves it.
             entry.partly_updated = !finished && (applying || entry.partly_updated);
             if finished {
                 entry.update_available = false;
-            } else if !cancelled {
+            }
+            if (!finished || drifted) && !cancelled {
                 // Without this, a failing update would restart the server over and over.
                 entry.next_update_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
             }
         }
         // A failed download leaves the old install whole, so it can still start. A copy that failed
         // partway, and the repair after it, may not, so the start waits for an update that works.
-        (!cancelled && (finished || !applying), finished && !cancelled)
+        // Plugin store drift also refuses automatic startup until Server plugins is reviewed.
+        (
+            !cancelled && !drifted && (finished || !applying),
+            finished && !cancelled && !drifted,
+        )
     }
 
     fn end_rollbacks(&self) {
@@ -2542,6 +2610,19 @@ struct InstallLook {
     rest: Vec<(usize, Server, Option<State>)>,
 }
 
+/// Verifies after SteamCMD or rollback finishes that the plugin store did not drift or appear.
+/// Consumes `store` so its installation lock drops before the server returns to `State::Stopped`.
+fn check_plugin_store_after(server: &Server, store: Option<crate::plugins::Lifecycle>) -> Option<String> {
+    match store {
+        Some(store) => store.rescan(&server.win64()).err(),
+        None => match removal::plugin_store_guard(server) {
+            Ok(None) => None,
+            Ok(Some(_)) => Some("A plugin store appeared during this operation. Review Server plugins before starting ArkAPI.".into()),
+            Err(why) => Some(why),
+        },
+    }
+}
+
 fn with_remedy(text: &str, remedy: &str) -> String {
     if remedy.is_empty() {
         text.to_string()
@@ -2594,6 +2675,133 @@ mod auto_update_tests {
         engine.queue_busy.store(true, Ordering::Relaxed);
         lock(&engine.queue).push_back(Queued::Start(0));
         (root, engine, server)
+    }
+
+    #[test]
+    fn a_file_check_refuses_beside_an_unfinished_plugin_change_and_leaves_it_alone() {
+        let (root, original, server) = queued_world();
+        let win64 = server.win64();
+        let journal = win64.join(".hub-plugins").join("intent.json");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, b"interrupted").unwrap();
+        fs::write(server.server_exe(), "unchanged").unwrap();
+        let mut config = original.config().clone();
+        config.steamcmd_path = root.join("unused").display().to_string();
+        let engine = Engine::new(config, false);
+        // Nothing was touched, so the server may still start, which makes its own plugin recovery.
+        assert!(engine.update_blocking(0, &server, true));
+        assert_eq!(tests::noted(&engine, "unfinished plugin change"), 1);
+        assert!(engine.live()[0].state == State::Stopped);
+        assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+        assert_eq!(fs::read_to_string(server.server_exe()).unwrap(), "unchanged");
+        drop(crate::plugins::lock(&win64).expect("the refusal released the installation"));
+    }
+
+    #[test]
+    fn plugin_store_drift_after_update_prevents_auto_start_and_shows_refusal() {
+        let (_root, original, server) = queued_world();
+        let sibling = Server {
+            endpoint: "sibling".into(),
+            name: "sibling".into(),
+            ..server.clone()
+        };
+        let mut config = original.config().clone();
+        config.servers.push(sibling);
+        let engine = Engine::new(config, false);
+        // No store before or after passes; a store appearing after is flagged as drift.
+        assert!(check_plugin_store_after(&server, None).is_none());
+        let journal = server.win64().join(".hub-plugins").join("intent.json");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, b"interrupted").unwrap();
+        let drift = check_plugin_store_after(&server, None).expect("new store journal must flag drift");
+        assert!(drift.contains("unfinished plugin change"), "{drift}");
+
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let ticket = engine.hand_off_restart_waiters(vec![waiter_tx]);
+        lock(&engine.queue).push_back(Queued::UpdateStart(1, ticket));
+        let cancel = AtomicBool::new(false);
+        let update = UpdateRun {
+            engine: &engine,
+            index: 0,
+            server: &server,
+            install: Path::new(&server.folder),
+            held: &[1],
+            cancel: &cancel,
+            build_before: Some("4".into()),
+            steamcmd: PathBuf::new(),
+            retries: 1,
+            asked_to_validate: false,
+            validate: false,
+            always: false,
+            smart: false,
+            redownload: false,
+            installing: false,
+            selection: steam::BranchUpdate::Keep,
+            replaced: std::cell::Cell::new(false),
+        };
+        assert_eq!(update.finish(Ok(()), "", Some(drift)), (false, false));
+        let live = engine.live();
+        assert_eq!(live[0].state, State::Stopped);
+        assert!(live[0].update_failed);
+        assert!(live[0].next_update_check.is_some());
+        drop(live);
+        assert_eq!(tests::noted(&engine, "Review Server plugins before starting"), 1);
+        let toasts = lock(&engine.toasts);
+        assert!(
+            toasts
+                .iter()
+                .any(|t| t.tone == crate::notices::Tone::Bad && t.text.contains("Review Server plugins before starting")),
+            "{:?}",
+            toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+        assert!(
+            !toasts
+                .iter()
+                .any(|t| t.text.contains("is up to date") || t.text.contains("ready to start")),
+            "{:?}",
+            toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+        drop(toasts);
+        assert!(
+            matches!(lock(&engine.queue).front(), Some(Queued::UpdateStart(1, _))),
+            "drifted update must not settle sibling into StartOnly"
+        );
+        assert_eq!(waiter_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // Drift must still prevent auto-start even when Steam failed without a repair mark.
+        assert_eq!(
+            update.finish(Err(io::Error::other("network")), "", Some("store changed".into())),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn rollback_refuses_beside_an_unfinished_plugin_change_and_releases_siblings() {
+        let (_root, original, server) = queued_world();
+        let sibling = Server {
+            endpoint: "sibling".into(),
+            name: "sibling".into(),
+            ..server.clone()
+        };
+        let win64 = server.win64();
+        let journal = win64.join(".hub-plugins").join("intent.json");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, b"interrupted").unwrap();
+        let mut config = original.config().clone();
+        config.servers.push(sibling);
+        config.steamcmd_path = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let engine = Engine::new(config, false);
+        engine.rollback(0, "12345".into(), true);
+        let until = Instant::now() + Duration::from_secs(20);
+        while engine.state_of(0) != Some(State::Stopped) || engine.state_of(1) != Some(State::Stopped) {
+            assert!(Instant::now() < until, "rollback refusal did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tests::noted(&engine, "unfinished plugin change"), 1);
+        assert!(engine.server(0).unwrap().rollback_manifest.is_empty());
+        assert!(engine.server(0).unwrap().auto_update);
+        assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+        assert!(backup::list(&server.backups_dir()).is_empty());
+        drop(crate::plugins::lock(&win64).expect("rollback refusal released the installation"));
     }
 
     #[test]

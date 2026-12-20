@@ -935,6 +935,30 @@ fn schema_is_checked_during_staging_saving_and_transition_to_a_supported_version
 }
 
 #[test]
+fn installing_an_older_zip_cannot_bypass_the_database_compatibility_review() {
+    let root = fixture();
+    plugin(&root, "Shop", "[]");
+    let dir = folder(&root, "Shop", true);
+    let info = dir.join("PluginInfo.json");
+    fs::write(&info, br#"{"Version":3.00,"MinApiVersion":2.10,"Dependencies":[]}"#).unwrap();
+    // This owned symbol file will be absent from the older package.
+    fs::write(dir.join("Shop.pdb"), b"symbols").unwrap();
+    let db = dir.join("player-data");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE players(id INTEGER); INSERT INTO players VALUES(1); PRAGMA user_version=3;")
+        .unwrap();
+    adopt(&root, "Shop");
+    let before = (fs::read(&db).unwrap(), fs::read(&info).unwrap());
+    let path = package(&root, &[]);
+    let sha256 = inspect_zip(&path).unwrap().sha256;
+    let reason = run(&root, Action::Install { path, sha256 }).unwrap_err();
+    assert!(reason.contains("older package"), "{reason}");
+    assert_eq!(before, (fs::read(&db).unwrap(), fs::read(&info).unwrap()));
+    assert!(!root.join(JOURNAL).exists());
+}
+
+#[test]
 fn batch_and_program_rollback_preserve_a_migrated_sqlite_database() {
     let root = fixture();
     let packages = pair(&root);
@@ -1400,4 +1424,330 @@ fn collisions_pending_dll_and_binary_drift_are_never_overwritten() {
     assert!(toggle(&root, "Shop", false).is_err());
     fs::create_dir_all(folder(&root, "Shop", false)).unwrap();
     assert!(!inventory(&root).unwrap().warnings.is_empty());
+}
+
+#[test]
+fn on_demand_data_size_separates_owned_files_from_local_data_and_rejects_links() {
+    let root = fixture();
+    plugin(&root, "Shop", "[]");
+    let active = folder(&root, "Shop", true);
+    fs::create_dir_all(active.join("data")).unwrap();
+    fs::write(active.join("data").join("players.db"), vec![b'x'; 256]).unwrap();
+
+    // Unmanaged plugin reports total bytes without inventing an owned/data split.
+    let unmanaged = data_size(&root, "Shop", true).unwrap();
+    assert!(unmanaged.total_bytes >= 256);
+    assert_eq!(unmanaged.owned_bytes, None);
+    assert_eq!(unmanaged.data_bytes, None);
+    assert!(unmanaged.files >= 4);
+    assert!(!unmanaged.truncated);
+
+    // Managed plugin separates package-owned files from local settings and runtime data.
+    adopt(&root, "Shop");
+    let managed = data_size(&root, "Shop", true).unwrap();
+    assert_eq!(managed.total_bytes, unmanaged.total_bytes);
+    let owned = managed.owned_bytes.unwrap();
+    let local_data = managed.data_bytes.unwrap();
+    assert_eq!(owned + local_data, managed.total_bytes);
+    assert!(local_data >= 256);
+
+    // Disabled managed plugin measures cleanly from the private store.
+    toggle(&root, "Shop", false).unwrap();
+    let disabled = data_size(&root, "Shop", false).unwrap();
+    assert_eq!(disabled.total_bytes, managed.total_bytes);
+    assert_eq!(disabled.owned_bytes, Some(owned));
+    assert_eq!(disabled.data_bytes, Some(local_data));
+
+    // A link inside the folder is rejected instead of traversed.
+    let outside: PathBuf = root.join("outside-target").components().collect();
+    fs::create_dir_all(&outside).unwrap();
+    let link: PathBuf = folder(&root, "Shop", false).join("linked-data").components().collect();
+    #[cfg(windows)]
+    assert!(paths::junction(&link, &outside));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    assert!(data_size(&root, "Shop", false).unwrap_err().contains("link or junction"));
+}
+
+#[test]
+fn package_and_disk_changelogs_are_extracted_bounded_and_never_fabricated() {
+    let root = fixture();
+    let plain = package(&root, &[]);
+    assert_eq!(inspect_zip(&plain).unwrap().changelog, None);
+
+    let with_notes = package(
+        &root,
+        &[
+            ("Shop/CHANGES.txt", b"older summary"),
+            ("Shop/CHANGELOG.md", b"# v2.1\r\n- Fixed shop prices\r\n"),
+        ],
+    );
+    let parsed = inspect_zip(&with_notes).unwrap().changelog.unwrap();
+    assert_eq!(parsed.file, "CHANGELOG.md");
+    assert_eq!(parsed.text, "# v2.1\n- Fixed shop prices");
+    assert!(!parsed.truncated);
+
+    let big = vec![b'a'; 20_000];
+    let oversized = package(&root, &[("Shop/CHANGELOG.md", &big)]);
+    let truncated = inspect_zip(&oversized).unwrap().changelog.unwrap();
+    assert!(truncated.truncated);
+    assert!(truncated.text.len() <= MAX_CHANGELOG_DISPLAY);
+
+    // Binary/invalid changelog inside a ZIP is skipped rather than fabricated or crashing inspection.
+    let binary = package(&root, &[("Shop/CHANGELOG.txt", b"\0\xff\xfe")]);
+    assert_eq!(inspect_zip(&binary).unwrap().changelog, None);
+
+    // Installed plugin discovers changelog filename without reading it during inventory, and reads on demand.
+    plugin(&root, "Shop", "[]");
+    assert_eq!(inventory(&root).unwrap().plugins[0].changelog_file, None);
+    assert_eq!(read_changelog(&root, "Shop", true).unwrap(), None);
+    fs::write(folder(&root, "Shop", true).join("RELEASE_NOTES.txt"), b"v1.2 fixes").unwrap();
+    assert_eq!(
+        inventory(&root).unwrap().plugins[0].changelog_file.as_deref(),
+        Some("RELEASE_NOTES.txt")
+    );
+    let disk = read_changelog(&root, "Shop", true).unwrap().unwrap();
+    assert_eq!(disk.file, "RELEASE_NOTES.txt");
+    assert_eq!(disk.text, "v1.2 fixes");
+    assert!(!disk.truncated);
+}
+
+fn one_install(root: &Path, profiles: usize) -> (std::sync::Arc<crate::engine::Engine>, PathBuf) {
+    let servers: Vec<_> = (0..profiles)
+        .map(|i| config::Server {
+            name: format!("Map {i}"),
+            endpoint: format!("map{i}"),
+            folder: root.join("install").to_string_lossy().into_owned(),
+            ..config::Server::default()
+        })
+        .collect();
+    let win64 = servers[0].win64();
+    fs::create_dir_all(win64.join(ACTIVE)).unwrap();
+    let engine = crate::engine::Engine::new(
+        config::Config {
+            servers,
+            ..config::Config::default()
+        },
+        false,
+    );
+    engine.use_test_settings_target(&root.join("app").join("config.json"));
+    (engine, win64)
+}
+
+#[test]
+fn lifecycle_guard_needs_no_store_and_refuses_an_unfinished_change_untouched() {
+    let root = fixture();
+    assert!(lifecycle_guard(&root).unwrap().is_none());
+    assert!(lifecycle_guard(&root.join("missing")).unwrap().is_none());
+    assert!(!retained_store(&root).unwrap());
+    assert!(!root.join(".hub-plugins.lock").exists(), "no store takes no lock");
+    plugin(&root, "Shop", "[]");
+    adopt(&root, "Shop");
+    toggle(&root, "Shop", false).unwrap();
+    let guard = lifecycle_guard(&root).unwrap().unwrap();
+    assert_eq!(guard.managed, ["Shop"]);
+    assert!(lock(&root).is_err(), "held for the whole operation");
+    guard.rescan(&root).unwrap();
+    // A disabled plugin that vanished during the operation is reported, never adopted or cleaned.
+    let off = folder(&root, "Shop", false);
+    let aside = root.join("aside");
+    fs::rename(&off, &aside).unwrap();
+    assert!(guard.rescan(&root).is_err());
+    fs::rename(&aside, &off).unwrap();
+    guard.rescan(&root).unwrap();
+    drop(guard);
+    assert!(retained_store(&root).unwrap());
+    fs::write(root.join(JOURNAL), b"interrupted").unwrap();
+    assert!(lifecycle_guard(&root).unwrap_err().contains("unfinished plugin change"));
+    assert!(retained_store(&root).is_err());
+    assert_eq!(fs::read(root.join(JOURNAL)).unwrap(), b"interrupted");
+    drop(lock(&root).expect("a refusal releases the installation"));
+}
+
+fn removed_with_data(root: &Path) {
+    plugin(root, "Shop", "[]");
+    adopt(root, "Shop");
+    let live = folder(root, "Shop", true);
+    fs::create_dir(live.join("data")).unwrap();
+    fs::write(live.join("data").join("players.db"), b"progress").unwrap();
+    // Only a removed plugin has retained data. An installed one is refused before any write.
+    let refused = export_retained(root, "Shop", &std::env::temp_dir()).unwrap_err();
+    assert!(refused.contains("removed plugin"), "{refused}");
+    run(root, Action::Remove { name: "Shop".into() }).unwrap();
+}
+
+#[test]
+fn retained_exports_must_survive_removal_of_the_installation() {
+    let install = paths::TestDir::new("export-install");
+    let root = install.join("ShooterGame/Binaries/Win64");
+    fs::create_dir_all(root.join(ACTIVE)).unwrap();
+    removed_with_data(&root);
+    assert!(export_retained(&root, "Shop", &install).unwrap_err().contains("outside"));
+    let taken = install.join("taken");
+    private::create_new(&taken).unwrap();
+    assert!(private::create_new(&taken).is_err());
+    assert!(taken.is_dir());
+}
+
+#[test]
+fn cleanup_requires_a_matching_external_export_and_survives_commit_interruptions() {
+    for step in [0, 1, 4, 5, 11, 12] {
+        let root = fixture();
+        let out = paths::TestDir::new("hub-cleanup-export");
+        fs::create_dir_all(&*out).unwrap();
+        removed_with_data(&root);
+        let snapshot = transaction::stage(&root, &manifest(&root).unwrap().managed["Shop"].backup.as_ref().unwrap().id)
+            .unwrap()
+            .join("snapshot");
+        let export = export_retained(&root, "Shop", &out).unwrap().folder;
+        let file = export.join("data/players.db");
+        let action = Action::DeleteRetained {
+            name: "Shop".into(),
+            export,
+        };
+        fs::write(&file, b"changed").unwrap();
+        assert!(run(&root, action.clone()).unwrap_err().contains("does not match"));
+        assert!(snapshot.exists());
+        fs::write(&file, b"progress").unwrap();
+        if step == 0 {
+            run(&root, action).unwrap();
+        } else {
+            transaction::INTERRUPT.with(|p| p.set(step));
+            assert!(std::panic::catch_unwind(|| run(&root, action)).is_err());
+            recover(&root).unwrap();
+        }
+        let kept = matches!(step, 1 | 4);
+        assert_eq!(snapshot.exists(), kept);
+        assert_eq!(manifest(&root).unwrap().managed.contains_key("Shop"), kept);
+        assert_eq!(fs::read(&file).unwrap(), b"progress");
+        assert!(!root.join(JOURNAL).exists());
+    }
+}
+
+#[test]
+fn retained_data_exports_verified_to_a_new_private_folder_and_changes_nothing() {
+    let root = fixture();
+    let out = paths::TestDir::new("hub-plugin-export");
+    fs::create_dir_all(&*out).unwrap();
+    removed_with_data(&root);
+    let before = fs::read(root.join(MANIFEST)).unwrap();
+    let inside = export_retained(&root, "Shop", &root.join(ACTIVE)).unwrap_err();
+    assert!(inside.contains("outside"), "{inside}");
+    assert!(export_retained(&root, "Shop", &out.join("missing")).is_err());
+    assert!(export_retained(&root, "Other", &out).is_err());
+    fs::write(root.join(JOURNAL), b"interrupted").unwrap();
+    let pending = export_retained(&root, "Shop", &out).unwrap_err();
+    assert!(pending.contains("unfinished plugin change"), "{pending}");
+    assert_eq!(fs::read(root.join(JOURNAL)).unwrap(), b"interrupted");
+    fs::remove_file(root.join(JOURNAL)).unwrap();
+    assert!(fs::read_dir(&*out).unwrap().next().is_none(), "a refusal creates nothing");
+    assert!(fs::read_dir(root.join(ACTIVE)).unwrap().next().is_none());
+
+    let done = export_retained(&root, "Shop", &out).unwrap();
+    let leaf = done.folder.file_name().unwrap().to_str().unwrap();
+    assert!(
+        done.folder.starts_with(fs::canonicalize(&*out).unwrap()) && leaf.starts_with("Shop-plugin-export-"),
+        "{leaf}"
+    );
+    assert_eq!(fs::read(done.folder.join("data").join("players.db")).unwrap(), b"progress");
+    assert_eq!(fs::read(done.folder.join("Shop.dll")).unwrap(), dll());
+    assert!(done.files >= 4 && done.bytes > 8);
+    private::verify(&done.folder).unwrap();
+    // The store keeps its manifest and rollback data, and the lock is released.
+    assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+    run(&root, Action::Rollback { name: "Shop".into() }).unwrap();
+    assert_eq!(
+        fs::read(folder(&root, "Shop", true).join("data").join("players.db")).unwrap(),
+        b"progress"
+    );
+    assert_eq!(fs::read(done.folder.join("data").join("players.db")).unwrap(), b"progress");
+}
+
+#[test]
+fn a_changed_or_linked_recovery_copy_is_never_reported_as_exported() {
+    let root = fixture();
+    let out = paths::TestDir::new("hub-plugin-export-refused");
+    for leaf in ["changed", "linked"] {
+        fs::create_dir_all(out.join(leaf)).unwrap();
+    }
+    removed_with_data(&root);
+    let before = fs::read(root.join(MANIFEST)).unwrap();
+    let id = manifest(&root).unwrap().managed["Shop"].backup.as_ref().unwrap().id.clone();
+    let snapshot = transaction::stage(&root, &id).unwrap().join("snapshot");
+    let config = snapshot.join("config.json");
+    let original = fs::read(&config).unwrap();
+    fs::write(&config, b"{}").unwrap();
+    let changed = export_retained(&root, "Shop", &out.join("changed")).unwrap_err();
+    assert!(changed.contains("fingerprint") && changed.contains("unverified"), "{changed}");
+    // A failed copy never takes the final name.
+    for entry in fs::read_dir(out.join("changed")).unwrap() {
+        assert!(entry.unwrap().file_name().to_string_lossy().ends_with("-incomplete"));
+    }
+    fs::write(&config, &original).unwrap();
+
+    let outside: PathBuf = root.join("outside-target").components().collect();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    let link: PathBuf = snapshot.join("linked-data").components().collect();
+    #[cfg(windows)]
+    assert!(paths::junction(&link, &outside));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let linked = export_retained(&root, "Shop", &out.join("linked")).unwrap_err();
+    assert!(linked.contains("link or junction"), "{linked}");
+    // Neither refusal followed the link, changed the store or kept the installation reserved.
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+    drop(lock(&root).expect("a refusal releases the installation"));
+}
+
+#[test]
+fn a_folder_move_waits_for_plugin_repair_then_keeps_the_store_readable() {
+    let root = paths::TestDir::new("hub-plugin-move");
+    let (engine, win64) = one_install(&root, 1);
+    plugin(&win64, "Shop", "[]");
+    adopt(&win64, "Shop");
+    toggle(&win64, "Shop", false).unwrap();
+    let before = fs::read(win64.join(MANIFEST)).unwrap();
+    let target = root.join("moved");
+    fs::write(win64.join(JOURNAL), b"interrupted").unwrap();
+    let refused = engine.move_folder(0, &target.to_string_lossy()).unwrap_err();
+    assert!(refused.contains("unfinished plugin change"), "{refused}");
+    assert!(win64.join(JOURNAL).exists() && !target.exists());
+    fs::remove_file(win64.join(JOURNAL)).unwrap();
+    // Also proves the installation lock is released before the rename.
+    engine.move_folder(0, &target.to_string_lossy()).unwrap();
+    let moved = engine.server(0).unwrap().win64();
+    assert!(moved.starts_with(&target) && !win64.exists());
+    assert_eq!(fs::read(moved.join(MANIFEST)).unwrap(), before);
+    let inv = inventory(&moved).unwrap();
+    assert!(inv.plugins.len() == 1 && inv.plugins[0].managed && !inv.plugins[0].enabled);
+    assert_eq!(lifecycle_guard(&moved).unwrap().unwrap().managed, ["Shop"]);
+}
+
+#[test]
+fn the_last_profile_cannot_leave_an_unfinished_change_and_deletion_never_takes_plugin_data() {
+    let root = paths::TestDir::new("hub-plugin-last-profile");
+    let (engine, win64) = one_install(&root, 2);
+    plugin(&win64, "Shop", "[]");
+    adopt(&win64, "Shop");
+    toggle(&win64, "Shop", false).unwrap();
+    let data = folder(&win64, "Shop", false).join("players.db");
+    fs::write(&data, b"progress").unwrap();
+    fs::write(win64.join(JOURNAL), b"interrupted").unwrap();
+    // A sibling can still repair the change, so only the last profile is refused.
+    assert_eq!(engine.remove_profile_by_endpoint("map1"), Ok(1));
+    let refused = engine.remove_profile_by_endpoint("map0").unwrap_err();
+    assert!(refused.contains("unfinished plugin change"), "{refused}");
+    assert!(engine.prepare_install_deletion_by_endpoint("map0").is_err());
+    assert_eq!(engine.config().servers.len(), 1);
+    assert_eq!(fs::read(win64.join(JOURNAL)).unwrap(), b"interrupted");
+    fs::remove_file(win64.join(JOURNAL)).unwrap();
+    let refused = engine.prepare_install_deletion_by_endpoint("map0").err().unwrap();
+    assert!(refused.contains("managed plugin"), "{refused}");
+    assert_eq!(engine.remove_profile_by_endpoint("map0"), Ok(0));
+    assert!(engine.config().servers.is_empty());
+    assert_eq!(fs::read(&data).unwrap(), b"progress");
+    assert_eq!(lifecycle_guard(&win64).unwrap().unwrap().managed, ["Shop"]);
 }

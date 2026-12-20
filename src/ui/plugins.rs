@@ -3,6 +3,7 @@ mod compare;
 use crate::plugin_document as document;
 mod editor;
 mod rebind;
+mod retained;
 mod review;
 #[cfg(test)]
 mod tests;
@@ -45,6 +46,7 @@ fn poll<T>(job: &Job<T>) -> Option<Result<T, String>> {
 }
 
 struct Scan {
+    maintenance: Option<crate::engine::maintenance::Plan>,
     inventory: Inventory,
     profiles: Vec<String>,
     recovery: Option<String>,
@@ -92,9 +94,20 @@ fn now() -> String {
 }
 
 struct Download(PathBuf);
+impl Download {
+    fn remove_now(mut self) {
+        let path = std::mem::take(&mut self.0);
+        if !path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 impl Drop for Download {
     fn drop(&mut self) {
         let path = std::mem::take(&mut self.0);
+        if path.as_os_str().is_empty() {
+            return;
+        }
         // Cancelling a review also drops this guard, sometimes from the drawing thread.
         let _ = std::thread::Builder::new().spawn(move || {
             let _ = std::fs::remove_file(path);
@@ -106,6 +119,7 @@ struct Archive {
     package: Package,
     path: PathBuf,
     source: Option<String>,
+    release: Option<plugin_feed::Release>,
     download: Option<Arc<Download>>,
 }
 
@@ -129,20 +143,43 @@ impl Archive {
             package,
             path,
             source: expected.map(|(_, release)| release.url.clone()),
+            release: expected.map(|(_, release)| release.clone()),
             download,
         })
     }
+
+    fn discard_now(mut self) {
+        if let Some(download) = self.download.take().and_then(|download| Arc::try_unwrap(download).ok()) {
+            download.remove_now();
+        }
+    }
 }
+
+struct DownloadReview {
+    name: String,
+    installed: String,
+    release: plugin_feed::Release,
+    checked: String,
+    expires: Instant,
+}
+
+#[cfg(test)]
+type FakeReleaseCheck = Arc<dyn Fn(&str) -> Result<plugin_feed::Release, String> + Send + Sync>;
+#[cfg(test)]
+type FakeDownload =
+    Arc<dyn Fn(&plugin_feed::Release, &std::sync::atomic::AtomicBool) -> Result<PathBuf, plugin_feed::DownloadError> + Send + Sync>;
 
 enum Outcome {
     Review(Action),
     Retry(Box<Review>, String),
     Scan(Arc<Scan>),
     Archive(Option<Box<Archive>>),
+    DownloadCancelled,
     Batch(Vec<Archive>),
     Open(Box<editor::Editor>),
     Checked(Vec<(String, Result<plugin_feed::Release, String>)>),
     Applied(String),
+    CheckRestart(String),
 }
 
 struct Review {
@@ -153,6 +190,8 @@ struct Review {
     action: Action,
     archive: Option<Box<Archive>>,
     expires: Instant,
+    maintenance: bool,
+    restart_maps: bool,
     trusted: bool,
     downgrade: bool,
 }
@@ -167,6 +206,8 @@ impl Review {
             accepted: Default::default(),
             archive: None,
             expires: Instant::now() + Duration::from_secs(300),
+            maintenance: false,
+            restart_maps: false,
             trusted: false,
             downgrade: false,
         }
@@ -265,6 +306,8 @@ pub(super) struct Manager {
     job: Option<Job<Outcome>>,
     progress: &'static str,
     writing: bool,
+    maintenance_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    download_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     data_ready: bool,
     query: String,
     filter: Filter,
@@ -284,12 +327,26 @@ pub(super) struct Manager {
     check_key: String,
     save_checks: bool,
     launch: Option<Launch>,
+    run_state: State,
+    run_mode: ApiMode,
+    use_server_api: bool,
     reading: Option<Job<Reports>>,
     reports: Reports,
+    verified: BTreeMap<String, (String, String)>,
+    verified_revision: String,
+    sizes: BTreeMap<String, Result<plugins::DataSize, String>>,
+    size_job: Option<(String, Job<plugins::DataSize>)>,
+    changelogs: BTreeMap<String, Result<Option<plugins::Changelog>, String>>,
+    changelog_job: Option<(String, Job<Option<plugins::Changelog>>)>,
     error: String,
     notice: String,
     editor: Option<Box<editor::Editor>>,
     review: Option<Review>,
+    download_review: Option<DownloadReview>,
+    #[cfg(test)]
+    test_release_check: Option<FakeReleaseCheck>,
+    #[cfg(test)]
+    test_download: Option<FakeDownload>,
 }
 
 impl Manager {
@@ -308,6 +365,7 @@ impl Manager {
         if let Some(editor) = &mut self.editor {
             editor.hide();
             self.review = None;
+            self.download_review = None;
         }
     }
     fn start(&mut self, ctx: &egui::Context, label: &'static str, run: impl FnOnce() -> Result<Outcome, String> + Send + 'static) {
@@ -315,6 +373,7 @@ impl Manager {
             return;
         }
         self.error.clear();
+        self.notice.clear();
         self.progress = label;
         self.job = Some(worker(ctx, run));
     }
@@ -322,11 +381,13 @@ impl Manager {
         let root = self.root.clone();
         let editing = self.editor.as_ref().map(|e| e.plugin_name().to_owned()).zip(self.scan.clone());
         self.reset_reports();
+        self.reset_details();
         self.stale = true;
         self.start(ctx, "Checking plugin folders…", move || {
             let profiles = engine.plugin_profiles(&root)?;
             let inventory = plugins::inventory(&root)?;
             let next=Scan {
+                maintenance:engine.maintenance_plan(&root).ok(),
                 recovery:plugins::pending_recovery(&root)?,
                 inventory,
                 profiles,
@@ -341,7 +402,18 @@ impl Manager {
     fn finish(&mut self, ctx: &egui::Context, engine: Arc<Engine>) {
         let Some(outcome) = self.job.as_ref().and_then(poll) else { return };
         self.job = None;
+        self.maintenance_cancel = None;
+        let download_cancelled = self
+            .download_cancel
+            .take()
+            .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed));
         self.writing = false;
+        if download_cancelled || matches!(outcome, Ok(Outcome::DownloadCancelled)) {
+            drop(outcome);
+            self.error.clear();
+            self.notice = "Download cancelled. Temporary files were discarded.".into();
+            return;
+        }
         match outcome {
             Err(error) => {
                 self.error = error;
@@ -361,19 +433,47 @@ impl Manager {
                     }
                     self.sample_settings = false;
                 }
+                self.prune_obsolete_feeds(Some(&scan.inventory));
                 self.scan = Some(scan);
             }
-            Ok(Outcome::Review(action)) => self.review = Some(Review::new(action)),
+            Ok(Outcome::Review(action)) => {
+                self.download_review = None;
+                self.review = Some(Review::new(action));
+            }
             Ok(Outcome::Retry(review, error)) => {
                 self.error = error;
                 self.review = Some(*review);
             }
-            Ok(Outcome::Archive(Some(archive))) => self.review = Some(Review::archive(archive)),
+            Ok(Outcome::Archive(Some(archive))) => {
+                let invalid_release = archive
+                    .release
+                    .as_ref()
+                    .is_some_and(|release| !self.release_still_qualified(&archive.package.name, release));
+                if invalid_release {
+                    let name = archive.package.name.clone();
+                    let reason = "The approved release expired or is no longer qualified. Check for updates again.".to_owned();
+                    drop(archive);
+                    self.clear_obsolete_feed(&name, reason.clone());
+                    self.error = reason;
+                    return;
+                }
+                self.download_review = None;
+                self.review = Some(Review::archive(archive));
+            }
             Ok(Outcome::Archive(None)) => {}
-            Ok(Outcome::Batch(archives)) => self.review = Some(Review::batch(archives)),
-            Ok(Outcome::Open(editor)) => self.editor = Some(editor),
+            Ok(Outcome::DownloadCancelled) => {}
+            Ok(Outcome::Batch(archives)) => {
+                self.download_review = None;
+                self.review = Some(Review::batch(archives));
+            }
+            Ok(Outcome::Open(editor)) => {
+                self.download_review = None;
+                self.editor = Some(editor);
+            }
             Ok(Outcome::Checked(results)) => {
                 self.filtered = None;
+                let checked_names: std::collections::BTreeSet<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
+                self.feeds.retain(|name, _| checked_names.contains(name.as_str()));
                 for (name, result) in results {
                     let entry = self.feeds.entry(name).or_default();
                     match result {
@@ -382,13 +482,35 @@ impl Manager {
                             entry.release = Some(release);
                             entry.error.clear();
                         }
-                        Err(error) => entry.error = error,
+                        Err(error) => {
+                            entry.release = None;
+                            entry.checked.clear();
+                            entry.error = error;
+                        }
                     }
                 }
+                let clear_review = self.download_review.as_ref().is_some_and(|item| {
+                    !self
+                        .feeds
+                        .get(&item.name)
+                        .and_then(|feed| feed.release.as_ref())
+                        .is_some_and(|release| release == &item.release)
+                });
+                if clear_review {
+                    self.download_review = None;
+                }
+            }
+            Ok(Outcome::CheckRestart(message)) => {
+                self.notice.clear();
+                self.editor = None;
+                self.download_review = None;
+                self.refresh(ctx, engine);
+                self.error = message;
             }
             Ok(Outcome::Applied(message)) => {
                 self.notice = message;
                 self.editor = None;
+                self.download_review = None;
                 self.refresh(ctx, engine);
             }
         }
@@ -457,7 +579,7 @@ impl App {
         let Some(server) = self.view_of(index) else { return false };
         let root = server.win64();
         let engine = self.engine.clone();
-        let (running, mode, launch) = {
+        let (running, state, mode, launch) = {
             let live = engine.live();
             let Some(entry) = live.get(index) else { return false };
             let launch = match (entry.api_mode, entry.plugin_launch, entry.process.as_ref()) {
@@ -474,7 +596,7 @@ impl App {
                 }
                 _ => None,
             };
-            (entry.state != State::Stopped, entry.api_mode, launch)
+            (entry.state != State::Stopped, entry.state, entry.api_mode, launch)
         };
         let manager = &mut self.plugins;
         manager.finish(ui.ctx(), engine.clone());
@@ -504,11 +626,18 @@ impl App {
                 ..Default::default()
             };
         }
+        manager.observe_details();
+        manager.run_state = state;
+        manager.run_mode = mode;
+        manager.use_server_api = server.use_server_api;
         if manager.profile != server.endpoint {
             manager.reset_reports();
+            manager.verified.clear();
+            manager.verified_revision.clear();
             manager.profile.clone_from(&server.endpoint);
             manager.hide();
             manager.review = None;
+            manager.download_review = None;
             manager.data_ready = false;
         }
         if let Some(editor) = manager.editor.as_mut().filter(|_| self.screenshot.is_some()) {
@@ -536,6 +665,7 @@ impl App {
             manager.data_ready = false;
             manager.hide();
             manager.review = None;
+            manager.download_review = None;
             if manager.scan.is_none() {
                 manager.error.clear();
             }
@@ -546,7 +676,13 @@ impl App {
         if manager.scan.is_none() && manager.job.is_none() && manager.error.is_empty() {
             manager.refresh(ui.ctx(), engine.clone());
         }
-        manager.observe(ui.ctx(), launch, server.clone());
+        if let Some(scan) = &manager.scan {
+            if manager.verified_revision != scan.inventory.revision {
+                manager.verified = engine.last_verified_plugins(&server);
+                manager.verified_revision.clone_from(&scan.inventory.revision);
+            }
+        }
+        manager.observe(ui.ctx(), launch, server.clone(), &engine);
         if self.screenshot.is_none() {
             manager.observe_checks(ui.ctx());
         }
@@ -558,11 +694,13 @@ impl App {
                 manager.drill,
                 manager.editor.is_some(),
                 manager.review.is_some(),
+                manager.download_review.is_some(),
             ))
             .auto_shrink(false)
             .show(ui, |ui| {
                 if manager.editor.is_none()
                     && manager.review.is_none()
+                    && manager.download_review.is_none()
                     && !manager.drill
                     && manager.scan.as_ref().is_some_and(|s| s.recovery.is_none())
                 {
@@ -607,7 +745,7 @@ impl App {
                                     (_, ApiMode::Bypassed) => "Started without ArkAPI for this run",
                                     (_, ApiMode::Direct) => "Direct start. Plugins are inactive.",
                                     _ if manager.reading.is_some() => "Checking this run’s loader log…",
-                                    _ if manager.reports.is_empty() => "Load status unverified. Refresh to check the loader log.",
+                                    _ if manager.reports.is_empty() => "Observed load unknown. Refresh to check the loader log.",
                                     _ => "Load results from this run’s startup log",
                                 },
                             );
@@ -615,14 +753,19 @@ impl App {
                     });
                 }
                 if let Some(scan) = &manager.scan {
-                    if scan.profiles.len() > 1 || manager.show_path || manager.review.is_some() || scan.recovery.is_some() {
+                    if scan.profiles.len() > 1
+                        || manager.show_path
+                        || manager.review.is_some()
+                        || manager.download_review.is_some()
+                        || scan.recovery.is_some()
+                    {
                         ui.colored_label(
                             if scan.profiles.len() > 1 { WARN } else { MUTED },
                             format!("Affected profiles: {}", scan.profiles.join(", ")),
                         );
                     }
                 }
-                if (manager.show_path && manager.editor.is_none()) || manager.review.is_some() {
+                if (manager.show_path && manager.editor.is_none()) || manager.review.is_some() || manager.download_review.is_some() {
                     ui.monospace(root.display().to_string());
                 }
                 if let Some(scan) = &manager.scan {
@@ -636,12 +779,7 @@ impl App {
                 if !manager.notice.is_empty() && banner(ui, GOOD, &manager.notice, Some("Dismiss")) {
                     manager.notice.clear();
                 }
-                if manager.job.is_some() {
-                    ui.horizontal(|ui| {
-                        busy(ui);
-                        ui.label(manager.progress);
-                    });
-                }
+                manager.job_progress_ui(ui);
                 let Some(scan) = manager.scan.clone() else {
                     manager.rebind_ui(ui, index, engine.clone(), self.screenshot.is_none() && !running && !self.locked);
                     if manager.job.is_none() && ui.button("Try again").clicked() {
@@ -666,15 +804,12 @@ impl App {
                     }
                     return;
                 }
-                if let Some(review) = &manager.review {
-                    let needs_stop = running && !matches!(review.action, Action::StageConfig { .. } | Action::DiscardConfig { .. });
-                    if needs_stop {
-                        ui.colored_label(
-                            WARN,
-                            "This server is active. Stop it before confirming or stage settings for maintenance.",
-                        );
-                    }
-                    manager.review_ui(ui, index, engine, &scan, self.screenshot.is_none() && !needs_stop);
+                if manager.review.is_some() {
+                    manager.review_ui(ui, index, engine, &scan, self.screenshot.is_none());
+                    return;
+                }
+                if manager.download_review.is_some() {
+                    manager.download_review_ui(ui, &scan, self.screenshot.is_none());
                     return;
                 }
                 if manager.editor.is_some()
@@ -782,6 +917,13 @@ fn version(s: &str) -> &str {
         s
     }
 }
+fn version_label(value: &str) -> String {
+    if value.is_empty() {
+        "Version unknown".into()
+    } else {
+        format!("v{value}")
+    }
+}
 
 fn shortcut(ui: &Ui, key: egui::Key) -> bool {
     ui.is_enabled() && ui.input_mut(|i| !i.modifiers.alt && !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, key))
@@ -836,7 +978,45 @@ impl Manager {
         self.filtered = None;
     }
 
-    fn observe(&mut self, ctx: &egui::Context, launch: Option<Launch>, server: Arc<crate::config::Server>) {
+    fn reset_details(&mut self) {
+        self.sizes.clear();
+        self.size_job = None;
+        self.changelogs.clear();
+        self.changelog_job = None;
+    }
+
+    fn observe_details(&mut self) {
+        if let Some(result) = self.size_job.as_ref().and_then(|(_, job)| poll(job)) {
+            if let Some((name, _)) = self.size_job.take() {
+                self.sizes.insert(name, result);
+            }
+        }
+        if let Some(result) = self.changelog_job.as_ref().and_then(|(_, job)| poll(job)) {
+            if let Some((name, _)) = self.changelog_job.take() {
+                self.changelogs.insert(name, result);
+            }
+        }
+    }
+
+    fn measure_size(&mut self, ctx: &egui::Context, name: String, enabled: bool) {
+        if self.size_job.is_some() {
+            return;
+        }
+        let root = self.root.clone();
+        let target = name.clone();
+        self.size_job = Some((name, worker(ctx, move || plugins::data_size(&root, &target, enabled))));
+    }
+
+    fn load_changelog(&mut self, ctx: &egui::Context, name: String, enabled: bool) {
+        if self.changelog_job.is_some() {
+            return;
+        }
+        let root = self.root.clone();
+        let target = name.clone();
+        self.changelog_job = Some((name, worker(ctx, move || plugins::read_changelog(&root, &target, enabled))));
+    }
+
+    fn observe(&mut self, ctx: &egui::Context, launch: Option<Launch>, server: Arc<crate::config::Server>, engine: &Arc<Engine>) {
         if self.launch != launch {
             self.reset_reports();
             if self.stale {
@@ -846,14 +1026,33 @@ impl Manager {
                 return;
             };
             self.launch = Some(run);
+            let server_for_log = server.clone();
             self.reading = Some(worker(ctx, move || {
-                Ok(crate::engine::plugin_reports(&server, run.pid, run.since, &scan.inventory.plugins))
+                Ok(crate::engine::plugin_reports(
+                    &server_for_log,
+                    run.pid,
+                    run.since,
+                    &scan.inventory.plugins,
+                ))
             }));
         }
         if let Some(result) = self.reading.as_ref().and_then(poll) {
             self.reading = None;
             self.reports = result.unwrap_or_default();
             self.filtered = None;
+            if !self.reports.is_empty() {
+                if let (Some(run), Some(scan)) = (self.launch, &self.scan) {
+                    let crash_markers: std::collections::HashSet<String> = scan
+                        .inventory
+                        .plugins
+                        .iter()
+                        .filter(|p| p.crash_marker)
+                        .map(|p| p.name.clone())
+                        .collect();
+                    engine.record_plugin_load_reports(&server, run.index, run.generation, run.pid, &self.reports, &crash_markers);
+                    self.verified = engine.last_verified_plugins(&server);
+                }
+            }
         }
     }
 
@@ -920,13 +1119,145 @@ impl Manager {
             .is_some_and(|v| !self.held(p, v) && plugin_feed::newer_advisory(&p.version, v))
     }
 
+    fn job_progress_ui(&mut self, ui: &mut Ui) {
+        if self.job.is_none() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            busy(ui);
+            ui.label(self.progress);
+            if let Some(cancel) = &self.maintenance_cancel {
+                if ui
+                    .button("Cancel maintenance")
+                    .on_hover_text("Stop before commit. A committed change stays applied.")
+                    .clicked()
+                {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if let Some(cancel) = &self.download_cancel {
+                let cancelling = cancel.load(std::sync::atomic::Ordering::Relaxed);
+                if ui
+                    .add_enabled(
+                        !cancelling,
+                        egui::Button::new(if cancelling {
+                            "Cancelling download… Waiting for the current network request to return."
+                        } else {
+                            "Cancel download"
+                        }),
+                    )
+                    .on_hover_text("Cancel the package download and discard the temporary file. Nothing is installed.")
+                    .clicked()
+                {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    fn check_qualified(&self, name: &str) -> Result<plugin_feed::Release, String> {
+        #[cfg(test)]
+        if let Some(check) = &self.test_release_check {
+            return check(name);
+        }
+        plugin_feed::check(name)
+    }
+
+    fn is_qualified_name(&self, name: &str) -> bool {
+        #[cfg(test)]
+        if let Some(check) = &self.test_release_check {
+            return check(name).is_ok();
+        }
+        plugin_feed::qualified(name)
+    }
+
+    fn release_still_qualified(&self, name: &str, release: &plugin_feed::Release) -> bool {
+        !release.is_expired() && release.review_metadata_complete() && self.check_qualified(name).is_ok_and(|current| &current == release)
+    }
+
+    fn clear_obsolete_feed(&mut self, name: &str, error: String) {
+        let entry = self.feeds.entry(name.to_owned()).or_default();
+        entry.release = None;
+        entry.checked.clear();
+        entry.error = error;
+        if self.download_review.as_ref().is_some_and(|item| item.name == name) {
+            self.download_review = None;
+        }
+        self.filtered = None;
+    }
+
+    fn prune_obsolete_feeds(&mut self, inventory: Option<&Inventory>) {
+        let mut changed = false;
+        let checks: Vec<(String, bool)> = self
+            .feeds
+            .iter()
+            .map(|(name, feed)| {
+                let active = inventory.is_none_or(|inv| inv.plugins.iter().any(|p| !p.removed && p.name == *name));
+                let valid = active
+                    && feed
+                        .release
+                        .as_ref()
+                        .is_none_or(|release| self.release_still_qualified(name, release));
+                (name.clone(), valid)
+            })
+            .collect();
+        for (name, valid) in checks {
+            if valid {
+                continue;
+            }
+            let active = inventory.is_none_or(|inv| inv.plugins.iter().any(|p| !p.removed && p.name == name));
+            if !active {
+                self.feeds.remove(&name);
+                changed = true;
+                continue;
+            }
+            let remove_entry = self.feeds.get_mut(&name).is_some_and(|feed| {
+                if feed.release.take().is_some() {
+                    feed.checked.clear();
+                    changed = true;
+                    feed.error.is_empty()
+                } else {
+                    false
+                }
+            });
+            if remove_entry {
+                self.feeds.remove(&name);
+            }
+        }
+        let clear_download_review = self.download_review.as_ref().is_some_and(|item| {
+            let invalid_plugin = inventory.is_some_and(|inv| {
+                !inv.warnings.is_empty()
+                    || !inv.plugins.iter().any(|p| {
+                        !p.removed
+                            && p.managed
+                            && p.staged.is_empty()
+                            && p.warnings.is_empty()
+                            && p.name == item.name
+                            && self.checks.pinned.get(&p.name) != Some(&p.version)
+                    })
+            });
+            invalid_plugin || Instant::now() >= item.expires || !self.release_still_qualified(&item.name, &item.release)
+        });
+        if clear_download_review {
+            self.download_review = None;
+            changed = true;
+        }
+        if changed {
+            self.filtered = None;
+        }
+    }
+
     fn ready(&self) -> bool {
-        !self.stale && self.editor.is_none() && self.job.is_none() && self.review.is_none()
+        !self.stale && self.editor.is_none() && self.job.is_none() && self.review.is_none() && self.download_review.is_none()
     }
     fn available(&self, p: &Plugin) -> Option<&str> {
+        if p.removed {
+            return None;
+        }
         let feed = self.feeds.get(&p.name)?;
         let release = feed.release.as_ref()?;
         (feed.error.is_empty()
+            && self.release_still_qualified(&p.name, release)
             && !self.held(p, release.version.trim_start_matches('v'))
             && plugin_feed::newer_advisory(&p.version, &release.version))
         .then_some(release.version.as_str())
@@ -1123,6 +1454,45 @@ impl Manager {
         });
     }
 
+    fn observed_load(&self, p: &Plugin) -> (&'static str, egui::Color32, &'static str) {
+        let running = self.launch.is_some() || matches!(self.run_state, State::Starting | State::Running);
+        if !running && !self.reports.contains_key(&p.name) {
+            return ("Not running", MUTED, "Not running (no live load state)");
+        }
+        if self.run_mode == ApiMode::Bypassed {
+            return ("Bypassed", WARN, "Bypassed (started without ArkAPI for this run)");
+        }
+        if self.run_mode == ApiMode::Direct {
+            return ("Direct start", MUTED, "Inactive (direct start without ArkAPI)");
+        }
+        if p.removed {
+            return ("Removed", MUTED, "Removed (not installed for this run)");
+        }
+        if !p.enabled {
+            return ("Not loaded", MUTED, "Disabled (stored outside ArkApi/Plugins for this run)");
+        }
+        if self.reading.is_some() {
+            return ("Checking log…", MUTED, "Checking this run’s ArkAPI startup log…");
+        }
+        if let Some(&report) = self.reports.get(&p.name) {
+            return match report {
+                "Failed" => ("Failed", WARN, "Failed to load (reported in this run’s ArkAPI log)"),
+                "Dependency missing" => (
+                    "Dependency missing",
+                    WARN,
+                    "Missing required dependency (reported in this run’s ArkAPI log)",
+                ),
+                "Loaded" if !p.crash_marker => ("Loaded", GOOD, "Observed loaded (verified from this run’s ArkAPI log)"),
+                _ => ("Check log", WARN, "Unknown — OffsetCrash.json is present; check the ArkAPI log"),
+            };
+        }
+        if p.crash_marker {
+            ("Check log", WARN, "Unknown — OffsetCrash.json is present; check the ArkAPI log")
+        } else {
+            ("Load unknown", MUTED, "Unknown (missing or ambiguous loader evidence)")
+        }
+    }
+
     fn status(&self, p: &Plugin) -> Option<(&'static str, egui::Color32)> {
         if p.removed {
             return Some(("Removed", MUTED));
@@ -1140,8 +1510,9 @@ impl Manager {
         }
         if p.crash_marker {
             Some(("Check log", WARN))
-        } else if p.enabled && self.launch.is_some() {
-            Some(("Unverified", MUTED))
+        } else if p.enabled && (self.launch.is_some() || matches!(self.run_state, State::Starting | State::Running)) {
+            let (label, colour, _) = self.observed_load(p);
+            Some((label, colour))
         } else {
             None
         }
@@ -1249,7 +1620,7 @@ impl Manager {
                                 } else if self.newer_source(p) {
                                     pill(ui, "Newer source", ACCENT);
                                 }
-                                let mut meta = format!("v{}     {source}", version(&p.version));
+                                let mut meta = format!("{}     {source}", version_label(&p.version));
                                 if (!wide || !p.managed) && !p.removed {
                                     meta.push_str(&format!("     {state}"));
                                 }
@@ -1376,8 +1747,9 @@ impl Manager {
             if p.essential {
                 pill(ui, "Essential", WARN);
             }
-            if let Some(&status) = self.reports.get(&p.name) {
-                pill(ui, status, if status == "Loaded" { GOOD } else { WARN });
+            let (load_pill, load_colour, _) = self.observed_load(p);
+            if load_pill != "Not running" && load_pill != "Removed" {
+                pill(ui, load_pill, load_colour);
             }
         });
         if p.crash_marker {
@@ -1432,7 +1804,30 @@ impl Manager {
                 if !p.description.is_empty() {
                     ui.label(&p.description);
                 }
-                ui.label(format!("Installed version: {}", version(&p.version)));
+                let installed_state = if p.removed {
+                    format!("Removed (recovery copy kept, {})", version_label(&p.version))
+                } else if p.managed {
+                    format!("Installed (managed, {})", version_label(&p.version))
+                } else {
+                    format!("Installed locally (unmanaged, {})", version_label(&p.version))
+                };
+                let enabled_state = if p.removed {
+                    "Off (removed)"
+                } else if p.enabled && !self.use_server_api {
+                    "Enabled for ArkAPI starts (ArkAPI is off for this server)"
+                } else if p.enabled {
+                    "Enabled for ArkAPI starts"
+                } else {
+                    "Disabled (stored outside ArkApi/Plugins)"
+                };
+                let (_, load_colour, load_detail) = self.observed_load(p);
+                ui.label(format!("Installed state: {installed_state}"));
+                ui.label(format!("Enabled state: {enabled_state}"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Observed load (this run):");
+                    ui.colored_label(load_colour, load_detail);
+                });
+                self.last_working_ui(ui, &p.name);
                 ui.label(format!("Minimum API version: {}", version(&p.min_api_version)));
                 review::dependencies(ui, inventory, &p.name, &p.dependencies);
                 if !p.configs.is_empty() {
@@ -1441,6 +1836,10 @@ impl Manager {
                 if !p.staged.is_empty() {
                     ui.colored_label(ACCENT, "Review staged changes in Settings before updating.");
                 }
+                ui.add_space(4.);
+                self.data_size_ui(ui, p);
+                ui.add_space(4.);
+                self.changelog_ui(ui, p);
             }
             1 => {
                 if p.configs.is_empty() {
@@ -1476,7 +1875,9 @@ impl Manager {
             }
             2 => {
                 ui.label(format!("Installed version: {}", version(&p.version)));
-                self.feed_ui(ui, p);
+                self.last_working_ui(ui, &p.name);
+                self.feed_ui(ui, p, inventory.warnings.is_empty());
+                self.changelog_ui(ui, p);
                 let recover = self.ready() && p.staged.is_empty() && inventory.warnings.is_empty() && p.warnings.is_empty();
                 if p.rollback_binaries {
                     ui.label("Keep current settings and player data. Check publisher compatibility first.");
@@ -1495,8 +1896,124 @@ impl Manager {
                 } else if !p.can_rollback && !p.rollback_binaries {
                     ui.colored_label(MUTED, "No eligible recovery copy is available.");
                 }
+                self.retained_ui(ui, p);
             }
             _ => history(ui, inventory, Some(&name)),
+        }
+    }
+
+    fn last_working_ui(&self, ui: &mut Ui, name: &str) {
+        if let Some((ver, at)) = self.verified.get(name) {
+            ui.label(format!("Last known working version: v{ver} (verified loaded {at})"));
+        } else {
+            ui.colored_label(MUTED, "Last known working version: Unknown (no verified loader pass recorded)");
+        }
+    }
+
+    fn data_size_ui(&mut self, ui: &mut Ui, p: &Plugin) {
+        let measuring = self.size_job.as_ref().is_some_and(|(who, _)| who == &p.name);
+        let measured = self.sizes.contains_key(&p.name);
+        let allowed = !p.removed && !self.stale && self.size_job.is_none();
+        let mut measure = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Local folder size:");
+            if measuring {
+                busy(ui);
+                ui.label("Measuring plugin folder…");
+            } else {
+                let button = if measured { "Measure again" } else { "Measure data size" };
+                if ui
+                    .add_enabled(allowed, styled(button, Look::Plain))
+                    .on_hover_text("Count local files inside this plugin folder on demand without walking external databases.")
+                    .clicked()
+                {
+                    measure = true;
+                }
+            }
+        });
+        if measure {
+            self.measure_size(ui.ctx(), p.name.clone(), p.enabled);
+        }
+        if let Some(result) = self.sizes.get(&p.name) {
+            match result {
+                Ok(sz) => {
+                    let limit = if sz.truncated { ", stopped at 65,536-entry limit" } else { "" };
+                    ui.label(format!(
+                        "Folder total: {} ({} files){limit}",
+                        crate::process::format_bytes(sz.total_bytes),
+                        sz.files
+                    ));
+                    if let (Some(owned), Some(data)) = (sz.owned_bytes, sz.data_bytes) {
+                        ui.colored_label(
+                            MUTED,
+                            format!(
+                                "Local data and settings: {}. Package files: {}. External databases not included.",
+                                crate::process::format_bytes(data),
+                                crate::process::format_bytes(owned)
+                            ),
+                        );
+                    } else {
+                        ui.colored_label(
+                            MUTED,
+                            "Adopt this plugin to separate package files from local data. External databases not included.",
+                        );
+                    }
+                }
+                Err(why) => {
+                    ui.colored_label(WARN, format!("Could not measure folder size: {why}"));
+                }
+            }
+        } else if !measuring {
+            ui.colored_label(MUTED, "Not measured yet. Measure on demand to inspect local plugin data size.");
+        }
+    }
+
+    fn changelog_ui(&mut self, ui: &mut Ui, p: &Plugin) {
+        let Some(file) = p.changelog_file.as_deref() else {
+            ui.colored_label(MUTED, "Package changelog: None found in this plugin folder.");
+            return;
+        };
+        let reading = self.changelog_job.as_ref().is_some_and(|(who, _)| who == &p.name);
+        if reading {
+            ui.horizontal_wrapped(|ui| {
+                busy(ui);
+                ui.label(format!("Reading {file}…"));
+            });
+            return;
+        }
+        let allowed = !p.removed && !self.stale && self.changelog_job.is_none();
+        let mut load = false;
+        match self.changelogs.get(&p.name) {
+            Some(Ok(Some(notes))) => {
+                egui::CollapsingHeader::new(format!("Package changelog ({})", notes.file))
+                    .id_salt(("plugin-changelog", &p.name, self.detail))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(180.).show(ui, |ui| {
+                            ui.add(egui::Label::new(&notes.text).wrap());
+                        });
+                        if notes.truncated {
+                            ui.colored_label(MUTED, "Showing the first 16 KiB of this changelog.");
+                        }
+                    });
+            }
+            Some(Ok(None)) => {
+                ui.colored_label(MUTED, format!("Package changelog: {file} contained no readable text."));
+            }
+            Some(Err(why)) => {
+                ui.colored_label(WARN, format!("Could not read {file}: {why}"));
+            }
+            None => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Package changelog:");
+                    if ui.add_enabled(allowed, styled(&format!("Read {file}"), Look::Plain)).clicked() {
+                        load = true;
+                    }
+                });
+            }
+        }
+        if load {
+            self.load_changelog(ui.ctx(), p.name.clone(), p.enabled);
         }
     }
 }

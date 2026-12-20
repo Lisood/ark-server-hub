@@ -2480,7 +2480,19 @@ fn copy_file(job: &CopyJob) -> io::Result<()> {
 /// records go last and only if everything else worked, as they say which build is installed. A source
 /// with a folder junction or link in it is refused before anything is copied, as the copy follows none.
 pub fn copy_install(from: &Path, to: &Path, skip: &[PathBuf], cancel: &AtomicBool, progress: impl FnMut(Stage)) -> io::Result<Vec<String>> {
-    copy_folder_with(from, to, skip, |_| true, false, cancel, progress)
+    // The walker excludes managed plugins and private files. Keep the source
+    // manifest stable while it decides which directories belong to plugins.
+    let win64 = from.join("ShooterGame/Binaries/Win64");
+    let store = crate::plugins::lifecycle_guard(&win64).map_err(io::Error::other)?;
+    let failures = copy_folder_with(from, to, skip, |_| true, false, cancel, progress)?;
+    if let Some(store) = store {
+        store.rescan(&win64).map_err(io::Error::other)?;
+    } else if crate::plugins::lifecycle_guard(&win64).map_err(io::Error::other)?.is_some() {
+        return Err(io::Error::other(
+            "A plugin store appeared during the copy. Review Server plugins and try again.",
+        ));
+    }
+    Ok(failures)
 }
 
 /// As `copy_install`, returning only how many files failed.
@@ -3652,6 +3664,23 @@ mod tests {
         assert!(super::excluded_from_copy(&root.join("Win64/.hub-plugins"), false, &[]));
         assert!(super::managed_copy_target(&dir.join("bin/Shop.DLL"), true).unwrap());
         assert!(!super::managed_copy_target(&dir.join("local.sqlite"), true).unwrap());
+    }
+
+    #[test]
+    fn install_copy_refuses_an_interrupted_plugin_transaction_before_copying() {
+        use std::fs;
+        let root = crate::paths::TestDir::new("plugin-copy-transaction");
+        let source = root.join("source");
+        let store = source.join("ShooterGame/Binaries/Win64/.hub-plugins");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("intent.json"), b"pending").unwrap();
+        fs::write(source.join("ordinary.ini"), b"unchanged").unwrap();
+        let dest = root.join("destination");
+        fs::create_dir(&dest).unwrap();
+        let error = copy_install(&source, &dest, &[], &AtomicBool::new(false), |_| {}).unwrap_err();
+        assert!(error.to_string().to_ascii_lowercase().contains("plugin"), "{error}");
+        assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
+        assert_eq!(fs::read(store.join("intent.json")).unwrap(), b"pending");
     }
     use super::*;
 

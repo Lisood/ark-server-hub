@@ -401,7 +401,7 @@ impl Engine {
         revision: &str,
         action: &crate::plugins::Action,
     ) -> Result<String, String> {
-        use crate::plugins::{self, Action};
+        use crate::plugins::Action;
         if !cfg!(windows) {
             return Err("Server plugins require a local Windows install".into());
         }
@@ -415,6 +415,20 @@ impl Engine {
         } else {
             Some(self.hold_api_install(index, &server, install_process)?)
         };
+        self.commit_held_plugin(index, &server, revision, action)
+    }
+
+    pub(super) fn commit_held_plugin(
+        &self,
+        index: usize,
+        server: &Server,
+        revision: &str,
+        action: &crate::plugins::Action,
+    ) -> Result<String, String> {
+        use crate::plugins::{self, Action};
+        let root = server.win64();
+        let expected_win64 = root.as_path();
+        let stage = matches!(action, Action::StageConfig { .. } | Action::DiscardConfig { .. });
         let _lock = plugins::lock(expected_win64)?;
         if !self
             .server(index)
@@ -423,7 +437,7 @@ impl Engine {
             return Err(LIST_MOVED.into());
         }
         if !stage {
-            if install_process(&server).is_some() {
+            if install_process(server).is_some() {
                 return Err("Stop the server and API loader first".into());
             }
             steam::recover_server_api(expected_win64).map_err(|e| e.to_string())?;

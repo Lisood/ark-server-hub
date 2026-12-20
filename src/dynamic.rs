@@ -697,7 +697,7 @@ pub fn active_names(server: &Server, now: DateTime<Local>) -> Vec<String> {
         .collect()
 }
 
-/// When the profile in force next changes, looking a week ahead, in whole minutes from `now`.
+/// The next actual boundary within a week. A temporary override can expire between clock minutes.
 /// Checks clock boundaries, midnight, override expiry and offset changes (a wall time can reoccur
 /// or be skipped).
 pub fn next_change(server: &Server, now: DateTime<Local>) -> Option<DateTime<Local>> {
@@ -722,19 +722,15 @@ fn next_change_in<Tz: TimeZone>(server: &Server, now: DateTime<Tz>) -> Option<Da
     times.sort();
     times.dedup();
     let zone = now.timezone();
-    let mut steps = Vec::new();
+    let end = now.clone() + TimeDelta::minutes(NEXT_CHANGE_MINUTES);
+    let mut candidates = Vec::new();
     let mut add = |at: DateTime<Tz>| {
-        let step = at
-            .signed_duration_since(&now)
-            .num_milliseconds()
-            .saturating_add(59_999)
-            .div_euclid(60_000);
-        if (1..=NEXT_CHANGE_MINUTES).contains(&step) {
-            steps.push(step);
+        if at > now && at <= end {
+            candidates.push(at);
         }
     };
     let today = now.date_naive();
-    let last = (now.clone() + TimeDelta::minutes(NEXT_CHANGE_MINUTES)).date_naive();
+    let last = end.date_naive();
     let first = today.pred_opt().unwrap_or(today);
     for date in first.iter_days().take_while(|date| *date <= last) {
         for &time in &times {
@@ -753,7 +749,8 @@ fn next_change_in<Tz: TimeZone>(server: &Server, now: DateTime<Tz>) -> Option<Da
     }
     // An offset transition can enter or leave a window without landing on an ordinary boundary.
     // Probe hourly (local-zone transitions are hours/months apart) and narrow to the first sampled minute.
-    let at_step = |minute| now.clone() + TimeDelta::minutes(minute);
+    let minute_start = now.clone() - TimeDelta::seconds(now.second() as i64) - TimeDelta::nanoseconds(now.nanosecond() as i64);
+    let at_step = |minute| minute_start.clone() + TimeDelta::minutes(minute);
     let offset = |minute| at_step(minute).offset().fix();
     let mut before = 0;
     let mut old = offset(before);
@@ -769,15 +766,14 @@ fn next_change_in<Tz: TimeZone>(server: &Server, now: DateTime<Tz>) -> Option<Da
                     high = middle;
                 }
             }
-            steps.push(high);
+            add(at_step(high));
         }
         (before, old) = (after, new);
     }
-    steps.sort_unstable();
-    steps.dedup();
-    steps
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
         .into_iter()
-        .map(at_step)
         .find(|at| profile_in_force_at(server, at.naive_local(), at.timestamp()).map(std::ptr::from_ref) != current)
 }
 
@@ -1364,7 +1360,7 @@ XPMultiplier=2.5
         let slow = |server: &Server, now: DateTime<Local>| {
             let current = active_names(server, now);
             (1..=NEXT_CHANGE_MINUTES)
-                .map(|minutes| now + TimeDelta::minutes(minutes))
+                .map(|minutes| now - TimeDelta::seconds(now.second() as i64) + TimeDelta::minutes(minutes))
                 .find(|at| active_names(server, *at) != current)
         };
         let night = DynamicProfile {
