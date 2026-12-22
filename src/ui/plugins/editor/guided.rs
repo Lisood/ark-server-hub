@@ -55,9 +55,25 @@ fn label(key: &str) -> String {
     }
 }
 
-// A second layer after the whole-file privacy gate, including credentials in arrays.
-fn private(path: &str) -> bool {
-    let path = path.to_ascii_lowercase().replace(['_', '-', ' '], "");
+/// Settings that stay masked until the owner shows them one by one, including credentials in arrays.
+/// The list opens by itself, so this leans towards masking too much.
+pub(in crate::ui::plugins) fn private(path: &str, value: &str) -> bool {
+    let value = value.to_ascii_lowercase().replace("\\/", "/");
+    let login = value
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|host| host.contains('@')));
+    if login
+        || ["/api/webhooks/", "bearer ", "password=", "pwd="]
+            .iter()
+            .any(|mark| value.contains(mark))
+    {
+        return true;
+    }
+    let path = path.to_ascii_lowercase().replace(['_', '-', ' ', '.'], "");
+    // INI paths end with the line or the occurrence they came from.
+    let key = path.split("(line").next().unwrap_or_default();
+    let key = key.split("/occurrence").next().unwrap_or_default();
+    let ends = |word: &str| key.ends_with(word);
     [
         "password",
         "passwd",
@@ -68,12 +84,25 @@ fn private(path: &str) -> bool {
         "privatekey",
         "webhook",
         "connectionstring",
+        "connstr",
+        "credential",
+        "authoriz",
+        "authkey",
+        "bearer",
+        "accesskey",
+        "clientkey",
+        "licensekey",
+        "encryptionkey",
+        "passphrase",
+        "pwd",
         "discord/url",
+        "discordurl",
     ]
     .iter()
     .any(|word| path.contains(word))
-        || path.ends_with("/pass")
-        || path.ends_with("]pass")
+        || (ends("pass") && !ends("bypass"))
+        || ends("/auth")
+        || ends("]auth")
 }
 
 fn names(index: &Index, field: usize) -> (String, String) {
@@ -134,7 +163,7 @@ fn token(kind: Kind, value: &str) -> Result<String, String> {
     } else if kind.accepts(value) {
         Ok(value.to_owned())
     } else {
-        Err("Correct the highlighted values before reviewing.".into())
+        Err("Correct the highlighted values before saving.".into())
     }
 }
 
@@ -142,7 +171,7 @@ impl Guided {
     /// Carry existing Raw, Structure and staged changes into the guided filter.
     /// This never supplies edit coordinates. Structural shifts conservatively mark affected rows.
     pub fn from_source(index: &Index, text: &str, original: &str, json: bool, schema: Option<Schema>) -> Self {
-        let mut state = Self::new(index);
+        let mut state = Self::new(index, text);
         if let Some(schema) = schema {
             for row in &state.rows {
                 if let Some(rule) = rule_for(schema, index, row.field) {
@@ -164,7 +193,7 @@ impl Guided {
         state
     }
 
-    pub fn new(index: &Index) -> Self {
+    pub fn new(index: &Index, text: &str) -> Self {
         let mut state = Self::default();
         let mut sections = BTreeMap::new();
         for (field, f) in index.fields.iter().enumerate() {
@@ -177,7 +206,8 @@ impl Guided {
                 state.sections.len() - 1
             });
             let search = format!("{} {} {label}", f.label, state.sections[id]).to_lowercase();
-            if private(&f.label) {
+            // A name that was cut no longer says what it is.
+            if f.label.contains('…') || private(&f.label, &text[f.span.clone()]) {
                 state.private.insert(field);
             }
             state.rows.push(Row {
@@ -210,6 +240,9 @@ impl Guided {
 
     pub fn conceal(&mut self) {
         self.revealed = None;
+        // Not while typing, because swapping the field for a masked one would drop the cursor.
+        let typed = self.drafts.iter().filter(|(_, value)| private("", value));
+        self.private.extend(typed.map(|(&field, _)| field));
     }
 
     fn rebuild(&mut self) {
@@ -281,7 +314,7 @@ impl Guided {
 
     pub fn compose(&self, index: &Index, text: &str) -> Result<String, String> {
         if !self.valid() {
-            return Err("Check the marked settings before continuing.".into());
+            return Err("Fix the highlighted settings first.".into());
         }
         let mut next = String::with_capacity(text.len());
         let mut offset = 0;
@@ -299,7 +332,7 @@ impl Guided {
     }
 
     pub fn preview(&self, ui: &mut Ui, index: &Index, text: &str) {
-        ui.strong(plural(self.order.len(), "setting"));
+        ui.strong(plural(self.order.len(), "changed setting"));
         let short = |s: &str| {
             let mut brief = s.chars().take(256).collect::<String>();
             if brief.len() < s.len() {
@@ -319,7 +352,7 @@ impl Guided {
                         egui::Label::new(egui::RichText::new(field.label.strip_prefix("Root / ").unwrap_or(&field.label)).strong())
                             .truncate(),
                     );
-                    if self.private.contains(&id) {
+                    if self.private.contains(&id) || private("", &self.drafts[&id]) {
                         ui.colored_label(MUTED, "Private value changed");
                         continue;
                     }
@@ -358,7 +391,7 @@ impl Guided {
             enter = search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             changed |= search.changed();
             search.on_hover_text("Use the arrow keys to move between matches. Press Enter to edit the highlighted setting.");
-            changed |= tick(ui, &mut self.changed_only, "Edited in draft").changed();
+            changed |= tick(ui, &mut self.changed_only, "Only what I changed").changed();
             if (!self.query.is_empty() || self.changed_only) && ui.button("Clear filters").clicked() {
                 self.query.clear();
                 self.changed_only = false;
@@ -435,7 +468,7 @@ impl Guided {
         self.changed = false;
         let (jump, activate) = self.filters(ui);
         if self.budget > LIMIT {
-            ui.colored_label(WARN, "Changes exceed 4 MiB. Shorten a value or undo changes.");
+            ui.colored_label(WARN, "These changes are too large to save. Shorten a value or undo a change.");
         }
         if let Some(&field) = self.invalid.first() {
             let expected = self.rules.get(&field).map_or("a valid value", |rule| rule.expected());
@@ -446,9 +479,9 @@ impl Guided {
             ui.colored_label(
                 MUTED,
                 if self.rows.is_empty() {
-                    "No editable values yet. Add an entry in Structure or use Raw files."
+                    "No settings here yet. Use the menu next to Save to edit the raw text or add an entry."
                 } else if self.changed_only {
-                    "No changes match these filters."
+                    "No changed settings here."
                 } else {
                     "No settings match this search."
                 },
@@ -456,7 +489,7 @@ impl Guided {
             return None;
         }
         let mut raw = None;
-        // A group occupies one heading row, its fields, card margins and a gap.
+        // A group occupies one heading, its fields, card margins and a gap. `y` counts the heading as a row.
         // Binary search keeps both thousands of groups and one huge group cheap.
         // Leave room for the syntax note outside this viewport, so the page
         // doesn't gain a second scrollbar just for the last few pixels.
@@ -466,7 +499,9 @@ impl Guided {
             .id_salt("guided-settings")
             .auto_shrink(false)
             .max_height(height);
-        const GROUP_SPACE: f32 = 46.;
+        // The title sits as close to the card's edge as in Game settings, so its row is lower than a setting's.
+        const HEADING: f32 = SETTING_ROW - 9.;
+        const GROUP_SPACE: f32 = 46. + HEADING - SETTING_ROW;
         let y = |row: usize, group: usize| row as f32 * SETTING_ROW + group as f32 * GROUP_SPACE;
         if jump {
             let row = self.jump.unwrap_or(0);
@@ -500,9 +535,10 @@ impl Guided {
                     ui.spacing_mut().item_spacing.y = 0.;
                     let title = &self.sections[self.rows[self.visible[start].1].section];
                     ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), SETTING_ROW),
-                        egui::Layout::left_to_right(egui::Align::Center),
+                        egui::vec2(ui.available_width(), HEADING),
+                        egui::Layout::left_to_right(egui::Align::Min),
                         |ui| {
+                            ui.set_min_height(HEADING);
                             if title.chars().count() <= 30 && !title.contains(['\n', '\r']) {
                                 card_title(ui, title);
                             } else {
@@ -512,7 +548,7 @@ impl Guided {
                         },
                     );
                     let first_row = start + 1;
-                    let skip = (((view.min.y - top - 17. - SETTING_ROW) / SETTING_ROW).floor() as usize).min(end - first_row);
+                    let skip = (((view.min.y - top - 17. - HEADING) / SETTING_ROW).floor() as usize).min(end - first_row);
                     let last = (first_row + skip + (view.height() / SETTING_ROW).ceil() as usize + 2).min(end);
                     ui.add_space(skip as f32 * SETTING_ROW);
                     for i in first_row + skip..last {
@@ -550,7 +586,7 @@ impl Guided {
                                     || (item.kind == Kind::Ini
                                         && (source.eq_ignore_ascii_case("true") || source.eq_ignore_ascii_case("false")));
                                 let response = if long || item.kind == Kind::Null {
-                                    let response = ui.button("Open in Raw");
+                                    let response = ui.button("Open in raw text");
                                     if response.clicked() {
                                         raw = Some(item.span.start);
                                     }
@@ -571,7 +607,7 @@ impl Guided {
                                         let response = spoken(ui.add_enabled(!locked, edit), &row.label);
                                         if ui
                                             .button(if show { "Hide" } else { "Show" })
-                                            .on_hover_text("Reveal this private setting only")
+                                            .on_hover_text("Show or hide this value only")
                                             .clicked()
                                         {
                                             self.revealed = (!show).then_some(field);
@@ -667,6 +703,75 @@ mod tests {
     }
 
     #[test]
+    fn passwords_and_addresses_with_logins_are_private_under_any_name() {
+        for name in [
+            "DbPass",
+            "RconPass",
+            "Db_Pwd",
+            "DiscordURL",
+            "Authorization",
+            "Client-Key",
+            "Discord / URL",
+        ] {
+            assert!(private(&format!("Root / {name}"), "\"\""), "{name}");
+            assert!(private(&format!("[DB]/{name} / occurrence 1"), ""), "{name}");
+            let text = format!("[DB]\n{}=x\n", name.replace(" / ", ""));
+            let index = Index::parse(&text, false).unwrap();
+            assert_eq!(Guided::new(&index, &text).private.len(), 1, "{name}");
+        }
+        let text = r#"{"Address":"none"}"#;
+        let index = Index::parse(text, true).unwrap();
+        let mut form = Guided::new(&index, text);
+        form.set(1, Kind::String, Some("mysql://user:swordfish@host/db".into()));
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let said = draw_headless(&ctx, egui::vec2(700., 400.), vec![], &mut |ui| form.preview(ui, &index, text)).text;
+        assert!(said.contains("Private value changed") && !said.contains("swordfish"), "{said}");
+        form.conceal();
+        assert!(form.private.contains(&1));
+        for value in [
+            "https://discord.com/api/webhooks/1/x",
+            "Bearer x",
+            "mysql://user:x@host/db",
+            "server=a;Pwd=x",
+        ] {
+            assert!(private("Root / Address", value), "{value}");
+        }
+        for (name, value) in [
+            ("CooldownBypass", "true"),
+            ("ItemsPerPage", "10"),
+            ("Site", "https://example.com/a@b"),
+        ] {
+            assert!(!private(name, value), "{name}");
+        }
+    }
+
+    #[test]
+    fn reg_1222_a6_a_setting_whose_name_was_cut_is_private() {
+        for depth in [1, 3] {
+            let key = "a".repeat(250 / depth);
+            let open = format!("{{\"{key}\":").repeat(depth);
+            let text = format!("{open}{{\"Password\":\"swordfish\"}}{}", "}".repeat(depth));
+            let index = Index::parse(&text, true).unwrap();
+            assert!(
+                !index.fields.last().unwrap().label.contains("Password"),
+                "the name has to be cut for this test"
+            );
+            assert_eq!(Guided::new(&index, &text).private.len(), 1);
+        }
+        // INI labels put "(line N)" after the cut key or section name, so the ellipsis is not at the end.
+        let long_key = format!("{}Password", "a".repeat(256));
+        for text in [
+            format!("[General]\n{long_key}=swordfish\n"),
+            format!("[{long_key}]\nValue=swordfish\n"),
+        ] {
+            let index = Index::parse(&text, false).unwrap();
+            assert!(!index.fields[0].label.contains("Password"));
+            assert_eq!(Guided::new(&index, &text).private.len(), 1, "{}", index.fields[0].label);
+        }
+    }
+
+    #[test]
     fn invalid_sync_intervals_explain_the_limit_and_block_review_until_fixed() {
         let ctx = egui::Context::default();
         apply(&ctx);
@@ -689,10 +794,10 @@ mod tests {
         };
         let invalid = draw("19");
         assert!(invalid.text.contains("20 seconds"));
-        assert!(invalid.named("Review changes").unwrap().2);
+        assert!(invalid.named("Save").unwrap().2);
         let valid = draw("20");
-        assert!(!valid.named("Review changes").unwrap().2);
-        assert!(valid.text.contains("Permissions 1.1"));
+        assert!(!valid.named("Save").unwrap().2);
+        assert!(valid.text.contains("Changes take effect the next time the server starts."));
         assert_eq!(*editor.compose().unwrap(), r#"{"ClusterSyncTime":20}"#);
     }
 
@@ -700,7 +805,7 @@ mod tests {
     fn guided_edits_batch_exact_tokens_across_categories_and_validate_before_review() {
         let text = r#"{"Shop":{"Price":3.0,"Sell":true},"Extra":{"Name":"Hello","ID":10000000000000000001,"Escaped":"\u0078"}}"#;
         let index = Index::parse(text, true).unwrap();
-        let mut form = Guided::new(&index);
+        let mut form = Guided::new(&index, text);
         assert_eq!(form.sections, ["Shop", "Extra"]);
         form.set(2, Kind::Number, Some("4e".into()));
         assert!(!form.valid());
@@ -725,7 +830,7 @@ mod tests {
     fn repeated_ini_options_remain_independent_and_keep_their_comments() {
         let text = "[Shop]\r\nSell=True\r\n; second\r\nSell=False\r\n";
         let index = Index::parse(text, false).unwrap();
-        let mut form = Guided::new(&index);
+        let mut form = Guided::new(&index, text);
         form.set(1, Kind::Ini, Some(toggle("False", Kind::Ini, true)));
         assert_eq!(
             form.compose(&index, text).unwrap(),
@@ -751,7 +856,7 @@ mod tests {
         let size = egui::vec2(745., 520.);
         let text = (0..500).map(|i| format!("[Group{i}]\nValue{i}=True\n")).collect::<String>();
         let index = Index::parse(&text, false).unwrap();
-        let mut form = Guided::new(&index);
+        let mut form = Guided::new(&index, &text);
         assert_eq!(form.groups.len(), 500);
         let last = form.rows.last().unwrap().label.clone();
         let mut show = |ui: &mut Ui| {
@@ -843,6 +948,13 @@ mod tests {
         });
         assert!(preview.text.contains("Private value changed"));
         assert!(!preview.text.contains("mock-value") && !preview.text.contains("draft-value"));
+        // The list shows itself again, which must not open the confirm screen's preview any further.
+        draw_headless(&ctx, size, vec![], &mut |ui| drop(editor.draw(ui, std::path::Path::new(""))));
+        draw_headless(&ctx, size, vec![], &mut |ui| drop(editor.draw(ui, std::path::Path::new(""))));
+        assert!(editor.reveal);
+        let preview = draw_headless(&ctx, size, vec![], &mut |ui| editor.preview(ui));
+        assert!(preview.text.contains("Private value changed"));
+        assert!(!preview.text.contains("mock-value") && !preview.text.contains("draft-value"));
     }
 
     #[test]
@@ -861,16 +973,16 @@ mod tests {
             "Give Dinos In Cryopods",
             "Timed Points Reward",
             "MySQL",
-            "Edited in draft",
-            "Review changes",
+            "Only what I changed",
+            "Save",
         ] {
             assert!(first.named(name).is_some(), "Missing {name}");
         }
         assert!(!first.text.contains("Update draft"));
-        assert!(first.named("Review changes").unwrap().2);
+        assert!(first.named("Save").unwrap().2);
         click_named(&ctx, size, "Give Dinos In Cryopods", &mut show);
         let edited = draw_headless(&ctx, size, vec![], &mut show);
-        assert!(!edited.named("Review changes").unwrap().2);
+        assert!(!edited.named("Save").unwrap().2);
         assert!(editor.dirty());
         assert!(editor.compose().unwrap().contains(r#""GiveDinosInCryopods": false"#));
         assert!(editor.original.contains(r#""GiveDinosInCryopods": true"#));

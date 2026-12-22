@@ -36,8 +36,8 @@ Ark Server Hub is a **free, open-source ARK: Survival Ascended server manager fo
 | **Launch options** | Set the map, ports, passwords and extra launch arguments for each profile. Check the installed game build and verify server files. |
 | **CurseForge mods** | Browse by category, save favourites and revisit searches. Find mods on disk, set load order, switch mods on or off, use development mode and clean up unused files. |
 | **Mod collections** | Save a named set for other maps, copy mods between servers, import a list or server folder, and export a Markdown list for players. |
-| **ArkAPI on Windows** | Install, update or remove ArkAPI. Check download mirrors for your game build. [Start once without plugins](GUIDE.md#when-arkapi-cannot-start) only if your server can run safely without them. |
-| **Server plugins** | On the Windows host, [adopt existing ArkAPI plugins](GUIDE.md#manage-an-arkapi-plugin), review local ZIP updates, coordinate shared-map maintenance and export retained data. |
+| **ArkAPI on Windows** | Install, update or remove ArkAPI. Check that its downloads work for your game build. [Start once without plugins](GUIDE.md#when-arkapi-cannot-start) only if your server can run safely without them. |
+| **Server plugins** | On the Windows host, [manage ArkAPI plugins from one list](GUIDE.md#manage-an-arkapi-plugin). Add or update them from ZIPs, change settings, turn them on or off, undo changes and restore removed plugins. The Hub can warn players, stop shared maps and start them again. |
 | **Compare servers and check mods** | [Compare next-start settings and mod order](GUIDE.md#check-a-cluster-before-a-restart). Keep a private standard or publish selected values to the host. Warn by default or hold starts when all active mods disappear. |
 
 ### Updates, backups and scheduled events
@@ -94,39 +94,40 @@ The Hub saves the files it replaces. If you picked the wrong survivor, stop the 
 <!-- /desktop-gallery -->
 
 <!-- release -->
-## Changes in v0.1.0-beta.4
+## Changes in v0.1.0-beta.5
 
 Windows x64 · Test release
 
-Beta 4 lets you verify a backup and recover one survivor from a connected desktop or browser. It also helps you resolve conflicting INI edits and plan maintenance across maps that share an installation.
+Beta 5 simplifies Server plugins into one list and makes routine plugin changes faster and safer. It also refreshes the ArkAPI tab and connected-host ArkAPI page.
 
 ### Before you update
 
-- Back up your Hub settings, saves and external cluster folders. In App settings → General → App updates, enable Include test releases and select Check now. Update both host and desktop to use the new remote controls.
-- Finish queued edits before going back to an older Hub. Beta 4 can compress large protected drafts that older versions cannot read. Stop local servers and finish plugin changes before using Choose version.
-- If launch reports a non-UTF-8 INI, review the file in Game settings → Raw files on the host. Convert only if the Windows-1252 preview is correct. The Hub keeps a private copy of the original. Resolve uncertain characters before starting.
+- Back up your worlds, Hub settings and plugin data, including any external databases. In **App settings → General → App updates**, keep **Include test releases** on to see beta updates.
+- Beta 4 plugin data, undo copies and saved settings carry over. Going back with **Choose version** keeps your current plugins and files, though Beta 4 may refuse a plugin folder or ZIP that holds a `.dll.ArkApi` copy. Stop local servers and finish any interrupted plugin change first.
 
-### Recover a survivor and check backups
+### Simpler Server plugins page
 
-- In Players → Find survivor, search by EOS ID. Check the map, account, archive and exact profile before approving recovery. Stop the affected maps. Undo requires unchanged evidence, so decide before playing or saving the character. Check tribe membership in game. Older hosts may show unknown cluster membership.
-- Test an eligible ZIP on the host without extracting it into live saves. Follow progress, cancel the test or check a failed result. The connected desktop tracks the restore job. If the connection drops, check the original job before retrying.
-- Remote copies shows the last confirmed upload and skipped automatic copies per server. Re-save an existing folder destination while the correct drive or share is connected to enable folder identity checks. Keep a separate copy until you have tested recovery on your storage.
-- Restricted operators see only permitted profiles. Shared saves and risky actions need the appropriate control permissions. Linux hosts built from source can grant listing, verification, download, restore, pruning and wipe separately. Treat downloaded ZIPs as private. This release includes Windows binaries and source code.
+- **Server plugins** now uses three tabs (**Plugins**, **ArkAPI** and **History**), with one plugin list that puts problems first and keeps removed plugins under **Show removed plugins**. Search (**Ctrl+F**) and filters appear once an install has seven or more plugins.
+- A card at the top of **Plugins** shows whether ArkAPI is installed and holds the **Load plugins** switch, which starts off on new servers.
+- Clicking a plugin opens one page for settings, updates, version locks, undo and removed-plugin backups, with folder size, changelog and history under **More details**.
+- Hand-installed plugins no longer need a separate adopt step. The Hub starts tracking a plugin's files on your first confirmed change, and simple on/off or settings changes on a single stopped server apply straight away.
+- Plugin settings open directly to the editable list while masking passwords, keys and logins one by one, and hide values whenever the window loses focus. Use the menu beside **Save** in the editor for raw text, adding or removing entries, comparing with defaults or hiding values.
 
-### Review settings and launch changes
+### ArkAPI and reliability improvements
 
-- In Raw files, compare the original, your draft and the current file. Resolve conflicts individually. Page through search results, jump between changes and edit parts of very long lines. Large edits may require a checkpoint. Connected history shows supported settings only.
-- Choose individual preset changes. Inspect the source and tested build of a setting where known. A saved value alone cannot confirm its effect in game.
-- Compare disk settings, queued edits and mod order. Keep a cluster standard private or explicitly share selected values and accepted differences with other authorised operators on the host.
-- Review changed mods on a manual start and choose Back up first or Continue once. Warnings are the default. The optional hold still blocks automatic starts if all active mods disappear. Server stats separates game readiness, RCON and plugin load evidence and keeps startup events on the history chart.
+- **Server plugins → ArkAPI** puts install, update, **Start once without plugins** and **Download check** in a clearer layout, and connected desktops show the matching view for the remote host without touching local folders.
+- Installing or updating ArkAPI updates the recorded version on every server sharing that folder, and old checks no longer show **Up to date** or **Update available** while **Load plugins** is off.
+- After a plugin change on running maps, the Hub brings the maps back if **Start them again afterwards** is on, even if the change is refused, unless a change is half finished. A change the Hub can already tell will be refused no longer stops a server first, and your unsaved settings edits stay open if a save is refused.
+- **Use these files**, called **Review local files** in Beta 4, now also accepts extra files that came with a plugin and that you edited or deleted, and names each one before you confirm. In Beta 4, a changed README could stop you from updating, switching or removing the plugin.
+- Plugin ZIPs that hold an extra `.dll.ArkApi` copy now install, and turning off or removing the last active plugin on running maps restarts cleanly.
 
-### Maintain Windows plugins and plan events
+### Known limits
 
-- On the Windows host, Server plugins distinguishes installed, enabled and observed loads. Review package changes and data size. Maintenance can save and stop shared maps gracefully, then restart the approved maps in sequence. After an exit request, cancelling can leave maps stopped.
-- Export and verify a removed plugin’s recovery copy before deleting retained data. Back up publisher databases separately before changing versions. Supply trusted plugin ZIPs yourself. Direct downloads remain disabled pending package and migration checks.
-- Calendar flags overlapping work on shared installations. Review the public fields before exporting a guide as Markdown, Discord messages or HTML. Breeding results are estimates and flag uncertain imprint boundaries.
+- Local plugin management works on Windows hosts only. Connected desktops manage ArkAPI on the host and do not manage plugins remotely.
+- Online plugin package downloads remain disabled in this build, so you supply your own trusted ZIPs. **Check for updates** compares ArkShop and Permissions versions on GitHub and never downloads files.
+- Add new plugins one ZIP at a time, starting with any plugin others need. You can select up to 16 ZIPs at once to update plugins you already have.
 
-[Recovery guide](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.4/GUIDE.md#investigate-a-missing-survivor) · [INI editing](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.4/GUIDE.md#edit-an-ini-file) · [Plugin maintenance](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.4/GUIDE.md#manage-an-arkapi-plugin) · [Full comparison](https://github.com/Lisood/ark-server-hub/compare/v0.1.0-beta.3...v0.1.0-beta.4)
+[Manage an ArkAPI plugin](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.5/GUIDE.md#manage-an-arkapi-plugin) · [When ArkAPI cannot start](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.5/GUIDE.md#when-arkapi-cannot-start) · [Update the Hub](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.5/GUIDE.md#update-the-hub) · [Full comparison](https://github.com/Lisood/ark-server-hub/compare/v0.1.0-beta.4...v0.1.0-beta.5)
 <!-- /release -->
 
 [Release history](CHANGELOG.md)

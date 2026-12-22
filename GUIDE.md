@@ -213,45 +213,109 @@ Open **Game settings → Settings → Dragontopia**, or search for **Dragontopia
 
 ## Manage an ArkAPI plugin
 
-On the Windows host, open **Server plugins** and check the affected profiles. Maps sharing an installation share its plugins and settings. Choose **Review and adopt** beside a local plugin to record an existing installation. For a new plugin, choose **Install from ZIP**.
+Plugins add features such as shops, permissions and chat tags to your server. The Hub manages them on the Windows host only. **Server plugins** has three tabs: **Plugins** for your list, **ArkAPI** for the add-on that loads them, and **History** for the changes made here.
 
-Open the plugin details to distinguish the installed version, whether it is enabled and what the loader observed on this run. **Last known working version** requires an observed load on a game-ready run. Use **Measure data size** for a folder breakdown or read the package changelog when available. Resolve any interrupted plugin transaction first. A managed plugin store can move with its installation on the same drive. The Hub refuses a copying move that would leave the store behind.
+**First, install ArkAPI.** Plugins need this free add-on. The card at the top of the page says whether it is installed. Stop the server and choose **Install ArkAPI**. The **ArkAPI** tab has updates, removal and [help for a server that won't start](#when-arkapi-cannot-start).
 
-Before a change, back up plugin data and review every map sharing the install. Stop them yourself or, when offered, select **Save and stop the running maps listed above**. The Hub checks the package, gives players five minutes’ warning, requests a save on each map and waits for all games and loaders to exit. A timeout stops the maintenance job. The Hub never forces an exit. Cancelling cannot undo an exit already requested or a change already committed.
+**Next, turn on Load plugins.** The switch is in the same card. It starts off, so **turn it on or your plugins won't load**. A `Version.dll` in the server's `Win64` folder is [the one exception](#start-once-without-plugins). The change counts from the next start. If plugins are turned on while this switch is off, the card says so.
 
-To bring the previously running maps back one at a time, select **Restart those maps in order and check plugin loads after each start**. If a start or load cannot be confirmed, check Overview and the loader log before starting the remaining maps.
+**Then add your plugins.** Each plugin has one row with its name, version, a **Settings** button and an on/off switch. Plugins with a problem come first. The arrow on a row shows that it opens. Click the row for the plugin's own page. Maps that share an installation share its plugins and settings, and the page names the other servers before you change anything.
 
-* Choose **Settings** in the plugin’s row. Type directly in the list, or use **Ctrl+F**, the arrow keys and **Enter** to reach a field. Use **Edited in draft** to check edits together. The **Raw files** and **Structure** tabs are available for advanced edits. After editing, choose **Stage for maintenance** to save a proposal for later. Open **Settings** again when the maps are stopped to review and apply it.
-* Back up external databases and stop every map using the installation before applying changes. Click the switch beside **Settings** and check which dependencies would change before confirming.
-* To update, choose **Update from ZIP** on the **Updates** tab or in the plugin’s **•••** menu. Obtain the ZIP from a publisher you trust. Check the version, compatibility, settings changes and recovery options before confirming. This build has no independently verified online plugin packages.
-* With two or more eligible plugins, choose **Update multiple ZIPs** and select one archive per plugin, up to 16. Review each package. Disabled plugins stay off. Where previous defaults are available, use **Reveal and compare** to review a JSON file and opt into safe changes. Conflicting values stay local.
-* For ArkShop and Permissions, **Updates** offers an optional comparison with the public source on GitHub. The hourly option runs while Server plugins is open. GitHub can see your IP and the projects checked. The source version can be ahead of or behind the downloadable ZIP. Check the publisher page before downloading. Use the row menu to pin the installed version or skip a source version.
-* The switch controls the next ArkAPI start. Each row can show what ArkAPI 2.11 reported during this run’s startup. Choose **Refresh** after launch. Missing, ambiguous, oversized or custom-path logs can leave the result unverified. Check the console for later errors and the publisher’s data migration instructions before rolling back a plugin that has run.
-* A ZIP with an older version or an unfamiliar version format may be incompatible with the current database. If the Hub finds a SQLite database during this check, it refuses the install. Review **Versions** and ask the publisher which database versions the older program can read.
-* After removal, open **Versions → Export retained data**. Choose a local folder outside the server installation. The Hub verifies a new private copy of the removed folder, including its settings and local data. Keep that folder safe. It can contain credentials.
-* To give up rollback for a removed plugin, stop all maps on its installation. Choose **Review cleanup**, select the verified export and read the separate confirmation. Cleanup deletes the removal snapshot, previous package and saved defaults. The export contains only the last removed folder. An original adoption baseline can remain in the private store.
+### Add or update plugins
+
+1. Get the plugin ZIP from a publisher you trust. No online plugin package has been independently verified for this build, so you supply the ZIPs.
+2. Back up the plugin's data, including any external database.
+3. Choose **Add plugin** and pick a ZIP (or up to 16 ZIPs to update plugins you already have), or drop them on the list. A plugin that is off stays off.
+4. Read what will change and confirm. The Hub asks for a tick before it uses a ZIP nobody has verified, or an older version. **Package details** shows the version, compatibility and SHA-256. To add several new plugins, add them one at a time, starting with any that the others need.
+
+When the previous defaults are available, **Compare config.json with the new defaults** shows how they differ from your JSON settings, so you can accept the safe changes. Where both sides changed, your value stays. Passwords and other private values stay hidden until you show them.
+
+A ZIP with an older version or an unfamiliar version format may not work with the current database. If the Hub finds a SQLite database during this check, it refuses the install. Ask the publisher which database versions the older program can read.
+
+### Change settings
+
+Choose **Settings** in the plugin's row, edit the values and choose **Save**. Press **Ctrl+F** to find a setting. Passwords and other secrets stay masked until you reveal them. Use the menu beside **Save** for raw text, entries and comparing with the defaults.
+
+**Save for later** on the confirm screen keeps your changes without applying them while maps are running or share the installation. Open the plugin, choose **Open and apply**, then **Apply now** when you are ready. If the file has changed since you saved, the Hub warns you instead of overwriting it.
+
+### Turn a plugin on or off
+
+Use the switch in its row. The change counts from the next start with ArkAPI. If other plugins depend on it, the Hub shows which ones change with it. Some plugins are essential and can't be turned off or removed.
+
+With every map stopped and only one server using the installation, a switch or a settings change applies straight away once the Hub tracks that plugin. Everything else asks you to confirm first.
+
+### If maps are running
+
+The confirm screen lists the running maps. Stop them yourself, or let the Hub do it. It checks the package, gives players five minutes' warning, asks each map to save and waits for every game and loader to exit. It never forces an exit. If a map takes too long, the change stops there. Cancelling can't undo an exit already requested or a change already made.
+
+Leave **Start them again afterwards** on to bring those maps back one at a time, even if the change is refused after they stop. If the plugin files changed while the servers were stopping, they come back with the files as they are. If a change is half finished and needs recovery, the maps stay stopped until you choose **Finish the change**. If a start or a plugin load can't be confirmed, check Overview, Console and the ArkAPI log before you start the rest.
+
+### Once the Hub tracks a plugin
+
+Looking at a plugin changes nothing. The first time you confirm a change to it, the Hub also starts keeping track of its files. From then on, update that plugin here and not by copying files by hand.
+
+If you replace a tracked plugin's DLL or `PluginInfo.json` by hand, the list marks the plugin and the Hub blocks the next start with ArkAPI. Changes to other files the Hub installed, such as a README, can block a switch, update or removal even when the list looks fine.
+
+If you made the changes yourself, choose **Use these files** on the plugin's page or in its menu. Check the fingerprints and any deletions before confirming. The Hub stops tracking deleted files. A later update can replace files you accepted. If you didn't make the changes, put the original files back instead.
+
+### Check that a plugin loaded
+
+A row shows what ArkAPI 2.11 reported when this run started. A plugin that is on can still fail to load. The list checks again by itself once the server has started or stopped. A missing, unclear, very large or custom-path log can leave the result unknown, so check Console for later errors too. The last version known to work comes from a run where the game was ready and the plugin was seen loading.
+
+### Undo, remove and restore
+
+* The plugin's page can undo the last change or go back to the previous version. Before you go back on a plugin that has already run, read the publisher's data migration instructions.
+* **Remove** takes the plugin off the server and keeps a backup. Choose **Show removed plugins** at the bottom of the list to find it.
+* From there you can restore the plugin, copy its backup to a local folder outside the server installation, or delete the backup. The Hub verifies the copy, which includes settings and local data. Keep it safe, as it can contain passwords.
+* To delete a backup, stop every map on the installation, select a verified copy and read the separate confirmation. You then lose the plugin's undo, its previous package and its saved defaults. The copy holds only the last removed folder. A record of the files from when the Hub first tracked the plugin can remain.
+
+### Check for new versions
+
+For ArkShop and Permissions, **Check for updates** compares your version with the public source on GitHub, or turn on **More → Check every hour** while Server plugins is open. GitHub can see your IP address and which projects you check. The source can be ahead of or behind the ZIP you can download, so look at the publisher's page first. On the plugin's page you can choose **Skip this version**, or use the menu on the plugin's page for **Lock version** and **Stop skipping a version**.
+
+A plugin's page also has its changelog, the size of its folder and its history under **More details**. If a plugin change was interrupted, finish it first. The page shows how. The plugin store can move with its installation on the same drive. The Hub refuses a copying move that would leave the store behind.
 
 ### Local privacy and recovery
 
 The Windows desktop protects queued INI originals and local INI history with the current Windows account. Each file keeps up to 20 revisions. History previews have a 24 MiB text budget. Passwords and private values can appear in raw text and earlier versions, so check your screen before sharing it.
 
-The plugin manager stores its manifest, disabled plugins, recovery copies and staged settings in `ShooterGame/Binaries/Win64/.hub-plugins`. Preserve this folder with the installation. Do not copy it to a different server or share it with a support report. Plugin files and older import or removal backups may contain credentials and databases.
+The Hub keeps its record of each plugin, plugins that are off, backups and settings saved for later in `ShooterGame/Binaries/Win64/.hub-plugins`. Preserve this folder with the installation. Do not copy it to a different server or share it with a support report. Plugin files and older import or removal backups may contain credentials and databases.
 
 ## When ArkAPI cannot start
 
-On a Windows host with ArkAPI 2.11, open **Server plugins → ArkAPI → ArkAPI CDN health → Check now**. The Hub checks the exact installed game build, validates both local cache files and tries to verify one complete archive from the configured public mirrors. Expand **Mirror details** for each result. A missing archive can mean a new build has not been published yet. Check again after a game update, since the result for the previous build no longer applies.
+ArkAPI downloads files made for your exact game version. After a game update those files may not exist yet, and ArkAPI can get stuck while the server starts. On the Windows host, stop the server and open **Server plugins → ArkAPI**.
 
-Windows hosts check public mirrors in the background for enabled ArkAPI 2.11 installations even when automatic recovery is off. Background checks usually read only ZIP headers. Healthy results last five minutes. During an outage the Hub retries every minute and posts a notification when downloads return. Custom mirror addresses are skipped. These checks never install files, stop a server or authorize a bypass. Restoring a server backup keeps the destination profile's recovery choice.
+### Start once without plugins
 
-On the Windows host, stop the affected server and open **Server plugins**. Choose **Start once without ArkAPI** and confirm the start for the named server. The next normal start uses the saved API preference. To leave it off across starts, clear **Use ArkAPI on normal starts**. A local `Win64/Version.dll` can still load ArkAPI directly, so the one-time action is blocked when that file is present. Finish pending automatic game updates first.
+Choose **Start once without plugins**, then **Start without plugins**. The next normal start loads them again. To leave plugins off for longer, turn off **Load plugins when this server starts**. Your plugins stay installed. Finish pending automatic game updates first.
 
-**A direct start skips all ArkAPI plugins.** Leave automatic recovery off if you depend on plugin permissions, protections, economy or cluster rules. Game mods and plugin files stay in place.
+**Without ArkAPI, no plugin runs.** That includes plugins for permissions, protections, the economy and cluster rules. Game mods and plugin files stay in place.
 
-For unattended recovery, enable **Automatically retry once without ArkAPI** separately on each suitable profile. The Hub needs at least three failed AsaApi 2.11 cache rounds for the same game build, with no verified local cache and a fresh retry at least five minutes after the first observed failure. It checks the current game and loader again before stopping that startup. A slow map, failed mirror, old log or unsuccessful update check cannot trigger a bypass. Reattached games, shared installs, custom log paths and pending one-use options require manual intervention. The existing startup timeout runs independently and may restart the normal launch first.
+A `Version.dll` in the server's `Win64` folder can load ArkAPI by itself. While it is there, the Hub can't start the server without plugins, and plugins can load even with the switch off.
 
-If the recovery attempt fails, **Keep running** pauses for this incident. Check the console, fix the cause and start manually. A successful start observed by the Hub resets the allowance. The Hub never switches a running game back to plugins when connectivity returns. Check plugins separately after the next normal start.
+### Check the downloads
 
-Automatic API package updates are separate. The Hub prepares and checks the release before asking a running server to stop. If release information is unavailable or the package fails validation, the server stays up.
+With ArkAPI 2.11, choose **Check now** under **Download check**. The Hub checks the installed game build, validates both files saved on this server and tries to verify one full download from the known public download sites in ArkAPI's configuration. **Details** shows each result. If no download exists, the files for a new game build may not be published yet. Check again after a game update, as the earlier result no longer applies.
+
+While plugins are on for an ArkAPI 2.11 server, the Hub also checks in the background, even when automatic recovery is off. Background checks usually read only the first bytes of each ZIP. Good results last five minutes. During an outage the Hub retries every minute and tells you when downloads return. Custom download addresses are skipped. These checks never install files, stop a server or start it without plugins.
+
+### Let the Hub recover by itself
+
+Turn on **If ArkAPI gets stuck, try once without plugins** for each server where that is safe. It is off by default. Leave it off if you rely on plugins for permissions, protections, the economy or cluster rules. Restoring a server backup keeps the choice you made on the server you restore to.
+
+The Hub needs at least three failed ArkAPI 2.11 download rounds for the same game build, no usable copy on the server, and a fresh retry at least five minutes after the first failure it saw. It checks the current game and loader again before stopping that start. A slow map, a failed download site, an old log or a failed update check can't trigger it. Reconnected games, shared installations, custom log paths and pending one-time launch options need you to step in. The normal startup timeout runs separately and may restart the server with plugins first.
+
+If the recovery start fails too, **Keep running** pauses. Check Console, fix the cause and start the server yourself. A successful start seen by the Hub allows it to try again another time. The Hub never switches a running game back to plugins when downloads return. Check your plugins after the next normal start.
+
+### Automatic ArkAPI updates
+
+**Update ArkAPI automatically** is separate and also needs automatic game updates. The Hub downloads and checks the release before it asks a running server to stop. If it can't get the release information or the package fails its checks, the server stays up.
+
+### On a connected host
+
+While this window is connected to a Windows host, **Server plugins** shows ArkAPI on that host. You can install, update or remove it, and change **Load plugins when this server starts** and **Update ArkAPI automatically**. To add or change the plugins themselves, open Ark Server Hub on that host. This page never touches plugin folders on this PC.
+
+The Hub only manages plugins on Windows hosts. On a Linux host you can still install, update or remove ArkAPI, but not manage plugins.
 
 ## Update the Hub
 

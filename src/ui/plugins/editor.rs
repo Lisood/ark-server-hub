@@ -7,6 +7,7 @@ use crate::plugins::{Action, Config};
 use crate::ui::game_settings::plugin_source;
 use crate::ui::theme::*;
 use eframe::egui::{self, Ui};
+pub(super) use guided::private;
 use std::{ops::Range, sync::Arc};
 
 const PAGE: usize = 16 * 1024;
@@ -46,7 +47,6 @@ pub(super) struct Editor {
     schema: Option<Schema>,
     guided: guided::Guided,
     structure: bool,
-    stage: bool,
     preparing: Option<Job<(Snapshot, Difference)>>,
     proposal: Option<(Snapshot, Difference)>,
     page_line: usize,
@@ -64,6 +64,12 @@ pub(super) struct Editor {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     reveal: bool,
+    /// The owner hid the values, so they stay hidden until asked for.
+    concealed: bool,
+    /// hide() ran since the last frame.
+    away: bool,
+    /// Closes what was opened in the preview.
+    hides: u64,
     filter: String,
     matches: Vec<usize>,
     selected: Option<usize>,
@@ -99,6 +105,10 @@ fn chunk(text: &str, offset: usize) -> Range<usize> {
 impl Editor {
     pub(super) fn plugin_name(&self) -> &str {
         &self.name
+    }
+
+    pub(super) fn file_revision(&self) -> (&str, &str) {
+        (&self.file, &self.revision)
     }
 
     pub fn sample(name: String) -> Self {
@@ -165,7 +175,6 @@ impl Editor {
                 .map(|idx| guided::Guided::from_source(idx, &text, &original, json, schema))
                 .unwrap_or_default(),
             structure: false,
-            stage: false,
             preparing: None,
             proposal: None,
             page_line: 1,
@@ -183,6 +192,9 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             reveal: false,
+            concealed: false,
+            away: false,
+            hides: 0,
             filter: String::new(),
             matches: Vec::new(),
             selected: None,
@@ -205,9 +217,20 @@ impl Editor {
         self.proposal = None;
         self.comparison = Default::default();
         if self.reveal {
-            self.serial += 1;
+            self.hides += 1;
+            // The list keeps its place, so a look at another window doesn't lose it.
+            if self.raw || self.structure {
+                self.serial += 1;
+            }
         }
         self.reveal = false;
+        self.away = true;
+    }
+    /// Another window has the focus. The values go until this one is back, but a save waiting to be confirmed stays.
+    pub fn cover(&mut self) {
+        let kept = (self.preparing.take(), self.proposal.take());
+        self.hide();
+        (self.preparing, self.proposal) = kept;
     }
     pub fn show_sample(&mut self) {
         if self.revision.is_empty() {
@@ -231,6 +254,8 @@ impl Editor {
     }
 
     fn page(&mut self, offset: usize) {
+        // Undo can land on text that doesn't parse, so the list must not turn into unmasked text by itself.
+        self.reveal &= self.raw;
         self.raw = true;
         self.structure = false;
         self.page = chunk(&self.text, offset);
@@ -307,76 +332,81 @@ impl Editor {
                 self.reset(self.page.start);
             } else {
                 busy(ui);
-                ui.label("Checking syntax…");
+                ui.label("Checking the settings…");
                 return None;
             }
         }
         if let Some(job) = &self.preparing {
             let Some(result) = super::poll(job) else {
                 busy(ui);
-                ui.label("Checking the proposed settings…");
+                ui.label("Checking your changes…");
                 return command;
             };
             self.preparing = None;
             match result {
                 Ok((next, difference)) => {
                     if difference.added == 0 && difference.removed == 0 {
-                        self.problem = "The proposal matches the file on disk.".into();
+                        self.problem = "Nothing to save. The file already has these settings.".into();
                     } else {
                         let text = (*next).clone();
                         self.proposal = Some((next, difference));
                         let (name, file, revision) = (self.name.clone(), self.file.clone(), self.revision.clone());
-                        return Some(Command::Review(if self.stage {
-                            Action::StageConfig {
-                                name,
-                                file,
-                                text,
-                                revision,
-                            }
-                        } else {
-                            Action::SaveConfig {
-                                name,
-                                file,
-                                text,
-                                revision,
-                            }
+                        return Some(Command::Review(Action::SaveConfig {
+                            name,
+                            file,
+                            text,
+                            revision,
                         }));
                     }
                 }
                 Err(e) => self.problem = e,
             }
         }
+        // The list comes back on its own because credentials stay masked one by one in it. Text and entries do not.
+        // `away` keeps it hidden under a dialog or lock too, where the window itself still has the focus.
+        let away = std::mem::take(&mut self.away);
+        if !away && !self.raw && !self.structure && !self.concealed && ui.input(|i| i.focused) {
+            self.reveal = true;
+        }
         let dirty = self.dirty();
-        let can_review = dirty && self.guided.valid() && !(self.structure && self.edited) && (self.index.is_ok() || self.raw);
-        let mut review = false;
+        let can_save = dirty && self.guided.valid() && !(self.structure && self.edited) && (self.index.is_ok() || self.raw);
+        let can_undo = !self.edited && (self.guided.count() > 0 || !self.undo.is_empty());
+        let can_redo = !self.edited && (self.guided.can_redo() || (self.guided.count() == 0 && !self.redo.is_empty()));
+        let listable = self.index.as_ref().is_ok_and(|idx| !idx.plain);
+        let json = self.file.to_ascii_lowercase().ends_with(".json");
+        let mut save = false;
         let mut hide = false;
-        let history = dirty || !self.redo.is_empty() || self.guided.can_redo();
-        let actions_width = if self.staged || dirty {
-            630.
-        } else if history {
-            360.
+        let mut target = None;
+        let status_width = if self.staged {
+            130.
+        } else if dirty {
+            80.
         } else {
-            210.
+            0.
         };
-        let wide = ui.available_width() >= actions_width + 320.;
+        let actions_width = if self.staged {
+            260.
+        } else {
+            140. + if can_undo { 70. } else { 0. } + if can_redo { 70. } else { 0. }
+        };
+        let wide = ui.available_width() >= status_width + actions_width + 350.;
         ui.horizontal_wrapped(|ui| {
-            if dirty {
-                if danger_twice(ui, "abandon-plugin-edit", true, "Discard draft", "Confirm discard", "") {
-                    command = Some(Command::Close);
-                }
-            } else if ui.button("Back to plugins").clicked() {
+            let leave = if dirty {
+                twice(ui, "abandon-plugin-edit", "Leave without saving", |ui| {
+                    icon_button(ui, icon::CHEVRON_LEFT, "Back", Look::Plain).clicked()
+                })
+            } else {
+                icon_button(ui, icon::CHEVRON_LEFT, "Back", Look::Plain).clicked()
+            };
+            if leave {
                 command = Some(Command::Close);
             }
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(32.), egui::Sense::hover());
             paint_badge(ui.painter(), rect, &self.name, true);
             let title = format!("{} / {}", self.name, self.file);
-            let max = if wide {
-                (ui.available_width() - actions_width).max(106.)
-            } else {
-                ui.available_width().max(110.)
-            };
+            let taken = status_width + if wide { actions_width } else { 0. };
             ui.allocate_ui_with_layout(
-                egui::vec2(max.min(305.), 32.),
+                egui::vec2((ui.available_size_before_wrap().x - taken).clamp(106., 305.), 32.),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(&title).strong().color(TEXT)).truncate())
@@ -384,12 +414,9 @@ impl Editor {
                 },
             );
             if self.staged {
-                pill(ui, "Staged", WARN);
+                pill(ui, "Saved for later", WARN);
             } else if dirty {
-                pill(ui, if self.stage { "Stage on review" } else { "Unsaved" }, WARN);
-            }
-            if !self.reveal {
-                return;
+                pill(ui, "Unsaved", WARN);
             }
             if !wide {
                 ui.end_row();
@@ -398,71 +425,38 @@ impl Editor {
                 row_menu(ui, "file-actions", &self.name, |ui| {
                     if menu_item_if(
                         ui,
-                        !self.comparison.busy() && !self.revision.is_empty(),
-                        "Compare defaults",
-                        "No package defaults available.",
+                        self.reveal && !self.comparison.busy() && !self.revision.is_empty(),
+                        "Compare with defaults",
+                        if self.reveal {
+                            "The original settings are not available."
+                        } else {
+                            "Show the settings first."
+                        },
                     ) {
                         self.comparison.load(ui.ctx(), root, &self.name, &self.file, None);
                     }
-                    if menu_item(ui, "Hide private values") {
+                    if !self.raw && menu_item(ui, "Raw text") {
+                        target = Some(1);
+                    }
+                    if json
+                        && !self.staged
+                        && !self.structure
+                        && menu_item_if(ui, listable, "Add or remove entries", "Fix the error in the raw text first.")
+                    {
+                        target = Some(2);
+                    }
+                    if self.reveal && menu_item(ui, "Hide values") {
                         hide = true;
                     }
                 });
-                if !self.staged {
-                    review = ui
-                        .add_enabled(
-                            can_review,
-                            styled("Review changes", if can_review { Look::Primary } else { Look::Plain }),
-                        )
-                        .on_disabled_hover_text(if dirty {
-                            "Resolve invalid values or finish the current edit first."
-                        } else {
-                            "Edit a setting to begin a review."
-                        })
-                        .on_hover_text("Ctrl+S reviews all changes together. The file stays unchanged until you confirm.")
-                        .clicked()
-                        || (can_review && super::shortcut(ui, egui::Key::S));
-                    if dirty {
-                        tick(ui, &mut self.stage, "Stage for maintenance")
-                            .on_hover_text("Save a protected proposal to apply later when every server is stopped.");
-                    }
-                    if history
-                        && ui
-                            .add_enabled(
-                                !self.edited && (self.guided.count() > 0 || !self.undo.is_empty()),
-                                styled("Undo", Look::Plain),
-                            )
-                            .clicked()
-                    {
-                        if self.guided.count() > 0 {
-                            self.guided.undo();
-                            self.serial += 1;
-                        } else if let Some(snapshot) = self.undo.pop() {
-                            self.redo.push(self.text.clone());
-                            self.validate(ui.ctx(), snapshot, 0);
-                        }
-                    }
-                    if history
-                        && ui
-                            .add_enabled(
-                                !self.edited && (self.guided.can_redo() || (self.guided.count() == 0 && !self.redo.is_empty())),
-                                styled("Redo", Look::Plain),
-                            )
-                            .clicked()
-                    {
-                        if self.guided.can_redo() {
-                            if let Ok(index) = &self.index {
-                                self.guided.redo(index);
-                                self.serial += 1;
-                            }
-                        } else if let Some(snapshot) = self.redo.pop() {
-                            self.undo.push(self.text.clone());
-                            self.validate(ui.ctx(), snapshot, 0);
-                        }
-                    }
-                } else {
+                if self.staged {
                     if ui
-                        .add_enabled(!self.outdated && self.index.is_ok(), styled("Review application", Look::Primary))
+                        .add_enabled(!self.outdated && self.index.is_ok(), styled("Apply now", Look::Primary))
+                        .on_disabled_hover_text(if self.outdated {
+                            "The file changed after you saved this. Discard it, then make your change again."
+                        } else {
+                            "These settings contain an error, so they can't be applied."
+                        })
                         .clicked()
                     {
                         command = Some(Command::Review(Action::ApplyConfig {
@@ -470,43 +464,68 @@ impl Editor {
                             file: self.file.clone(),
                         }));
                     }
-                    if danger(ui, "Discard staged settings").clicked() {
+                    if danger(ui, "Discard").clicked() {
                         command = Some(Command::Review(Action::DiscardConfig {
                             name: self.name.clone(),
                             file: self.file.clone(),
                         }));
+                    }
+                    return;
+                }
+                save = ui
+                    .add_enabled(can_save, styled("Save", if can_save { Look::Primary } else { Look::Plain }))
+                    .on_disabled_hover_text(if !dirty {
+                        "Nothing to save yet."
+                    } else if self.structure && self.edited {
+                        "Add or cancel the new entry first."
+                    } else {
+                        "Fix the error first."
+                    })
+                    .on_hover_text("Save all your changes to this file (Ctrl+S)")
+                    .clicked()
+                    || (can_save && super::shortcut(ui, egui::Key::S));
+                if can_redo && ui.button("Redo").clicked() {
+                    if self.guided.can_redo() {
+                        if let Ok(index) = &self.index {
+                            self.guided.redo(index);
+                            self.serial += 1;
+                        }
+                    } else if let Some(snapshot) = self.redo.pop() {
+                        self.undo.push(self.text.clone());
+                        self.validate(ui.ctx(), snapshot, 0);
+                    }
+                }
+                if can_undo && ui.button("Undo").clicked() {
+                    if self.guided.count() > 0 {
+                        self.guided.undo();
+                        self.serial += 1;
+                    } else if let Some(snapshot) = self.undo.pop() {
+                        self.redo.push(self.text.clone());
+                        self.validate(ui.ctx(), snapshot, 0);
                     }
                 }
             });
         });
         if hide {
             self.hide();
+            self.concealed = true;
         }
-        if command.is_some() {
-            return command;
-        }
-        if !self.reveal {
-            ui.label("Private settings can include credentials. Revealing them shows values here and to accessibility tools until you hide them or leave.");
-            if primary(ui, "Reveal settings").clicked() {
-                self.reveal = true;
-            }
-            return command;
-        }
-        if self.pending.is_some() || !self.reveal || command.is_some() {
+        if command.is_some() || self.pending.is_some() {
             return command;
         }
         if self.outdated {
             ui.colored_label(
                 WARN,
-                "The original file changed. Review and discard this proposal before staging another.",
+                "The settings file changed after you saved this, so it can't be applied. Discard it, then make your change again.",
             );
+        } else if self.staged {
+            ui.colored_label(MUTED, "These settings are waiting. The file changes when you apply them.");
         }
-        if review {
+        if save {
             self.guided.conceal();
             match self.compose() {
                 Err(e) => self.problem = e,
                 Ok(next) => {
-                    let json = self.file.to_ascii_lowercase().ends_with(".json");
                     let original = self.original.clone();
                     let schema = self.schema;
                     self.preparing = Some(worker(ui.ctx(), move || {
@@ -521,40 +540,51 @@ impl Editor {
                 }
             }
         }
-        self.comparison.draw(ui);
-        let mode = if self.raw {
-            1
-        } else if self.structure {
-            2
-        } else {
-            0
-        };
-        let mut target = mode;
-        let json = self.file.to_ascii_lowercase().ends_with(".json");
-        if json {
-            marked_tabs(
-                ui,
-                &mut target,
-                &["Settings", "Raw files", "Structure"],
-                &[icon::SLIDERS, icon::DOCUMENT, icon::LIST],
-            );
-        } else {
-            marked_tabs(ui, &mut target, &["Settings", "Raw files"], &[icon::SLIDERS, icon::DOCUMENT]);
+        if self.raw || self.structure {
+            ui.horizontal_wrapped(|ui| {
+                // An edit may be the repair the list is waiting for, so let it be checked.
+                if (listable || self.edited) && ui.button("Back to the settings list").clicked() {
+                    target = Some(0);
+                }
+                card_title(ui, if self.raw { "Raw text" } else { "Add or remove entries" });
+            });
         }
-        if mode != target {
+        if let Some(target) = target {
             self.change_view(ui.ctx(), target, 0);
-            if self.pending.is_some() {
-                return command;
-            }
+            // Nothing of the new view is drawn until the next frame has checked whether it may be shown.
+            ui.ctx().request_repaint();
+            return None;
         }
         if let Err(error) = &self.index {
             ui.colored_label(WARN, error);
-        } else if self.index.as_ref().is_ok_and(|idx| idx.plain) {
-            ui.label("Large file. Use Raw files to edit it in sections.");
+        } else if !listable {
+            ui.label("This file is too large to show as a list. You can edit it here as text.");
         }
         if !self.problem.is_empty() {
             ui.colored_label(WARN, &self.problem);
         }
+        if !self.reveal {
+            let (why, show) = if self.raw {
+                (
+                    "The raw text shows everything in this file, including any passwords.",
+                    "Show raw text",
+                )
+            } else if self.structure {
+                ("The entries can include passwords and other private text.", "Show entries")
+            } else if self.concealed {
+                ("You chose to hide the settings.", "Show settings")
+            } else {
+                ui.colored_label(MUTED, "The settings are hidden while you are away, and come back when you return.");
+                return None;
+            };
+            ui.label(why);
+            if ui.button(show).clicked() {
+                self.reveal = true;
+                self.concealed = false;
+            }
+            return None;
+        }
+        self.comparison.draw(ui);
         let salt = egui::Id::unique((&self.session, self.serial, self.raw, self.structure));
         ui.push_id(salt, |ui| {
             if self.raw {
@@ -572,19 +602,16 @@ impl Editor {
             }
         });
         if self.structure && self.edited {
-            ui.colored_label(WARN, "Add or cancel this entry before continuing.");
-        } else if let Some(schema) = self.schema {
-            let hint = if self.raw || self.structure { None } else { self.guided.hint };
-            let message = hint.map(str::to_owned).unwrap_or_else(|| {
-                format!(
-                    "{} checks for known fields. Changes take effect on the next ArkAPI start.",
-                    schema.name()
-                )
-            });
-            ui.add(egui::Label::new(egui::RichText::new(&message).color(MUTED)).truncate())
-                .on_hover_text(message);
+            ui.colored_label(WARN, "Add or cancel the new entry before you continue.");
         } else {
-            ui.colored_label(MUTED, "Syntax checks only. Review publisher requirements before applying changes.");
+            let hint = if self.raw || self.structure { None } else { self.guided.hint };
+            let message = hint.unwrap_or(if self.schema.is_some() {
+                "Changes take effect the next time the server starts."
+            } else {
+                "Changes take effect the next time the server starts. The Hub can't check values for this plugin."
+            });
+            ui.add(egui::Label::new(egui::RichText::new(message).color(MUTED)).truncate())
+                .on_hover_text(message);
         }
         command
     }
@@ -612,7 +639,7 @@ impl Editor {
             return;
         }
         if target != 1 && !self.index.as_ref().is_ok_and(|idx| !idx.plain) && !self.edited {
-            self.problem = "Repair the file or use Raw files for large documents.".into();
+            self.problem = "Fix the error in the raw text first.".into();
             return;
         }
         let snapshot = match self.compose() {
@@ -624,6 +651,7 @@ impl Editor {
         };
         self.filter.clear();
         self.guided.conceal();
+        self.reveal &= target == 0;
         self.raw = target == 1;
         self.structure = target == 2;
         if snapshot != self.text {
@@ -640,31 +668,33 @@ impl Editor {
 
     fn raw_ui(&mut self, ui: &mut Ui) {
         let range = self.page.clone();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(!self.edited && range.start > 0, styled("Previous", Look::Plain))
-                .clicked()
-            {
-                let end = range.start;
-                let start = self.text.ceil_char_boundary(end.saturating_sub(PAGE));
-                self.page = start..end;
-                self.page_line = 1 + self.text[..start].bytes().filter(|b| *b == b'\n').count();
-                self.scratch = self.text[self.page.clone()].to_owned();
-                self.serial += 1;
-            }
-            ui.label(format!(
-                "Bytes {} to {} of {}",
-                self.page.start + usize::from(!self.text.is_empty()),
-                self.page.end,
-                self.text.len()
-            ));
-            if ui
-                .add_enabled(!self.edited && range.end < self.text.len(), styled("Next", Look::Plain))
-                .clicked()
-            {
-                self.page(range.end);
-            }
-        });
+        if range.len() < self.text.len() {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.edited && range.start > 0, styled("Previous", Look::Plain))
+                    .clicked()
+                {
+                    let end = range.start;
+                    let start = self.text.ceil_char_boundary(end.saturating_sub(PAGE));
+                    self.page = start..end;
+                    self.page_line = 1 + self.text[..start].bytes().filter(|b| *b == b'\n').count();
+                    self.scratch = self.text[self.page.clone()].to_owned();
+                    self.serial += 1;
+                }
+                ui.label(format!(
+                    "Bytes {} to {} of {}",
+                    self.page.start + usize::from(!self.text.is_empty()),
+                    self.page.end,
+                    self.text.len()
+                ));
+                if ui
+                    .add_enabled(!self.edited && range.end < self.text.len(), styled("Next", Look::Plain))
+                    .clicked()
+                {
+                    self.page(range.end);
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             let search = spoken(
                 ui.add(
@@ -716,7 +746,7 @@ impl Editor {
         }
         if self.edited {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Check syntax").clicked() {
+                if ui.button("Check for errors").clicked() {
                     self.edit(ui.ctx(), self.page.clone(), &self.scratch.clone());
                 }
                 if ui.button("Cancel edit").clicked() {
@@ -817,10 +847,10 @@ impl Editor {
     fn current_field(&mut self, ui: &mut Ui) {
         let Ok(index) = &self.index else { return };
         let Some(i) = self.selected else {
-            card_title(ui, "Setting details");
+            card_title(ui, "Entry details");
             ui.colored_label(
                 MUTED,
-                "Choose a setting to see its type and value. Changes stay in the draft until you review and save.",
+                "Choose an entry to see what you can do with it. The file changes only when you save.",
             );
             return;
         };
@@ -842,8 +872,8 @@ impl Editor {
             if !self.staged {
                 if kind == Kind::Object {
                     self.edited |= spoken(
-                        ui.add(egui::TextEdit::singleline(&mut self.new_key).char_limit(PAGE).hint_text("New key")),
-                        "New key",
+                        ui.add(egui::TextEdit::singleline(&mut self.new_key).char_limit(PAGE).hint_text("Name")),
+                        "Name of the new entry",
                     )
                     .changed();
                 }
@@ -851,16 +881,16 @@ impl Editor {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.scratch)
                             .char_limit(PAGE)
-                            .hint_text("New JSON value"),
+                            .hint_text("Value, such as 42 or \"Welcome\""),
                     ),
-                    "New JSON value",
+                    "Value of the new entry",
                 )
                 .changed();
                 let valid = Index::parse(&self.scratch, true).is_ok() && (kind != Kind::Object || !self.new_key.is_empty());
                 if self.edited && !valid {
                     ui.colored_label(
                         WARN,
-                        "Enter a valid JSON value such as 42, true or \"Welcome\". Object entries also need a key.",
+                        "Enter a value such as 42, true or \"Welcome\", with quotes around text. A named entry also needs its name.",
                     );
                 }
                 if ui.add_enabled(valid, styled("Add entry", Look::Plain)).clicked() {
@@ -877,8 +907,8 @@ impl Editor {
                 }
             }
         } else {
-            ui.label("Edit values directly in Settings. Use this view to reorder, duplicate or remove entries.");
-            if ui.button("Open in Raw").clicked() {
+            ui.label("Change the value itself in the settings list. Here you can move, duplicate or remove it.");
+            if ui.button("Open in raw text").clicked() {
                 self.page(range.start);
                 return;
             }
@@ -911,8 +941,14 @@ impl Editor {
     }
 
     pub fn preview(&self, ui: &mut Ui) {
-        if !self.reveal {
-            ui.label("Private preview is hidden. Cancel and reveal settings to inspect it.");
+        // Back from another window, the change shows again. Whole passages of text stay folded away.
+        let back = !self.concealed && ui.input(|i| i.focused);
+        if !self.reveal && !back {
+            ui.label(if self.concealed {
+                "The values are hidden. Cancel and show the settings to see what changes."
+            } else {
+                "The values are hidden while you are away, and come back when you return."
+            });
             return;
         }
         if self.guided.count() > 0 {
@@ -929,25 +965,21 @@ impl Editor {
             .map(|(text, difference)| (text, difference))
             .unwrap_or((&self.text, &self.difference));
         let (before, after) = (self.original.as_str(), after.as_str());
-        let Difference {
-            start: at,
-            line,
-            removed,
-            added,
-        } = *change;
-        ui.label(format!(
-            "Changed range starts on line {line}. {removed} bytes before, {added} after."
-        ));
+        let Difference { start: at, line, .. } = *change;
+        ui.label(format!("The first change is on line {line}."));
         // Surrounding lines can contain unrelated passwords, including keys removed in Raw.
-        ui.push_id((&self.session, self.serial), |ui| {
-            ui.collapsing("Reveal raw excerpt including private values", |ui| {
-                for (title, text) in [("On disk", before), ("Proposed", after)] {
+        ui.push_id((&self.session, self.serial, self.hides), |ui| {
+            ui.collapsing("Show the changed text, including any passwords", |ui| {
+                for (title, text) in [("Now", before), ("After", after)] {
                     ui.strong(title);
                     ui.monospace(
                         &text[text.ceil_char_boundary(at.saturating_sub(64))..text.floor_char_boundary((at + 512).min(text.len()))],
                     );
                 }
-                ui.colored_label(MUTED, "Excerpt around the first change. Review the full proposal in Raw files.");
+                ui.colored_label(
+                    MUTED,
+                    "This is the text around the first change. Cancel and open Raw text to see all of it.",
+                );
             });
         });
     }
@@ -1024,29 +1056,237 @@ mod tests {
         apply(&ctx);
         let drawn = crate::ui::tests::draw_headless(&ctx, egui::vec2(680., 600.), Vec::new(), &mut |ui| editor.preview(ui));
         assert!(!drawn.text.contains("mock-value"));
-        assert!(drawn.text.contains("Reveal raw excerpt"));
-    }
-    #[test]
-    fn private_values_never_enter_a_masked_frame() {
-        let mut editor = Editor::open(
-            "Shop".into(),
-            "config.json".into(),
-            Config {
-                schema: None,
-                text: r#"{"secret-name":"secret-value"}"#.into(),
-                revision: "r".into(),
-            },
-            None,
-        );
-        let ctx = egui::Context::default();
-        apply(&ctx);
-        editor.reveal = true;
+        assert!(drawn.text.contains("Show the changed text"));
+        let open = "Show the changed text, including any passwords";
+        crate::ui::tests::click_named(&ctx, egui::vec2(680., 600.), open, &mut |ui| editor.preview(ui));
+        // A few frames, as the section opens over time.
+        let draw = |editor: &Editor| {
+            let frame = || crate::ui::tests::draw_headless(&ctx, egui::vec2(680., 600.), Vec::new(), &mut |ui| editor.preview(ui));
+            (0..4).for_each(|_| drop(frame()));
+            frame()
+        };
+        assert!(draw(&editor).text.contains("mock-value"));
+        // Coming back to the page must not find it still open.
         editor.hide();
-        let drawn = crate::ui::tests::draw_headless(&ctx, egui::vec2(680., 600.), Vec::new(), &mut |ui| {
+        editor.reveal = true;
+        assert!(!draw(&editor).text.contains("mock-value"));
+    }
+
+    fn secret_file(text: &str) -> Editor {
+        let config = Config {
+            schema: None,
+            text: text.into(),
+            revision: "r".into(),
+        };
+        Editor::open("Shop".into(), "config.json".into(), config, None)
+    }
+
+    /// One frame of the page, with the hide() the app calls first while the window is in the background.
+    fn show(ctx: &egui::Context, editor: &mut Editor, focused: bool) -> crate::ui::tests::Drawn {
+        if !focused {
+            editor.hide();
+        }
+        crate::ui::tests::draw_headless(ctx, SIZE, Vec::new(), &mut |ui| {
+            ui.input_mut(|i| i.focused = focused);
+            editor.draw(ui, std::path::Path::new(""));
+        })
+    }
+
+    fn click(ctx: &egui::Context, editor: &mut Editor, name: &str) {
+        crate::ui::tests::click_named(ctx, SIZE, name, &mut |ui| {
             editor.draw(ui, std::path::Path::new(""));
         });
-        assert!(!drawn.text.contains("secret"));
+    }
+
+    fn no_secret(drawn: &crate::ui::tests::Drawn) {
+        assert!(!drawn.text.contains("secret"), "{}", drawn.text);
         assert!(drawn.nodes.iter().all(|(_, name, _, _)| !name.contains("secret")));
-        assert!(drawn.text.contains("Reveal settings"));
+    }
+
+    const SIZE: egui::Vec2 = egui::vec2(680., 600.);
+
+    #[test]
+    fn private_values_never_enter_a_masked_frame() {
+        let mut editor = secret_file(r#"{"secret-name":"secret-value"}"#);
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        // Opened behind another window, so not even the first frame may show anything.
+        no_secret(&crate::ui::tests::draw_headless(&ctx, SIZE, Vec::new(), &mut |ui| {
+            ui.input_mut(|i| i.focused = false);
+            editor.draw(ui, std::path::Path::new(""));
+        }));
+        for _ in 0..3 {
+            no_secret(&show(&ctx, &mut editor, false));
+        }
+        // Back in front the list returns by itself, with the credential still masked.
+        let back = show(&ctx, &mut editor, true);
+        assert!(back.text.contains("secret-name") && !back.text.contains("secret-value"));
+        assert!(back.nodes.iter().all(|(_, name, _, _)| !name.contains("secret-value")));
+        for _ in 0..3 {
+            no_secret(&show(&ctx, &mut editor, false));
+        }
+        // A dialog or lock hides it over a window that still has the focus.
+        editor.hide();
+        no_secret(&show(&ctx, &mut editor, true));
+        assert!(show(&ctx, &mut editor, true).text.contains("secret-name"));
+    }
+
+    #[test]
+    fn hidden_values_stay_hidden_until_asked_for() {
+        let mut editor = secret_file(r#"{"secret-name":"secret-value"}"#);
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        show(&ctx, &mut editor, true);
+        click(&ctx, &mut editor, "More for Shop");
+        click(&ctx, &mut editor, "Hide values");
+        for focused in [true, false, true, true] {
+            no_secret(&show(&ctx, &mut editor, focused));
+        }
+        click(&ctx, &mut editor, "Show settings");
+        assert!(show(&ctx, &mut editor, true).text.contains("secret-name"));
+    }
+
+    #[test]
+    fn raw_text_and_entries_ask_before_showing_private_values_every_time() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        for (view, ask) in [("Raw text", "Show raw text"), ("Add or remove entries", "Show entries")] {
+            let mut editor = secret_file(r#"{"secret-name":"secret-value"}"#);
+            show(&ctx, &mut editor, true);
+            click(&ctx, &mut editor, "More for Shop");
+            click(&ctx, &mut editor, view);
+            for focused in [true, false, true, true] {
+                let asked = show(&ctx, &mut editor, focused);
+                no_secret(&asked);
+                assert!(asked.text.contains("passwords"));
+            }
+            click(&ctx, &mut editor, ask);
+            assert!(show(&ctx, &mut editor, true).text.contains("secret-name"), "{view}");
+            no_secret(&show(&ctx, &mut editor, false));
+            no_secret(&show(&ctx, &mut editor, true));
+            no_secret(&show(&ctx, &mut editor, true));
+            // The list needs no second question.
+            click(&ctx, &mut editor, "Back to the settings list");
+            let list = show(&ctx, &mut editor, true).text;
+            assert!(list.contains("secret-name") && !list.contains("secret-value"), "{view}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_listed_asks_before_its_text_is_shown() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut editor = secret_file(r#"{"secret-name":"secret-value",}"#);
+        let asked = show(&ctx, &mut editor, true);
+        no_secret(&asked);
+        assert!(asked.text.contains("Invalid JSON"));
+        assert!(asked.named("Back to the settings list").is_none());
+        click(&ctx, &mut editor, "Show raw text");
+        assert!(show(&ctx, &mut editor, true).text.contains("secret-value"));
+
+        // The list turning into text, as Undo can do, asks too.
+        let mut editor = secret_file(r#"{"secret-name":"secret-value"}"#);
+        show(&ctx, &mut editor, true);
+        assert!(editor.reveal);
+        editor.index = Err("broken".into());
+        editor.reset(0);
+        assert!(editor.raw && !editor.reveal);
+        no_secret(&show(&ctx, &mut editor, true));
+    }
+
+    fn next_command(ctx: &egui::Context, editor: &mut Editor) -> Option<Command> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut command = None;
+        while command.is_none() && std::time::Instant::now() < end {
+            crate::ui::tests::draw_headless(ctx, SIZE, Vec::new(), &mut |ui| {
+                command = editor.draw(ui, std::path::Path::new(""));
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        command
+    }
+
+    #[test]
+    fn save_always_asks_for_the_edited_file_to_be_saved_now() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut editor = secret_file(r#"{"On":true}"#);
+        let clean = show(&ctx, &mut editor, true);
+        assert!(clean.named("Save").unwrap().2 && clean.named("Undo").is_none() && clean.named("Redo").is_none());
+        click(&ctx, &mut editor, "On");
+        let edited = show(&ctx, &mut editor, true);
+        assert!(!edited.named("Save").unwrap().2 && edited.named("Undo").is_some() && edited.named("Redo").is_none());
+        assert!(edited.text.contains("Unsaved"));
+        click(&ctx, &mut editor, "Undo");
+        let undone = show(&ctx, &mut editor, true);
+        assert!(undone.named("Undo").is_none() && undone.named("Redo").is_some());
+        click(&ctx, &mut editor, "Redo");
+        editor.preparing = None;
+        let at = show(&ctx, &mut editor, true).centre("Save");
+        crate::ui::tests::click_pos(&ctx, SIZE, at, &mut |ui| {
+            if editor.preparing.is_none() {
+                editor.draw(ui, std::path::Path::new(""));
+            }
+        });
+        let Some(Command::Review(Action::SaveConfig {
+            name,
+            file,
+            text,
+            revision,
+        })) = next_command(&ctx, &mut editor)
+        else {
+            panic!("Save must ask for a save");
+        };
+        assert_eq!((name.as_str(), file.as_str(), revision.as_str()), ("Shop", "config.json", "r"));
+        assert_eq!(text, r#"{"On":false}"#);
+    }
+
+    #[test]
+    fn leaving_with_a_draft_takes_a_second_click() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut editor = secret_file(r#"{"On":true}"#);
+        show(&ctx, &mut editor, true);
+        click(&ctx, &mut editor, "On");
+        let mut closed = false;
+        let mut draw = |ui: &mut Ui| closed |= matches!(editor.draw(ui, std::path::Path::new("")), Some(Command::Close));
+        crate::ui::tests::click_named(&ctx, SIZE, "Back", &mut draw);
+        crate::ui::tests::click_named(&ctx, SIZE, "Leave without saving", &mut |ui| {
+            // Past the wait that tells a double click from a decision.
+            draw(ui);
+        });
+        assert!(closed);
+    }
+
+    #[test]
+    fn a_file_saved_for_later_can_be_applied_or_discarded() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let config = |value, revision: &str| Config {
+            schema: None,
+            text: format!(r#"{{"Count":{value}}}"#),
+            revision: revision.into(),
+        };
+        for (revision, blocked) in [("r", false), ("old", true)] {
+            for (button, discard) in [("Apply now", false), ("Discard", true)] {
+                let mut editor = Editor::open("Shop".into(), "config.json".into(), config(1, "r"), Some(config(2, revision)));
+                let page = show(&ctx, &mut editor, true);
+                assert!(page.text.contains("Saved for later") && page.named("Save").is_none());
+                assert_eq!(page.named("Apply now").unwrap().2, blocked);
+                assert_eq!(page.text.contains("changed after you saved this"), blocked);
+                let mut command = None;
+                crate::ui::tests::click_named(&ctx, SIZE, button, &mut |ui| {
+                    if let Some(next) = editor.draw(ui, std::path::Path::new("")) {
+                        command = Some(next);
+                    }
+                });
+                match command {
+                    Some(Command::Review(Action::ApplyConfig { .. })) => assert!(!discard && !blocked),
+                    Some(Command::Review(Action::DiscardConfig { .. })) => assert!(discard),
+                    None => assert!(!discard && blocked),
+                    _ => panic!("{button} asked for something else"),
+                }
+            }
+        }
     }
 }

@@ -934,7 +934,10 @@ impl Engine {
             let Some(place) = go_on() else { return };
             index = place;
             if held.is_none() {
-                self.note(index, "The server was started again, or a backup was running, before the server API could be installed, so it wasn't installed.");
+                self.note(
+                    index,
+                    "The server was started again, or a backup was running, before ArkAPI could be installed, so it wasn't installed.",
+                );
             }
         }
         let mut plan = self.plan_start_unless(index, id, run, Some(&cancel), update_auth.as_ref());
@@ -2171,7 +2174,7 @@ impl StopRun {
             } else if self.after == After::ApiUpdateRestart
                 && !self.engine.api_stop_ready(self.index, &self.server, &self.run.key, &self.cancel)
             {
-                self.leave_running("the prepared Server API update is no longer ready");
+                self.leave_running("the prepared ArkAPI update is no longer ready");
                 self.drop_pending();
                 return;
             } else if let Err(why) = self

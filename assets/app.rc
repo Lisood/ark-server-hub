@@ -16,12 +16,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Ark Server Hub contributors"
             VALUE "FileDescription", "Ark Server Hub"
-            VALUE "FileVersion", "0.1.0-beta.4"
+            VALUE "FileVersion", "0.1.0-beta.5"
             VALUE "InternalName", "ark-server-hub"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "ark-server-hub.exe"
             VALUE "ProductName", "Ark Server Hub"
-            VALUE "ProductVersion", "0.1.0-beta.4"
+            VALUE "ProductVersion", "0.1.0-beta.5"
         END
     END
     BLOCK "VarFileInfo"

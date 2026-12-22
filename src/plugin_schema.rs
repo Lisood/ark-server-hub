@@ -260,11 +260,7 @@ impl Schema {
         let check = |node: &Value, prefix: &str, rule: &Rule| {
             let value = rule.path.split('.').try_fold(node, |v, key| v.get(key));
             if value.is_some_and(|v| !rule.accepts(v)) {
-                return Err(format!(
-                    "{prefix}{} needs {}. Use Raw files to repair its type.",
-                    rule.path,
-                    rule.expected()
-                ));
+                return Err(format!("{prefix}{} needs {}. Fix it in Raw text.", rule.path, rule.expected()));
             }
             Ok(())
         };

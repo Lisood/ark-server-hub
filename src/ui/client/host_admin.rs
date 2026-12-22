@@ -1,5 +1,5 @@
 //! What a host's screens ask of the host beside its profiles: its folders (the in-app folder browser every host
-//! path picker opens), its facts for the Launch page, its smart checks and their fixes, the Ark Server API, its
+//! path picker opens), its facts for the Launch page, its smart checks and their fixes, ArkAPI, its
 //! app-wide settings as drafts, and imports. Every request goes through the host's connection worker.
 
 use serde_json::{json, Map, Value};
@@ -64,7 +64,7 @@ enum FixStage {
     Group { servers: Vec<String> },
 }
 
-/// A destructive request the host previews first: the Server API's removal, an import, files copied in.
+/// A destructive request the host previews first: ArkAPI's removal, an import, files copied in.
 struct AdminPlan {
     key: String,
     operation: &'static str,
@@ -756,117 +756,136 @@ impl App {
     }
 
     // -----------------------------------------------------------------------------------------------------------
-    // Ark Server API
+    // ArkAPI
 
-    /// The Server API page on a host's screens: the host's install state, an install or update it runs, and a
+    /// The ArkAPI page on a host's screens: the host's install state, an install or update it runs, and a
     /// removal it previews first. The two switches are the server's settings and save with them.
     pub(in crate::ui) fn client_server_api(&mut self, ui: &mut Ui, index: usize) {
-        let Some((id, name)) = self
+        use super::super::launch_options::{api_pill, LOAD_PLUGINS};
+        // Copied, so the settings aren't held while the page is laid out.
+        let Some((id, name, mut load, mut update)) = self
             .engine
             .config()
             .servers
             .get(index)
-            .map(|s| (s.endpoint.clone(), s.name.clone()))
+            .map(|s| (s.endpoint.clone(), s.name.clone(), s.use_server_api, s.auto_update_api))
         else {
             return;
         };
+        let saved = (load, update);
         let stopped = self.engine.state_of(index) == Some(State::Stopped);
         let Some(link) = self.client.as_mut() else { return };
         let host = link.host_name();
-        let host_os = lock(&link.session.view).os.clone();
+        let os = lock(&link.session.view).os.to_ascii_lowercase();
+        let linux = os == "linux";
         let key = format!("serverApi:{id}");
         let base = format!("/api/host/1/profiles/{}/server-api", segment(&id));
         link.read_now_and_then(key.clone(), "serverApi", base.clone());
         let status = fetched(link, &key);
-        let install_why = link.refusal("serverApiInstall");
-        let remove_why = link.refusal("serverApiRemove");
+        let blocked = |operation: &str| {
+            link.refusal(operation)
+                .or_else(|| (!stopped).then(|| "Stop the server first.".to_owned()))
+        };
+        let install_why = blocked("serverApiInstall");
+        let remove_why = blocked("serverApiRemove");
+        // Without an answer yet, one is on its way unless the host refuses the question.
+        let unread = if status.is_none() { link.refusal("serverApi") } else { None };
+        let asking = status.is_none() && unread.is_none();
+        if asking {
+            ui.ctx().request_repaint_after(no_faster(Duration::from_millis(250)));
+        }
+        let api = status.as_ref().and_then(|f| f.result.as_ref().ok()).map(|body| &body["serverApi"]);
+        let installed = api.map(|api| api["installed"] == true);
+        let version = api.and_then(|api| api["version"].as_str()).unwrap_or_default();
+        let checks = api.is_none_or(|api| api["useServerApi"] != false);
+        let latest = api.and_then(|api| api["latest"].as_str()).filter(|_| checks);
+        let problem = api.and_then(|api| api["problem"].as_str());
+        // Drawn while asking too, so nothing moves when the host answers.
+        let there = installed == Some(true) || asking;
+        let label = if there { "Update ArkAPI" } else { "Install ArkAPI" };
         let mut install = false;
         let mut remove = false;
-        let mut changed = false;
-        section(ui, "Ark Server API", &format!("Adds plugin support to {name} on {host}."), |ui| {
-            let installed = match status.as_ref().map(|f| &f.result) {
-                None => {
-                    busy_line(ui, format!("Asking {host} about the Server API"));
-                    false
-                }
-                Some(Err(why)) => {
-                    ui.label(RichText::new(format!("{host} didn't say: {why}")).color(BAD));
-                    false
-                }
-                Some(Ok(body)) => {
-                    let api = &body["serverApi"];
-                    let installed = api["installed"] == true;
-                    ui.horizontal_wrapped(|ui| {
-                        let status = super::super::launch_options::api_status(installed, api["version"].as_str().unwrap_or_default());
-                        pill(ui, &status, if installed { GOOD } else { MUTED });
-                        if let Some(latest) = api["latest"].as_str() {
-                            ui.label(RichText::new(format!("Latest: {latest}")).color(MUTED));
-                        }
-                    });
-                    if let Some(problem) = api["problem"].as_str() {
-                        ui.label(RichText::new(problem).color(WARN));
-                    }
-                    installed
-                }
+        if linux {
+            banner(
+                ui,
+                WARN,
+                &format!("The Hub only manages plugins on Windows hosts. {host} runs Linux."),
+                None,
+            );
+        }
+        if let Some(Err(why)) = status.as_ref().map(|f| &f.result) {
+            banner(ui, BAD, &format!("{host} didn't say whether ArkAPI is installed: {why}"), None);
+        }
+        if let Some(problem) = problem {
+            banner(ui, WARN, problem, None);
+        }
+        card(ui, |ui| {
+            let (state, install_next) = api_pill(installed, version, latest.filter(|_| problem.is_none()));
+            let badge = |painter: &egui::Painter, rect| paint_mark(painter, rect, icon::API, installed == Some(true));
+            let about = if asking {
+                format!("Asking {host} about ArkAPI…")
+            } else {
+                format!("Adds plugin support to {name} on {host}.")
             };
-            ui.horizontal(|ui| {
-                let label = if installed { "Update" } else { "Install" };
-                let why = install_why
-                    .clone()
-                    .or_else(|| (!stopped).then(|| "Stop the server first".to_owned()));
-                install = explained(
-                    icon_button_if(ui, why.is_none(), icon::UPDATE, label, Look::Primary),
-                    why.as_deref(),
-                )
-                .clicked();
-                if installed {
-                    let why = remove_why
-                        .clone()
-                        .or_else(|| (!stopped).then(|| "Stop the server first".to_owned()));
-                    remove = explained(danger_if(ui, why.is_none(), "Remove..."), why.as_deref()).clicked();
+            let mut notes = vec![(MUTED, about.as_str())];
+            notes.extend(install_why.as_deref().or(unread.as_deref()).map(|why| (MUTED, why)));
+            let wait = asking.then_some(about.as_str());
+            let controls = if there { 210.0 } else { 150.0 };
+            item_head(ui, badge, "ArkAPI", state, &notes, controls, |ui| {
+                if there {
+                    let why = remove_why.as_deref().or(wait);
+                    row_menu(ui, "arkapi-tools", "ArkAPI", |ui| {
+                        remove = menu_danger(ui, why.is_none(), "Remove...", why.unwrap_or_default());
+                    });
                 }
+                let why = install_why.as_deref().or(wait);
+                let look = if install_next && !linux { Look::Primary } else { Look::Plain };
+                install = explained(icon_button_if(ui, why.is_none(), icon::UPDATE, label, look), why).clicked();
             });
-            let mut config = self.engine.config();
-            if let Some(s) = config.servers.get_mut(index) {
-                changed |= tick(ui, &mut s.use_server_api, "Start the server with the API").changed();
-                changed |= tick(ui, &mut s.auto_update_api, "Install API updates automatically")
-                    .on_hover_text("Checks every 30 minutes. Needs automatic game updates on too.")
-                    .changed();
+            if there {
+                let (version, latest) = if asking {
+                    ("Checking…", "Checking…")
+                } else {
+                    (
+                        if version.is_empty() { "Unknown" } else { version },
+                        latest.unwrap_or(if checks { "Not checked yet" } else { "Not checked" }),
+                    )
+                };
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 28.0;
+                    fact_tile(ui, "Installed", version);
+                    fact_tile(ui, "Newest", latest);
+                });
             }
         });
-        let (subtitle, primary_note, boundary_note) = if host_os.eq_ignore_ascii_case("linux") {
-            (
-                format!("{host} is a Linux host."),
-                "ArkAPI server plugins are native Windows x64 DLLs and are only supported on local Windows hosts.".to_owned(),
-                "This connected view never reads or changes local plugin folders on this PC.".to_owned(),
-            )
-        } else if host_os.eq_ignore_ascii_case("windows") {
-            (
-                format!("Managed locally on {host}."),
-                format!(
-                    "Installing, updating, switching, removing and editing ArkAPI plugin packages stay on the local Windows desktop on {host}."
-                ),
-                format!(
-                    "Open Ark Server Hub directly on {host} to inspect Win64/ArkApi/Plugins and review package ZIPs. This connected view never falls back to local plugins on this PC."
-                ),
-            )
-        } else {
-            (
-                "Local Windows host only.".to_owned(),
-                "ArkAPI plugin management runs only on a local Windows host desktop and is unavailable over a remote host connection."
-                    .to_owned(),
-                "This connected view never falls back to local plugin folders on this PC.".to_owned(),
-            )
-        };
-        section(ui, "Server plugins", &subtitle, |ui| {
-            ui.label(primary_note);
-            ui.label(RichText::new(boundary_note).color(MUTED));
+        section(ui, "When the server starts", "", |ui| {
+            option_switch(ui, true, &mut load, LOAD_PLUGINS, &[]);
+            ui.separator();
+            let note = (MUTED, "Checks every 30 minutes. Needs automatic game updates on too.");
+            option_switch(ui, true, &mut update, "Update ArkAPI automatically", &[note]);
         });
+        section(ui, "Server plugins", "", |ui| {
+            ui.label(match os.as_str() {
+                "windows" => format!("To add or change plugins, open Ark Server Hub on {host}."),
+                "linux" => "The Hub only manages plugins on Windows hosts, so there are none to manage here.".to_owned(),
+                _ => {
+                    format!("The Hub only manages plugins on Windows hosts. If {host} runs Windows, open Ark Server Hub there to add or change them.")
+                }
+            });
+            ui.label(RichText::new("This page never touches plugin folders on this PC.").color(MUTED));
+        });
+        if (load, update) != saved {
+            if let Some(s) = self.engine.config().servers.get_mut(index).filter(|s| s.endpoint == id) {
+                (s.use_server_api, s.auto_update_api) = (load, update);
+            }
+            self.profile_touched();
+        }
         if install {
             if let Some(link) = self.client.as_ref() {
                 link.session.send(Command::Call(Call {
                     profile: Some(id.clone()),
-                    label: format!("Install the Server API on {name} on {host}"),
+                    label: format!("{label} on {name} on {host}"),
                     operation: "serverApiInstall",
                     path: format!("{base}/install"),
                     body: json!({}),
@@ -882,15 +901,12 @@ impl App {
             self.client_admin_plan(
                 "serverApiRemove",
                 Some(id),
-                format!("Remove the Server API from {name} on {host}"),
+                format!("Remove ArkAPI from {name} on {host}"),
                 "Remove",
                 format!("{base}/remove/preview"),
                 json!({}),
                 format!("{base}/remove/execute"),
             );
-        }
-        if changed {
-            self.profile_touched();
         }
     }
 
@@ -1891,34 +1907,114 @@ mod tests {
 
     #[test]
     fn client_server_api_explains_the_windows_host_boundary_for_plugins() {
+        use crate::ui::tests::{draw_headless, TALL};
         let (mut app, _commands) = host("https://198.51.100.65:8443");
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
+        let draw = |app: &mut App| draw_headless(&ctx, TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
+        let promise = "This page never touches plugin folders on this PC.";
 
-        lock(&app.client.as_ref().unwrap().session.view).os = "windows".into();
-        let windows = crate::ui::tests::draw_headless(&ctx, crate::ui::tests::TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
-        assert!(windows.text.contains("Server plugins"), "{}", windows.text);
-        assert!(windows.text.contains("Managed locally on Box."), "{}", windows.text);
-        assert!(windows.text.contains("local Windows desktop on Box"), "{}", windows.text);
+        view(&app).os = "windows".into();
+        let windows = draw(&mut app);
         assert!(
-            windows.text.contains("never falls back to local plugins on this PC"),
+            windows.text.contains("Server plugins") && windows.text.contains(promise),
             "{}",
             windows.text
         );
-        assert!(windows.named("Install from ZIP").is_none());
-
-        lock(&app.client.as_ref().unwrap().session.view).os = "linux".into();
-        let linux = crate::ui::tests::draw_headless(&ctx, crate::ui::tests::TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
-        assert!(linux.text.contains("Box is a Linux host."), "{}", linux.text);
-        assert!(linux.text.contains("native Windows x64 DLLs"), "{}", linux.text);
         assert!(
-            linux.text.contains("never reads or changes local plugin folders on this PC"),
+            windows.text.contains("To add or change plugins, open Ark Server Hub on Box."),
             "{}",
-            linux.text
+            windows.text
         );
+        assert!(!windows.text.contains("only manages plugins on Windows"), "{}", windows.text);
+        assert!(windows.named("Install from ZIP").is_none() && windows.named("Add plugin").is_none());
 
-        lock(&app.client.as_ref().unwrap().session.view).os.clear();
-        let unknown = crate::ui::tests::draw_headless(&ctx, crate::ui::tests::TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
-        assert!(unknown.text.contains("Local Windows host only."), "{}", unknown.text);
+        view(&app).os = "linux".into();
+        for installed in [false, true] {
+            answer(
+                &app,
+                "serverApi:one",
+                Ok(json!({"serverApi": {"installed": installed, "version": "2.11"}})),
+            );
+            let linux = draw(&mut app);
+            assert!(
+                linux
+                    .text
+                    .contains("The Hub only manages plugins on Windows hosts. Box runs Linux.")
+                    && linux.text.contains(promise),
+                "{}",
+                linux.text
+            );
+            assert!(linux.named("Add plugin").is_none());
+            assert_eq!(
+                linux.named("Install ArkAPI").is_some(),
+                !installed,
+                "the host decides, not this page"
+            );
+            assert_eq!(
+                linux.named("More for ArkAPI").is_some(),
+                installed,
+                "what is there can still be removed"
+            );
+        }
+
+        view(&app).os.clear();
+        let unknown = draw(&mut app);
+        assert!(
+            unknown.text.contains("If Box runs Windows, open Ark Server Hub there") && unknown.text.contains(promise),
+            "{}",
+            unknown.text
+        );
+        assert!(unknown.named("Install from ZIP").is_none() && unknown.named("Add plugin").is_none());
+    }
+
+    #[test]
+    fn reg_1222_o3_a_hosts_old_answer_gives_no_verdict() {
+        use crate::ui::tests::{draw_headless, TALL};
+        let (mut app, _commands) = host("https://198.51.100.67:8443");
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        view(&app).os = "windows".into();
+        let mut said = |load: bool, latest: &str, problem: Option<&str>| {
+            let api = json!({"installed": true, "version": "2.10", "latest": latest, "useServerApi": load, "problem": problem});
+            answer(&app, "serverApi:one", Ok(json!({"serverApi": api})));
+            draw_headless(&ctx, TALL, vec![], &mut |ui| app.client_server_api(ui, 0)).text
+        };
+        assert!(said(true, "2.10", None).contains("Up to date"));
+        assert!(said(true, "2.11", None).contains("Update available"));
+        for latest in ["2.10", "2.11"] {
+            let off = said(false, latest, None);
+            assert!(!off.contains("Up to date") && !off.contains("Update available"), "{off}");
+            assert!(off.contains("Not checked") && !off.contains("2.11"), "{off}");
+            let failed = said(true, latest, Some("GitHub couldn't be reached"));
+            assert!(!failed.contains("Up to date") && !failed.contains("Update available"), "{failed}");
+        }
+    }
+
+    #[test]
+    fn a_hosts_arkapi_switches_save_and_a_greyed_install_says_why() {
+        use crate::ui::tests::{click_named, draw_headless, TALL};
+        let (mut app, _commands) = host("https://198.51.100.66:8443");
+        view(&app).os = "windows".into();
+        answer(&app, "serverApi:one", Ok(json!({"serverApi": {"installed": false}})));
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let running = draw_headless(&ctx, TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
+        assert!(running.named("Install ArkAPI").unwrap().2, "a running server holds the install");
+        assert!(running.text.contains("Stop the server first."), "{}", running.text);
+        view(&app).operations["serverApiInstall"] = json!(0);
+        let refused = draw_headless(&ctx, TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
+        assert!(refused.named("Install ArkAPI").unwrap().2);
+        assert!(refused.text.contains("Not supported by this host (Box)."), "{}", refused.text);
+        assert!(view(&app).drafts.is_empty(), "looking changes nothing");
+        for (drafts, name, field) in [
+            (1, "Load plugins when this server starts", "use_server_api"),
+            (2, "Update ArkAPI automatically", "auto_update_api"),
+        ] {
+            click_named(&ctx, TALL, name, &mut |ui| app.client_server_api(ui, 0));
+            let view = view(&app);
+            assert_eq!(view.draft("one", "launch_and_map", field).unwrap().value, json!(true), "{name}");
+            assert_eq!(view.drafts.len(), drafts, "and nothing else");
+        }
     }
 }

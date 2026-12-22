@@ -37,7 +37,7 @@ fn json(text: &str) -> Result<(Value, BTreeMap<String, String>)> {
                     let key: String = serde_json::from_str(&text[start..=i]).map_err(|_| "Invalid JSON key.")?;
                     if let Some(keys) = scopes.last_mut() {
                         if !keys.insert(key.clone()) {
-                            return Err("Duplicate JSON property. Resolve both definitions before saving.".into());
+                            return Err(format!("Two settings in the same group are both called {key}. Keep only one."));
                         }
                     }
                     if scopes.len() == 1 && matches!(key.as_str(), "Version" | "MinApiVersion") {
@@ -178,7 +178,12 @@ pub(super) fn graph(plugins: &[Plugin], api: &str) -> Result<()> {
                     .parse::<f32>()
                     .ok()
                     .filter(|v| v.is_finite())
-                    .ok_or("Unable to verify the installed ArkAPI version.")?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{} needs ArkAPI {} or later, and the Hub doesn't know which version this server has. Choose Update ArkAPI on the ArkAPI tab, then try again.",
+                            p.name, p.min_api_version
+                        )
+                    })?;
                 if supported < required {
                     return Err(format!("{} requires ArkAPI {} or later.", p.name, p.min_api_version));
                 }

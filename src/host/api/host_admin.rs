@@ -696,7 +696,7 @@ impl HostApi<'_> {
         let (server, state, players) = profiles::snapshot(engine, id)?;
         let installed = server.win64().join("AsaApiLoader.exe").is_file();
         if !installed {
-            return Err(error(ErrorCode::OperationRefused, "The Server API is not installed on this server"));
+            return Err(error(ErrorCode::OperationRefused, "ArkAPI is not installed on this server"));
         }
         if state != State::Stopped {
             return Err(error(ErrorCode::OperationRefused, "Stop the server first"));
@@ -731,7 +731,7 @@ impl HostApi<'_> {
             canonical_digest(&json!([server.folder, server.api_version, installed, sharing])),
         );
         let mut warnings = vec![format!(
-            "The Server API is removed from {}, and launching with it is switched off for every profile on this install",
+            "ArkAPI is removed from {}, and launching with it is switched off for every profile on this install",
             server.folder
         )];
         warnings.push("Plugin settings and data are backed up first. If the backup fails, nothing is removed.".into());
@@ -772,11 +772,7 @@ impl HostApi<'_> {
                 .server_api_remove_snapshot(engine, &id)
                 .map_err(|why| error(ErrorCode::PlanStale, why.message))?;
             if targets != preview.targets || revisions != preview.revisions {
-                return Err(error(
-                    ErrorCode::PlanStale,
-                    "The server, its install or its Server API changed since preview",
-                )
-                .into());
+                return Err(error(ErrorCode::PlanStale, "The server, its install or its ArkAPI changed since preview").into());
             }
             let (_, name) = profiles::find(engine, &id)?;
             event.operation = "server_api_remove".into();

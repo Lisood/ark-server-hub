@@ -101,7 +101,9 @@ pub(crate) fn inspect(root: &Path, profiles: Vec<(String, String, String)>) -> R
     let mut plugins = Vec::new();
     for (name, record) in &manifest.managed {
         if !valid(name) || name.contains('.') || record.removed || !record.staged.is_empty() {
-            return Err("Resolve removed plugins and staged drafts in the original installation before moving this store.".into());
+            return Err(
+                "Finish with removed plugins and settings saved for later in the original installation before moving this store.".into(),
+            );
         }
         let dir = folder(root, name, record.enabled);
         check_path(root, &dir)?;
@@ -211,8 +213,7 @@ mod tests {
             br#"{"Version":1.20,"MinApiVersion":2.10,"Dependencies":[]}"#,
         )
         .unwrap();
-        let revision = inventory(&root).unwrap().revision;
-        apply(&root, "2.11", &revision, &Action::Adopt { name: "Shop".into() }).unwrap();
+        crate::plugins::tests::adopt(&root, "Shop");
         let mut m = manifest(&root).unwrap();
         m.install = root_id(&dir).unwrap();
         publish(&root, &m).unwrap();

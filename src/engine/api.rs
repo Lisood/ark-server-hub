@@ -1,4 +1,4 @@
-//! The Server API of an install: adding, updating and removing it.
+//! The ArkAPI of an install: adding, updating and removing it.
 use super::*;
 
 fn api_restart_allowed(current: &Server, original: &Server, entry: &Live, version: &str) -> bool {
@@ -31,17 +31,17 @@ fn pending_update<'a>(
 }
 
 impl Engine {
-    /// Installs the newest Ark Server API next to the server program.
+    /// Installs the newest ArkAPI next to the server program.
     pub fn install_api(self: &Arc<Self>, index: usize) {
         let Some(server) = self.server(index) else { return };
         if !self.has_folder(&server) {
             return;
         }
         if self.live().get(index).is_some_and(|l| l.state != State::Stopped) {
-            self.toast("Stop the server before changing the server API");
+            self.toast("Stop the server before changing ArkAPI");
             return;
         }
-        self.run_busy(index, "Installing the server API", move |engine| {
+        self.run_busy(index, "Installing ArkAPI", move |engine| {
             engine
                 .install_api_quietly(index, &server)
                 .inspect_err(|error| engine.note(index, error.clone()))
@@ -54,7 +54,10 @@ impl Engine {
             Err(error) => {
                 self.with_profile_live(index, server, |entry| {
                     if entry.run_generation == generation {
-                        let message = format!("Server API update postponed before shutdown. {error}");
+                        let message = format!(
+                            "ArkAPI wasn't updated, and the server kept running. {}.",
+                            error.trim_end_matches('.')
+                        );
                         entry.note(&message);
                         entry.api_problem = Some(message);
                         entry.next_api_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
@@ -72,7 +75,7 @@ impl Engine {
             index,
             Some(&server.endpoint),
             (self.countdown_minutes(self.restart_countdown(), after), None),
-            "for a server API update",
+            "for an ArkAPI update",
             after,
             |entry, current, cancel| {
                 let Some(current) = current else { return false };
@@ -125,7 +128,7 @@ impl Engine {
             if entry.prepared_api.is_none() {
                 None
             } else if pending_update(entry, cancel, current, server).is_none() {
-                entry.note("The prepared Server API update is no longer current. Keeping the installed version.");
+                entry.note("The prepared ArkAPI update is no longer current. Keeping the installed version.");
                 return;
             } else {
                 entry.prepared_api.take().map(|(_, ready)| ready)
@@ -134,7 +137,7 @@ impl Engine {
         let Some(ready) = ready else {
             self.fail(
                 Some(index),
-                "Server API install failed because the prepared update was lost. Starting with the installed version.",
+                "ArkAPI install failed because the prepared update was lost. Starting with the installed version.",
             );
             return;
         };
@@ -166,7 +169,7 @@ impl Engine {
         self.fail_once(
             &server.endpoint,
             WHAT,
-            &format!("The Server API update waits, as {} uses the same install", names.join(" and ")),
+            &format!("The ArkAPI update waits, as {} uses the same install", names.join(" and ")),
         );
         false
     }
@@ -189,7 +192,7 @@ impl Engine {
                 if let Some(entry) = self.live().get_mut(index) {
                     entry.next_api_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
                 }
-                return Err(format!("Server API install failed: {error}"));
+                return Err(format!("ArkAPI install failed: {error}"));
             }
         };
         let installed = if install_process(server).is_some() {
@@ -199,17 +202,25 @@ impl Engine {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install(&server.win64())))
                 .unwrap_or_else(|_| Err("it stopped unexpectedly".into()))
         };
-        drop(held);
         match installed {
             Ok(version) => {
-                if let Some(stored) = self.config().servers.get_mut(index) {
-                    stored.api_version.clone_from(&version);
+                {
+                    let mut config = self.config();
+                    let mut live = self.live();
+                    for i in std::iter::once(index).chain(held.iter().copied()) {
+                        if let Some(stored) = config.servers.get_mut(i) {
+                            stored.api_version.clone_from(&version);
+                        }
+                        if let Some(entry) = live.get_mut(i) {
+                            entry.api_failed = None;
+                            entry.api_problem = None;
+                            entry.api_latest = Some(version.clone());
+                        }
+                    }
                 }
-                if let Some(entry) = self.live().get_mut(index) {
-                    entry.api_failed = None;
-                }
+                drop(held);
                 self.save();
-                let message = format!("Server API {version} installed");
+                let message = format!("ArkAPI {version} installed");
                 self.note(index, message.clone());
                 Ok(message)
             }
@@ -219,7 +230,7 @@ impl Engine {
                     // The version last found is the one that was being installed.
                     entry.api_failed.clone_from(&entry.api_latest);
                 }
-                Err(format!("Server API install failed: {error}"))
+                Err(format!("ArkAPI install failed: {error}"))
             }
         }
     }
@@ -236,9 +247,9 @@ impl Engine {
             return Err("Choose an install folder first".into());
         }
         if self.live().get(index).is_some_and(|l| l.state != State::Stopped) {
-            return Err("Stop the server before changing the server API".into());
+            return Err("Stop the server before changing ArkAPI".into());
         }
-        let began = self.run_busy_as(index, Some(endpoint), "Installing the server API", move |engine| {
+        let began = self.run_busy_as(index, Some(endpoint), "Installing ArkAPI", move |engine| {
             let result = engine
                 .install_api_quietly(index, &server)
                 .inspect_err(|error| engine.note(index, error.clone()));
@@ -266,10 +277,7 @@ impl Engine {
                 let result = engine.remove_api_on_install(index, &server, install_process, steam::remove_server_api);
                 let _ = done.send(result.is_ok());
                 match result {
-                    Ok(count) => engine.note(
-                        index,
-                        format!("Server API removed. Disabled for {count} profile(s) on this install."),
-                    ),
+                    Ok(count) => engine.note(index, format!("ArkAPI removed. Disabled for {count} profile(s) on this install.")),
                     Err(error) => engine.note(index, error),
                 }
             })
@@ -283,7 +291,7 @@ impl Engine {
         thread::spawn(move || {
             let result = engine.remove_api_on_install(index, &server, install_process, steam::remove_server_api);
             engine.toast(match result {
-                Ok(count) => format!("Server API removed. Disabled for {count} profile(s) on this install. The console says where its plugin data was backed up."),
+                Ok(count) => format!("ArkAPI removed. Disabled for {count} profile(s) on this install. The console says where its plugin data was backed up."),
                 Err(error) => error,
             });
         });
@@ -305,7 +313,7 @@ impl Engine {
             for name in crate::plugins::managed_names(&win64)? {
                 if win64.join("ArkApi/Plugins").join(&name).try_exists().map_err(|e| e.to_string())? {
                     return Err(format!(
-                        "Disable {name} in Server plugins before removing the API. This preserves its program, settings and data."
+                        "Turn off {name} in Server plugins before removing ArkAPI. This keeps its program, settings and data."
                     ));
                 }
             }
@@ -354,11 +362,14 @@ impl Engine {
             || install_process(&server).is_some()
             || plugins::pending_recovery(expected_win64)?.as_deref() != Some(reviewed)
         {
-            return Err("The installation, running processes or recovery record changed. Refresh and check all affected profiles.".into());
+            return Err(
+                "The installation, running processes or recovery record changed. Scan again and check every server that uses this folder."
+                    .into(),
+            );
         }
         steam::recover_server_api(expected_win64).map_err(|e| e.to_string())?;
         plugins::recover(expected_win64)?;
-        Ok("Recovered the interrupted plugin change. Check the library and history before starting the server.".into())
+        Ok("Recovered the interrupted plugin change. Check Plugins and History before starting the server.".into())
     }
 
     #[cfg(feature = "desktop")]
@@ -438,7 +449,7 @@ impl Engine {
         }
         if !stage {
             if install_process(server).is_some() {
-                return Err("Stop the server and API loader first".into());
+                return Err("Stop the server and its ArkAPI loader first".into());
             }
             steam::recover_server_api(expected_win64).map_err(|e| e.to_string())?;
             plugins::recover(expected_win64)?;
@@ -496,8 +507,7 @@ impl Engine {
             }
             if !self.hold_all(&indexes) {
                 return Err(
-                    "Stop every profile on this install and wait for its current work to finish before changing the Server API or plugins"
-                        .into(),
+                    "Stop every profile on this install and wait for its current work to finish before changing ArkAPI or plugins".into(),
                 );
             }
             Sharing {
@@ -506,9 +516,7 @@ impl Engine {
             }
         };
         if running(server).is_some() {
-            return Err(
-                "An unmanaged server or loader on this install is still running. Stop it before changing the Server API or plugins".into(),
-            );
+            return Err("An unmanaged server or loader on this install is still running. Stop it before changing ArkAPI or plugins".into());
         }
         Ok(held)
     }
@@ -550,7 +558,7 @@ impl Engine {
                 .map_err(|error| format!("The plugins' settings and data couldn't be backed up, so nothing was removed: {error}"))?;
             self.note(
                 index,
-                format!("The Server API's plugin settings and data were backed up to {}", zip.display()),
+                format!("ArkAPI's plugin settings and data were backed up to {}", zip.display()),
             );
         }
         let turn = lock(&self.save_lock);
@@ -583,11 +591,10 @@ impl Engine {
                 stored.api_cache_fallback = fallback;
                 stored.api_version = version;
             }
-            return Err(format!("Could not save the launch settings; no API files were removed: {error}"));
+            return Err(format!("Could not save the launch settings; no ArkAPI files were removed: {error}"));
         }
         drop(turn);
-        remove(&server.win64())
-            .map_err(|error| format!("Could not fully remove the Server API (launching with it remains disabled): {error}"))?;
+        remove(&server.win64()).map_err(|error| format!("Could not fully remove ArkAPI, so Load plugins stays off: {error}"))?;
         Ok(held.len())
     }
 }

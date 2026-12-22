@@ -202,7 +202,7 @@ fn rows() -> Vec<Row> {
         Row { closes: false, ..row("CopyServer", |_, dir| Dialog::CopyServer { index: 0, name: "Twin".into(), folder: dir.join("twin").display().to_string(), with_files: false, asked: Default::default() },
             &["Copy The Island PvE\nMakes a new server with the same settings.", "The copy starts empty."], "Copy", |app, _| app.engine.config().servers.len() == 3 && matches!(&app.dialog, Some(Dialog::CopyServer { asked, .. }) if asked.problem.is_some())) },
         row("RemoveApi", |app, _| Dialog::RemoveApi(0, Box::new(app.engine.server(0).unwrap())),
-            &["Remove the server API?\nThis deletes all plugins and their settings from The Island PvE's install."], "Remove", |app, _| toasted(app, "no API files were removed")),
+            &["Remove ArkAPI?\nThis deletes all plugins and their settings from The Island PvE's install."], "Remove", |app, _| toasted(app, "no ArkAPI files were removed")),
         row("Restore", |app, dir| Dialog::Restore { index: 0, endpoint: id_of(app, 0), path: dir.join("none.zip"), preview: Ok(RestorePreview { files: vec!["TheIsland_WP.ark".into()], owner: Some(id_of(app, 0)), ..Default::default() }), pick: 0, one: String::new(), search: String::new(), allow_other: false, loading: None },
             &["Restore a backup on The Island PvE\nnone.zip\nOpen the backup\nNo settings, mod or cluster files in this backup.\nWhole server\n", "Cluster data\n", "\nCancel\nRestore everything\n"], "Restore everything",|app, _| toasted(app, "That archive is not in this server's current backup folder.")),
         row("ResetMods", |app, _| Dialog::ResetMods { index: 0, endpoint: id_of(app, 0) },

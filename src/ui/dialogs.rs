@@ -2811,14 +2811,14 @@ impl App {
 
     fn remove_api_dialog(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
         let Dialog::RemoveApi(index, server) = dialog else { return false };
-        dialog_title(ui, "Remove the server API?");
+        dialog_title(ui, "Remove ArkAPI?");
         let others = install_sharers(&self.engine.config(), *index);
         let others = if others.is_empty() {
             String::new()
         } else {
             format!(": {}, too", others.join(", "))
         };
-        ui.label(format!("This deletes all plugins and their settings from {}'s install. It disables the Server API for every server that uses this install{others}. Plugin settings and data are backed up first.", server.name));
+        ui.label(format!("This deletes all plugins and their settings from {}'s install. It disables ArkAPI for every server that uses this install{others}. Plugin settings and data are backed up first.", server.name));
         ui.colored_label(WARN, crate::backup::PLUGIN_RECOVERY_WARNING);
         confirm(
             ui,

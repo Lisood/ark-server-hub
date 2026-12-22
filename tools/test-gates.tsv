@@ -712,7 +712,6 @@ src/ui/home.rs::tests::the_headline_is_the_drive_with_the_least_room	Exercises t
 src/ui/home.rs::tests::the_mesa_banner_follows_the_download	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::a_cluster_id_is_a_version_4_uuid	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::a_saved_port_or_countdown_outside_its_range_is_kept_and_warned_about	Exercises the desktop UI compiled by the desktop feature.
-src/ui/launch_options.rs::tests::api_status_shows_the_version_only_when_installed_and_known	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::new_ids_have_the_shape_and_differ	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::open_api_folder_stays_enabled_while_server_is_running_or_locked	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::the_greyed_api_ticks_say_why	Exercises the desktop UI compiled by the desktop feature.
@@ -1215,6 +1214,7 @@ src/ui/client/host_admin.rs::tests::the_launch_page_takes_the_hosts_addresses_an
 src/ui/client/host_admin.rs::tests::a_fix_is_asked_of_the_host_and_its_restart_question_names_the_host	Exercises the desktop UI compiled by the desktop feature.
 src/ui/client/host_admin.rs::tests::a_folder_picker_on_a_hosts_screens_lists_the_hosts_folders	Exercises the desktop UI compiled by the desktop feature.
 src/ui/client/host_admin.rs::tests::an_import_preview_names_each_server_its_folder_and_ports_and_what_is_left_out	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/host_admin.rs::tests::a_hosts_arkapi_switches_save_and_a_greyed_install_says_why	Exercises the desktop UI compiled by the desktop feature.
 src/ui/client/tests.rs::queued_work_updates_and_every_countdown_are_called_off_on_the_host	Exercises the desktop UI compiled by the desktop feature.
 src/ui/client/tests.rs::a_hosts_side_backups_lists_and_folder_move_go_through_its_previews	Exercises the desktop UI compiled by the desktop feature.
 src/ui/client/tests.rs::update_stopped_on_a_hosts_screens_updates_each_stopped_server_there	Exercises the desktop UI compiled by the desktop feature.
@@ -1395,12 +1395,18 @@ src/ui/illustrations.rs::tests::action_icons_have_clear_gutters_and_independent_
 src/ui/illustrations.rs::tests::embedded_images_are_small_transparent_pngs	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::a_linux_cluster_folder_is_checked_on_the_hosts_terms	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::api_bypass_confirmation_is_for_one_stopped_run	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::a_row_switches_from_its_text_and_a_double_click_never_confirms	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::api_confirmation_fits_a_narrow_page_and_cancels_when_disabled	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::api_health_check_is_read_only_and_explains_disabled_downloads	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::automatic_recovery_explains_when_it_is_paused_and_can_be_switched_off	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::cluster_path_warning_validates_against_target_host_os	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::duplicate_platform_entries_cannot_leave_zero_platforms_selected	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::recovery_explains_missing_game_and_dll_loader_without_changing_consent	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::a_switch_is_not_saved_to_a_profile_that_changed_while_it_was_drawn	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::automatic_updates_name_only_what_is_missing	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::the_plugin_sentence_follows_this_run_and_never_hides_a_side_loader	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::the_strip_offers_one_next_step_and_writes_only_on_a_click	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::the_strip_says_when_plugins_wait_for_a_switch_that_is_off	Exercises the desktop UI compiled by the desktop feature.
 src/ui/live_settings.rs::tests::a_remote_shared_profile_is_requested_and_saved_as_an_app_draft	Exercises the desktop UI compiled by the desktop feature.
 src/ui/live_settings.rs::tests::editing_a_linked_shared_profile_syncs_server_and_preview_immediately	Exercises the desktop UI compiled by the desktop feature.
 src/ui/live_settings.rs::tests::idle_live_settings_frame_does_not_bump_config_edits_and_fixed_only_stays_fixed	Exercises the desktop UI compiled by the desktop feature.
@@ -1522,31 +1528,38 @@ src/ui/game_settings/workbench.rs::tests::stale_diff_ranges_do_not_panic_when_th
 src/ui/launch_options.rs::tests::hexagon_store_leaves_ambiguous_arguments_for_manual_review	Exercises the desktop UI compiled by the desktop feature.
 src/ui/launch_options.rs::tests::hexagon_store_switch_edits_the_actual_launch_line_and_respects_manual_flags	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/compare.rs::tests::new_defaults_keep_literal_keys_lists_and_exact_numbers_distinct	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/compare.rs::tests::passwords_stay_hidden_in_a_comparison_until_they_are_shown	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/compare.rs::tests::repeated_ini_keys_and_unknown_originals_need_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::a_file_saved_for_later_can_be_applied_or_discarded	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::a_file_that_cannot_be_listed_asks_before_its_text_is_shown	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor.rs::tests::diff_stays_on_utf8_boundaries_and_counts_unmodified_lines	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::hidden_values_stay_hidden_until_asked_for	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::leaving_with_a_draft_takes_a_second_click	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor.rs::tests::outdated_proposals_are_detected_before_review	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor.rs::tests::private_values_in_neighbouring_lines_do_not_leak_into_staged_review	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor.rs::tests::private_values_never_enter_a_masked_frame	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::raw_text_and_entries_ask_before_showing_private_values_every_time	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor.rs::tests::repeated_editor_sessions_hide_private_fields_without_changing_the_draft	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor.rs::tests::save_always_asks_for_the_edited_file_to_be_saved_now	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor.rs::tests::windows_reassemble_without_losing_multibyte_boundaries	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::enter_from_search_edits_only_the_selected_nested_reward	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::guided_edits_batch_exact_tokens_across_categories_and_validate_before_review	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::inline_settings_offer_the_game_controls_and_a_single_review_path	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::invalid_sync_intervals_explain_the_limit_and_block_review_until_fixed	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::mysql_password_needs_a_second_reveal_and_is_hidden_in_guided_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::passwords_and_addresses_with_logins_are_private_under_any_name	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::repeated_ini_options_remain_independent_and_keep_their_comments	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::reviewed_field_bindings_follow_real_parent_keys	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::section_search_scrolls_to_the_last_control_without_rendering_the_whole_file	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/editor/guided.rs::tests::settings_filter_also_shows_edits_that_came_from_raw_files	Exercises the desktop UI compiled by the desktop feature.
-src/ui/plugins/review.rs::tests::newer_source_is_advisory_only_and_zip_updates_respect_staging	Exercises the desktop UI compiled by the desktop feature.
-src/ui/plugins/tests.rs::a_group_change_needs_every_plugin_confirmed	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_group_change_names_every_plugin_before_its_one_button	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_plugin_others_need_cannot_be_removed_first	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_plugin_the_hub_has_no_record_of_updates_in_place_and_says_so	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::a_report_never_survives_a_stopped_or_replaced_run	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::a_zip_needs_specific_trust_and_a_recovery_decision	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::active_draft_survives_usage_markers_but_not_a_new_proposal	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::batch_confirmation_requires_every_package_and_respects_version_holds	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::checks_are_opt_in_and_version_holds_are_specific	Exercises the desktop UI compiled by the desktop feature.
-src/ui/plugins/tests.rs::compact_library_drills_into_the_selection_and_back_without_mutations	Exercises the desktop UI compiled by the desktop feature.
-src/ui/plugins/tests.rs::essential_plugins_keep_their_enablement_and_no_feed_is_not_current	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::interrupted_worker_is_a_recoverable_error	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::keyboard_navigation_only_selects_and_focuses_search	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::loader_problems_and_crash_markers_are_visible_without_disabling_repairs	Exercises the desktop UI compiled by the desktop feature.
@@ -1554,8 +1567,38 @@ src/ui/plugins/tests.rs::plugin_task_destinations_follow_the_profile_and_never_a
 src/ui/plugins/tests.rs::rechecking_a_long_edit_requires_the_original_installation_and_proposals	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::recovery_keeps_the_package_only_option_and_checks_publisher_evidence	Exercises the desktop UI compiled by the desktop feature.
 src/ui/plugins/tests.rs::reverse_search_wraps_to_the_last_visible_card_in_a_large_install	Exercises the desktop UI compiled by the desktop feature.
-src/ui/plugins/tests.rs::staged_shortcut_reopens_the_correct_plugin_and_blocks_switching	Exercises the desktop UI compiled by the desktop feature.
-src/ui/plugins/tests.rs::the_inventory_keeps_writes_out_of_selection_and_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::running_servers_are_warned_and_stopped_or_the_settings_wait	Exercises the desktop UI compiled by the desktop feature.
+src/plugins/tests.rs::the_first_change_starts_tracking_plugins_installed_by_hand	Exercises Windows plugin changes against a shared installation.
+src/ui/plugins/tests.rs::a_narrow_list_opens_a_plugin_and_goes_back_without_changing_anything	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_removed_plugin_offers_export_and_a_separate_cleanup_that_deletes_nothing	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_switch_asks_the_page_for_a_change_and_writes_nothing_itself	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_wanted_change_waits_for_a_current_scan_and_is_dropped_if_the_plugins_changed	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::cancellable_fake_download_stops_during_transfer_and_never_installs	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::essential_plugins_stay_on_and_an_unknown_plugin_is_never_called_up_to_date	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::fake_staged_download_opens_archive_review_without_installing_and_cleans_up_on_cancel	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::late_cancellation_before_accepting_archive_discards_temp_file_without_review	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::maintenance_cancel_remains_unaffected_by_download_cancel	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::more_details_say_what_really_loaded_and_admit_what_is_unknown	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::only_a_reversible_change_to_one_stopped_server_skips_the_confirmation	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::package_review_displays_changelog_when_present_and_reports_absence_honestly	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::plugins_that_need_something_come_first_and_removed_ones_stay_folded	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::qualification_recheck_blocks_download_and_clears_obsolete_states	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::removed_plugins_can_be_unlocked_before_they_are_added_again	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::saved_settings_can_be_discarded_while_manual_changes_block_applying_them	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::settings_saved_for_later_are_offered_on_the_plugin_and_block_switching	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::staged_download_review_shows_required_metadata_before_any_download	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_broken_plugin_offers_only_the_fixes_that_can_work	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::adding_a_plugin_says_when_load_plugins_is_off	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::escape_closes_an_open_menu_before_it_cancels_a_change	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_background_answer_changes_pills_and_counts_but_moves_no_row	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_finished_change_keeps_its_message_through_the_scan_that_follows	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_switch_used_from_the_keyboard_gets_it_back_when_the_change_is_done	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::escape_and_find_leave_a_plugins_page_only_when_they_are_meant_for_it	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::leaving_the_page_drops_what_was_pending_and_says_so	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::installing_arkapi_reads_the_plugin_list_again	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::the_page_looks_again_when_the_server_starts_and_keeps_an_open_confirm	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::a_restart_for_a_change_is_not_judged_by_the_old_list	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/updates.rs::tests::a_newer_source_version_is_only_advice_and_never_offers_a_download	Exercises the desktop UI compiled by the desktop feature.
 src/ui/theme.rs::tests::system_theme_and_focus_changes_keep_controls_legible_on_dark_panels	Exercises the desktop UI compiled by the desktop feature.
 src/ui/wizard.rs::tests::new_install_stays_in_review_if_the_server_cannot_be_saved	Exercises the desktop UI compiled by the desktop feature.
 src/updater/tests.rs::an_exit_before_window_readiness_rolls_back_before_reopening	Windows desktop updater staging and rollback test compiled only by the desktop feature.
@@ -1734,8 +1777,6 @@ src/ui/players/search.rs::tests::parses_remote_rfc3339_utc_timestamps_for_recenc
 src/ui/players/search.rs::tests::per_endpoint_generation_rebuilds_only_changed_server	Exercises the desktop UI compiled by the desktop feature.
 src/ui/players/search.rs::tests::ranks_exact_id_then_exact_name_then_prefix_then_partial	Exercises the desktop UI compiled by the desktop feature.
 src/ui/players/search.rs::tests::workload_12000_entries_filters_pages_and_drops_revoked_profiles_with_exact_totals	Exercises the desktop UI compiled by the desktop feature.
-src/ui/plugins/tests.rs::removed_plugins_can_be_unpinned_before_reinstalling	Exercises the desktop UI compiled by the desktop feature.
-src/ui/plugins/tests.rs::stale_proposal_can_be_discarded_while_manual_changes_block_applying_it	Exercises the desktop UI compiled by the desktop feature.
 src/ui/schedule.rs::tests::calendar_and_guide_require_profiles_and_start_with_masked_addresses	Exercises the desktop UI compiled by the desktop feature.
 src/ui/schedule/connected.rs::tests::an_armed_wipe_uses_the_next_restart_after_a_missed_slot	Exercises the desktop UI compiled by the desktop feature.
 src/ui/schedule/connected.rs::tests::connected_calendar_preserves_disabled_permissions_wipes_narrow_layout_and_clockless_rules	Exercises the desktop UI compiled by the desktop feature.
@@ -1759,3 +1800,42 @@ src/ui/schedule/planner.rs::tests::format_local_range_preserves_timezone_and_han
 src/ui/schedule/planner.rs::tests::planner_calendar_renders_horizon_groups_wipes_narrow_paging_and_edit_navigation	Exercises the desktop UI compiled by the desktop feature.
 src/ui/schedule/planner.rs::tests::profile_winner_matches_live_precedence_then_returns_to_baseline	Exercises the desktop UI compiled by the desktop feature.
 src/ui/schedule/planner.rs::tests::shared_commands_and_world_wipes_follow_fixed_restart_eligibility	Exercises the desktop UI compiled by the desktop feature.
+src/engine/maintenance.rs::tests::a_finished_stop_says_what_changed_and_what_is_running	Exercises plugin changes on running servers, compiled by the desktop feature.
+src/engine/maintenance.rs::tests::reg_1222_a1_restart_after_drift_warns_about_current_files	Exercises plugin changes on running servers, compiled by the desktop feature.
+src/engine/maintenance.rs::tests::reg_1222_a4_pending_or_unreadable_journal_blocks_restart	Exercises plugin changes on running servers, compiled by the desktop feature.
+src/engine/maintenance.rs::tests::reg_1222_a3_refusal_is_distinct_from_a_restart_problem	Exercises plugin changes on running servers, compiled by the desktop feature.
+src/engine/startup_review.rs::tests::reg_1222_a5_no_tracked_plugin_on	Exercises maintenance restart verification compiled by the desktop feature.
+src/ui/plugins/tests.rs::reg_1222_a3_failed_scan_keeps_the_refusal_and_server_status	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::reg_1222_o4_closing_stale_settings_checks_again	Exercises the desktop UI compiled by the desktop feature.
+src/ui/client/host_admin.rs::tests::reg_1222_o3_a_hosts_old_answer_gives_no_verdict	Exercises the desktop UI compiled by the desktop feature.
+src/ui/launch_options.rs::tests::reg_1222_o3_an_old_answer_gives_no_verdict	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/compare.rs::tests::reg_1222_a7_a_list_stays_hidden_until_it_is_shown	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/editor/guided.rs::tests::reg_1222_a6_a_setting_whose_name_was_cut_is_private	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::reg_1222_a3_a_failed_scan_says_why_only_once	Exercises the desktop UI compiled by the desktop feature.
+src/ui/theme.rs::tests::reg_1222_n4_a_named_area_that_takes_clicks_is_a_button	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::reg_1222_n2_scan_again_keeps_plugin_page_and_tabs_reachable	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::reg_1222_n3_removed_plugins_show_only_under_all	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::reg_1222_n5_progress_and_cancel_fit_at_520_and_992	Exercises the desktop UI compiled by the desktop feature.
+src/ui/plugins/tests.rs::reg_1222_u1_saved_examples_open_only_while_present	Exercises the desktop settings page with proposals encrypted by Windows.
+src/plugins/tests.rs::reg_1222_u1_beta4_store	Checks a Beta 4 store with a proposal protected by Windows.
+src/plugins/tests.rs::before_stop::reg_1222_f1_graph_includes_other_plugins_and_the_whole_batch	Exercises Windows plugin maintenance before the desktop countdown.
+src/plugins/tests.rs::before_stop::reg_1222_f1_switch_members_and_readoption_are_checked	Exercises Windows plugin maintenance before the desktop countdown.
+src/plugins/tests.rs::before_stop::reg_1222_f1_settings_and_saved_proposals_are_revalidated	Exercises Windows plugin maintenance before the desktop countdown.
+src/plugins/tests.rs::before_stop::reg_1222_f1_undo_and_go_back_use_the_previous_metadata	Exercises Windows plugin maintenance before the desktop countdown.
+src/plugins/tests.rs::before_stop::reg_1222_f1_first_change_ignores_live_data_until_shutdown	Exercises Windows plugin maintenance before the desktop countdown.
+src/plugins/tests.rs::reg_1222_f4_locked_journal_gives_an_action_without_a_system_error	Exercises an exclusive Windows file lock during plugin recovery.
+src/ui/plugins/tests.rs::reg_1222_f2_early_refusal_checks_again_and_keeps_the_draft	Exercises the desktop plugin page.
+src/ui/plugins/tests.rs::reg_1222_f3_maintenance_progress_fits_next_to_cancel	Exercises the desktop plugin page.
+src/ui/plugins/tests.rs::reg_1222_f5_cancellation_is_a_notice_and_refusals_can_be_dismissed	Exercises the desktop plugin page.
+src/ui/plugins/tests.rs::reg_1222_f5_removed_header_sits_next_to_the_first_backup	Exercises the desktop plugin page.
+src/plugins/tests.rs::before_stop::reg_1222_f1_an_install_checks_the_data_it_would_keep	Exercises Windows plugin maintenance before the desktop countdown.
+src/plugins/tests.rs::before_stop::reg_1222_f1_files_changed_outside_the_hub_are_found_early	Exercises Windows plugin maintenance before the desktop countdown.
+src/plugins/tests.rs::reg_1222_n1_locked_document_is_not_a_deletion	Exercises accepted package files in the local plugin store.
+src/ui/plugins/tests.rs::reg_1222_n2_scan_restored_plugin_checks_the_open_draft	Exercises the desktop plugin editor.
+src/ui/plugins/tests.rs::reg_1222_n3_dismiss_editor_refusal_preserves_draft	Exercises the desktop plugin editor.
+src/ui/plugins/tests.rs::reg_1222_f3_whole_progress_text_shows_in_real_windows	Exercises the desktop plugin page.
+src/ui/plugins/tests.rs::reg_1222_f5_a_long_list_scrolls_without_holes	Exercises the desktop plugin page.
+src/ui/plugins/tests.rs::reg_1222_f5_the_keyboard_walk_keeps_each_row_on_screen	Exercises the desktop plugin page.
+src/ui/plugins/tests.rs::reg_1222_n1_the_review_names_changed_and_deleted_files	Exercises the desktop plugin page.
+src/ui/plugins/tests.rs::reg_1222_n2_a_briefly_locked_dll_keeps_the_draft	Exercises an exclusive Windows file lock with the desktop plugin page.
+src/ui/plugins/tests.rs::reg_1222_n2_a_broken_plugin_does_not_drop_a_review_after_a_start	Exercises the desktop plugin page.

@@ -1809,7 +1809,7 @@ pub fn api_retry_in() -> Duration {
 fn read_release(release: &serde_json::Value) -> Result<ApiRelease, String> {
     let version = release["tag_name"].as_str().map_or("", str::trim);
     if version.is_empty() {
-        return Err("GitHub's answer gave no Ark Server API version.".to_string());
+        return Err("GitHub's answer gave no ArkAPI version.".to_string());
     }
     let assets = release["assets"].as_array().map_or(&[][..], Vec::as_slice);
     let zip = assets.iter().find_map(|asset| {
@@ -1818,12 +1818,12 @@ fn read_release(release: &serde_json::Value) -> Result<ApiRelease, String> {
             .filter(|url| url.starts_with(API_DOWNLOADS) && url.ends_with(".zip"))
             .map(|url| (url, asset))
     });
-    let (url, asset) = zip.ok_or("GitHub's answer gave no Ark Server API file to download.")?;
+    let (url, asset) = zip.ok_or("GitHub's answer gave no ArkAPI file to download.")?;
     let sha256 = asset["digest"]
         .as_str()
         .and_then(|digest| digest.strip_prefix("sha256:"))
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("GitHub didn't provide a valid checksum for the Ark Server API download.")?;
+        .ok_or("GitHub didn't provide a valid checksum for the ArkAPI download.")?;
     Ok(ApiRelease {
         version: version.to_string(),
         url: url.to_string(),
@@ -1847,7 +1847,7 @@ fn latest_api_release() -> Result<ApiRelease, String> {
         pause_api(
             API_RETRY,
             format!(
-                "Couldn't reach GitHub to check the Ark Server API: {error}. It will be tried again in {}.",
+                "Couldn't reach GitHub to check ArkAPI: {error}. It will be tried again in {}.",
                 in_minutes(API_RETRY)
             ),
         )
@@ -1866,7 +1866,7 @@ fn latest_api_release() -> Result<ApiRelease, String> {
         return Err(pause_api(
             wait,
             format!(
-                "GitHub refused the Ark Server API check (error {status}). It will be tried again in {}.",
+                "GitHub refused the ArkAPI check (error {status}). It will be tried again in {}.",
                 in_minutes(wait)
             ),
         ));
@@ -1876,16 +1876,14 @@ fn latest_api_release() -> Result<ApiRelease, String> {
         .filter(|left| *left <= API_LOW_LIMIT)
     {
         crate::engine::write_app_log(
-            "Ark Server API",
+            "ArkAPI",
             &format!("GitHub will answer this PC {left} more times before its limit resets."),
         );
     }
-    let release: serde_json::Value = response.body_mut().read_json().map_err(|error| {
-        pause_api(
-            API_RETRY,
-            format!("GitHub's answer about the Ark Server API couldn't be read: {error}"),
-        )
-    })?;
+    let release: serde_json::Value = response
+        .body_mut()
+        .read_json()
+        .map_err(|error| pause_api(API_RETRY, format!("GitHub's answer about ArkAPI couldn't be read: {error}")))?;
     read_release(&release).map_err(|problem| pause_api(API_RETRY, problem))
 }
 
@@ -1959,7 +1957,7 @@ impl PreparedApi {
             return Err(problem.clone());
         }
         if release.sha256.is_none() || !release.url.starts_with(API_DOWNLOADS) {
-            return Err("The Ark Server API download needs a verified release link and checksum.".into());
+            return Err("The ArkAPI download needs a verified release link and checksum.".into());
         }
         let mut response = crate::net::asset_get(
             &release.url,
@@ -2001,11 +1999,11 @@ impl PreparedApi {
             crate::hashing::CopyError::Read(error, _) | crate::hashing::CopyError::Write(error) => error.to_string(),
         })?;
         if size > MAX_DOWNLOAD {
-            return Err("The Server API download is too large.".into());
+            return Err("The ArkAPI download is too large.".into());
         }
         ready.digest = digest;
         if release.sha256.as_ref().is_some_and(|hash| hash != &ready.digest) {
-            return Err("The Server API download didn't match GitHub's checksum".into());
+            return Err("The ArkAPI download didn't match GitHub's checksum".into());
         }
         validate_api_archive(file).map_err(|e| e.to_string())?;
         Ok(ready)
@@ -2043,7 +2041,7 @@ fn validate_api_archive(file: std::fs::File) -> io::Result<()> {
     use io::Read;
     let mut zip = zip::ZipArchive::new(file)?;
     if zip.has_duplicate_names() {
-        return Err(io::Error::other("Duplicate file names in the Server API download"));
+        return Err(io::Error::other("Duplicate file names in the ArkAPI download"));
     }
     let mut names = std::collections::HashSet::new();
     let mut remaining = MAX_DOWNLOAD * 4;
@@ -2059,7 +2057,7 @@ fn validate_api_archive(file: std::fs::File) -> io::Result<()> {
                 .split('/')
                 .any(|part| !crate::paths::valid_transfer_component(part))
         {
-            return Err(io::Error::other("Unsafe path in the Server API download"));
+            return Err(io::Error::other("Unsafe path in the ArkAPI download"));
         }
         if entry.is_dir() {
             continue;
@@ -2068,16 +2066,16 @@ fn validate_api_archive(file: std::fs::File) -> io::Result<()> {
             || entry.size() > remaining
             || (matches!(name.as_str(), "asaapiloader.exe" | "arkapi/asaapi.dll") && entry.size() == 0)
         {
-            return Err(io::Error::other("Invalid or oversized Server API download"));
+            return Err(io::Error::other("Invalid or oversized ArkAPI download"));
         }
         let copied = io::copy(&mut entry.by_ref().take(remaining + 1), &mut io::sink())?;
         if copied != entry.size() {
-            return Err(io::Error::other("Incomplete Server API download"));
+            return Err(io::Error::other("Incomplete ArkAPI download"));
         }
         remaining -= copied;
     }
     if !names.contains("asaapiloader.exe") || !names.contains("arkapi/asaapi.dll") {
-        return Err(io::Error::other("Server API download lacks the loader or API library"));
+        return Err(io::Error::other("The ArkAPI download lacks the loader or API library"));
     }
     Ok(())
 }
@@ -2090,7 +2088,7 @@ pub fn install_server_api(win64: &Path) -> Result<String, String> {
 fn check_download(path: &Path, expected: &str) -> Result<std::fs::File, String> {
     let mut file = crate::ini::open_for_verification(path).map_err(|e| e.to_string())?;
     if file.metadata().map_err(|e| e.to_string())?.len() > MAX_DOWNLOAD {
-        return Err("The Server API download is too large.".into());
+        return Err("The ArkAPI download is too large.".into());
     }
     let found = crate::hashing::sha256_of(&mut file).map_err(|e| e.to_string())?.0;
     if found == expected {

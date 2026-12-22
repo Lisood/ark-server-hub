@@ -1,4 +1,4 @@
-//! Export is read-only. Cleanup requires its own stopped-install review.
+//! Saving a copy is read-only. Deleting the backup has its own confirm screen and needs that copy.
 use super::*;
 
 impl Manager {
@@ -6,46 +6,49 @@ impl Manager {
         if !p.removed || !p.can_rollback {
             return;
         }
-        ui.separator();
-        ui.strong("Retained data");
-        ui.label("The private store keeps this removed plugin's last folder, including its settings and local data. Export writes a verified copy to a new private folder outside the server installation. The store is not changed, so the snapshot can still be restored. Server starts and other plugin changes are blocked while the copy runs.");
-        if ui
-            .add_enabled(self.ready(), styled("Export retained data", Look::Plain))
-            .on_hover_text("Choose a parent folder. The Hub creates a new folder inside it and never overwrites existing files.")
-            .clicked()
-        {
-            let root = self.root.clone();
-            let name = p.name.clone();
-            // Guards quitting or switching installation during the copy.
-            self.writing = true;
-            self.start(
-                ui.ctx(),
-                "Choose a folder in the picker. Exporting retained plugin data…",
-                move || {
-                    let Some(parent) = picker().set_title("Choose where to create the export folder").pick_folder() else {
+        let why = self.busy_reason();
+        let note = [(MUTED, "The Hub kept this plugin's folder, with its settings and data, when you removed it. To delete this backup, save a copy first. The Hub checks that copy before it deletes anything.")];
+        option_row(ui, "Backup of this plugin", &note, 270., |ui| {
+            if ui
+                .add_enabled(why.is_none(), styled("Save a copy...", Look::Plain))
+                .on_hover_text("Choose where to save it, outside the server's folder. The Hub makes a new private folder there and never overwrites your files. The copy can contain passwords.")
+                .on_disabled_hover_text(why.unwrap_or_default())
+                .clicked()
+            {
+                let root = self.root.clone();
+                let name = p.name.clone();
+                // Guards quitting or switching installation during the copy.
+                self.writing = true;
+                self.start(
+                    ui.ctx(),
+                    "Choose a folder. Servers can't start while the backup is being copied…",
+                    move || {
+                        let Some(parent) = picker().set_title("Choose where to save the copy").pick_folder() else {
+                            return Ok(Outcome::Archive(None));
+                        };
+                        let done = plugins::export_retained(&root, &name, &parent)?;
+                        Ok(Outcome::Applied(format!(
+                            "Saved and checked {} files ({}) in {}. The Hub still has its backup.",
+                            done.files,
+                            crate::process::format_bytes(done.bytes),
+                            done.folder.display()
+                        )))
+                    },
+                );
+            }
+            if danger_if(ui, why.is_none(), "Delete backup...")
+                .on_hover_text("Choose the copy you saved. Nothing is deleted until you confirm on the next screen.")
+                .on_disabled_hover_text(why.unwrap_or_default())
+                .clicked()
+            {
+                let name = p.name.clone();
+                self.start(ui.ctx(), "Choose the copy you saved…", move || {
+                    let Some(export) = picker().set_title("Choose the copy you saved").pick_folder() else {
                         return Ok(Outcome::Archive(None));
                     };
-                    let done = plugins::export_retained(&root, &name, &parent)?;
-                    Ok(Outcome::Applied(format!(
-                        "Exported and verified {} files ({}) to {}. The copy in the plugin store is unchanged.",
-                        done.files,
-                        crate::process::format_bytes(done.bytes),
-                        done.folder.display()
-                    )))
-                },
-            );
-        }
-        ui.add_space(4.);
-        ui.strong("Clean up retained data");
-        ui.label("Choose your exported folder to review removal of the Hub's rollback copies. Nothing is deleted until you confirm the separate review.");
-        if danger_if(ui, self.ready(), "Review cleanup").clicked() {
-            let name = p.name.clone();
-            self.start(ui.ctx(), "Choose the exported plugin folder…", move || {
-                let Some(export) = picker().set_title("Choose the verified export folder").pick_folder() else {
-                    return Ok(Outcome::Archive(None));
-                };
-                Ok(Outcome::Review(Action::DeleteRetained { name, export }))
-            });
-        }
+                    Ok(Outcome::Review(Action::DeleteRetained { name, export }))
+                });
+            }
+        });
     }
 }

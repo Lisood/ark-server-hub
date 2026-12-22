@@ -1035,10 +1035,16 @@ impl Engine {
 
     #[cfg(feature = "desktop")]
     pub(super) fn maintenance_loads_verified(&self, id: u64) -> bool {
-        lock(&self.startup_review.book)
-            .runs
-            .iter()
-            .any(|r| r.id == id && r.verified_plugins())
+        lock(&self.startup_review.book).runs.iter().any(|r| {
+            r.id == id
+                && (r.verified_plugins()
+                    || r.normal()
+                        && r.inputs.mode == ApiMode::Loader
+                        && r.inputs.plugins.as_ref().is_some_and(|plugins| plugins.values().all(|(on, _)| !on))
+                        && r.plugin_loads
+                            .as_ref()
+                            .is_none_or(|loads| loads.values().all(|state| *state == ObservedLoad::Loaded)))
+        })
     }
 
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
@@ -1284,7 +1290,7 @@ impl Engine {
             lines.push("Review next: open Mods to inspect load order, Console for logs, and Backups before restoring.".into());
         }
         if categories.plugins || latest.has_plugin_load_problem() {
-            lines.push("Review next: open Server plugins (Versions/rollback) and Console/ArkAPI logs.".into());
+            lines.push("Review next: open Server plugins to undo or go back a version, and Console/ArkAPI logs.".into());
         }
         if categories.settings {
             lines.push("Review next: open Game settings editor and Launch options.".into());
@@ -1649,6 +1655,38 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn reg_1222_a5_no_tracked_plugin_on() {
+        let server = Server::default();
+        let engine = Engine::new(
+            Config {
+                no_save: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let key = identity(&server);
+        let run = |on, observed: Option<ObservedLoad>| {
+            let mut inputs = Inputs::proposed(&server, "Map", ApiMode::Loader);
+            inputs.plugins = Some(PluginVersions::from([("Shop".into(), (on, "1".into()))]));
+            let id = lock(&engine.startup_review.book).insert(key, inputs.clone());
+            engine.startup_review.spawned(id, inputs, (100, Some(1000)));
+            assert!(!engine.maintenance_loads_verified(id));
+            let loads = observed.map(|status| PluginLoads::from([("Other".into(), status)]));
+            assert!(lock(&engine.startup_review.book).ready_with_plugins(key, id, None, loads));
+            assert!(!lock(&engine.startup_review.book)
+                .runs
+                .iter()
+                .any(|r| r.id == id && r.verified_plugins()));
+            engine.maintenance_loads_verified(id)
+        };
+        assert!(!run(true, None));
+        assert!(!run(false, Some(ObservedLoad::Failed)));
+        assert!(run(false, None));
+        assert!(run(false, Some(ObservedLoad::Loaded)));
+    }
+
     #[test]
     fn verified_plugin_state_is_retained_separately_from_game_ready_and_survives_failures() {
         let root = crate::paths::own_dir("startup-verified-plugins");
@@ -1715,7 +1753,7 @@ mod tests {
         assert!(joined.contains("Observed plugin loads: 1 loaded, 1 failed (ArkShop)"), "{joined}");
         assert!(joined.contains("retained separately from the last game-ready launch"), "{joined}");
         assert!(joined.contains("Plugin ArkShop 1.81 → 1.82"), "{joined}");
-        assert!(joined.contains("Server plugins (Versions/rollback)"), "{joined}");
+        assert!(joined.contains("Server plugins to undo or go back a version"), "{joined}");
     }
 
     #[test]
@@ -1790,7 +1828,7 @@ mod tests {
         assert!(joined.contains("Plugin Shop 2.1 → 2.2"), "{joined}");
         assert!(joined.contains("open Updates for game build rollback"), "{joined}");
         assert!(joined.contains("open Mods to inspect load order"), "{joined}");
-        assert!(joined.contains("open Server plugins (Versions/rollback)"), "{joined}");
+        assert!(joined.contains("open Server plugins to undo or go back a version"), "{joined}");
         assert!(joined.contains("open Game settings editor and Launch options"), "{joined}");
         // Previous verified plugin version remains 2.1, never 2.2.
         assert_eq!(

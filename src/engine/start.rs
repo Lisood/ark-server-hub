@@ -862,9 +862,8 @@ impl Engine {
             None
         };
         if needs_api {
-            steam::recover_server_api(&server.win64()).map_err(|error| {
-                format!("An install of the Server API was cut off and couldn't be put right, so it wasn't started: {error}")
-            })?;
+            steam::recover_server_api(&server.win64())
+                .map_err(|error| format!("An install of ArkAPI was cut off and couldn't be put right, so it wasn't started: {error}"))?;
         }
         // Core recovery may have restored a loader since the initial bypass check.
         let loader_possible = (server.use_server_api && bypass.is_none()) || (cfg!(windows) && side_loader()?);

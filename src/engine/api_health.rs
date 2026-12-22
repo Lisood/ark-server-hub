@@ -34,7 +34,7 @@ fn sources(json: &serde_json::Value) -> Result<Sources, &'static str> {
         return Err("Check the automatic download settings in config.json.");
     }
     if settings.get("Enable").is_some_and(|v| v.as_bool() != Some(true)) {
-        return Err("Automatic cache downloads are disabled in ArkAPI.");
+        return Err("ArkAPI's automatic downloads are turned off in its config.json, so there is nothing to check.");
     }
     let mut result = Sources {
         hosts: Vec::new(),

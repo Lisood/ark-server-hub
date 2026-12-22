@@ -183,7 +183,7 @@ impl Page {
             Page::Launch => "Set ports, player limits and startup options for the next launch.",
             Page::Mods => "Browse CurseForge, add mods and set their load order.",
             Page::Live => "Once enabled, adjust rates while the server runs.",
-            Page::ServerApi => "Manage plugins, ArkAPI and startup recovery.",
+            Page::ServerApi => "Add plugins, change their settings and turn them on or off.",
             Page::Schedule => "Plan restarts, wipes and seasonal events.",
             Page::Updates => "Control game and mod updates.",
             Page::Recovery => "Restart after a crash or a stalled start.",
@@ -844,7 +844,6 @@ impl App {
             "plugins" | "plugin-settings" | "plugin-updates" => {
                 self.open_server(0);
                 self.open_page(Page::ServerApi);
-                self.tab = usize::from(target == "plugin-updates");
                 self.plugins.preview_installed = true;
                 self.plugins.sample_settings = target == "plugin-settings";
             }
@@ -2382,9 +2381,7 @@ impl eframe::App for App {
         }
         // The minimized window only wakes to collect edit results.
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true));
-        if hidden
-            || !ctx.input(|i| i.focused)
-            || self.page != Page::ServerApi
+        if self.page != Page::ServerApi
             || !matches!(self.view, View::Server(_))
             || self.on_client()
             || self.quick_nav.is_some()
@@ -2393,6 +2390,8 @@ impl eframe::App for App {
             || self.dialog.is_some()
         {
             self.plugins.hide();
+        } else if hidden || !ctx.input(|i| i.focused) {
+            self.plugins.cover();
         }
         if hidden || !ctx.input(|i| i.focused) {
             ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::unique("api-key-new")));

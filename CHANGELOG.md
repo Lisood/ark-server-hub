@@ -1,5 +1,40 @@
 # Release notes
 
+## v0.1.0-beta.5
+
+Windows x64 · Test release
+
+Beta 5 simplifies Server plugins into one list and makes routine plugin changes faster and safer. It also refreshes the ArkAPI tab and connected-host ArkAPI page.
+
+### Before you update
+
+- Back up your worlds, Hub settings and plugin data, including any external databases. In **App settings → General → App updates**, keep **Include test releases** on to see beta updates.
+- Beta 4 plugin data, undo copies and saved settings carry over. Going back with **Choose version** keeps your current plugins and files, though Beta 4 may refuse a plugin folder or ZIP that holds a `.dll.ArkApi` copy. Stop local servers and finish any interrupted plugin change first.
+
+### Simpler Server plugins page
+
+- **Server plugins** now uses three tabs (**Plugins**, **ArkAPI** and **History**), with one plugin list that puts problems first and keeps removed plugins under **Show removed plugins**. Search (**Ctrl+F**) and filters appear once an install has seven or more plugins.
+- A card at the top of **Plugins** shows whether ArkAPI is installed and holds the **Load plugins** switch, which starts off on new servers.
+- Clicking a plugin opens one page for settings, updates, version locks, undo and removed-plugin backups, with folder size, changelog and history under **More details**.
+- Hand-installed plugins no longer need a separate adopt step. The Hub starts tracking a plugin's files on your first confirmed change, and simple on/off or settings changes on a single stopped server apply straight away.
+- Plugin settings open directly to the editable list while masking passwords, keys and logins one by one, and hide values whenever the window loses focus. Use the menu beside **Save** in the editor for raw text, adding or removing entries, comparing with defaults or hiding values.
+
+### ArkAPI and reliability improvements
+
+- **Server plugins → ArkAPI** puts install, update, **Start once without plugins** and **Download check** in a clearer layout, and connected desktops show the matching view for the remote host without touching local folders.
+- Installing or updating ArkAPI updates the recorded version on every server sharing that folder, and old checks no longer show **Up to date** or **Update available** while **Load plugins** is off.
+- After a plugin change on running maps, the Hub brings the maps back if **Start them again afterwards** is on, even if the change is refused, unless a change is half finished. A change the Hub can already tell will be refused no longer stops a server first, and your unsaved settings edits stay open if a save is refused.
+- **Use these files**, called **Review local files** in Beta 4, now also accepts extra files that came with a plugin and that you edited or deleted, and names each one before you confirm. In Beta 4, a changed README could stop you from updating, switching or removing the plugin.
+- Plugin ZIPs that hold an extra `.dll.ArkApi` copy now install, and turning off or removing the last active plugin on running maps restarts cleanly.
+
+### Known limits
+
+- Local plugin management works on Windows hosts only. Connected desktops manage ArkAPI on the host and do not manage plugins remotely.
+- Online plugin package downloads remain disabled in this build, so you supply your own trusted ZIPs. **Check for updates** compares ArkShop and Permissions versions on GitHub and never downloads files.
+- Add new plugins one ZIP at a time, starting with any plugin others need. You can select up to 16 ZIPs at once to update plugins you already have.
+
+[Manage an ArkAPI plugin](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.5/GUIDE.md#manage-an-arkapi-plugin) · [When ArkAPI cannot start](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.5/GUIDE.md#when-arkapi-cannot-start) · [Update the Hub](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.5/GUIDE.md#update-the-hub) · [Full comparison](https://github.com/Lisood/ark-server-hub/compare/v0.1.0-beta.4...v0.1.0-beta.5)
+
 ## v0.1.0-beta.4
 
 Windows x64 · Test release

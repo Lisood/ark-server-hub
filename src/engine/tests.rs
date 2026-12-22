@@ -4648,7 +4648,7 @@ fn removing_api_reserves_every_shared_profile_and_persists_launch_changes_first(
     assert!(engine
         .remove_api_on_install(0, &a, |_| None, |_| panic!("removed before saving"))
         .unwrap_err()
-        .contains("no API files were removed"));
+        .contains("no ArkAPI files were removed"));
     assert!(engine
         .config()
         .servers
@@ -6347,6 +6347,49 @@ fn an_api_install_holds_the_others_on_its_install_and_one_it_cannot_hold_is_trie
         Some("2.0"),
         "a release that won't install isn't tried over and over"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reg_1222_o5_install_updates_every_profile_on_the_same_folder() {
+    let (root, server, engine) = api_pair("api-shared-version");
+    {
+        let mut config = engine.config();
+        config.servers[1].api_version = "2.0".into();
+        config.servers[1].use_server_api = false;
+        let mut live = engine.live();
+        live[1].api_latest = Some("2.0".into());
+        live[1].api_failed = Some("2.1".into());
+        live[1].api_problem = Some("offline".into());
+    }
+    assert!(engine.install_api_with(0, &server, |_| Err("failed".into())).is_err());
+    assert_eq!(engine.server(1).unwrap().api_version, "2.0");
+    assert_eq!(engine.live()[1].api_problem.as_deref(), Some("offline"));
+
+    engine.install_api_with(0, &server, |_| Ok("2.1".into())).unwrap();
+    let twin = engine.server(1).unwrap();
+    assert_eq!(twin.api_version, "2.1");
+    assert!(!twin.use_server_api);
+    assert_eq!(engine.live()[1].api_latest.as_deref(), Some("2.1"));
+    assert!(engine.live()[1].api_failed.is_none());
+    assert!(engine.live()[1].api_problem.is_none());
+    assert_eq!(engine.state_of(1), Some(State::Stopped));
+
+    engine.config().servers[1].folder.clear();
+    engine.install_api_with(0, &server, |_| Ok("2.2".into())).unwrap();
+    assert_eq!(engine.server(1).unwrap().api_version, "2.1");
+    assert_eq!(engine.live()[1].api_latest.as_deref(), Some("2.1"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reg_1222_o3_an_installed_release_is_the_newest_known() {
+    let (root, server, engine) = api_pair("api-newest");
+    engine.live()[0].api_problem = Some("GitHub couldn't be reached".into());
+    engine.install_api_with(0, &server, |_| Ok("2.1".into())).unwrap();
+    assert_eq!(engine.server(0).unwrap().api_version, "2.1");
+    assert_eq!(engine.live()[0].api_latest.as_deref(), Some("2.1"), "2.0 was the old answer");
+    assert!(engine.live()[0].api_problem.is_none());
     fs::remove_dir_all(root).unwrap();
 }
 

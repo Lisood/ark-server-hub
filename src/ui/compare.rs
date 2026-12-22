@@ -429,12 +429,6 @@ fn settle_close(asked: bool, answer: Option<bool>, reviewed: usize, closing: &mu
     answer.unwrap_or(asked && reviewed == 0)
 }
 
-/// Escape pressed for this window. A pop-up over it takes the key first.
-fn escaped(ctx: &egui::Context) -> bool {
-    let alone = ctx.memory(|memory| memory.top_modal_layer().is_none());
-    alone && !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-}
-
 /// The headline figures: how much is compared, on screen and waiting in the review.
 fn summary(ui: &mut Ui, servers: usize, shown: Option<&[Vec<usize>; 2]>, differing: bool, reviewed: usize) {
     let Some([settings, mods]) = shown else { return };
