@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod archive;
+mod lifecycle;
 mod metadata;
 mod private;
 #[cfg(feature = "desktop")]
@@ -17,7 +18,12 @@ mod tests;
 mod transaction;
 
 pub(crate) use archive::inspect_zip;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) use lifecycle::export_retained;
+pub(crate) use lifecycle::{lifecycle_guard, retained_store, Lifecycle};
 pub(crate) use transaction::{apply, recover};
+#[cfg(feature = "desktop")]
+pub(crate) use transaction::{check_before_stop, check_draft_revision, current};
 
 const STORE: &str = ".hub-plugins";
 const ACTIVE: &str = "ArkApi/Plugins";
@@ -26,6 +32,10 @@ const MANIFEST: &str = ".hub-plugins/manifest.json";
 const JOURNAL: &str = ".hub-plugins/intent.json";
 const MAX_META: u64 = 256 << 10;
 const MAX_CONFIG: u64 = 4 << 20;
+const MAX_CHANGELOG: u64 = 64 << 10;
+const MAX_CHANGELOG_DISPLAY: usize = 16 << 10;
+const MAX_SIZE_ENTRIES: usize = 65_536;
+const MAX_SIZE_DEPTH: usize = 32;
 pub(crate) const MAX_UPDATES: usize = 16;
 const MAX_MANIFEST: u64 = 32 << 20;
 type Result<T> = std::result::Result<T, String>;
@@ -54,12 +64,31 @@ pub(crate) struct Plugin {
     pub prevent_unloading: bool,
     pub configs: Vec<String>,
     pub warnings: Vec<String>,
+    /// The only problem is that the files were replaced by hand, so `review_local_files` can accept them.
+    pub files_changed: bool,
     pub managed: bool,
     pub can_rollback: bool,
     pub rollback_note: String,
     pub rollback_binaries: bool,
+    /// What going back to the previous package brings back. Empty when that isn't known.
+    pub previous_version: String,
     pub removed: bool,
     pub staged: Vec<String>,
+    pub changelog_file: Option<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DataSize {
+    pub total_bytes: u64,
+    pub owned_bytes: Option<u64>,
+    pub data_bytes: Option<u64>,
+    pub files: usize,
+    pub truncated: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changelog {
+    pub file: String,
+    pub text: String,
+    pub truncated: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Config {
@@ -73,10 +102,13 @@ pub(crate) struct Package {
     pub name: String,
     pub version: String,
     pub sha256: String,
+    /// The rules the Hub knows for this version's config.json.
+    pub schema: Option<crate::plugin_schema::Schema>,
     pub min_api_version: String,
     pub dependencies: Vec<String>,
     pub files: Vec<String>,
     pub size: u64,
+    pub changelog: Option<Changelog>,
 }
 /// A choice binds both the exact local bytes reviewed and the proposed result.
 /// The transaction reconstructs it from the three files without accepting UI text.
@@ -102,14 +134,15 @@ pub(crate) enum Action {
         names: Vec<String>,
         enabled: bool,
     },
-    Adopt {
-        name: String,
-    },
     Readopt {
         name: String,
         dll: String,
         metadata: String,
         symbols: Option<(String, String)>,
+        other_files: BTreeMap<String, Option<String>>,
+        /// What differs from the Hub's record, for the owner to read.
+        changed: Vec<String>,
+        deleted: Vec<String>,
     },
     SetEnabled {
         name: String,
@@ -149,6 +182,10 @@ pub(crate) enum Action {
     Remove {
         name: String,
     },
+    DeleteRetained {
+        name: String,
+        export: PathBuf,
+    },
 }
 // Never include config values, local paths or installation details in
 // diagnostics from worker failures, even if an entire request is logged.
@@ -162,7 +199,6 @@ impl std::fmt::Debug for Action {
         f.write_str(match self {
             Self::SwitchGroup { .. } => "SwitchGroup",
             Self::SetEnabled { .. } => "SetEnabled",
-            Self::Adopt { .. } => "Adopt",
             Self::Readopt { .. } => "Readopt",
             Self::Install { .. } => "Install",
             Self::UpdateSelected { .. } => "UpdateSelected",
@@ -173,6 +209,7 @@ impl std::fmt::Debug for Action {
             Self::Rollback { .. } => "Rollback",
             Self::RollbackBinaries { .. } => "RollbackBinaries",
             Self::Remove { .. } => "Remove",
+            Self::DeleteRetained { .. } => "DeleteRetained",
         })
     }
 }
@@ -262,8 +299,15 @@ fn space(root: &Path) -> Result<u64> {
         .checked_sub(64 << 20)
         .ok_or_else(|| "Leave at least 64 MiB free for the plugin recovery journal.".into())
 }
-fn folder(root: &Path, name: &str, enabled: bool) -> PathBuf {
-    root.join(if enabled { ACTIVE } else { DISABLED }).join(name)
+fn base(enabled: bool) -> &'static str {
+    if enabled {
+        ACTIVE
+    } else {
+        DISABLED
+    }
+}
+pub(crate) fn folder(root: &Path, name: &str, enabled: bool) -> PathBuf {
+    root.join(base(enabled)).join(name)
 }
 fn manifest(root: &Path) -> Result<Manifest> {
     let install = root_id(root)?;
@@ -274,7 +318,7 @@ fn manifest(root: &Path) -> Result<Manifest> {
     }
     if !path.try_exists().map_err(err)? {
         if root.join(STORE).join("managed").try_exists().map_err(err)? {
-            return Err("The plugin manifest is missing. Keep both plugin folders and recover Win64/.hub-plugins/manifest.json from this installation’s backup.".into());
+            return Err("The Hub's record of your plugins is missing. Don't delete any plugin folders. Put Win64/.hub-plugins/manifest.json back from a backup of this server, then try again.".into());
         }
         return Ok(Manifest {
             receipts: Vec::new(),
@@ -285,17 +329,17 @@ fn manifest(root: &Path) -> Result<Manifest> {
         });
     }
     let data: Manifest = serde_json::from_slice(&read(&path, MAX_MANIFEST)?).map_err(|_| {
-        "Cannot read Win64/.hub-plugins/manifest.json. Preserve the store and recover the manifest from this installation’s backup."
+        "The Hub can't read its record of your plugins. Don't delete anything in Win64/.hub-plugins. Put manifest.json back there from a backup of this server, then try again."
     })?;
     if data.schema != 1 || data.install != install || data.managed.keys().any(|name| !valid(name)) {
-        return Err("This manifest belongs to another installation or Hub version. Open the original server folder using the Hub version that last managed it.".into());
+        return Err("The record of plugins in this folder belongs to another server folder or Hub version. Open the original server folder, with the Hub version that last managed it.".into());
     }
     Ok(data)
 }
 fn publish(root: &Path, m: &Manifest) -> Result<()> {
     let bytes = encode(m)?;
     if bytes.len() as u64 > MAX_MANIFEST {
-        return Err("Plugin manifest exceeds 32 MiB. Discard unused staged drafts.".into());
+        return Err("Plugin manifest exceeds 32 MiB. Discard settings you saved for later and no longer need.".into());
     }
     config::atomic_write_private(&root.join(MANIFEST), &bytes).map_err(err)
 }
@@ -392,7 +436,7 @@ pub(crate) fn managed_names(root: &Path) -> Result<Vec<String>> {
                 .into_string()
                 .map_err(|_| "Unsupported disabled plugin name.")?;
             if manifest.managed.get(&name).is_none_or(|r| r.enabled || r.removed) {
-                return Err("A disabled plugin has no matching record. Preserve Win64/.hub-plugins/disabled and restore the matching manifest before updating ArkAPI.".into());
+                return Err("The Hub's record doesn't match a plugin that is turned off. Don't delete it. Open Server plugins and fix that plugin before you update ArkAPI.".into());
             }
         }
     }
@@ -456,6 +500,21 @@ pub(crate) fn check_start(root: &Path) -> Result<BTreeMap<String, (bool, String)
         })
         .collect())
 }
+/// Whether a file that ArkAPI runs or reads differs from the one the Hub put there or accepted.
+fn program_changed(dir: &Path, owned: &BTreeMap<String, String>) -> Result<bool> {
+    for (leaf, expected) in owned {
+        if !leaf.to_ascii_lowercase().ends_with(".dll") && !leaf.eq_ignore_ascii_case("PluginInfo.json") {
+            continue;
+        }
+        if !valid(leaf) {
+            return Err("Unsafe plugin manifest path.".into());
+        }
+        if hashing::sha256_of(&mut ordinary_file(&dir.join(leaf))?).map_err(err)?.0 != *expected {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 fn checked_manifest(root: &Path) -> Result<Manifest> {
     let m = manifest(root)?;
     reject_loader_aliases(root, &m)?;
@@ -465,7 +524,7 @@ fn checked_manifest(root: &Path) -> Result<Manifest> {
             check_path(root, &dir)?;
             if dir.try_exists().map_err(err)? != (!record.removed && record.enabled == enabled) {
                 return Err(format!(
-                    "Plugin {name} is missing or has an extra copy. Check ArkApi/Plugins and .hub-plugins/disabled against this installation’s manifest before launching ArkAPI."
+                    "The folder of {name} is missing or in the wrong place, or there are two copies. Open {name} in Server plugins to see what to do, then start again."
                 ));
             }
         }
@@ -474,30 +533,19 @@ fn checked_manifest(root: &Path) -> Result<Manifest> {
                 crate::plugin_feed::allow_digest(hash)?;
             }
             let dir = folder(root, name, true);
-            if dir.join(format!("{name}.dll.ArkApi")).try_exists().map_err(err)? {
+            if dir.join(format!("{name}.dll.ArkApi")).try_exists().map_err(err)? && !reload_copy(&dir, name).map_err(err)? {
                 return Err(format!(
-                    "ArkAPI could load a pending {name}.dll.ArkApi. Verify its origin and resolve the pending update before starting."
+                    "A new plugin file, {name}.dll.ArkApi, is waiting in the folder of {name}, and ArkAPI could load it. Open {name} in Server plugins to see what to do, then start again."
                 ));
             }
             let dll = format!("{name}.dll");
-            let mut has_dll = false;
-            let mut has_info = false;
-            for (leaf, expected) in &record.owned {
-                if !leaf.to_ascii_lowercase().ends_with(".dll") && !leaf.eq_ignore_ascii_case("PluginInfo.json") {
-                    continue;
-                }
-                if !valid(leaf) {
-                    return Err("Unsafe plugin manifest path.".into());
-                }
-                if hashing::sha256_of(&mut ordinary_file(&dir.join(leaf))?).map_err(err)?.0 != *expected {
-                    return Err(format!(
-                        "Managed plugin {name} changed outside the Hub. Review its binaries before starting ArkAPI."
-                    ));
-                }
-                has_dll |= leaf.eq_ignore_ascii_case(&dll);
-                has_info |= leaf.eq_ignore_ascii_case("PluginInfo.json");
+            if program_changed(&dir, &record.owned)? {
+                return Err(format!(
+                    "The files of {name} changed outside the Hub. If you replaced them yourself, open {name} in Server plugins and choose Use these files. If you didn't, put the original files back."
+                ));
             }
-            if !has_dll || !has_info {
+            let has = |file: &str| record.owned.keys().any(|leaf| leaf.eq_ignore_ascii_case(file));
+            if !has(&dll) || !has("PluginInfo.json") {
                 return Err(format!(
                     "Missing saved DLL or metadata fingerprint for {name}. Recover the complete plugin manifest before starting ArkAPI."
                 ));
@@ -528,6 +576,94 @@ fn settings(name: &str) -> bool {
             .iter()
             .any(|key| lower.contains(key))
 }
+/// Keep publisher examples out of discovery without invalidating older edits and recovery journals.
+fn listed_settings(name: &str) -> bool {
+    settings(name)
+        && !name
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case("commented") || stem.eq_ignore_ascii_case("config-commented"))
+}
+
+pub(super) fn changelog_rank(name: &str) -> Option<usize> {
+    const NAMES: [&str; 10] = [
+        "changelog.md",
+        "changelog.txt",
+        "changes.md",
+        "changes.txt",
+        "release_notes.md",
+        "release_notes.txt",
+        "releasenotes.md",
+        "releasenotes.txt",
+        "whatsnew.md",
+        "whatsnew.txt",
+    ];
+    if name.contains(['/', '\\']) || !valid(name) {
+        return None;
+    }
+    NAMES.iter().position(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+pub(super) fn decode_changelog(file: &str, bytes: &[u8], oversize: bool) -> Option<Changelog> {
+    let decoded = match crate::ini::decode_checked(bytes) {
+        Ok(text) => text,
+        Err(_) if oversize => {
+            // Bounded reads can slice the end of a multi-byte UTF-8 sequence.
+            let mut trimmed = bytes;
+            let mut found = None;
+            for _ in 0..3 {
+                if trimmed.is_empty() {
+                    break;
+                }
+                trimmed = &trimmed[..trimmed.len() - 1];
+                if let Ok(text) = crate::ini::decode_checked(trimmed) {
+                    found = Some(text);
+                    break;
+                }
+            }
+            found?
+        }
+        Err(_) => return None,
+    };
+    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let clean: String = normalized
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    let trimmed = clean.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (text, truncated) = if trimmed.len() > MAX_CHANGELOG_DISPLAY {
+        let mut end = MAX_CHANGELOG_DISPLAY;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        (trimmed[..end].trim_end().to_owned(), true)
+    } else {
+        (trimmed.to_owned(), oversize)
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(Changelog {
+        file: file.to_owned(),
+        text,
+        truncated,
+    })
+}
+
+/// Plugins this change touches that the Hub has never recorded. The change records them as part of its own transaction.
+/// Saving settings for later is left out: recording reads the whole folder, which needs a stopped install.
+pub(crate) fn untracked(inventory: &Inventory, action: &Action) -> Vec<String> {
+    let touched: Vec<&String> = match action {
+        Action::SetEnabled { name, .. } | Action::SaveConfig { name, .. } | Action::Remove { name } => vec![name],
+        Action::SwitchGroup { names, .. } => names.iter().collect(),
+        Action::UpdateSelected { packages } => packages.iter().map(|p| &p.name).collect(),
+        _ => vec![],
+    };
+    let by_hand = |name: &&String| inventory.plugins.iter().any(|p| p.name == **name && !p.managed);
+    touched.into_iter().filter(by_hand).cloned().collect()
+}
 
 /// Review exactly the transitive dependencies to enable or active dependants
 /// to disable. The engine derives it again from disk under the install lock.
@@ -538,7 +674,7 @@ pub(crate) fn switch_group(inventory: &Inventory, name: &str, enabled: bool) -> 
         .map(|p| (p.name.to_ascii_lowercase(), p))
         .collect::<BTreeMap<_, _>>();
     if by_name.len() != inventory.plugins.len() {
-        return Err("Resolve duplicate plugin names before switching.".into());
+        return Err("Two plugins here have the same name. Move one of them out of the plugins folder, then scan again.".into());
     }
     let mut required = BTreeSet::new();
     let mut pending = vec![name];
@@ -559,13 +695,10 @@ pub(crate) fn switch_group(inventory: &Inventory, name: &str, enabled: bool) -> 
             continue;
         }
         if !p.managed {
-            return Err(format!("Adopt {} first.", p.name));
+            return Err(format!("Open {} and fix its problem first.", p.name));
         }
         if !p.staged.is_empty() || !p.warnings.is_empty() {
-            return Err(format!(
-                "Open {} and resolve its warnings or staged settings before switching.",
-                p.name
-            ));
+            return Err(format!("Open {} first. It needs fixing, or has settings saved for later.", p.name));
         }
         if !enabled && p.essential {
             return Err(format!("The loader requires {}.", p.name));
@@ -578,11 +711,25 @@ pub(crate) fn switch_group(inventory: &Inventory, name: &str, enabled: bool) -> 
     }
     Ok(required.into_iter().collect())
 }
+/// Whether the file ArkAPI would swap in at the next start is the DLL already there, as it is in many
+/// publishers' ZIPs. Swapping it in changes nothing.
+fn reload_copy(dir: &Path, name: &str) -> io::Result<bool> {
+    let [dll, copy] = ["dll", "dll.ArkApi"].map(|end| dir.join(format!("{name}.{end}")));
+    if !copy.try_exists()? || !dll.try_exists()? || fs::metadata(&dll)?.len() != fs::metadata(&copy)?.len() {
+        return Ok(false);
+    }
+    let sum = |path: &Path| {
+        ordinary_file(path)
+            .map_err(io::Error::other)
+            .and_then(|mut file| hashing::sha256_of(&mut file))
+    };
+    Ok(sum(&dll)?.0 == sum(&copy)?.0)
+}
 fn scan(dir: &Path, name: &str, enabled: bool) -> Result<Plugin> {
     // AsaApi 2.11 uses path.filename().stem() to construct both paths. A
     // folder like Shop.old points the loader at Shop/Shop.dll, not its own DLL.
     if name.contains('.') {
-        return Err("ArkAPI strips the last extension from plugin folders. Move backup folders outside ArkApi/Plugins or use the original plugin name without dots.".into());
+        return Err("ArkAPI can't use a plugin folder with a dot in its name. If this is a backup, move it out of Win64/ArkApi/Plugins. If not, give the folder the plugin's own name. Then scan again.".into());
     }
     let mut p = Plugin {
         name: name.into(),
@@ -592,21 +739,31 @@ fn scan(dir: &Path, name: &str, enabled: bool) -> Result<Plugin> {
     let mut keys = BTreeSet::new();
     for e in fs::read_dir(dir).map_err(err)? {
         let e = e.map_err(err)?;
-        let file = e.file_name().into_string().map_err(|_| "Unrecognised filename.")?;
+        let file = e
+            .file_name()
+            .into_string()
+            .map_err(|_| "This plugin has a file name the Hub can't read. Ask the publisher for a corrected package.")?;
         let lower = file.to_ascii_lowercase();
         if !keys.insert(lower.clone()) || !valid(&file) {
-            return Err("Ask the publisher for a package with unique, Windows-safe ASCII filenames.".into());
+            return Err(
+                "This plugin has a file name the Hub can't work with. Ask the publisher for a package with plain file names.".into(),
+            );
         }
         let meta = fs::symlink_metadata(e.path()).map_err(err)?;
         if paths::is_reparse(&meta) {
-            return Err("This plugin uses a link or junction. Use an ordinary local folder before managing it.".into());
+            return Err(
+                "This plugin's folder holds a link or junction to another place. Put the real files there instead, then scan again.".into(),
+            );
         }
         if !meta.is_file() {
             continue;
         }
         if lower.ends_with(".dll.arkapi") {
+            if reload_copy(dir, name).map_err(err)? {
+                continue;
+            }
             p.warnings.push(
-                "ArkAPI can load the pending DLL at startup. Verify its origin and resolve the pending update before managing this plugin."
+                "A new plugin file ending in .dll.ArkApi is waiting in this folder, and ArkAPI could load it at the next start. Move it out of the folder, then scan again. To update the plugin, use the publisher's ZIP."
                     .into(),
             )
         } else if lower == "offsetcrash.json" {
@@ -616,20 +773,32 @@ fn scan(dir: &Path, name: &str, enabled: bool) -> Result<Plugin> {
         }
         if lower.ends_with(".dll") && !file.eq_ignore_ascii_case(&format!("{name}.dll")) {
             p.warnings
-                .push("The Hub supports one DLL per plugin folder. Check this installation with the publisher.".into());
+                .push("This folder holds more than one DLL, and the Hub can only manage plugins that have one. If the others are backups, move them out of the folder, then scan again. If the plugin needs them, manage it by hand.".into());
         }
         if settings(&file) {
-            p.configs.push(file)
+            p.configs.push(file.clone())
+        }
+        if let Some(rank) = changelog_rank(&file) {
+            let replace = p
+                .changelog_file
+                .as_deref()
+                .and_then(changelog_rank)
+                .is_none_or(|current| rank < current);
+            if replace {
+                p.changelog_file = Some(file);
+            }
         }
     }
     p.configs
         .sort_by_cached_key(|name| (!name.eq_ignore_ascii_case("config.json"), name.to_ascii_lowercase()));
-    let mut dll = ordinary_file(&dir.join(format!("{name}.dll")))
-        .map_err(|e| format!("Cannot read {name}.dll. Check the folder name and file permissions. {e}"))?;
+    let mut dll = ordinary_file(&dir.join(format!("{name}.dll"))).map_err(|e| {
+        format!("The Hub can't read {name}.dll. Check that the file is there and that the folder has the same name, then scan again. {e}")
+    })?;
     metadata::check_pe(&mut dll)?;
     let info = read(&dir.join("PluginInfo.json"), MAX_META)
-        .map_err(|e| format!("Cannot read PluginInfo.json. Check the publisher’s package. {e}"))?;
-    metadata::parse(&info, &mut p).map_err(|e| format!("Check PluginInfo.json against the publisher’s copy. {e}"))?;
+        .map_err(|e| format!("The Hub can't read PluginInfo.json. Put back the publisher's copy, then scan again. {e}"))?;
+    metadata::parse(&info, &mut p)
+        .map_err(|e| format!("PluginInfo.json has a mistake in it. Put back the publisher's copy, then scan again. {e}"))?;
     Ok(p)
 }
 /// Fingerprint the interrupted transaction for a local, stopped recovery.
@@ -642,7 +811,20 @@ pub(crate) fn pending_recovery(root: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     private::verify(&root.join(STORE)).map_err(err)?;
-    read(&journal, MAX_MANIFEST * 2 + 65536).map(|bytes| Some(sha(&bytes)))
+    read(&journal, MAX_MANIFEST * 2 + 65536)
+        .map(|bytes| Some(sha(&bytes)))
+        .map_err(transaction::recovery_problem)
+}
+
+/// What to say when the plugin's other place is taken too. Moving this folder there would mix the two.
+fn second_copy(root: &Path, name: &str, enabled: bool) -> Result<Option<String>> {
+    let taken = folder(root, name, !enabled).try_exists().map_err(err)?;
+    Ok(taken.then(|| {
+        format!(
+            "There are two copies of {name}, and this one is in Win64/{}. Move the one you don't use somewhere else, then scan again.",
+            base(enabled)
+        )
+    }))
 }
 
 pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
@@ -652,7 +834,7 @@ pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
     let mut fingerprints = Vec::new();
     let essential = metadata::essential(root).unwrap_or_else(|e| {
         warnings.push(format!(
-            "Check EssentialPlugins in Win64/config.json before changing the installation. {e}"
+            "The Hub can't read which plugins this server requires. Fix EssentialPlugins in Win64/config.json, then scan again. {e}"
         ));
         BTreeSet::new()
     });
@@ -666,7 +848,10 @@ pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
             let entry = entry.map_err(err)?;
             let meta = fs::symlink_metadata(entry.path()).map_err(err)?;
             if paths::is_reparse(&meta) {
-                warnings.push("A plugin directory is a link. Resolve it before making changes.".into());
+                warnings.push(format!(
+                    "{} in Win64/{base} is a link to another place. Put the real folder there instead, then scan again.",
+                    entry.file_name().to_string_lossy()
+                ));
                 continue;
             }
             if !meta.is_dir() {
@@ -677,7 +862,9 @@ pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
             }
             let name = entry.file_name().into_string().map_err(|_| "Invalid plugin name.")?;
             if !valid(&name) {
-                warnings.push(format!("Unsupported plugin folder {name}."));
+                warnings.push(format!(
+                    "The Hub can't use a plugin folder named {name}. Move it out of Win64/{base}, then scan again."
+                ));
                 continue;
             }
             let mut p = scan(&entry.path(), &name, enabled).unwrap_or_else(|reason| Plugin {
@@ -695,36 +882,55 @@ pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
                 p.rollback_binaries = r.previous_package.is_some();
                 if let Some(b) = &r.backup {
                     p.rollback_note = if b.used {
-                        "The plugin may have run since this snapshot. Snapshot restore is blocked to protect current data.".into()
+                        "The plugin may have run since the last change, so undoing it is blocked to protect current data.".into()
                     } else if let Some(file) = &b.settings_file {
-                        format!("Restore only {file} if it has not changed since the edit. Other files stay in place.")
+                        format!("Undo puts {file} back as it was before the last edit, if nothing has changed it since.")
                     } else {
-                        format!("Restore the whole folder to version {} only if its files are unchanged.", b.version)
+                        format!(
+                            "This puts the whole folder back to version {}, if its files haven't changed since.",
+                            b.version
+                        )
                     };
                 }
                 if let Some(b) = &r.previous_package {
-                    if !p.rollback_note.is_empty() {
-                        p.rollback_note.push(' ');
-                    }
-                    p.rollback_note
-                        .push_str(&format!("Package-only restore returns to version {}.", b.version));
+                    p.previous_version.clone_from(&b.version);
                 }
-                if r.enabled != enabled || r.removed || r.version != p.version {
+                if r.removed {
+                    p.warnings.push(format!(
+                        "You removed {name} here, but its folder is back. Move the folder out of Win64/{base}, then scan again."
+                    ));
+                } else if r.enabled != enabled {
+                    p.warnings.push(second_copy(root, &name, enabled)?.unwrap_or_else(|| {
+                        format!(
+                            "The folder of {name} was moved by hand. Move it back to Win64/{}, then scan again.",
+                            self::base(r.enabled)
+                        )
+                    }));
+                } else if p.warnings.is_empty() && (r.version != p.version || program_changed(&entry.path(), &r.owned).unwrap_or(true)) {
+                    p.files_changed = true;
                     p.warnings.push(
-                        "The folder or version changed outside the Hub. Restore the original package or review the current files in plugin details."
-                            .into(),
+                        "This plugin's files were changed outside the Hub. If you replaced them yourself, choose Use these files. If you didn't, put the original files back, then scan again.".into(),
                     );
                 }
             } else if !enabled {
-                p.warnings.push(
-                    "This disabled folder has no matching record. Keep it intact and recover the manifest from this installation’s backup."
-                        .into(),
-                );
+                // Never suggest moving it to the active folder: ArkAPI would run it unchecked.
+                p.warnings.push(second_copy(root, &name, enabled)?.unwrap_or_else(|| {
+                    "This plugin is off and the Hub has no record of it, so it can't be turned on. Don't delete its folder. Put Win64/.hub-plugins/manifest.json back from a backup of this server, then scan again.".into()
+                }));
             }
+            // Beta 4 let owners save changes to files now hidden as publisher examples.
+            p.configs.retain(|file| listed_settings(file) || p.staged.contains(file));
+            let start = fingerprints.len();
             for leaf in ["PluginInfo.json".to_string(), format!("{name}.dll")] {
                 if let Ok(meta) = fs::symlink_metadata(entry.path().join(&leaf)) {
                     fingerprints.push(format!("{name}/{leaf}:{}:{:?}", meta.len(), meta.modified().ok()));
                 }
+            }
+            if !p.managed {
+                // Putting the very same files back can give them new timestamps. Bind drafts to their contents.
+                // A broken plugin has an identity too, or every scan would look like a change.
+                let program = program_hashes(&entry.path(), &name).map_err(|_| &fingerprints[start..]);
+                p.edit_identity = sha(&encode(&(&m.install, &name, &p.version, program))?);
             }
             plugins.push(p)
         }
@@ -732,6 +938,7 @@ pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
     for (name, r) in &m.managed {
         if !plugins.iter().any(|p| &p.name == name) {
             let mut plugin = Plugin {
+                edit_identity: sha(&encode(&(&m.install, name, r))?),
                 name: name.clone(),
                 version: r.version.clone(),
                 managed: true,
@@ -741,9 +948,10 @@ pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
                 ..Plugin::default()
             };
             if !r.removed {
-                plugin
-                    .warnings
-                    .push("The managed folder is missing. Restore its last managed copy from backup and refresh.".into())
+                plugin.warnings.push(format!(
+                    "This plugin's folder is missing. Put it back in Win64/{} from your own backup, then scan again.",
+                    base(r.enabled)
+                ))
             }
             plugins.push(plugin);
         }
@@ -751,9 +959,12 @@ pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
     plugins.sort_by_cached_key(|p| p.name.to_ascii_lowercase());
     for pair in plugins.windows(2) {
         if pair[0].name.eq_ignore_ascii_case(&pair[1].name) {
+            let place = |p: &Plugin| format!("Win64/{}/{}", base(p.enabled), p.name);
             warnings.push(format!(
-                "Multiple copies of {}. Preserve both, then check ArkApi/Plugins and .hub-plugins/disabled against the manifest.",
-                pair[0].name
+                "There are two copies of {}, in {} and {}. Move the one you don't use somewhere else, then scan again.",
+                pair[0].name,
+                place(&pair[0]),
+                place(&pair[1])
             ))
         }
     }
@@ -770,13 +981,35 @@ pub(crate) fn inventory(root: &Path) -> Result<Inventory> {
         history: m.history,
     })
 }
+fn program_hashes(dir: &Path, name: &str) -> Result<(String, String)> {
+    let dll = hashing::sha256_of(&mut ordinary_file(&dir.join(format!("{name}.dll")))?)
+        .map_err(err)?
+        .0;
+    let metadata = sha(&read(&dir.join("PluginInfo.json"), MAX_META)?);
+    Ok((dll, metadata))
+}
+
+/// Only an absent file counts as deleted. A lock or an unsafe path must never release ownership.
+/// Windows also finds a file under a name in other capitals, but a change compares exact names, so that one is absent.
+fn owned_fingerprint(dir: &Path, leaf: &str) -> Result<Option<String>> {
+    if !leaf.split('/').all(valid) {
+        return Err("Unsafe plugin manifest path.".into());
+    }
+    let path = dir.join(leaf);
+    check_path(dir, &path)?;
+    if !path.try_exists().map_err(err)? || path.canonicalize().is_ok_and(|real| !real.ends_with(leaf)) {
+        return Ok(None);
+    }
+    Ok(Some(hashing::sha256_of(&mut ordinary_file(&path)?).map_err(err)?.0))
+}
+
 pub(crate) fn review_local_files(root: &Path, name: &str) -> Result<Action> {
     let m = manifest(root)?;
     let r = m
         .managed
         .get(name)
         .filter(|r| !r.removed && r.staged.is_empty())
-        .ok_or("Check the installation and resolve staged settings first.")?;
+        .ok_or("Fix the installation, and apply or discard settings saved for later, first.")?;
     if let Some(hash) = &r.package_hash {
         crate::plugin_feed::allow_digest(hash)?;
     }
@@ -786,10 +1019,7 @@ pub(crate) fn review_local_files(root: &Path, name: &str) -> Result<Action> {
     if let Some(warning) = p.warnings.first() {
         return Err(warning.clone());
     }
-    let dll = hashing::sha256_of(&mut ordinary_file(&dir.join(format!("{name}.dll")))?)
-        .map_err(err)?
-        .0;
-    let metadata = sha(&read(&dir.join("PluginInfo.json"), MAX_META)?);
+    let (dll, metadata) = program_hashes(&dir, name)?;
     let mut symbols = None;
     let expected = format!("{name}.pdb");
     for entry in fs::read_dir(&dir).map_err(err)? {
@@ -801,11 +1031,47 @@ pub(crate) fn review_local_files(root: &Path, name: &str) -> Result<Action> {
             break;
         }
     }
+    let mut other_files = BTreeMap::new();
+    let program = format!("{name}.dll");
+    for leaf in r.owned.keys() {
+        if !leaf.eq_ignore_ascii_case(&program) && !leaf.eq_ignore_ascii_case("PluginInfo.json") && !leaf.eq_ignore_ascii_case(&expected) {
+            let hash = owned_fingerprint(&dir, leaf).map_err(|_| {
+                format!("The Hub can't check {leaf} in {name}. Close any program using the file and check its permissions, then try again.")
+            })?;
+            other_files.insert(leaf.clone(), hash);
+        }
+    }
+    let (mut changed, mut deleted) = (Vec::new(), Vec::new());
+    for (leaf, recorded) in &r.owned {
+        let now = if leaf.eq_ignore_ascii_case(&program) {
+            Some(&dll)
+        } else if leaf.eq_ignore_ascii_case("PluginInfo.json") {
+            Some(&metadata)
+        } else if leaf.eq_ignore_ascii_case(&expected) {
+            symbols.as_ref().map(|(_, hash)| hash)
+        } else {
+            other_files.get(leaf).and_then(Option::as_ref)
+        };
+        match now {
+            None => deleted.push(leaf.clone()),
+            Some(now) if now != recorded => changed.push(leaf.clone()),
+            Some(_) => {}
+        }
+    }
+    if let Some((leaf, _)) = symbols
+        .as_ref()
+        .filter(|_| !r.owned.keys().any(|leaf| leaf.eq_ignore_ascii_case(&expected)))
+    {
+        changed.push(leaf.clone());
+    }
     Ok(Action::Readopt {
+        changed,
+        deleted,
         name: name.into(),
         dll,
         metadata,
         symbols,
+        other_files,
     })
 }
 
@@ -839,7 +1105,7 @@ fn schema_at(dir: &Path, name: &str, file: &str) -> Result<Option<crate::plugin_
 pub(crate) fn read_config(root: &Path, name: &str, file: &str) -> Result<Config> {
     let path = config_path(root, name, file)?;
     let bytes = read(&path, MAX_CONFIG)
-        .map_err(|e| format!("Cannot read the selected settings file. Refresh the list and check permissions. {e}"))?;
+        .map_err(|e| format!("Cannot read the selected settings file. Scan again and check the file's permissions. {e}"))?;
     let text = crate::ini::decode_checked(&bytes).map_err(err)?;
     Ok(Config {
         schema: schema_at(path.parent().unwrap(), name, file)?,
@@ -933,12 +1199,122 @@ struct Proposal {
 pub(crate) fn read_staged(root: &Path, name: &str, file: &str) -> Result<Config> {
     let m = manifest(root)?;
     let r = m.managed.get(name).ok_or("Unmanaged plugin.")?;
-    let sealed = r.staged.get(file).ok_or("No staged proposal.")?;
+    let sealed = r.staged.get(file).ok_or("These saved settings no longer exist.")?;
     let plain = crate::secure::unseal_at(Some(name), "plugin_settings", sealed)
-        .ok_or("Open this draft on the computer and account that staged it, or discard it in Settings.")?;
-    let draft: Proposal = serde_json::from_str(&plain).map_err(|_| "Invalid staged proposal.")?;
+        .ok_or("These settings were saved by another Windows account or PC. Open them there, or discard them.")?;
+    let draft: Proposal = serde_json::from_str(&plain).map_err(|_| "The saved settings are damaged. Discard them.")?;
     if draft.name != name || draft.file != file || draft.install != m.install || draft.version != r.version {
-        return Err("The staged settings no longer match this plugin.".into());
+        return Err("The settings saved for later no longer match this plugin.".into());
     }
     Ok(draft.config)
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn data_size(root: &Path, name: &str, enabled: bool) -> Result<DataSize> {
+    root_id(root)?;
+    if !valid(name) || name.contains('.') {
+        return Err("Unsupported plugin name.".into());
+    }
+    let m = manifest(root)?;
+    let dir = folder(root, name, enabled);
+    check_path(root, &dir)?;
+    if !enabled {
+        private::verify(&root.join(STORE)).map_err(err)?;
+    }
+    let meta = fs::symlink_metadata(&dir).map_err(|_| "Plugin folder missing.")?;
+    if !meta.is_dir() || paths::is_reparse(&meta) {
+        return Err("A link or junction prevents measuring this plugin folder safely.".into());
+    }
+    let owned = m.managed.get(name).filter(|r| !r.removed && r.enabled == enabled).map(|r| &r.owned);
+    let mut pending = vec![(String::new(), 0usize)];
+    let mut total_bytes = 0u64;
+    let mut owned_bytes = 0u64;
+    let mut files = 0usize;
+    let mut entries = 0usize;
+    let mut truncated = false;
+    while let Some((prefix, depth)) = pending.pop() {
+        let current = dir.join(&prefix);
+        for entry in fs::read_dir(current).map_err(err)? {
+            entries += 1;
+            if entries > MAX_SIZE_ENTRIES {
+                truncated = true;
+                pending.clear();
+                break;
+            }
+            let entry = entry.map_err(err)?;
+            let meta = fs::symlink_metadata(entry.path()).map_err(err)?;
+            if paths::is_reparse(&meta) {
+                return Err("A link or junction prevents measuring this plugin folder safely.".into());
+            }
+            let leaf = entry.file_name().into_string().map_err(|_| "Unsupported filename.")?;
+            let rel = format!("{prefix}{leaf}");
+            if meta.is_dir() {
+                if depth >= MAX_SIZE_DEPTH {
+                    truncated = true;
+                    continue;
+                }
+                pending.push((format!("{rel}/"), depth + 1));
+            } else if meta.is_file() {
+                let len = meta.len();
+                total_bytes = total_bytes.saturating_add(len);
+                files += 1;
+                if owned.is_some_and(|map| map.contains_key(&rel)) {
+                    owned_bytes = owned_bytes.saturating_add(len);
+                }
+            }
+        }
+    }
+    Ok(DataSize {
+        total_bytes,
+        owned_bytes: owned.map(|_| owned_bytes),
+        data_bytes: owned.map(|_| total_bytes.saturating_sub(owned_bytes)),
+        files,
+        truncated,
+    })
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn read_changelog(root: &Path, name: &str, enabled: bool) -> Result<Option<Changelog>> {
+    root_id(root)?;
+    if !valid(name) || name.contains('.') {
+        return Err("Unsupported plugin name.".into());
+    }
+    let dir = folder(root, name, enabled);
+    check_path(root, &dir)?;
+    if !enabled {
+        private::verify(&root.join(STORE)).map_err(err)?;
+    }
+    let meta = fs::symlink_metadata(&dir).map_err(|_| "Plugin folder missing.")?;
+    if !meta.is_dir() || paths::is_reparse(&meta) {
+        return Err("A link or junction prevents reading this plugin folder safely.".into());
+    }
+    let mut best: Option<(usize, String)> = None;
+    for entry in fs::read_dir(&dir).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(err)?;
+        if paths::is_reparse(&meta) || !meta.is_file() {
+            continue;
+        }
+        let Ok(file) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Some(rank) = changelog_rank(&file) {
+            if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                best = Some((rank, file));
+            }
+        }
+    }
+    let Some((_, file)) = best else {
+        return Ok(None);
+    };
+    let path = dir.join(&file);
+    check_path(root, &path)?;
+    let reader = ordinary_file(&path)?;
+    let mut buf = Vec::new();
+    reader.take(MAX_CHANGELOG + 1).read_to_end(&mut buf).map_err(err)?;
+    let oversize = buf.len() as u64 > MAX_CHANGELOG;
+    if oversize {
+        buf.truncate(MAX_CHANGELOG as usize);
+    }
+    Ok(decode_changelog(&file, &buf, oversize))
 }

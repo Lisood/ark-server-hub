@@ -512,6 +512,12 @@ impl HostApi<'_> {
             .map(|set| match set {
                 operators::Set::Read => "read",
                 operators::Set::Operate => "operate",
+                operators::Set::BackupList => "backuplist",
+                operators::Set::BackupDownload => "backupdownload",
+                operators::Set::BackupVerify => "backupverify",
+                operators::Set::BackupRestore => "backuprestore",
+                operators::Set::BackupPrune => "backupprune",
+                operators::Set::BackupWipe => "backupwipe",
                 operators::Set::Configure => "configure",
                 operators::Set::Files => "files",
                 operators::Set::Credentials => "credentials",

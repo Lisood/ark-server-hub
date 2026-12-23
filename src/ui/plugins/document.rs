@@ -111,7 +111,7 @@ impl Index {
                     heading = short(row);
                 } else if !row.is_empty() && !row.starts_with([';', '#']) {
                     let Some((key, value)) = line.trim_end_matches(['\r', '\n']).split_once('=') else {
-                        return Err(format!("Line {} needs a section or key=value. Use Raw to repair it.", n + 1));
+                        return Err(format!("Line {} needs a section or key=value. Fix it in Raw text.", n + 1));
                     };
                     if key.trim().is_empty() {
                         return Err(format!("Line {} is missing a setting name.", n + 1));
@@ -127,7 +127,7 @@ impl Index {
         // Validate all syntax once. IgnoredAny bypasses serde_json's f64 materialisation.
         serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|e| {
             format!(
-                "Invalid JSON at line {}, column {}. Comments and trailing commas need conversion to strict JSON in Raw.",
+                "Invalid JSON at line {}, column {}. Fix it in Raw text. Comments and trailing commas aren't allowed.",
                 e.line(),
                 e.column()
             )
@@ -231,7 +231,7 @@ impl Parser<'_> {
                         let label = short(&k);
                         if !seen.insert(k) {
                             return Err(format!(
-                                "Duplicate JSON key near byte {}. Use Raw to choose which to keep.",
+                                "Duplicate JSON key near byte {}. Open Raw text and keep only one.",
                                 start + 1
                             ));
                         }

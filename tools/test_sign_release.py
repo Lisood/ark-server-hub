@@ -19,7 +19,9 @@ def fixture(root, binaries=None):
     signing.check_keys()
     lane = root / "lane"
     lane.mkdir()
-    files = [(name, (package.APP / name).read_bytes()) for name in ("README.md", "CHANGELOG.md", "GUIDE.md", "LICENSE", "Cargo.toml", "Cargo.lock")]
+    # Exercise release links against the same documents the publisher will inspect inside the source ZIP.
+    documents = ("README.md", "CHANGELOG.md", "GUIDE.md", "DISASTER_RECOVERY.md")
+    files = [(name, (package.APP / name).read_bytes()) for name in (*documents, "LICENSE", "Cargo.toml", "Cargo.lock")]
     files += [("packaging/release-keys/" + p.name, p.read_bytes()) for p in signing.PUBLIC.iterdir()]
     version = package.package_version(files)
     revision = package.git(package.APP, "rev-parse", "HEAD").decode().strip()

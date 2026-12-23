@@ -64,7 +64,7 @@ struct Job {
     id: String,
     started: Instant,
     progress: Arc<Progress>,
-    finished: Option<(Instant, Check<usize>)>,
+    finished: Option<(Instant, Check<(usize, ArchiveIdentity)>)>,
 }
 
 #[derive(Default)]
@@ -93,14 +93,14 @@ static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 
 impl Job {
     fn reply(&self, initial: bool) -> Value {
-        let (status, message, files) = match self.finished {
-            Some((_, Ok(count))) => (
+        let (status, message, files) = match self.finished.as_ref() {
+            Some((_, Ok((count, _)))) => (
                 "completed",
                 "Owner, map save, paths, sizes and checksums passed. This does not test loading the world in ARK.",
-                Some(count),
+                Some(*count),
             ),
-            Some((_, Err(CANCELLED))) => ("cancelled", CANCELLED, None),
-            Some((_, Err(why))) => ("failed", why, None),
+            Some((_, Err(why))) if *why == CANCELLED => ("cancelled", CANCELLED, None),
+            Some((_, Err(why))) => ("failed", *why, None),
             None if self.started.elapsed() >= TIMEOUT => ("failed", TIMED_OUT, None),
             None if self.progress.cancel.load(Ordering::Relaxed) => ("cancelling", "Cancelling the test…", None),
             None if initial => ("started", "Starting backup test…", None),
@@ -112,6 +112,39 @@ impl Job {
             "checkedFiles": self.progress.checked.load(Ordering::Relaxed),
             "expandedBytes": self.progress.bytes.load(Ordering::Relaxed)
         })
+    }
+}
+
+/// Return a fresh handle only for the same, fully verified world ZIP. A later
+/// unsuccessful or pending test supersedes the earlier pass. Never hold JOBS
+/// while opening storage. This receipt confers no authority to restore.
+pub(crate) fn verified(engine: &Engine, owner: &str, map: &str, dir: &Path, name: &str) -> Option<(File, String)> {
+    let (stamp, id) = {
+        let jobs = lock(&JOBS);
+        let job = jobs.iter().rev().find(|job| {
+            let s = &job.selection;
+            std::ptr::eq(job.engine.as_ptr(), engine) && s.owner == owner && s.map == map && s.dir == dir && s.file == name
+        })?;
+        let (when, Ok((_, stamp))) = job.finished.as_ref()? else {
+            return None;
+        };
+        if when.elapsed() >= TIMEOUT || job.progress.cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        (stamp.clone(), job.id.clone())
+    };
+    let file = open(dir, name).ok()?;
+    (identity(&file).ok()? == stamp).then_some((file, id))
+}
+
+/// A newly started job that failed its post-start access check has no client to cancel it.
+pub(crate) fn abandon(engine: &Arc<Engine>, id: &str) {
+    let host = Arc::downgrade(engine);
+    if let Some(job) = lock(&JOBS)
+        .iter()
+        .find(|j| j.id == id && j.engine.ptr_eq(&host) && j.finished.is_none())
+    {
+        job.progress.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -136,7 +169,11 @@ pub(super) fn test(engine: &Arc<Engine>, index: usize, server: &Server, file: &s
         )
     })?;
     let mut jobs = lock(&JOBS);
-    jobs.retain(|job| job.finished.is_none_or(|(when, _)| when.elapsed() < Duration::from_secs(600)));
+    jobs.retain(|job| {
+        job.finished
+            .as_ref()
+            .is_none_or(|(when, _)| when.elapsed() < Duration::from_secs(600))
+    });
     let host = Arc::downgrade(engine);
     if !query.is_empty() {
         let cancel = query.strip_prefix("cancel=");
@@ -144,14 +181,19 @@ pub(super) fn test(engine: &Arc<Engine>, index: usize, server: &Server, file: &s
             .or_else(|| query.strip_prefix("job="))
             .filter(|id| id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()))
             .ok_or_else(|| target.refuse(BAD_REQUEST, "invalid_job", ACTION, "Invalid backup test reference."))?;
-        return jobs
+        let (mut reply, receipt) = jobs
             .iter()
             .find(|job| job.id == id && job.engine.ptr_eq(&host) && job.selection == selection)
             .map(|job| {
                 if cancel.is_some() && job.finished.is_none() {
                     job.progress.cancel.store(true, Ordering::Relaxed);
                 }
-                job.reply(false)
+                let receipt = job
+                    .finished
+                    .as_ref()
+                    .and_then(|(_, result)| result.as_ref().ok())
+                    .map(|(_, id)| id.clone());
+                (job.reply(false), receipt)
             })
             .ok_or_else(|| {
                 target.refuse(
@@ -160,7 +202,20 @@ pub(super) fn test(engine: &Arc<Engine>, index: usize, server: &Server, file: &s
                     ACTION,
                     "The test expired or the selection changed. Refresh the list.",
                 )
-            });
+            })?;
+        // Retention can replace a ZIP under the same name between completion and
+        // polling. Never wait for a slow share with the global jobs lock held.
+        drop(jobs);
+        if let Some(expected) = receipt {
+            let now = open(&selection.dir, &selection.file).and_then(|file| identity(&file));
+            if now.ok() != Some(expected) {
+                reply["verified"] = json!(false);
+                reply["status"] = json!("failed");
+                reply["message"] = json!(UNAVAILABLE_FILE);
+                reply["files"] = Value::Null;
+            }
+        }
+        return Ok(reply);
     }
     if jobs.iter().any(|job| job.finished.is_none()) {
         return Err(target.refuse(CONFLICT, "test_busy", ACTION, "A backup test is already running. Try again later."));
@@ -236,16 +291,18 @@ fn open(dir: &Path, name: &str) -> io::Result<File> {
     File::options().read(true).custom_flags(0x0020_0000).share_mode(1 | 4).open(&path)
 }
 
-fn identity(file: &File) -> io::Result<(paths::FileId, i64, u64)> {
+type ArchiveIdentity = (paths::FileId, i64, u64);
+
+fn identity(file: &File) -> io::Result<ArchiveIdentity> {
     Ok((paths::FileId::of(file)?, paths::change_time(file)?, file.metadata()?.len()))
 }
 
 #[cfg(test)]
 fn verify(selected: &Selection, started: Instant) -> Check<usize> {
-    verify_with_progress(selected, started, &Progress::default())
+    verify_with_progress(selected, started, &Progress::default()).map(|(count, _)| count)
 }
 
-fn verify_with_progress(selected: &Selection, started: Instant, progress: &Progress) -> Check<usize> {
+fn verify_with_progress(selected: &Selection, started: Instant, progress: &Progress) -> Check<(usize, ArchiveIdentity)> {
     progress.check(started)?;
     let source = || open(&selected.dir, &selected.file).map_err(|_| UNAVAILABLE_FILE);
     let file = source()?;
@@ -260,7 +317,7 @@ fn verify_with_progress(selected: &Selection, started: Instant, progress: &Progr
     if identity(&source()?).map_err(|_| UNAVAILABLE_FILE)? != before {
         return Err(UNAVAILABLE_FILE);
     }
-    Ok(count)
+    Ok((count, before))
 }
 
 #[derive(serde::Deserialize)]
@@ -443,7 +500,7 @@ mod tests {
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
         );
         let progress = Progress::default();
-        assert_eq!(verify_with_progress(&s, Instant::now(), &progress), Ok(2));
+        assert_eq!(verify_with_progress(&s, Instant::now(), &progress).unwrap().0, 2);
         assert_eq!(progress.bytes.load(Ordering::Relaxed), 16);
         assert_eq!(progress.checked.load(Ordering::Relaxed), 2);
         progress.cancel.store(true, Ordering::Relaxed);
@@ -480,6 +537,7 @@ mod tests {
             false,
         );
         assert_eq!(test(&engine, 0, &server, FILE, "job=").unwrap_err().status, BAD_REQUEST);
+        let _guard = lock(&super::super::BACKUP_TEST_LOCK);
         let start = test(&engine, 0, &server, FILE, "").unwrap();
         assert_eq!(start["status"], "started");
         let poll = format!("job={}", start["jobId"].as_str().unwrap());
@@ -506,6 +564,11 @@ mod tests {
                 assert_eq!(reply["expandedBytes"], 4);
                 assert_eq!(test(&engine, 0, &server, FILE, &cancel).unwrap()["status"], "completed");
                 assert!(!reply.to_string().contains(FILE));
+                fs::write(s.dir.join(FILE), b"changed").unwrap();
+                let stale = test(&engine, 0, &server, FILE, &poll).unwrap();
+                assert_eq!(stale["verified"], false);
+                assert_eq!(stale["message"], UNAVAILABLE_FILE);
+                assert!(stale["files"].is_null());
                 break;
             }
             assert!(Instant::now() < deadline);

@@ -630,7 +630,7 @@ impl HostApi<'_> {
         Ok(reply)
     }
 
-    pub(super) fn list_players(&self, engine: &Engine, id: &str, query: &str) -> Result<(u16, Value)> {
+    pub(super) fn list_players(&self, engine: &Engine, id: &str, query: &str, caller: &Caller) -> Result<(u16, Value)> {
         let refresh = match query {
             "" | "refresh=false" => false,
             "refresh=true" => true,
@@ -642,16 +642,18 @@ impl HostApi<'_> {
             }
         };
         let id = crate::web::decoded(id);
-        let (index, _) = profiles::find(engine, &id)?;
-
+        let permitted = |server: &crate::config::Server| {
+            !id.is_empty() && server.endpoint == id && (!caller.tool_controls || crate::ipc::visible(server))
+        };
+        let index = engine.config().servers.iter().position(permitted).ok_or_else(profiles::no_server)?;
         if refresh {
-            let answer = send_rcon(engine, index, &id, "ListPlayers").map_err(|(_, why)| error(ErrorCode::OperationRefused, why))?;
+            let answer = send_rcon(engine, index, &id, "ListPlayers");
             let config = engine.config();
+            let pos = config.servers.iter().position(permitted).ok_or_else(profiles::no_server)?;
+            let answer = answer.map_err(|(_, why)| error(ErrorCode::OperationRefused, why))?;
             let mut live = engine.live();
-            if let Some(pos) = config.servers.iter().position(|s| s.endpoint == id) {
-                if let Some(entry) = live.get_mut(pos) {
-                    apply_rcon_roster(entry, &answer);
-                }
+            if let Some(entry) = live.get_mut(pos) {
+                apply_rcon_roster(entry, &answer);
             }
         }
 
@@ -663,7 +665,7 @@ impl HostApi<'_> {
                 .servers
                 .iter()
                 .zip(live.iter())
-                .find(|(server, _)| !id.is_empty() && server.endpoint == id)
+                .find(|(server, _)| permitted(server))
                 .ok_or_else(profiles::no_server)?;
             let clean = crate::ipc::Redactor::with_live_secrets(secrets, &live);
             // A previously complete list stops proving absence after a disconnect,
@@ -2305,8 +2307,11 @@ mod tests {
                 expect_error(denied, "403 Forbidden", "permission_required");
             }
 
-            // A web password or legacy key keeps what The legacy API gave it: players, but no server logs or admin lists.
+            // Legacy callers can see players only on visible profiles. Operator keys above use their own grants.
             let legacy = |path: &str| api.dispatch_authenticated(engine, "GET", path, "", super::super::Authentication::Legacy(AUTH), None);
+            engine.config().servers[0].tool_access = 0;
+            expect_error(legacy("/api/host/1/profiles/srv-a/players"), "404 Not Found", "server_not_found");
+            engine.config().servers[0].tool_access = crate::config::WATCH_ONLY;
             assert_eq!(legacy("/api/host/1/profiles/srv-a/players").0, "200 OK");
             for path in ["/api/host/1/profiles/srv-a/logs", "/api/host/1/profiles/srv-a/admins"] {
                 expect_error(legacy(path), "403 Forbidden", "permission_required");

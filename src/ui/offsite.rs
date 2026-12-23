@@ -3,7 +3,7 @@ use super::backups::BackupsState;
 use super::dialogs::{finished_pick, read_history, start_pick};
 use super::theme::*;
 use crate::config::{SavedSettings, Server};
-use crate::offsite::{Secrets, Service, Settings, Status};
+use crate::offsite::{Secrets, ServerCopies, Service, Settings, Status};
 use crate::process::format_bytes;
 use eframe::egui::{self, RichText, Ui};
 use std::path::{Path, PathBuf};
@@ -803,6 +803,12 @@ impl Panel {
                 } else {
                     ui.colored_label(WARN, "Protected by the destination only. Copies may contain private data.");
                 }
+                if saved.region.is_empty() && saved.folder_id.is_none() {
+                    ui.colored_label(
+                        WARN,
+                        "Check that the share is mounted, then save this destination again to detect a replaced folder.",
+                    );
+                }
                 let speed = if saved.kib_per_second == 0 {
                     "No speed limit".into()
                 } else {
@@ -865,6 +871,14 @@ impl Panel {
             if let Some(details) = &status.test_details {
                 announce(ui, details, false);
             }
+        }
+        if ready && !editing && self.recovery.is_none() && !status.servers.is_empty() {
+            ui.collapsing("Confirmed copies by server", |ui| {
+                for copies in &status.servers {
+                    ui.label(RichText::new(format!("{} {}", copies.map, copies.endpoint).trim_end()).strong());
+                    show_copies(ui, Some(copies));
+                }
+            });
         }
         ui.add_space(12.0);
     }
@@ -952,6 +966,10 @@ impl Panel {
                         return;
                     }
                     ui.label(format!("World backups for {}", server.name));
+                    show_copies(
+                        ui,
+                        status.servers.iter().find(|c| c.endpoint == server.endpoint && c.map == server.map),
+                    );
                     let selected = self.world.as_ref().filter(|(id, _)| *id == server.endpoint).map(|(_, path)| path);
                     let current = backups
                         .remote_choices()
@@ -1001,6 +1019,7 @@ impl Panel {
     }
 
     fn hub_copies(&mut self, ui: &mut Ui, service: &Service, saved: &Settings, status: &Status) {
+        show_copies(ui, status.servers.iter().find(|s| s.endpoint.is_empty() && s.map == "Server Hub"));
         ui.label("Settings history includes Hub settings and server profiles. Saved passwords can be tied to the original account.");
         if let Some(reader) = &self.reading {
             match reader.try_recv() {
@@ -1081,6 +1100,28 @@ fn destination(settings: &Settings) -> String {
     }
 }
 
+/// The confirmed line and, when automatic copies were skipped, what to do about them.
+fn copies_text(copies: Option<&ServerCopies>) -> (String, Option<String>) {
+    let confirmed = copies
+        .and_then(|c| c.confirmed.as_deref())
+        .unwrap_or("None recorded at this destination");
+    let skipped = copies.filter(|c| c.skipped > 0).map(|c| {
+        format!(
+            "Automatic copies skipped: {}. Latest: {} Queue any missing backup manually while the local file still exists.",
+            c.skipped, c.last_skipped
+        )
+    });
+    (format!("Last confirmed copy    {confirmed}"), skipped)
+}
+
+fn show_copies(ui: &mut Ui, copies: Option<&ServerCopies>) {
+    let (confirmed, skipped) = copies_text(copies);
+    ui.add(egui::Label::new(confirmed).wrap());
+    if let Some(skipped) = skipped {
+        ui.colored_label(WARN, skipped);
+    }
+}
+
 fn queue(ui: &mut Ui, service: &Service, status: &Status, error: &mut Option<String>) {
     section(
         ui,
@@ -1115,6 +1156,19 @@ fn queue(ui: &mut Ui, service: &Service, status: &Status, error: &mut Option<Str
                 ui.label(wait);
             } else if status.active.is_none() && status.pending == 0 {
                 ui.colored_label(MUTED, "No uploads waiting");
+            }
+            if status.full {
+                ui.colored_label(
+                    WARN,
+                    "The upload queue is full. New automatic copies are skipped and local backups are unchanged. Let uploads finish or clear the queue.",
+                );
+            }
+            let skipped: u64 = status.servers.iter().map(|c| u64::from(c.skipped)).sum();
+            if skipped > 0 {
+                ui.colored_label(
+                    WARN,
+                    format!("Automatic copies skipped: {skipped}. See Confirmed copies by server below."),
+                );
             }
             if !status.checking {
                 ui.horizontal_wrapped(|ui| {
@@ -1475,6 +1529,22 @@ mod tests {
         assert!(app.offsite.connected.is_none());
         assert!(denied.named("Choose ZIP, settings JSON or encrypted backup").is_none());
         assert_eq!(commands.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn each_server_shows_its_confirmed_copy_and_how_to_recover_skipped_ones() {
+        let none = copies_text(None);
+        assert!(none.0.ends_with("None recorded at this destination") && none.1.is_none());
+        let mut copies = ServerCopies {
+            confirmed: Some("2026-12-19 02:10  TheIsland_WP_19.12.2026_02.00.00.zip".into()),
+            ..Default::default()
+        };
+        let (confirmed, skipped) = copies_text(Some(&copies));
+        assert!(confirmed.ends_with("02.00.00.zip") && skipped.is_none());
+        copies.skipped = 3;
+        copies.last_skipped = "2026-12-19 03:00  newer.zip. The upload queue was full.".into();
+        let skipped = copies_text(Some(&copies)).1.unwrap();
+        assert!(skipped.contains(": 3. Latest: 2026-12-19 03:00  newer.zip.") && skipped.contains("manually"));
     }
 
     #[test]

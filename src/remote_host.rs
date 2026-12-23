@@ -450,10 +450,23 @@ pub struct CommandRecord {
     pub profile: String,
     operation: &'static str,
     path: String,
+    // The request body is scrubbed on settlement. Keep only the non-secret restore correlation ID.
+    pub(crate) restore_plan: Option<String>,
     body: Value,
 }
 
+fn restore_plan_id(operation: &str, body: &Value) -> Option<String> {
+    if operation != "backupRestore" {
+        return None;
+    }
+    body.get("planId")?.as_str().map(str::to_owned)
+}
+
 impl CommandRecord {
+    pub(crate) fn plan_id(&self) -> Option<&str> {
+        self.restore_plan.as_deref()
+    }
+
     /// The capability the command was sent as, such as `stop`.
     pub fn operation(&self) -> &'static str {
         self.operation
@@ -469,6 +482,7 @@ impl CommandRecord {
             profile: profile.to_owned(),
             operation,
             path: String::new(),
+            restore_plan: None,
             body: Value::Null,
         }
     }
@@ -572,12 +586,16 @@ pub struct View {
     pub(crate) profile_load_errors: BTreeMap<String, String>,
     pub drafts: Vec<Draft>,
     pub(crate) draft_write_failed: bool,
+    pub(crate) draft_read_failed: bool,
+    pub(crate) pending_ini_disk: std::collections::BTreeSet<(String, String)>,
     /// Drafts read back from the file at the first connection, until the person reviews or discards them.
     pub(crate) earlier_drafts: Vec<(String, String, String)>,
     pub saves: BTreeMap<String, SaveState>,
     pub commands: Vec<CommandRecord>,
     /// Answers to reads and previews, by the key the screens asked under.
     pub reads: BTreeMap<String, Fetched>,
+    /// Permit a short retry of an interrupted listing without treating a refusal as a network failure.
+    pub(crate) interrupted_listing: Option<(String, Instant)>,
     /// Seconds left of each server's stop or restart countdown as the host's list last gave them, by profile id.
     /// A host that doesn't send them leaves this empty.
     pub countdowns: BTreeMap<String, u64>,
@@ -599,7 +617,23 @@ impl View {
         self.drafts = drafts;
     }
 
+    pub(crate) fn ini_storage(&self, profile: &str, file: &str) -> Option<&'static str> {
+        let draft = self.ini_draft(profile, file)?;
+        Some(if !kept_on_disk(draft) {
+            "Memory only · contains private values"
+        } else if self.draft_write_failed || self.draft_read_failed {
+            "Memory only · draft recovery failed"
+        } else if self.pending_ini_disk.contains(&(profile.into(), file.into())) {
+            "Saving draft on this PC"
+        } else {
+            "Draft kept on this PC"
+        })
+    }
+
     fn touched(&mut self, profile: &str, group: &str, field: &str) {
+        if group == INI_GROUP {
+            self.pending_ini_disk.insert((profile.into(), field.into()));
+        }
         self.earlier_drafts.retain(|(p, g, f)| p != profile || g != group || f != field);
     }
 
@@ -1012,6 +1046,12 @@ pub enum Command {
         path: String,
         body: Value,
     },
+    /// Deliver sensitive archive bytes directly to the file writer, never to the view cache.
+    Download {
+        path: String,
+        body: Value,
+        reply: mpsc::Sender<Result<Value, String>>,
+    },
     Load(String),
     /// The settings or INI drafts explicitly selected at the time of the click.
     Save(Vec<Draft>),
@@ -1027,7 +1067,7 @@ pub enum Command {
 
 impl Command {
     fn is_passive_read(&self) -> bool {
-        matches!(self, Self::Read { .. }) || matches!(self, Self::Load(profile) if profile == APP_SETTINGS)
+        matches!(self, Self::Read { .. } | Self::Download { .. }) || matches!(self, Self::Load(profile) if profile == APP_SETTINGS)
     }
 }
 
@@ -1056,6 +1096,10 @@ pub fn lock(view: &Mutex<View>) -> MutexGuard<'_, View> {
 }
 
 impl Session {
+    pub(crate) fn download_sender(&self) -> mpsc::Sender<Command> {
+        self.send.clone()
+    }
+
     /// `dir` holds the drafts file and the host pins.
     pub fn start(host: impl Into<HostRef>, dir: PathBuf, wake: Wake) -> Self {
         #[cfg(target_os = "linux")]
@@ -1359,6 +1403,11 @@ impl Worker {
                     path,
                     body,
                 }) => self.preview(key, operation, &path, body),
+                Ok(Command::Download { path, body, reply }) => {
+                    let response = self.preview_result("backupDownload", &path, body);
+                    changed = response.is_err();
+                    let _ = reply.send(response);
+                }
                 Ok(Command::Load(profile)) => changed = self.load(&profile),
                 Ok(Command::Save(confirmed)) => {
                     if let Some(first) = confirmed.first() {
@@ -1469,7 +1518,7 @@ impl Worker {
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| Failure::Final(Conn::Incompatible("The Hub didn't provide its identity.".into())))?
             .to_owned();
-        let earlier = load_drafts(&self.dir, &host_id);
+        let earlier = read_drafts(&self.dir, &host_id);
         {
             let mut view = lock(&self.view);
             if view.host_id.as_deref().is_some_and(|known| known != host_id) {
@@ -1478,8 +1527,11 @@ impl Worker {
                     "The Hub identity changed during this session. Verify the host before reconnecting.".into(),
                 )));
             }
-            if view.host_id.is_none() && view.drafts.is_empty() && !earlier.is_empty() {
-                view.restore_drafts(earlier);
+            view.draft_read_failed = earlier.is_err();
+            if let Ok(earlier) = earlier {
+                if view.host_id.is_none() && view.drafts.is_empty() && !earlier.is_empty() {
+                    view.restore_drafts(earlier);
+                }
             }
             view.host_id = Some(host_id);
             view.os = caps["os"].as_str().unwrap_or("unknown").to_owned();
@@ -1704,6 +1756,7 @@ impl Worker {
             request_id: id,
             label,
             outcome: Outcome::Sending,
+            restore_plan: restore_plan_id(operation, &body),
             profile: profile.to_owned(),
             operation,
             path,
@@ -1720,6 +1773,7 @@ impl Worker {
             path,
             body,
         } = call;
+        let restore_plan = restore_plan_id(operation, &body);
         match self.record(profile.as_deref().unwrap_or_default(), label.clone(), operation, path, body) {
             Some(at) => {
                 (self.wake)();
@@ -1743,6 +1797,7 @@ impl Worker {
                     request_id: format!("local-{}", request_id()),
                     label,
                     outcome: Outcome::Failed(why.into()),
+                    restore_plan,
                     profile: profile.unwrap_or_default(),
                     operation,
                     path: String::new(),
@@ -1754,13 +1809,18 @@ impl Worker {
 
     fn read(&mut self, key: String, operation: &'static str, path: &str) -> bool {
         let mut conn_changed = false;
+        let mut interrupted = false;
         let result = match self.link.as_ref() {
             None => Err("The host isn't connected.".to_owned()),
             Some(link) => match link.exchange(operation, "GET", path, &Value::Null, WAIT) {
                 Ok(reply) if reply.status == 200 => checked_page_read(&key, operation, reply.body),
-                Ok(reply) => Err(reply_message(&reply)),
+                Ok(reply) => {
+                    interrupted = matches!(reply.status, 502..=504);
+                    Err(reply_message(&reply))
+                }
                 Err(error) => {
                     let failure = classify_request(&error);
+                    interrupted = matches!(failure, Failure::NoAnswer(_));
                     let why = error.body["message"].as_str().unwrap_or("No answer").to_owned();
                     if matches!(failure, Failure::Final(_) | Failure::RateLimited(_)) {
                         self.link = None;
@@ -1773,29 +1833,43 @@ impl Worker {
         };
         let mut view = lock(&self.view);
         let value_changed = view.reads.get(&key).map(|prev| &prev.result) != Some(&result);
-        view.reads.insert(
-            key,
-            Fetched {
-                at: Instant::now(),
-                result,
-            },
-        );
+        let at = Instant::now();
+        if operation == "backups" {
+            view.interrupted_listing = interrupted.then(|| (key.clone(), at));
+        }
+        view.reads.insert(key, Fetched { at, result });
         conn_changed || value_changed
     }
 
-    fn preview(&mut self, key: String, operation: &'static str, path: &str, mut body: Value) {
-        let result = match self.link.as_ref() {
+    fn preview_result(&mut self, operation: &'static str, path: &str, mut body: Value) -> Result<Value, String> {
+        let pinned = matches!(operation, "backupTest" | "standardSave" | "backupDownload");
+        match self.link.as_ref() {
             None => Err("The host isn't connected.".to_owned()),
-            // A check's fix can act on this first request, so like a call it waits for a live host.
-            Some(_) if operation == "applyCheckFix" && !lock(&self.view).machine.conn.is_live() => {
+            // These can act on the first request. Never retarget them to a new host.
+            Some(_) if (pinned || operation == "applyCheckFix") && !lock(&self.view).machine.conn.is_live() => {
                 Err("Not sent: the host isn't live.".to_owned())
+            }
+            Some(_)
+                if pinned
+                    && body["hostId"]
+                        .as_str()
+                        .is_none_or(|id| Some(id) != lock(&self.view).host_id.as_deref()) =>
+            {
+                Err("Not sent: this review belongs to a different host.".to_owned())
             }
             Some(link) => {
                 if !body.is_object() {
                     body = json!({});
                 }
-                body["hostId"] = json!(lock(&self.view).host_id);
-                match link.exchange(operation, "POST", path, &body, WAIT) {
+                if !pinned {
+                    body["hostId"] = json!(lock(&self.view).host_id);
+                }
+                let timeout = if operation == "backupDownload" {
+                    Duration::from_secs(60)
+                } else {
+                    WAIT
+                };
+                match link.exchange(operation, "POST", path, &body, timeout) {
                     Ok(reply) if matches!(reply.status, 200 | 202) => Ok(reply.body),
                     Ok(reply) => Err(reply_message(&reply)),
                     Err(error) => {
@@ -1808,7 +1882,11 @@ impl Worker {
                     }
                 }
             }
-        };
+        }
+    }
+
+    fn preview(&mut self, key: String, operation: &'static str, path: &str, body: Value) {
+        let result = self.preview_result(operation, path, body);
         lock(&self.view).reads.insert(
             key,
             Fetched {
@@ -2250,7 +2328,17 @@ impl Worker {
         };
         if let Some(host_id) = host_id {
             let result = store_drafts(&self.dir, &host_id, &drafts);
-            lock(&self.view).draft_write_failed = result.is_err();
+            let mut view = lock(&self.view);
+            view.draft_write_failed = result.is_err();
+            if result.is_ok() {
+                view.draft_read_failed = false;
+                let current = &mut *view;
+                current.pending_ini_disk.retain(|(profile, file)| {
+                    let matches = |d: &&Draft| d.profile_id == *profile && d.group == INI_GROUP && d.field == *file;
+                    current.drafts.iter().find(matches) != drafts.iter().find(matches)
+                });
+            }
+            drop(view);
             if let Err(why) = result {
                 crate::engine::write_app_log("app", &format!("Remote edits couldn't be kept on disk: {why}"));
             }
@@ -2338,18 +2426,26 @@ pub(crate) fn kept_on_disk(draft: &Draft) -> bool {
     draft.group != PASSWORDS && !(draft.profile_id == APP_SETTINGS && draft.field == "hooks")
 }
 
+fn read_drafts(dir: &Path, host_id: &str) -> Result<Vec<Draft>, ()> {
+    let bytes = match std::fs::read(dir.join(DRAFTS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    let file = serde_json::from_slice::<DraftFile>(&bytes).map_err(|_| ())?;
+    if file.version > SCHEMA {
+        return Err(());
+    }
+    Ok(file
+        .drafts
+        .into_iter()
+        .filter(|d| d.host_id == host_id && kept_on_disk(d))
+        .collect())
+}
+
+#[cfg(test)]
 fn load_drafts(dir: &Path, host_id: &str) -> Vec<Draft> {
-    std::fs::read(dir.join(DRAFTS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<DraftFile>(&bytes).ok())
-        .filter(|file| file.version <= SCHEMA)
-        .map(|file| {
-            file.drafts
-                .into_iter()
-                .filter(|d| d.host_id == host_id && kept_on_disk(d))
-                .collect()
-        })
-        .unwrap_or_default()
+    read_drafts(dir, host_id).unwrap()
 }
 
 /// Replaces this host's drafts in the file and keeps every other host's.

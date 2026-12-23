@@ -1,5 +1,120 @@
 //! Build a review of the exact operation. The engine is authoritative and checks again under lock.
+use super::detail::{fact, facts};
 use super::*;
+
+pub(super) struct Review {
+    pub(super) additional: Vec<Review>,
+    pub(super) merges: BTreeMap<String, plugins::MergeChoice>,
+    comparison: compare::Compare,
+    pub(super) action: Action,
+    pub(super) archive: Option<Box<Archive>>,
+    pub(super) expires: Instant,
+    restart_maps: bool,
+    pub(super) trusted: bool,
+    pub(super) downgrade: bool,
+}
+
+impl Review {
+    pub(super) fn new(action: Action) -> Self {
+        Self {
+            additional: Vec::new(),
+            merges: Default::default(),
+            action,
+            comparison: Default::default(),
+            archive: None,
+            expires: Instant::now() + Duration::from_secs(300),
+            restart_maps: true,
+            trusted: false,
+            downgrade: false,
+        }
+    }
+    pub(super) fn archive(archive: Box<Archive>) -> Self {
+        let action = Action::Install {
+            path: archive.path.clone(),
+            sha256: archive.package.sha256.clone(),
+        };
+        Self {
+            archive: Some(archive),
+            ..Self::new(action)
+        }
+    }
+
+    pub(super) fn batch(archives: Vec<Archive>) -> Self {
+        let additional = archives.into_iter().map(|a| Self::archive(Box::new(a))).collect();
+        Self {
+            additional,
+            ..Self::new(Action::UpdateSelected { packages: vec![] })
+        }
+    }
+
+    fn update(&self) -> Option<plugins::Update> {
+        let a = self.archive.as_ref()?;
+        Some(plugins::Update {
+            name: a.package.name.clone(),
+            path: a.path.clone(),
+            sha256: a.package.sha256.clone(),
+            merges: self.merges.clone(),
+        })
+    }
+
+    pub(super) fn clear_private(&mut self) {
+        self.comparison = Default::default();
+        // A focus change hides the diff. Keep approved file hashes, which contain no values.
+        for child in &mut self.additional {
+            child.clear_private();
+        }
+    }
+
+    /// Installed plugins this change touches that the Hub has no record of yet. The engine records them first.
+    fn untracked<'a>(&'a self, inventory: &'a Inventory) -> impl Iterator<Item = &'a str> {
+        let names: Vec<&str> = match &self.action {
+            Action::SwitchGroup { names, .. } => names.iter().map(String::as_str).collect(),
+            Action::SetEnabled { name, .. }
+            | Action::SaveConfig { name, .. }
+            | Action::StageConfig { name, .. }
+            | Action::Remove { name } => {
+                vec![name]
+            }
+            _ => self
+                .additional
+                .iter()
+                .chain([self])
+                .filter_map(|r| r.archive.as_ref())
+                .map(|a| a.package.name.as_str())
+                .collect(),
+        };
+        inventory
+            .plugins
+            .iter()
+            .filter(move |p| !p.managed && !p.removed && names.contains(&p.name.as_str()))
+            .map(|p| p.name.as_str())
+    }
+
+    /// The packages to update in place. A ZIP for a new or removed plugin stays an install.
+    pub(super) fn update_action(&self, inventory: &Inventory) -> Option<Action> {
+        let packages = if !self.additional.is_empty() {
+            self.additional.iter().filter_map(Review::update).collect()
+        } else if self.archive.is_some() && (!self.merges.is_empty() || self.untracked(inventory).next().is_some()) {
+            self.update().into_iter().collect()
+        } else {
+            return None;
+        };
+        Some(Action::UpdateSelected { packages })
+    }
+
+    /// Settings kept for later and dropped proposals never touch the live files, so servers can keep running.
+    fn while_running(&self) -> bool {
+        matches!(self.action, Action::StageConfig { .. } | Action::DiscardConfig { .. })
+    }
+
+    fn maintenance(&self, scan: &Scan) -> bool {
+        !self.while_running() && !matches!(self.action, Action::DeleteRetained { .. }) && running(scan)
+    }
+}
+
+fn running(scan: &Scan) -> bool {
+    scan.maintenance.as_ref().is_some_and(|plan| plan.running().next().is_some())
+}
 
 pub(super) fn dependencies(ui: &mut Ui, inventory: &Inventory, name: &str, requires: &[String]) {
     let used_by = inventory
@@ -9,47 +124,180 @@ pub(super) fn dependencies(ui: &mut Ui, inventory: &Inventory, name: &str, requi
         .map(|p| p.name.as_str())
         .collect::<Vec<_>>();
     if !requires.is_empty() {
-        ui.label(format!("Requires: {}", requires.join(", ")));
+        ui.label(format!("Needs: {}", requires.join(", ")));
     }
     if !used_by.is_empty() {
-        ui.label(format!("Required by: {}", used_by.join(", ")));
-    }
-    if requires.is_empty() && used_by.is_empty() {
-        ui.colored_label(MUTED, "No declared dependencies.");
+        ui.label(format!("Needed by: {}", used_by.join(", ")));
     }
     for dep in requires {
-        match inventory.plugins.iter().find(|p| p.name == *dep) {
-            Some(p) if p.removed => {
-                ui.colored_label(WARN, format!("Restore {dep} before using this plugin."));
-            }
-            Some(p) if !p.enabled => {
-                ui.colored_label(WARN, format!("Turn on {dep} before using this plugin."));
-            }
-            None => {
-                ui.colored_label(WARN, format!("Missing {dep}. Install it with this exact name first."));
-            }
-            _ => {}
+        let problem = match inventory.plugins.iter().find(|p| p.name == *dep) {
+            Some(p) if p.removed => format!("Restore {dep} first. {name} needs it."),
+            Some(p) if !p.enabled => format!("Turn on {dep} first. {name} needs it."),
+            Some(p) if !p.warnings.is_empty() => format!("Fix the problem with {dep} first. {name} needs it."),
+            None => format!("Add {dep} first. {name} needs a plugin with exactly this name."),
+            _ => continue,
+        };
+        ui.colored_label(WARN, problem);
+    }
+}
+
+/// The title, one sentence on the effect, and the main button. `loads` says when a new plugin loads, if it will.
+fn wording(review: &Review, inventory: &Inventory, loads: &str) -> (String, String, String) {
+    let (title, effect, button): (String, &str, String) = match &review.action {
+        Action::SwitchGroup { name, names, enabled } => {
+            let button = format!("Turn {} {}", if *enabled { "on" } else { "off" }, plural(names.len(), "plugin"));
+            let title = format!("{button}?");
+            return if *enabled {
+                (title, format!("{name} needs other plugins, so they turn on together. They load the next time a server starts with ArkAPI. Only turn on plugins you trust, because they run code on this PC."), button)
+            } else {
+                (title, format!("Other plugins need {name}, so they turn off together. Whatever they do for your players stops too. Settings and data are kept, and you can turn them back on at any time."), button)
+            };
+        }
+        Action::SetEnabled { name, enabled: true } => (
+            format!("Turn on {name}?"),
+            "It loads the next time a server starts with ArkAPI. Only turn on plugins you trust, because they run code on this PC.",
+            format!("Turn on {name}"),
+        ),
+        Action::SetEnabled { name, enabled: false } => (
+            format!("Turn off {name}?"),
+            "It no longer loads when a server starts, and whatever it does for your players stops too. Its settings and data are kept, and you can turn it back on at any time.",
+            format!("Turn off {name}"),
+        ),
+        Action::Readopt { name, .. } => (
+            format!("Use these files for {name}?"),
+            "Only continue if you trust these changes. The Hub accepts the files as they are now and stops tracking deleted files. A future update can replace these files. If the DLL, PluginInfo.json or debug file changed, the Hub also forgets which package they came from and its default settings.",
+            "Use these files".into(),
+        ),
+        Action::UpdateSelected { .. } => {
+            let button = format!("Update {}", plural(review.additional.len(), "plugin"));
+            return (
+                button.clone(),
+                "Every ZIP is checked before anything changes, and they are updated together or not at all. Your settings and data are kept. You can undo each update on that plugin's page.".into(),
+                button,
+            );
+        }
+        Action::Install { .. } => return package_wording(review, inventory, loads),
+        Action::SaveConfig { name, file, .. } => {
+            return (
+                format!("Save {name} settings?"),
+                format!("Your changes replace {file}. They take effect the next time a server starts."),
+                "Save settings".into(),
+            )
+        }
+        Action::StageConfig { name, file, .. } => {
+            return (
+                format!("Save {name} settings for later?"),
+                format!("Nothing changes in {file} until you stop the servers, open {name} and apply your changes. Restarting a server does not apply them."),
+                "Save for later".into(),
+            )
+        }
+        Action::ApplyConfig { name, file } => {
+            return (
+                format!("Apply the saved {name} settings?"),
+                format!("The settings you saved for later replace {file}. If that file has changed since, nothing is replaced."),
+                "Apply settings".into(),
+            )
+        }
+        Action::DiscardConfig { name, file } => {
+            return (
+                format!("Discard the saved {name} settings?"),
+                format!("The changes you saved for later are deleted. {file} stays as it is."),
+                "Discard saved settings".into(),
+            )
+        }
+        Action::Rollback { name } if inventory.plugins.iter().any(|p| p.name == *name && p.removed) => (
+            format!("Restore {name}?"),
+            "The Hub checks its backup, then puts the plugin back with the settings and data it had when you removed it.",
+            format!("Restore {name}"),
+        ),
+        Action::Rollback { name } => (
+            format!("Undo the last change to {name}?"),
+            "The Hub checks its saved copy, then puts it back. Make sure the plugin's current data still works with it.",
+            "Undo last change".into(),
+        ),
+        Action::RollbackBinaries { name, .. } => (
+            format!("Go back to the previous version of {name}?"),
+            "Only the plugin's own files change. Your settings and player data stay as they are now, and databases kept elsewhere are not touched.",
+            "Go back to previous version".into(),
+        ),
+        Action::Remove { name } => (
+            format!("Remove {name}?"),
+            "It no longer loads, and whatever it does for your players stops too. The Hub keeps a backup with its settings and data, so you can restore it later. Databases kept elsewhere are not touched.",
+            format!("Remove {name}"),
+        ),
+        Action::DeleteRetained { name, .. } => (
+            format!("Delete the backup of {name}?"),
+            "You will not be able to restore this plugin from the Hub, or go back to its previous version. The copy you saved is not touched. It holds only the plugin's last folder. This can't be undone.",
+            "Delete backup".into(),
+        ),
+    };
+    (title, effect.into(), button)
+}
+
+fn installed<'a>(inventory: &'a Inventory, name: &str) -> Option<&'a Plugin> {
+    inventory.plugins.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+}
+
+/// "ArkShop 1.82 to 1.83", or just the new version when the installed one is unknown.
+fn change_of(name: &str, from: &str, to: &str) -> String {
+    let from = if from.is_empty() { String::new() } else { format!(" {from}") };
+    format!("{name}{from} to {}", version(to))
+}
+
+fn package_wording(review: &Review, inventory: &Inventory, loads: &str) -> (String, String, String) {
+    let Some(pkg) = review.archive.as_ref().map(|a| &a.package) else {
+        return ("Add a plugin".into(), String::new(), "Add plugin".into());
+    };
+    let name = &pkg.name;
+    let to = version(&pkg.version);
+    match installed(inventory, name) {
+        None => (
+            format!("Add {name} {to}"),
+            format!("{loads} The Hub does not change your other plugins.").trim_start().into(),
+            format!("Add {name}"),
+        ),
+        Some(p) => {
+            let kept = if p.removed {
+                "Its settings and data come back from the backup the Hub kept when you removed it."
+            } else {
+                "The new files replace the old ones. Your settings and data are kept, and you can undo this."
+            };
+            let after = if p.enabled { loads } else { "The plugin stays off." };
+            let (title, button) = if p.removed || p.version == pkg.version {
+                (format!("Reinstall {name} {to}"), format!("Reinstall {name}"))
+            } else if plugin_feed::may_downgrade(&p.version, &pkg.version) {
+                (
+                    format!("Change {}", change_of(name, &p.version, &pkg.version)),
+                    format!("Change to {to}"),
+                )
+            } else {
+                (
+                    format!("Update {}", change_of(name, &p.version, &pkg.version)),
+                    format!("Update {name}"),
+                )
+            };
+            let same = if !p.removed && p.version == pkg.version {
+                " It has the same version number as yours, but some publishers forget to change it, so it can still be an update."
+            } else {
+                ""
+            };
+            (title, format!("{} {after}", kept.to_owned() + same).trim_end().into(), button)
         }
     }
 }
 
-fn description(action: &Action) -> (String, &'static str) {
-    match action{
-        Action::SwitchGroup{name,enabled:true,..}=>(format!("Turn on {name} and prerequisites"),"Review each required plugin. Each can run native code when ArkAPI starts."),
-        Action::SwitchGroup{name,enabled:false,..}=>(format!("Turn off {name} and dependants"),"Review each affected plugin. Check permissions, economy, cluster protections and Advanced Messages first."),
-        Action::Adopt{name}=>(format!("Adopt {name}"),"Record the current DLL, matching debug symbols and metadata as a local baseline. Verify the publisher first."),
-        Action::Readopt{name,..}=>(format!("Trust local changes to {name}"),"Replace the recorded DLL and metadata fingerprints. This clears the previous package identity and defaults. The local code can run on the next enabled ArkAPI start."),
-        Action::SetEnabled{name,enabled:true}=>(format!("Turn on {name}"),"Return the complete folder to ArkAPI. It can run native code on the next API start."),
-        Action::SetEnabled{name,enabled:false}=>(format!("Turn off {name}"),"Move the complete folder out of the loader’s reach. Review permissions, economy, cluster protection and Advanced Messages."),
-        Action::UpdateSelected{..}=>("Review selected updates".into(),"Every package is checked before any changes are made. An interrupted update recovers the whole group. After success you can roll back individual plugins."),
-        Action::Install{..}=>("Review package".into(),"Check the publisher and package contents. Existing settings and data stay local. Verify migrations with the publisher first."),
-        Action::SaveConfig{name,file,..}=>(format!("Save {name} / {file}"),"Replace the local settings after a revision check. Changes take effect on the next API start."),
-        Action::StageConfig{name,file,..}=>(format!("Stage {name} / {file}"),"Store a protected proposal for this installation. Apply explicitly during maintenance. A restart alone leaves settings unchanged."),
-        Action::ApplyConfig{name,file}=>(format!("Apply {name} / {file}"),"Publish the staged proposal only if the original settings still match."),
-        Action::DiscardConfig{name,file}=>(format!("Discard staged {name} / {file}"),"Remove this proposal. The settings on disk stay unchanged."),
-        Action::Rollback{name}=>(format!("Roll back {name}"),"Restore the eligible snapshot after verifying its contents and current state. Check compatibility first."),
-        Action::RollbackBinaries{name,..}=>(format!("Restore the previous package for {name}"),"Keep current settings and player data. External migrations are separate."),
-        Action::Remove{name}=>(format!("Remove {name}"),"Remove the plugin from use for every listed profile. Review dependencies, permissions and economy protection. External data stays in place."),
+/// Shows why the change can't go ahead. The first reason is also what the greyed button says.
+fn stop(ui: &mut Ui, why: &mut String, text: &str) {
+    ui.colored_label(WARN, text);
+    if why.is_empty() {
+        *why = text.into();
+    }
+}
+
+fn must_tick(ui: &mut Ui, why: &mut String, on: &mut bool, text: &str) {
+    tick(ui, on, text);
+    if !*on && why.is_empty() {
+        *why = "Tick the statement above first.".into();
     }
 }
 
@@ -58,112 +306,155 @@ fn package_review(
     root: &std::path::Path,
     scan: &Scan,
     review: &mut Review,
-    update_only: bool,
+    several: bool,
     checks: &crate::config::PluginChecks,
-) -> bool {
-    let mut blocked = false;
-    if let Some(archive) = &review.archive {
-        let pkg = &archive.package;
-        let old = scan.inventory.plugins.iter().find(|p| p.name.eq_ignore_ascii_case(&pkg.name));
-        if update_only && old.is_none_or(|p| p.removed) {
-            ui.colored_label(WARN, "This plugin is not installed. Use Install from ZIP first.");
-            blocked = true;
+    data_ready: &mut bool,
+) -> String {
+    let mut why = String::new();
+    let Some(archive) = &review.archive else { return why };
+    let pkg = &archive.package;
+    let old = installed(&scan.inventory, &pkg.name);
+    if several {
+        match old.filter(|p| !p.removed) {
+            Some(p) => ui.strong(change_of(&pkg.name, &p.version, &pkg.version)),
+            None => ui.strong(format!("{} {}", pkg.name, version(&pkg.version))),
+        };
+        if old.is_none_or(|p| p.removed) {
+            let name = &pkg.name;
+            let state = if old.is_some() { "was removed earlier" } else { "is new" };
+            stop(
+                ui,
+                &mut why,
+                &format!("{name} {state}. Cancel, choose only the ZIPs of plugins you already have, then add {name} on its own."),
+            );
+            return why;
         }
-        if let Some(plugin) = old {
-            if checks.pinned.get(&plugin.name) == Some(&plugin.version) {
-                ui.colored_label(WARN, "Version pinned. Unpin this plugin in Updates before changing it.");
-                blocked = true;
-            }
-            let downgrade = plugin
-                .version
-                .parse::<f32>()
-                .ok()
-                .zip(pkg.version.parse::<f32>().ok())
-                .is_some_and(|(old, new)| new < old);
-            ui.strong(format!(
-                "{} {} from {} to {}",
-                if downgrade { "Downgrade" } else { "Update" },
-                pkg.name,
-                version(&plugin.version),
-                version(&pkg.version)
-            ));
-            if !plugin.managed || !plugin.staged.is_empty() || plugin.name != pkg.name || !plugin.warnings.is_empty() {
-                blocked = true;
-                ui.colored_label(WARN, "Review the existing installation, its exact name and staged settings first.");
-            }
-            if plugin.removed {
-                ui.label("Reinstall with settings and data from the verified removal snapshot.");
-                if plugin.enabled {
-                    ui.colored_label(WARN, "On at the next ArkAPI start.");
-                }
-            }
-            if !plugin.enabled {
-                ui.label("The plugin will stay off.");
-            }
-            if downgrade {
-                ui.colored_label(
-                    WARN,
-                    "An older plugin may not understand settings or player data written by the installed version.",
-                );
-                tick(
-                    ui,
-                    &mut review.downgrade,
-                    "I verified that this older version supports my current settings and data",
-                );
-                blocked |= !review.downgrade;
-            }
-            if !blocked {
-                for file in plugin.configs.iter().filter(|file| pkg.files.contains(file)) {
-                    if ui
-                                .add_enabled(
-                                    !review.comparison.busy(),
-                                    styled(&format!("Reveal and compare {file}"), Look::Plain),
-                                )
-                                .on_hover_text(
-                                    "Shows values on disk and shipped defaults, including credentials. Keep the local file or review safe defaults.",
-                                )
-                                .clicked()
-                            {
-                                review.merges.remove(file);
-                                review.comparison.load(ui.ctx(), root, &plugin.name, file, Some(archive));
-                            }
-                }
-                review.comparison.draw(ui);
-                review.comparison.choices(ui, &mut review.merges);
-                review.merges.retain(|file, _| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(format!("Apply safe changes to {file}"));
-                        !ui.button("Keep local file").clicked()
-                    })
-                    .inner
+    }
+    if let Some(plugin) = old {
+        if checks.pinned.get(&plugin.name) == Some(&plugin.version) {
+            stop(
+                ui,
+                &mut why,
+                &format!(
+                    "{} is locked to version {}. Unlock it on its page first.",
+                    plugin.name,
+                    version(&plugin.version)
+                ),
+            );
+        }
+        if plugin.name != pkg.name {
+            stop(
+                ui,
+                &mut why,
+                &format!(
+                    "This ZIP is named {}, but the installed plugin is {}. The names must match exactly.",
+                    pkg.name, plugin.name
+                ),
+            );
+        }
+        if !plugin.staged.is_empty() {
+            stop(
+                ui,
+                &mut why,
+                &format!("{} has settings saved for later. Apply or discard them first.", plugin.name),
+            );
+        }
+        if !plugin.warnings.is_empty() {
+            stop(ui, &mut why, &format!("{} has a problem. Fix it on its page first.", plugin.name));
+        }
+        if several && !plugin.enabled && !plugin.removed {
+            ui.label("The plugin stays off.");
+        }
+        if plugin_feed::may_downgrade(&plugin.version, &pkg.version) {
+            ui.colored_label(
+                WARN,
+                "This may be an older version. It may not understand your current settings or player data. If the Hub finds a SQLite database in the plugin's folder, it refuses this ZIP.",
+            );
+            must_tick(
+                ui,
+                &mut why,
+                &mut review.downgrade,
+                "I checked that this version works with my current settings and data",
+            );
+        }
+    }
+    dependencies(ui, &scan.inventory, &pkg.name, &pkg.dependencies);
+    if old.is_none_or(|p| p.enabled) && why.is_empty() {
+        let missing = pkg.dependencies.iter().find(|dep| {
+            !scan
+                .inventory
+                .plugins
+                .iter()
+                .any(|p| p.name == **dep && !p.removed && p.enabled && p.warnings.is_empty())
+        });
+        if let Some(dep) = missing {
+            why = format!("{} needs {dep}. Sort that out first.", pkg.name);
+        }
+    }
+    if let Some(notes) = &pkg.changelog {
+        egui::CollapsingHeader::new("What's new")
+            .id_salt(("package-changelog", &pkg.name, &pkg.sha256))
+            .default_open(!several)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| {
+                    ui.add(egui::Label::new(&notes.text).wrap());
                 });
-                blocked |= review.comparison.busy();
+                if notes.truncated {
+                    ui.colored_label(MUTED, "Only the first 16 KiB is shown.");
+                }
+            });
+    } else {
+        ui.colored_label(MUTED, "This ZIP does not say what changed.");
+    }
+    if let Some(plugin) = old.filter(|_| why.is_empty()) {
+        for file in plugin.configs.iter().filter(|file| pkg.files.contains(file)) {
+            if ui
+                .add_enabled(
+                    !review.comparison.busy(),
+                    styled(&format!("Compare {file} with the new defaults"), Look::Plain).truncate(),
+                )
+                .on_hover_text(format!("{file}\nShows the values in your file and in the ZIP. Any that may be private stay hidden until you choose to show them. Your file is kept unless you choose to add new defaults."))
+                .on_disabled_hover_text("Wait for the current comparison.")
+                .clicked()
+            {
+                review.merges.remove(file);
+                review.comparison.load(ui.ctx(), root, &plugin.name, file, Some(archive));
             }
-        } else {
-            ui.strong(format!("Install {} {}", pkg.name, version(&pkg.version)));
-            ui.colored_label(WARN, "On at the next ArkAPI start.");
         }
-        ui.label(format!("Minimum API version: {}", version(&pkg.min_api_version)));
-        dependencies(ui, &scan.inventory, &pkg.name, &pkg.dependencies);
-        if old.is_none_or(|p| p.enabled)
-            && pkg.dependencies.iter().any(|dep| {
-                !scan
-                    .inventory
-                    .plugins
-                    .iter()
-                    .any(|p| p.name == *dep && !p.removed && p.enabled && p.warnings.is_empty())
+        review.comparison.draw(ui);
+        review.comparison.choices(ui, &mut review.merges);
+        review.merges.retain(|file, _| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("New defaults will be added to {file}."));
+                !ui.button("Keep my file as it is").clicked()
             })
-        {
-            blocked = true;
-            ui.colored_label(WARN, "Resolve the required plugins before installing this package.");
+            .inner
+        });
+        if review.comparison.busy() {
+            why = "Wait for the comparison to finish.".into();
         }
-        ui.monospace(archive.path.display().to_string());
-        ui.label(format!(
-            "{} files, {} expanded",
-            pkg.files.len(),
-            crate::process::format_bytes(pkg.size)
-        ));
-        ui.collapsing("Package contents", |ui| {
+    }
+    egui::CollapsingHeader::new("Package details")
+        .id_salt(("package-details", &pkg.name, &pkg.sha256))
+        .show(ui, |ui| {
+            facts(ui, "package-facts", |ui| {
+                fact(ui, "ZIP file", &archive.path.display().to_string(), TEXT);
+                if let Some(url) = &archive.source {
+                    fact(ui, "Downloaded from", url, TEXT);
+                }
+                fact(ui, "SHA-256", &pkg.sha256, TEXT);
+                fact(ui, "Needs", &format!("ArkAPI {} or newer", version(&pkg.min_api_version)), TEXT);
+                if !several {
+                    fact(ui, "Install folder", &root.display().to_string(), TEXT);
+                }
+                let size = crate::process::format_bytes(pkg.size);
+                fact(
+                    ui,
+                    "Contents",
+                    &format!("{}, {size} unpacked", plural(pkg.files.len(), "file")),
+                    TEXT,
+                );
+            });
             egui::ScrollArea::vertical()
                 .max_height(150.)
                 .show_rows(ui, 22., pkg.files.len(), |ui, rows| {
@@ -172,479 +463,623 @@ fn package_review(
                     }
                 });
         });
-        ui.label("SHA-256");
-        ui.monospace(&pkg.sha256);
-        if let Some(url) = &archive.source {
-            ui.label(format!("Approved release from {url}"));
-        } else {
-            ui.colored_label(
-                WARN,
-                "Unverified origin. A fingerprint identifies these bytes but cannot confirm the publisher.",
-            );
-            tick(ui, &mut review.trusted, "I trust this specific archive to run native code");
-            blocked |= !review.trusted;
+    if archive.source.is_some() {
+        if let Some(release) = &archive.release {
+            facts(ui, "release-facts", |ui| {
+                fact(ui, "Effect on your data", &release.migration_risk, TEXT);
+                fact(ui, "Checked release", &release.reviewed_source, TEXT);
+                fact(ui, "Check valid until", &release.expiry_label(), TEXT);
+            });
+            if release.is_expired() {
+                stop(
+                    ui,
+                    &mut why,
+                    "The check on this release has expired. Cancel and check for updates again.",
+                );
+            }
         }
+        must_tick(
+            ui,
+            &mut why,
+            data_ready,
+            "I read the effect on my data, and I have a backup of any database this plugin uses",
+        );
+    } else {
+        ui.colored_label(WARN, "Unverified origin. The Hub can't confirm who made this ZIP.");
+        must_tick(
+            ui,
+            &mut why,
+            &mut review.trusted,
+            "I trust where this ZIP came from. I read the publisher's notes and have a backup of any database this plugin uses.",
+        );
     }
-    blocked
+    why
 }
 
 impl Manager {
     pub(super) fn review_ui(&mut self, ui: &mut Ui, index: usize, engine: Arc<Engine>, scan: &Arc<Scan>, local: bool) {
+        let release_valid = self
+            .review
+            .as_ref()
+            .and_then(|review| review.archive.as_ref())
+            .is_none_or(|archive| {
+                archive
+                    .release
+                    .as_ref()
+                    .is_none_or(|release| self.release_still_qualified(&archive.package.name, release))
+            });
+        // Servers sharing this folder that would start without loading what is added here.
+        let off: Vec<String> = {
+            let config = engine.config();
+            // A server elsewhere can have the same name as one that uses this folder.
+            let here = |server: &crate::config::Server| server.win64() == self.root;
+            let taken = |name: &str| config.servers.iter().any(|server| server.name == name && here(server));
+            let ours = |server: &&crate::config::Server| scan.profiles.contains(&server.name) && (here(server) || !taken(&server.name));
+            let off = config.servers.iter().filter(ours).filter(|server| !server.use_server_api);
+            off.map(|server| server.name.clone()).collect()
+        };
+        let loads = if !off.is_empty() && off.len() >= scan.profiles.len() {
+            ""
+        } else {
+            "It loads the next time a server starts with ArkAPI."
+        };
         let Some(review) = &mut self.review else { return };
         let mut confirm = false;
+        let mut later = false;
         let mut cancel = false;
-        let mut blocked = !scan.inventory.warnings.is_empty();
-        let (title, help) = description(&review.action);
-        section(ui, &title, help, |ui| {
-            let stage = matches!(review.action, Action::StageConfig { .. } | Action::DiscardConfig { .. });
-            let destructive = matches!(review.action, Action::Remove { .. } | Action::DiscardConfig { .. });
-            if !stage {
+        let mut why = String::new();
+        let (title, effect, button) = wording(review, &scan.inventory, loads);
+        section(ui, &title, &effect, |ui| {
+            if !scan.inventory.warnings.is_empty() {
+                stop(
+                    ui,
+                    &mut why,
+                    "This install has a problem. Cancel and fix it on the plugin list first.",
+                );
+            }
+            if self.stale {
+                stop(ui, &mut why, "The plugin list is out of date. Cancel and check the list.");
+            }
+            if scan.profiles.len() > 1 {
                 ui.colored_label(
                     WARN,
-                    "Stop all listed servers and their loaders first. The Hub won’t stop or restart them for you.",
+                    format!(
+                        "{} use these plugins, so this affects all of them: {}",
+                        plural(scan.profiles.len(), "server"),
+                        scan.profiles.join(", ")
+                    ),
                 );
+            }
+            // A plugin that stays off promises nothing about the next start.
+            let will_load = review
+                .additional
+                .iter()
+                .chain([&*review])
+                .filter_map(|r| r.archive.as_ref())
+                .any(|a| installed(&scan.inventory, &a.package.name).is_none_or(|p| p.enabled));
+            if will_load && !off.is_empty() {
+                let what = if review.additional.is_empty() {
+                    "the plugin"
+                } else {
+                    "the plugins"
+                };
+                ui.colored_label(
+                    WARN,
+                    if scan.profiles.len() > 1 {
+                        format!("Load plugins is off for {}. Turn it on there to load {what}.", off.join(", "))
+                    } else {
+                        format!("Load plugins is off for this server. Turn it on to load {what}.")
+                    },
+                );
+            }
+            if let Action::SwitchGroup { names, .. } = &review.action {
+                for name in names {
+                    ui.strong(name);
+                }
             }
             if let Action::Readopt {
-                dll, metadata, symbols, ..
+                dll,
+                metadata,
+                symbols,
+                other_files,
+                changed,
+                deleted,
+                ..
             } = &review.action
             {
-                ui.label("DLL SHA-256");
-                ui.monospace(dll);
-                ui.label("PluginInfo.json SHA-256");
-                ui.monospace(metadata);
-                if let Some((leaf, hash)) = symbols {
-                    ui.label(format!("{leaf} SHA-256"));
-                    ui.monospace(hash);
-                } else {
-                    ui.label("No matching debug symbols on disk.");
-                }
-                tick(
-                    ui,
-                    &mut review.trusted,
-                    "I verified these local files with the publisher and trust this code",
-                );
-                blocked |= !review.trusted;
-            }
-            if let Action::SwitchGroup { names, enabled, .. } = &review.action {
-                for name in names {
-                    let mut accepted = review.accepted.contains(name);
-                    let label = if *enabled { "Turn on" } else { "Turn off" };
-                    if tick(ui, &mut accepted, format!("{label} {name}")).changed() {
-                        if accepted {
-                            review.accepted.insert(name.clone());
-                        } else {
-                            review.accepted.remove(name);
-                        }
+                for (what, files) in [("Changed or new", changed), ("Deleted", deleted)] {
+                    if !files.is_empty() {
+                        ui.label(format!("{what}: {}", files.join(", ")));
                     }
-                    blocked |= !accepted;
                 }
+                egui::CollapsingHeader::new("File fingerprints").show(ui, |ui| {
+                    ui.label("Ask the publisher for these fingerprints (SHA-256) and check that they match.");
+                    facts(ui, "file-fingerprints", |ui| {
+                        fact(ui, "Plugin DLL", dll, TEXT);
+                        fact(ui, "PluginInfo.json", metadata, TEXT);
+                        match symbols {
+                            Some((leaf, hash)) => fact(ui, leaf, hash, TEXT),
+                            None => fact(ui, "Debug file (PDB)", "None", MUTED),
+                        }
+                        for (leaf, hash) in other_files {
+                            fact(ui, leaf, hash.as_deref().unwrap_or("Deleted"), TEXT);
+                        }
+                    });
+                });
+                must_tick(
+                    ui,
+                    &mut why,
+                    &mut review.trusted,
+                    "I checked these files with the publisher and trust them to run on this PC",
+                );
             }
             if let Action::RollbackBinaries {
                 compatibility_confirmed, ..
             } = &mut review.action
             {
-                tick(ui,compatibility_confirmed,"I have publisher evidence that the previous version can read current settings and data, and a separate restore point for external data");
-                blocked |= !*compatibility_confirmed;
+                must_tick(
+                    ui,
+                    &mut why,
+                    compatibility_confirmed,
+                    "The publisher confirms the previous version works with my current settings and data, and I have a backup of any database this plugin uses",
+                );
             }
             if let Action::Rollback { name } = &review.action {
                 if let Some(plugin) = scan.inventory.plugins.iter().find(|p| p.name == *name) {
                     ui.label(&plugin.rollback_note);
                 }
             }
-            if review.archive.is_some() || !review.additional.is_empty() {
-                if !review.additional.is_empty() {
-                    let bytes: u64 = review
-                        .additional
-                        .iter()
-                        .filter_map(|r| r.archive.as_ref())
-                        .map(|a| a.package.size)
-                        .sum();
-                    ui.strong(format!(
-                        "{} plugins, {} expanded",
-                        review.additional.len(),
-                        crate::process::format_bytes(bytes)
-                    ));
-                    for (index, item) in review.additional.iter_mut().enumerate() {
-                        blocked |= ui
-                            .push_id(index, |ui| package_review(ui, &self.root, scan, item, true, &self.checks))
-                            .inner;
-                    }
-                } else {
-                    blocked |= package_review(ui, &self.root, scan, review, false, &self.checks);
-                }
-                tick(
+            if !release_valid {
+                stop(
                     ui,
-                    &mut self.data_ready,
-                    "I checked migration requirements and have a recovery plan for external data",
+                    &mut why,
+                    "This release is no longer approved. Cancel and check for updates again.",
                 );
-                blocked |= !self.data_ready;
             }
-            if let Action::SetEnabled { name, .. } | Action::Remove { name } = &review.action {
-                if let Some(p) = scan.inventory.plugins.iter().find(|p| p.name == *name) {
-                    dependencies(ui, &scan.inventory, name, &p.dependencies);
+            for (index, item) in review.additional.iter_mut().enumerate() {
+                if index > 0 {
+                    ui.separator();
                 }
+                let blocked = ui
+                    .push_id(index, |ui| {
+                        package_review(ui, &self.root, scan, item, true, &self.checks, &mut self.data_ready)
+                    })
+                    .inner;
+                if why.is_empty() {
+                    why = blocked;
+                }
+            }
+            if review.archive.is_some() {
+                let blocked = package_review(ui, &self.root, scan, review, false, &self.checks, &mut self.data_ready);
+                if why.is_empty() {
+                    why = blocked;
+                }
+            }
+            match &review.action {
+                Action::SetEnabled { name, enabled: true } => {
+                    if let Some(p) = scan.inventory.plugins.iter().find(|p| p.name == *name) {
+                        dependencies(ui, &scan.inventory, name, &p.dependencies);
+                    }
+                }
+                // The engine refuses this too, but only after it has stopped the servers.
+                Action::Remove { name } => {
+                    let needed = scan
+                        .inventory
+                        .plugins
+                        .iter()
+                        .find(|p| p.enabled && !p.removed && p.dependencies.contains(name));
+                    if let Some(p) = needed {
+                        stop(ui, &mut why, &format!("{} needs {name}. Turn off {} first.", p.name, p.name));
+                    }
+                }
+                _ => {}
+            }
+            let untracked = review.untracked(&scan.inventory).collect::<Vec<_>>().join(", ");
+            let keeps = matches!(review.action, Action::StageConfig { .. });
+            // Only a stopped server lets the engine record the plugin, and a proposal needs that record.
+            let no_later = format!("Save {untracked} settings here once with the servers stopped. After that you can save for later.");
+            if keeps && !untracked.is_empty() {
+                stop(ui, &mut why, &no_later);
+            } else if !untracked.is_empty() {
+                ui.label(format!(
+                    "The Hub will also start keeping track of the files of {untracked}, so update it here from now on."
+                ));
             }
             if let Some(editor) = &self.editor {
                 if !matches!(review.action, Action::DiscardConfig { .. }) {
                     editor.preview(ui);
                 }
             }
-            if Instant::now() >= review.expires {
-                blocked = true;
-                ui.colored_label(WARN, "Review expired. Cancel and review again.");
+
+            let maintain = review.maintenance(scan);
+            let up = self.run_state != State::Stopped || running(scan);
+            if let Action::DeleteRetained { export, .. } = &review.action {
+                ui.label("The Hub checks your saved copy again before it deletes anything:");
+                ui.monospace(export.display().to_string());
+                if up {
+                    stop(ui, &mut why, "Stop the servers that use this install first.");
+                }
+                must_tick(
+                    ui,
+                    &mut why,
+                    &mut review.trusted,
+                    "I still have the saved copy and no longer need the Hub's backup",
+                );
             }
-            ui.horizontal_wrapped(|ui| {
-                confirm = ui
-                    .add_enabled(
-                        !blocked && local && !self.stale,
-                        styled("Confirm change", if destructive { Look::Danger } else { Look::Primary }),
-                    )
-                    .clicked();
-                cancel = ui.button("Cancel").clicked()
-                    || (ui.is_enabled() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
-            });
-        });
-        if cancel || confirm {
-            self.data_ready = false;
-        }
-        if cancel {
-            self.review = None;
-        }
-        if confirm {
-            let Some(mut review) = self.review.take() else { return };
-            let action = if !review.additional.is_empty() {
-                Some(Action::UpdateSelected {
-                    packages: review.additional.iter().filter_map(Review::update).collect(),
-                })
-            } else if !review.merges.is_empty() {
-                Some(Action::UpdateSelected {
-                    packages: review.update().into_iter().collect(),
-                })
-            } else {
-                None
-            };
-            let scan = scan.clone();
-            let root = self.root.clone();
-            self.writing = true;
-            self.start(ui.ctx(), "Rechecking the installation and applying the change…", move || {
-                if Instant::now() >= review.expires || engine.plugin_profiles(&root)? != scan.profiles {
-                    return Err("The review expired or affected profiles changed. Refresh and review again.".into());
+            if Instant::now() >= review.expires {
+                stop(
+                    ui,
+                    &mut why,
+                    "This screen was open for more than five minutes. Cancel and start again.",
+                );
+            }
+            // Saving for later never touches the live files, so only the checks above hold it back.
+            let why_not_later = if untracked.is_empty() { why.clone() } else { no_later };
+            if maintain {
+                ui.add_space(4.);
+                ui.strong("Running now");
+                for map in scan.maintenance.iter().flat_map(|plan| plan.running()) {
+                    ui.label(map);
                 }
-                if let Some(archive) = &review.archive {
-                    // Keep downloaded bytes alive until the engine has finished with the exact reviewed path.
-                    if archive.download.is_some() {
-                        let release = plugin_feed::check(&archive.package.name)?;
-                        if Some(&release.url) != archive.source.as_ref() || release.sha256 != archive.package.sha256 {
-                            return Err("The approved release changed. Check for updates again.".into());
-                        }
+                ui.label("Players get a five-minute warning. Then the Hub saves the worlds, stops these servers and makes the change.");
+                ui.colored_label(
+                    WARN,
+                    "If a server does not stop, the change is cancelled. Some servers may already be stopped by then.",
+                );
+                tick(ui, &mut review.restart_maps, "Start them again afterwards")
+                    .on_hover_text("The servers start one at a time. The Hub checks that plugins loaded before it starts the next one.");
+            } else if up && !review.while_running() && !matches!(review.action, Action::DeleteRetained { .. }) {
+                let wait = match self.run_state {
+                    State::Starting => {
+                        "This server is still starting. Once it is running, the Hub can stop it and make this change for you."
                     }
-                }
-                let result = engine.commit_plugin(index, &root, &scan.inventory.revision, action.as_ref().unwrap_or(&review.action));
-                Ok(match result {
-                    Ok(message) => Outcome::Applied(message),
-                    Err(error) => {
-                        review.clear_private();
-                        Outcome::Retry(Box::new(review), error)
-                    }
-                })
-            });
-        }
-    }
-
-    pub(super) fn updates(&mut self, ui: &mut Ui, inventory: &Inventory) {
-        let installed = inventory.plugins.iter().filter(|p| !p.removed);
-        let sources = plugin_feed::SOURCES
-            .iter()
-            .filter_map(|src| {
-                installed
-                    .clone()
-                    .find(|p| p.name.eq_ignore_ascii_case(src.name))
-                    .map(|p| (p.name.clone(), src))
-            })
-            .collect::<Vec<_>>();
-        let names = installed
-            .clone()
-            .filter(|p| plugin_feed::qualified(&p.name))
-            .map(|p| p.name.clone())
-            .collect::<Vec<_>>();
-        let catalogue = !names.is_empty();
-
-        let supported = sources.len();
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if installed
-                    .clone()
-                    .filter(|p| p.managed && p.staged.is_empty() && p.warnings.is_empty())
-                    .take(2)
-                    .count()
-                    == 2
-                    && ui
-                        .add_enabled(self.ready(), styled("Update multiple ZIPs", Look::Plain))
-                        .on_hover_text("Choose one ZIP for each installed plugin to review and update together.")
-                        .clicked()
-                {
-                    self.choose_updates(ui.ctx(), None);
-                }
-                if !sources.is_empty() {
-                    if ui
-                        .add_enabled(
-                            self.ready() && self.checking.is_none(),
-                            styled("Check source versions", Look::Primary),
-                        )
-                        .on_hover_text("Read public version metadata for installed ArkShop and Permissions plugins from GitHub.")
-                        .clicked()
-                    {
-                        self.check_projects(ui.ctx(), sources, true);
-                    }
-                } else if !catalogue {
-                    ui.add_enabled(false, styled("Check for updates", Look::Plain))
-                        .on_disabled_hover_text("No supported projects are installed.");
-                }
-                if catalogue && ui.add_enabled(self.ready(), styled("Check for updates", Look::Plain)).clicked() {
-                    self.start(ui.ctx(), "Checking release versions…", move || {
-                        Ok(Outcome::Checked(
-                            names
-                                .into_iter()
-                                .map(|name| {
-                                    let result = plugin_feed::check(&name);
-                                    (name, result)
-                                })
-                                .collect(),
-                        ))
-                    });
-                }
-                if supported > 0 {
-                    ui.colored_label(MUTED, format!("{supported} on GitHub    Published versions may differ."));
-                } else if !catalogue {
-                    ui.colored_label(MUTED, "No verified feed for these plugins. Choose a ZIP from the publisher.");
-                }
-            });
-            if supported > 0 {
-                ui.horizontal_wrapped(|ui| {
-                    if tick(ui, &mut self.checks.automatic, "Check GitHub hourly while Server plugins is open")
-                        .on_hover_text("Checks public metadata on raw.githubusercontent.com for this installation. No settings or installed versions are sent. Packages are never installed automatically.")
-                        .changed() {
-                        self.save_checks = true;
-                        self.next_check = None;
-                    }
-                    if self.checking.is_some() {
-                        busy(ui);
-                        ui.label("Checking projects…");
-                    } else if !self.checked_at.is_empty() {
-                        ui.colored_label(MUTED, format!("Last check {}", self.checked_at));
-                    }
+                    State::Stopping => "This server is stopping. You can make this change once it has stopped.",
+                    _ => "Stop the server first.",
+                };
+                stop(ui, &mut why, wait);
+            }
+            // Another server in this folder can start after the scan, so a shared folder also offers it while stopped.
+            let shared = scan.profiles.len() > 1 && untracked.is_empty();
+            let offer_later = (up || shared) && matches!(review.action, Action::SaveConfig { .. });
+            if offer_later {
+                ui.label(if untracked.is_empty() {
+                    "Or save for later: nothing changes until you stop the servers, open the plugin and apply it."
+                } else {
+                    &why_not_later
                 });
             }
-        });
-        for p in installed.clone() {
-            crate::ui::mods::row_frame(ui, false, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), PLUGIN_BODY),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        let ready = self.ready() && inventory.warnings.is_empty() && p.warnings.is_empty();
-                        let pinned = self.checks.pinned.get(&p.name) == Some(&p.version);
-                        if p.managed {
-                            row_menu(ui, &p.name, &p.name, |ui| {
-                                if menu_item(ui, if pinned { "Unpin version" } else { "Pin installed version" }) {
-                                    if pinned {
-                                        self.checks.pinned.remove(&p.name);
-                                    } else {
-                                        self.checks.pinned.insert(p.name.clone(), p.version.clone());
-                                    }
-                                    self.save_checks = true;
-                                    self.filtered = None;
-                                }
-                                if self.checks.skipped.contains_key(&p.name) {
-                                    if menu_item(ui, "Resume version alerts") {
-                                        self.checks.skipped.remove(&p.name);
-                                        self.save_checks = true;
-                                        self.filtered = None;
-                                    }
-                                } else if self.newer_source(p) && menu_item(ui, "Skip this source version") {
-                                    if let Some(Ok(version)) = self.advisory.get(&p.name) {
-                                        self.checks.skipped.insert(p.name.clone(), version.clone());
-                                        self.save_checks = true;
-                                        self.filtered = None;
-                                    }
-                                }
-                            });
-                        }
-                        if !p.managed {
-                            self.adopt_button(ui, p, ready);
-                        } else if !p.staged.is_empty() {
-                            if ui.add_enabled(self.ready(), styled("Staged settings", Look::Plain)).clicked() {
-                                self.tab = 0;
-                                self.query.clear();
-                                self.filter = Filter::All;
-                                self.rebuild_library(inventory);
-                                self.selected = Some(p.name.clone());
-                                self.drill = true;
-                                self.detail = 1;
-                            }
-                        } else if pinned {
-                            pill(ui, "Pinned", MUTED);
-                        } else if ui
-                            .add_enabled(ready, styled("Update from ZIP", Look::Plain))
-                            .on_disabled_hover_text("Resolve warnings before updating.")
-                            .clicked()
-                        {
-                            self.choose(ui.ctx(), None, Some(p.name.clone()));
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            badge(ui, p);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 4.;
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Label::new(egui::RichText::new(&p.name).strong()).truncate());
-                                    ui.colored_label(MUTED, format!("v{}", version(&p.version)));
-                                });
-                                if !p.managed {
-                                    ui.colored_label(MUTED, "Adopt this local plugin to manage updates.");
-                                } else if !p.staged.is_empty() {
-                                    ui.colored_label(WARN, "Apply or discard staged settings before updating.");
-                                } else if !p.warnings.is_empty() {
-                                    ui.colored_label(WARN, "Resolve warnings in Installed before updating.");
-                                }
-                                if plugin_feed::source(&p.name).is_some() || plugin_feed::qualified(&p.name) {
-                                    self.feed_ui(ui, p);
-                                } else if p.managed && p.staged.is_empty() && p.warnings.is_empty() {
-                                    ui.colored_label(MUTED, "Manual update from a publisher ZIP");
-                                }
-                            });
-                        });
-                    },
-                );
-            });
-        }
-        // Removed plugins have no installed row, but their version hold still
-        // applies to reinstalls. Keep the same explicit way out of that hold.
-        for p in inventory.plugins.iter().filter(|p| p.removed) {
-            if self.checks.pinned.get(&p.name) == Some(&p.version)
-                && ui.button(format!("Unpin removed {} v{}", p.name, p.version)).clicked()
-            {
-                self.checks.pinned.remove(&p.name);
-                self.save_checks = true;
-                self.filtered = None;
+            if review.archive.is_none() {
+                egui::CollapsingHeader::new("Install folder").show(ui, |ui| ui.monospace(self.root.display().to_string()));
             }
-        }
-        for src in plugin_feed::SOURCES
-            .iter()
-            .filter(|src| !installed.clone().any(|p| p.name.eq_ignore_ascii_case(src.name)))
-        {
-            ui.hyperlink_to(format!("Get {} from the official release page", src.name), src.releases);
+            ui.add_space(4.);
+            ui.horizontal_wrapped(|ui| {
+                let look = if matches!(
+                    review.action,
+                    Action::Remove { .. } | Action::DiscardConfig { .. } | Action::DeleteRetained { .. }
+                ) {
+                    Look::Danger
+                } else {
+                    Look::Primary
+                };
+                let text = if maintain {
+                    format!("Warn players, stop and {}{}", button[..1].to_lowercase(), &button[1..])
+                } else {
+                    button
+                };
+                confirm = ui
+                    .add_enabled(why.is_empty() && local, styled(&text, look).truncate())
+                    .on_disabled_hover_text(&why)
+                    .clicked();
+                later = offer_later
+                    && ui
+                        .add_enabled(why_not_later.is_empty() && local, styled("Save for later", Look::Plain))
+                        .on_disabled_hover_text(&why_not_later)
+                        .clicked();
+                cancel = ui.button("Cancel").clicked() || (ui.is_enabled() && escaped(ui.ctx()));
+            });
+        });
+        if cancel {
+            self.data_ready = false;
+            self.review = None;
+        } else if confirm || later {
+            let Some(mut review) = self.review.take() else { return };
+            if later {
+                review.action = match review.action {
+                    Action::SaveConfig {
+                        name,
+                        file,
+                        text,
+                        revision,
+                    } => Action::StageConfig {
+                        name,
+                        file,
+                        text,
+                        revision,
+                    },
+                    other => other,
+                };
+            }
+            self.commit(ui.ctx(), index, engine, scan, review);
         }
     }
 
-    pub(super) fn feed_ui(&mut self, ui: &mut Ui, p: &Plugin) {
-        let source = plugin_feed::source(&p.name);
-        if let Some(src) = source {
-            ui.horizontal_wrapped(|ui| {
-                ui.hyperlink_to(format!("Official {} releases", src.name), src.releases);
-                match self.advisory.get(&p.name) {
-                    Some(Ok(remote)) => {
-                        ui.label(format!("Source version: {remote}"));
-                        if self.newer_source(p) {
-                            pill(ui, "Newer source", ACCENT);
-                        } else if self.checks.skipped.get(&p.name) == Some(remote) {
-                            pill(ui, "Skipped", MUTED);
-                        }
-                    }
-                    Some(Err(error)) => {
-                        ui.colored_label(WARN, error);
-                    }
-                    None => {
-                        ui.colored_label(MUTED, "Source version unchecked");
+    /// Makes a confirmed change on a worker. The engine checks everything again under its lock.
+    pub(super) fn commit(&mut self, ctx: &egui::Context, index: usize, engine: Arc<Engine>, scan: &Arc<Scan>, mut review: Review) {
+        self.data_ready = false;
+        let action = review.update_action(&scan.inventory);
+        let maintain = review.maintenance(scan);
+        let scan = scan.clone();
+        let root = self.root.clone();
+        self.writing = true;
+        let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress = if maintain {
+            self.maintenance_cancel = Some(signal.clone());
+            STOPPING
+        } else {
+            "Checking the install and making the change…"
+        };
+        self.start(ctx, progress, move || {
+            if Instant::now() >= review.expires || engine.plugin_profiles(&root)? != scan.profiles {
+                return Err("This took too long, or the servers using this install changed. Check the list and try again.".into());
+            }
+            if let Some(archive) = &review.archive {
+                // Keep downloaded bytes alive until the engine has finished with the exact reviewed path.
+                if archive.download.is_some() {
+                    let release = plugin_feed::check(&archive.package.name)?;
+                    let expected_mismatch = archive.release.as_ref() != Some(&release);
+                    if expected_mismatch
+                        || Some(&release.url) != archive.source.as_ref()
+                        || !release.sha256.eq_ignore_ascii_case(&archive.package.sha256)
+                        || release.version.trim_start_matches('v') != archive.package.version
+                    {
+                        return Err("The approved release changed. Check for updates again.".into());
                     }
                 }
-            });
-            if self.tab != 1 && matches!(self.advisory.get(&p.name), Some(Ok(_))) {
-                ui.colored_label(
-                    MUTED,
-                    "GitHub can be ahead of or behind the published ZIP. Confirm the version on the official page.",
-                );
             }
-        }
-        let Some(feed) = self.feeds.get(&p.name) else {
-            if source.is_some() && !plugin_feed::qualified(&p.name) {
-                return;
+            let change = action.as_ref().unwrap_or(&review.action);
+            if maintain {
+                let plan = scan.maintenance.as_ref().ok_or("Scan again to see which servers are running.")?;
+                return engine
+                    .maintain_plugins(
+                        (index, plan),
+                        &scan.inventory.revision,
+                        change,
+                        review.restart_maps,
+                        signal,
+                        review.archive.as_ref().and_then(|a| a.release.as_ref()),
+                    )
+                    .map(|completed| match completed {
+                        crate::engine::maintenance::Completed::Applied(message) => Outcome::Applied(message),
+                        crate::engine::maintenance::Completed::CheckRestart(message) => Outcome::CheckRestart(message),
+                        crate::engine::maintenance::Completed::Refused(message) => Outcome::Refused(message),
+                    });
             }
-            ui.colored_label(
-                MUTED,
-                if plugin_feed::qualified(&p.name) {
-                    "Check the catalogue in Updates."
+            let result = engine.commit_plugin(index, &root, &scan.inventory.revision, change);
+            Ok(match result {
+                Ok(message) => Outcome::Applied(message),
+                Err(error) => {
+                    review.clear_private();
+                    Outcome::Retry(Box::new(review), error)
+                }
+            })
+        });
+    }
+
+    pub(super) fn download_review_ui(&mut self, ui: &mut Ui, scan: &Arc<Scan>, local: bool) {
+        let Some(item) = self.download_review.as_ref() else { return };
+        let name = item.name.clone();
+        let installed = item.installed.clone();
+        let release = item.release.clone();
+        let checked = item.checked.clone();
+        let review_expires = item.expires;
+
+        let mut start_download = false;
+        let mut cancel = false;
+        let mut why = String::new();
+        let plugin = scan.inventory.plugins.iter().find(|p| p.name == name && !p.removed);
+        let qualified = self.check_qualified(&name);
+        let qualification_valid = qualified.as_ref().is_ok_and(|current| current == &release);
+
+        section(
+            ui,
+            &format!("Download {name} {}?", version(&release.version)),
+            "The Hub downloads the ZIP and checks it. Nothing is installed until you confirm on the next screen.",
+            |ui| {
+                if !scan.inventory.warnings.is_empty() {
+                    stop(
+                        ui,
+                        &mut why,
+                        "This install has a problem. Cancel and fix it on the plugin list first.",
+                    );
+                }
+                if self.stale {
+                    stop(ui, &mut why, "The plugin list is out of date. Cancel and check the list.");
+                }
+                if let Some(p) = plugin {
+                    if self.checks.pinned.get(&p.name) == Some(&p.version) {
+                        stop(
+                            ui,
+                            &mut why,
+                            &format!("{name} is locked to version {}. Unlock it on its page first.", version(&p.version)),
+                        );
+                    }
+                    if plugin_feed::may_downgrade(&p.version, &release.version) {
+                        ui.colored_label(
+                            WARN,
+                            "This may be an older version than the one you have. Check that it works with your settings and data before you continue.",
+                        );
+                    }
+                    if !p.staged.is_empty() {
+                        stop(
+                            ui,
+                            &mut why,
+                            &format!("{name} has settings saved for later. Apply or discard them first."),
+                        );
+                    }
+                    if !p.warnings.is_empty() {
+                        stop(ui, &mut why, &format!("{name} has a problem. Fix it on its page first."));
+                    }
+                    if p.version != installed {
+                        stop(ui, &mut why, "The installed version changed. Cancel and check for updates again.");
+                    }
+                    dependencies(ui, &scan.inventory, &p.name, &p.dependencies);
                 } else {
-                    "Manual updates from a local ZIP."
-                },
-            );
+                    stop(ui, &mut why, "This plugin is no longer installed. Cancel and choose Scan again.");
+                }
+
+                facts(ui, "download-facts", |ui| {
+                    if let Some(p) = plugin {
+                        fact(ui, "Installed version", version(&p.version), TEXT);
+                    }
+                    fact(ui, "What's new", &release.release_changes, TEXT);
+                    fact(ui, "Effect on other plugins", &release.dependency_impact, TEXT);
+                    fact(ui, "Effect on your data", &release.migration_risk, TEXT);
+                    fact(ui, "Checked release", &release.reviewed_source, TEXT);
+                    fact(ui, "Check valid until", &release.expiry_label(), TEXT);
+                    fact(ui, "Download size", &crate::process::format_bytes(release.size), TEXT);
+                });
+                egui::CollapsingHeader::new("Package details").show(ui, |ui| {
+                    facts(ui, "download-package-facts", |ui| {
+                        fact(ui, "Expected SHA-256", &release.sha256, TEXT);
+                        if !checked.is_empty() {
+                            fact(ui, "Last checked for updates", &checked, TEXT);
+                        }
+                        fact(ui, "Install folder", &self.root.display().to_string(), TEXT);
+                    });
+                });
+
+                if !release.review_metadata_complete() {
+                    stop(
+                        ui,
+                        &mut why,
+                        "Some facts about this release are missing. Check for a newer version of the Hub.",
+                    );
+                }
+                if release.is_expired() {
+                    stop(
+                        ui,
+                        &mut why,
+                        "The check on this release has expired. Cancel and check for updates again.",
+                    );
+                } else if Instant::now() >= review_expires {
+                    stop(
+                        ui,
+                        &mut why,
+                        "This screen was open for more than five minutes. Cancel and start again.",
+                    );
+                } else if !qualification_valid {
+                    let reason = match &qualified {
+                        Ok(_) => "The approved release changed. Check for updates again.",
+                        Err(error) => error.as_str(),
+                    };
+                    stop(ui, &mut why, reason);
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    start_download = ui
+                        .add_enabled(
+                            why.is_empty() && local && self.job.is_none(),
+                            styled("Download and review", Look::Primary),
+                        )
+                        .on_disabled_hover_text(&why)
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked() || (ui.is_enabled() && escaped(ui.ctx()));
+                });
+            },
+        );
+
+        if cancel {
+            self.download_review = None;
+            if !qualification_valid || release.is_expired() {
+                let reason = if release.is_expired() {
+                    "The check on this release has expired. Check for updates again.".into()
+                } else {
+                    match qualified {
+                        Ok(_) => "The approved release changed. Check for updates again.".into(),
+                        Err(error) => error,
+                    }
+                };
+                self.clear_obsolete_feed(&name, reason);
+            }
             return;
-        };
-        if !feed.error.is_empty() {
-            ui.colored_label(WARN, &feed.error);
         }
-        let Some(release) = &feed.release else { return };
-        ui.label(format!("Catalogue version {} checked at {}", release.version, feed.checked));
-        if self.available(p).is_some()
-            && ui
-                .add_enabled(
-                    self.ready() && p.managed && p.staged.is_empty(),
-                    styled("Download and review", Look::Primary),
-                )
-                .clicked()
-        {
-            let release = release.clone();
-            let name = p.name.clone();
-            self.start(ui.ctx(), "Downloading and verifying package…", move || {
-                let path = plugin_feed::download(&release)?;
-                Ok(Outcome::Archive(Some(Box::new(Archive::inspect(path, Some((&name, &release)))?))))
-            });
+        if start_download {
+            self.begin_staged_download(ui.ctx(), scan);
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::tests::draw_headless;
+    pub(super) fn begin_staged_download(&mut self, ctx: &egui::Context, scan: &Arc<Scan>) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(item) = self.download_review.take() else { return };
+        let valid_plugin = scan.inventory.warnings.is_empty()
+            && scan.inventory.plugins.iter().any(|p| {
+                !p.removed
+                    && p.name == item.name
+                    && p.version == item.installed
+                    && p.staged.is_empty()
+                    && p.warnings.is_empty()
+                    && self.checks.pinned.get(&p.name) != Some(&p.version)
+            });
+        if !valid_plugin || Instant::now() >= item.expires {
+            self.error = "The plugin changed, or the screen was open too long. Scan again, then check for updates.".into();
+            return;
+        }
+        match self.check_qualified(&item.name) {
+            Ok(current) if current == item.release && !current.is_expired() && current.review_metadata_complete() => {}
+            Ok(_) => {
+                let reason = "The approved release changed. Check for updates again.".to_owned();
+                self.clear_obsolete_feed(&item.name, reason.clone());
+                self.error = reason;
+                return;
+            }
+            Err(error) => {
+                self.clear_obsolete_feed(&item.name, error.clone());
+                self.error = error;
+                return;
+            }
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.download_cancel = Some(cancel.clone());
+        let name = item.name;
+        let release = item.release;
+        #[cfg(test)]
+        let fake_download = self.test_download.clone();
+        self.start(ctx, "Downloading and checking the ZIP…", move || {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(Outcome::DownloadCancelled);
+            }
+            #[cfg(test)]
+            let result = if let Some(run) = fake_download {
+                run(&release, &cancel)
+            } else {
+                plugin_feed::download(&release, &cancel)
+            };
+            #[cfg(not(test))]
+            let result = plugin_feed::download(&release, &cancel);
 
-    #[test]
-    fn newer_source_is_advisory_only_and_zip_updates_respect_staging() {
-        let ctx = egui::Context::default();
-        apply(&ctx);
-        let mut manager = Manager {
-            tab: 1,
-            ..Default::default()
-        };
-        let mut inventory = Inventory {
-            revision: "revision".into(),
-            plugins: vec![Plugin {
-                name: "Permissions".into(),
-                version: "1.1".into(),
-                managed: true,
-                ..Default::default()
-            }],
-            warnings: vec![],
-            history: vec![],
-        };
-        let draw = |manager: &mut Manager, inventory: &Inventory| {
-            draw_headless(&ctx, egui::vec2(920., 800.), vec![], &mut |ui| manager.updates(ui, inventory))
-        };
-        let result = draw(&mut manager, &inventory);
-        assert!(!result.named("Check source versions").unwrap().2);
-        assert!(!result.named("Update from ZIP").unwrap().2);
-        assert!(manager.job.is_none());
-        manager.advisory.insert("Permissions".into(), Ok("1.2".into()));
-        let result = draw(&mut manager, &inventory);
-        assert!(result.text.contains("Source version: 1.2") && result.text.contains("Published versions may differ"));
-        assert!(result.named("Download and review").is_none());
-        assert!(manager.available(&inventory.plugins[0]).is_none());
-        inventory.plugins[0].staged.push("config.json".into());
-        let staged = draw(&mut manager, &inventory);
-        assert!(staged.named("Update from ZIP").is_none());
-        assert!(!staged.named("Staged settings").unwrap().2);
-        assert!(staged.text.contains("Source version: 1.2"));
-        inventory.plugins[0].managed = false;
-        assert!(draw(&mut manager, &inventory).named("Update from ZIP").is_none());
-        assert!(manager.job.is_none() && manager.review.is_none());
+            let path = match result {
+                Ok(path) => path,
+                Err(plugin_feed::DownloadError::Cancelled) => return Ok(Outcome::DownloadCancelled),
+                Err(plugin_feed::DownloadError::Failed(error)) => return Err(error),
+            };
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&path);
+                return Ok(Outcome::DownloadCancelled);
+            }
+            let archive = match Archive::inspect(path, Some((&name, &release))) {
+                Ok(archive) => archive,
+                Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                    return Ok(Outcome::DownloadCancelled);
+                }
+                Err(error) => return Err(error),
+            };
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                archive.discard_now();
+                return Ok(Outcome::DownloadCancelled);
+            }
+            Ok(Outcome::Archive(Some(Box::new(archive))))
+        });
     }
 }

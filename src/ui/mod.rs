@@ -183,7 +183,7 @@ impl Page {
             Page::Launch => "Set ports, player limits and startup options for the next launch.",
             Page::Mods => "Browse CurseForge, add mods and set their load order.",
             Page::Live => "Once enabled, adjust rates while the server runs.",
-            Page::ServerApi => "Manage plugins, ArkAPI and startup recovery.",
+            Page::ServerApi => "Add plugins, change their settings and turn them on or off.",
             Page::Schedule => "Plan restarts, wipes and seasonal events.",
             Page::Updates => "Control game and mod updates.",
             Page::Recovery => "Restart after a crash or a stalled start.",
@@ -844,7 +844,6 @@ impl App {
             "plugins" | "plugin-settings" | "plugin-updates" => {
                 self.open_server(0);
                 self.open_page(Page::ServerApi);
-                self.tab = usize::from(target == "plugin-updates");
                 self.plugins.preview_installed = true;
                 self.plugins.sample_settings = target == "plugin-settings";
             }
@@ -1081,7 +1080,8 @@ impl App {
         if std::mem::take(&mut self.update_restart) {
             self.reopen = false;
             let hidden = std::mem::take(&mut self.update_hidden) || title_bar::hidden_now(ctx);
-            if let Err(error) = self.app_install.restart(hidden) {
+            let reverting = crate::appupdate::newer(env!("CARGO_PKG_VERSION"), &self.app_install.progress().version);
+            if let Err(error) = title_bar::check_revert_data(&self.engine, reverting).and_then(|_| self.app_install.restart(hidden)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_confirmed = false;
                 // The app stays open, so a settings restore staged for the reopening is called off too.
@@ -2381,9 +2381,7 @@ impl eframe::App for App {
         }
         // The minimized window only wakes to collect edit results.
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true));
-        if hidden
-            || !ctx.input(|i| i.focused)
-            || self.page != Page::ServerApi
+        if self.page != Page::ServerApi
             || !matches!(self.view, View::Server(_))
             || self.on_client()
             || self.quick_nav.is_some()
@@ -2392,6 +2390,8 @@ impl eframe::App for App {
             || self.dialog.is_some()
         {
             self.plugins.hide();
+        } else if hidden || !ctx.input(|i| i.focused) {
+            self.plugins.cover();
         }
         if hidden || !ctx.input(|i| i.focused) {
             ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::unique("api-key-new")));
@@ -2475,6 +2475,9 @@ impl App {
 
     /// Everything in the window, each frame; apart from eframe so tests can draw the whole app.
     fn draw(&mut self, ui: &mut Ui) {
+        if self.players.ops_scope.is_some() {
+            self.sync_player_ops_scope();
+        }
         let ctx = ui.ctx().clone();
         self.popup_open = egui::Popup::is_any_open(&ctx);
         self.fit_text_size(&ctx);
@@ -3165,7 +3168,9 @@ mod tests {
         let again = armed
             .nodes
             .iter()
-            .find(|node| node.0 == egui::accesskit::Role::Button && !known.contains(&node.1))
+            // A copy already in progress can finish between frames. Its background
+            // action is optional, and never a second confirmation.
+            .find(|node| node.0 == egui::accesskit::Role::Button && node.1 != "Run in background" && !known.contains(&node.1))
             .map(|node| node.1.clone());
         let again = again.filter(|_| app.dialog.is_some());
         if let Some(again) = &again {

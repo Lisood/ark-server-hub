@@ -17,7 +17,8 @@ const CONFLICT: &str = "S3 reported a conflicting or existing object. Check the 
 pub(super) fn check_bucket(error: &str) -> bool {
     error.starts_with(UNCONFIRMED) || error.starts_with(CONFLICT)
 }
-const READ_FAILED: &str = "The backup could not be read completely. Check the local copy.";
+pub(super) const READ_FAILED: &str = "The backup could not be read completely. Check the local copy.";
+pub(super) const LEFTOVER: &str = "S3 could not confirm cleanup. Check the bucket for unfinished uploads.";
 const BAD_ENDPOINT: &str = "Enter an HTTPS origin such as https://storage.example.com:9000, without a path or credentials.";
 
 fn dns_name(name: &str) -> bool {
@@ -507,9 +508,7 @@ fn send_backup(target: &Target<'_>, size: u64, reader: &mut dyn Read, control: &
         }
         // Only abort a known failed upload. Lifecycle expiry covers abrupt exit.
         if target.request("DELETE", &query, &[], None, false).is_err() {
-            return Err(format!(
-                "{error} S3 could not confirm cleanup. Check the bucket for unfinished uploads."
-            ));
+            return Err(format!("{error} {LEFTOVER}"));
         }
         return Err(error);
     }
@@ -545,6 +544,7 @@ fn probe_target(target: &Target<'_>, control: &Control) -> Result<(), String> {
 // result/Contents fields and never turn response text into GUI errors or logs.
 const BAD_LIST: &str = "S3 returned an invalid backup list. Check the destination and try again.";
 const BAD_DOWNLOAD: &str = "The remote backup changed or the download was incomplete. Refresh the list and try again.";
+const INTERRUPTED_DOWNLOAD: &str = "The download stopped before the connection finished. Check the connection and retry.";
 pub(super) type Page = (Vec<(String, u64)>, Option<String>);
 
 fn prefix(settings: &Settings) -> String {
@@ -731,9 +731,9 @@ fn receive(target: &Target<'_>, expected: u64, output: &mut dyn io::Write) -> Re
         let mut left = bytes;
         while left > 0 {
             let n = left.min(buffer.len() as u64) as usize;
-            let read = body.read(&mut buffer[..n]).map_err(|_| BAD_DOWNLOAD)?;
+            let read = body.read(&mut buffer[..n]).map_err(|_| INTERRUPTED_DOWNLOAD)?;
             if read == 0 {
-                return Err(BAD_DOWNLOAD.into());
+                return Err(INTERRUPTED_DOWNLOAD.into());
             }
             // The caller can signal cancellation as Interrupted. write_all would
             // swallow that signal and retry a cancelled job forever.
@@ -749,7 +749,7 @@ fn receive(target: &Target<'_>, expected: u64, output: &mut dyn io::Write) -> Re
             }
             left -= read as u64;
         }
-        if body.read(&mut [0]).map_err(|_| BAD_DOWNLOAD)? != 0 {
+        if body.read(&mut [0]).map_err(|_| INTERRUPTED_DOWNLOAD)? != 0 {
             return Err(BAD_DOWNLOAD.into());
         }
         start += bytes;
@@ -932,6 +932,10 @@ mod tests {
 
     // Each response closes its socket so a failed client request can't keep the fixture alive.
     fn get_fixture(script: Vec<(&'static str, String, Vec<u8>)>, run: impl FnOnce(&mut Target<'_>)) {
+        get_fixture_with_shortfall(script, 0, run);
+    }
+
+    fn get_fixture_with_shortfall(script: Vec<(&'static str, String, Vec<u8>)>, shortfall: usize, run: impl FnOnce(&mut Target<'_>)) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::time::Instant;
@@ -980,7 +984,7 @@ mod tests {
                 write!(
                     socket,
                     "HTTP/1.1 {response}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    data.len()
+                    data.len() + shortfall
                 )
                 .unwrap();
                 socket.write_all(&data).unwrap();
@@ -1023,6 +1027,14 @@ mod tests {
                 assert_eq!(next, (vec![("ark/a.zip".into(), 23)], None));
             },
         );
+    }
+
+    #[test]
+    fn connection_closing_before_the_announced_length_is_an_interrupted_download() {
+        get_fixture_with_shortfall(vec![("/ark/a.zip", "200 OK".into(), b"abc".to_vec())], 1, |target| {
+            target.path = "/ark/a.zip".into();
+            assert_eq!(receive(target, 4, &mut Vec::new()).unwrap_err(), INTERRUPTED_DOWNLOAD);
+        });
     }
 
     #[test]

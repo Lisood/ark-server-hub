@@ -84,8 +84,16 @@ fn settings_at(input: File, original: &str, password: &str, dir: &Path, cancel: 
         return Err(SETTINGS.into());
     }
     publish(dir, original, len, cancel, |output| {
-        crypto::decrypt(&mut Interruptible(input, cancel), output, password)
-            .map_err(|_| "Could not authenticate the settings copy. Check the file and its original recovery password.")?;
+        let mut out = crypto::Sink(&mut *output, false);
+        let result = crypto::decrypt(&mut Interruptible(input, cancel), &mut out, password);
+        let unwritable = out.1;
+        result.map_err(|_| {
+            if unwritable {
+                WRITE
+            } else {
+                "Could not authenticate the settings copy. Check the file and its original recovery password."
+            }
+        })?;
         let size = output.metadata().map_err(|_| WRITE)?.len();
         if size >= config::MAX_SETTINGS {
             return Err(SETTINGS.into());

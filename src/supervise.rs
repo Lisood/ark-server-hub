@@ -1077,6 +1077,8 @@ impl Engine {
             let reattached = created
                 .filter(|_| !guessed && adopted_mode != crate::engine::ApiMode::Unknown)
                 .and_then(|when| self.reattach_review(server, (process.pid(), when), &applied_line, adopted_mode));
+            #[cfg(feature = "desktop")]
+            let plugin_launch = reattached.and_then(|id| self.reattached_loader_start(id));
             #[cfg(target_os = "linux")]
             {
                 let use_cpu = self.config().use_cpu_settings;
@@ -1161,6 +1163,10 @@ impl Engine {
                 entry.run_generation += 1;
                 entry.api_mode = adopted_mode;
                 entry.review_attempt = reattached;
+                #[cfg(feature = "desktop")]
+                {
+                    entry.plugin_launch = plugin_launch;
+                }
                 entry.api_watch = Default::default();
                 entry.api_warning = None;
                 let up = ready || length == 0 || !run_binds.rcon_enabled;
@@ -1283,7 +1289,17 @@ impl Engine {
             return;
         }
         let samples = if sampling { self.history_samples() } else { Vec::new() };
-        self.history.record(Utc::now().timestamp(), &samples);
+        self.write_history(&samples);
+    }
+
+    pub(crate) fn write_history(&self, samples: &[(String, crate::history::Sample)]) {
+        if !self.history.kept() {
+            return;
+        }
+        self.history.record_configured(Utc::now().timestamp(), samples, || {
+            let configured: std::collections::HashSet<_> = self.config().servers.iter().map(|s| s.endpoint.clone()).collect();
+            move |endpoint| configured.contains(endpoint)
+        });
     }
 
     /// Servers with a game process, by their permanent id. One with no id has only its place in the list, which

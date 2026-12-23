@@ -1065,6 +1065,7 @@ impl HostApi<'_> {
                             &session.profile_id,
                             file_name,
                             &base,
+                            None,
                             ParsedIniBody::WholeFile(text),
                             false,
                             caller,

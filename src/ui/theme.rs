@@ -212,6 +212,10 @@ pub fn focus_ring(ctx: &egui::Context) {
 /// What a screen reader says for a widget whose text also holds an icon's private code point.
 pub fn spoken(response: Response, text: &str) -> Response {
     response.ctx.accesskit_node_builder(response.id, |node| {
+        // A bare area that takes clicks has no role of its own.
+        if node.role() == Role::Unknown && response.sense.senses_click() {
+            node.set_role(Role::Button);
+        }
         // A label is named by its value.
         if node.role() == Role::Label {
             node.set_value(text);
@@ -978,7 +982,7 @@ pub fn danger_twice(ui: &mut Ui, key: impl std::hash::Hash + std::fmt::Debug, en
     twice(ui, key, again, |ui| danger(ui, text).clicked())
 }
 
-fn twice(ui: &mut Ui, key: impl std::hash::Hash + std::fmt::Debug, again: &str, first: impl FnOnce(&mut Ui) -> bool) -> bool {
+pub fn twice(ui: &mut Ui, key: impl std::hash::Hash + std::fmt::Debug, again: &str, first: impl FnOnce(&mut Ui) -> bool) -> bool {
     // Only one question can be pending. It expires when its button leaves the
     // screen, so reopening a dialog cannot inherit the previous confirmation.
     let pending = egui::Id::unique("pending-second-click");
@@ -1120,27 +1124,31 @@ pub fn banner(ui: &mut Ui, colour: Color32, text: &str, action: Option<&str>) ->
             // Room is kept for the button, so a long message wraps instead of pushing it away.
             let room = if action.is_some() { 150.0 } else { 0.0 };
             let width = (ui.available_width() - room).max(120.0);
-            let row = ui.spacing().interact_size.y;
-            let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
-            ui.allocate_ui_with_layout(Vec2::new(width, row), layout, |ui| {
-                let mark = if colour == BAD {
-                    icon::ERROR
-                } else if colour == WARN {
-                    icon::WARNING
-                } else {
-                    icon::INFO
-                };
-                // Keep the message selectable without exposing a glyph in its text runs.
-                let (slot, _) = ui.allocate_exact_size(Vec2::splat(scale::BODY), Sense::hover());
-                ui.painter().text(
-                    slot.center(),
-                    egui::Align2::CENTER_CENTER,
-                    mark,
-                    FontId::proportional(scale::BODY),
-                    colour,
-                );
-                ui.add(egui::Label::new(RichText::new(text).color(colour)).wrap());
-            });
+            let mark = if colour == BAD {
+                icon::ERROR
+            } else if colour == WARN {
+                icon::WARNING
+            } else {
+                icon::INFO
+            };
+            // Measured first, so the mark keeps a column of its own beside the first line.
+            let font = FontId::proportional(scale::BODY);
+            let lead = scale::BODY + ui.spacing().item_spacing.x;
+            let message = wrapped(ui, text, font.clone(), colour, width - lead);
+            let height = message.size().y.max(ui.spacing().interact_size.y);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(lead + message.size().x, height), Sense::hover());
+            let top = rect.center().y - message.size().y / 2.0;
+            let line = ui.text_style_height(&TextStyle::Body);
+            // Keep the message selectable without exposing a glyph in its text runs.
+            ui.painter().text(
+                egui::pos2(rect.left() + scale::BODY / 2.0, top + line / 2.0),
+                egui::Align2::CENTER_CENTER,
+                mark,
+                font,
+                colour,
+            );
+            let area = egui::Rect::from_min_size(egui::pos2(rect.left() + lead, top), message.size());
+            ui.new_child(egui::UiBuilder::new().max_rect(area)).label(message);
             if let Some(label) = action {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     pressed = ui.button(label).clicked();
@@ -1339,6 +1347,168 @@ pub fn field(ui: &mut Ui, label: &str, help: &str, add: impl FnOnce(&mut Ui)) {
     }
     add(ui);
     ui.end_row();
+}
+
+/// Escape pressed for this page or window. A pop-up over it takes the key first.
+pub fn escaped(ctx: &egui::Context) -> bool {
+    let alone = ctx.memory(|memory| memory.top_modal_layer().is_none());
+    alone && !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// The least room text keeps beside its controls. With less, the controls go underneath.
+const ROW_TEXT: f32 = 170.0;
+
+/// Text on the left and controls on the right, both centred on the row, or stacked when it's too narrow.
+/// `controls` is how wide they are, `mark` the room before the text, and `lines` the text with the gap over each.
+fn text_and_controls<R>(
+    ui: &mut Ui,
+    mark: f32,
+    controls: f32,
+    lines: impl FnOnce(&Ui, f32) -> Vec<std::sync::Arc<egui::Galley>>,
+    spoken_title: bool,
+    pad: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (egui::Rect, egui::InnerResponse<R>) {
+    #[cfg(test)]
+    crate::hang::drawing::row();
+    const GAP: f32 = 3.0;
+    let whole = ui.available_width();
+    let beside = whole - mark - controls - 16.0;
+    let stacked = beside < ROW_TEXT;
+    let room = if stacked { whole - mark } else { beside };
+    let lines = lines(ui, room.max(40.0));
+    let text = lines.iter().map(|line| line.size().y).sum::<f32>() + GAP * lines.len().saturating_sub(1) as f32;
+    let first = text.max(mark.min(40.0)).max(BUTTON_HEIGHT);
+    let height = pad * 2.0 + first + if stacked { BUTTON_HEIGHT + 8.0 } else { 0.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(whole, height), Sense::hover());
+    let top = rect.top() + pad;
+    let area = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + mark, top + (first - text) / 2.0),
+        Vec2::new(room.max(40.0), text),
+    );
+    let mut inside = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(area)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    inside.spacing_mut().item_spacing.y = GAP;
+    inside.style_mut().interaction.selectable_labels = false;
+    for (i, line) in lines.into_iter().enumerate() {
+        if i == 0 && !spoken_title {
+            // The control beside it says this name already.
+            let (at, _) = inside.allocate_exact_size(line.size(), Sense::hover());
+            inside.painter().galley(at.min, line, TEXT);
+        } else {
+            inside.label(line);
+        }
+    }
+    let side = if stacked {
+        egui::Rect::from_min_size(egui::pos2(rect.left(), top + first + 8.0), Vec2::new(whole, BUTTON_HEIGHT))
+    } else {
+        egui::Rect::from_min_size(egui::pos2(rect.right() - controls, top), Vec2::new(controls, first))
+    };
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(side).layout(layout));
+    let inner = add(&mut right);
+    let text = egui::Rect::from_min_size(area.min, Vec2::new(area.width(), text));
+    (
+        egui::Rect::from_min_size(rect.min + egui::vec2(0.0, pad), Vec2::new(40.0, first)),
+        egui::InnerResponse::new(inner, ui.interact(text, right.scope_id().with("text"), Sense::hover())),
+    )
+}
+
+fn wrapped(ui: &Ui, text: &str, font: FontId, colour: Color32, room: f32) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout(text.to_owned(), font, colour, room)
+}
+
+fn row_lines(ui: &Ui, title: &str, notes: &[(Color32, &str)], room: f32) -> Vec<std::sync::Arc<egui::Galley>> {
+    let small = FontId::proportional(scale::SMALL);
+    std::iter::once(wrapped(ui, title, FontId::proportional(scale::BODY), TEXT, room))
+        .chain(notes.iter().map(|(colour, note)| wrapped(ui, note, small.clone(), *colour, room)))
+        .collect()
+}
+
+/// One row of a settings card: what it is and what that means on the left, its control on the right.
+pub fn option_row<R>(ui: &mut Ui, title: &str, notes: &[(Color32, &str)], controls: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    text_and_controls(ui, 0.0, controls, |ui, room| row_lines(ui, title, notes, room), true, 6.0, add)
+        .1
+        .inner
+}
+
+/// The same with an on or off switch. Clicking the text works too.
+pub fn option_switch(ui: &mut Ui, enabled: bool, on: &mut bool, title: &str, notes: &[(Color32, &str)]) -> Response {
+    let (_, shown) = text_and_controls(
+        ui,
+        0.0,
+        SWITCH.x,
+        |ui, room| row_lines(ui, title, notes, room),
+        false,
+        6.0,
+        |ui| ui.add_enabled_ui(enabled, |ui| switch(ui, on, title)).inner,
+    );
+    let mut response = shown.inner;
+    // Not focusable, so the keyboard stops once at each row.
+    let text = ui.interact(shown.response.rect, response.id.with("text"), Sense::CLICK);
+    if enabled && text.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response
+}
+
+/// The top of a card about one thing: its badge, name, status and a line on it, with its controls on the right.
+/// Returns where the text is, for a caller that opens something from it.
+pub fn item_head(
+    ui: &mut Ui,
+    badge: impl FnOnce(&egui::Painter, egui::Rect),
+    title: &str,
+    status: Option<(&str, Color32)>,
+    notes: &[(Color32, &str)],
+    controls: f32,
+    add: impl FnOnce(&mut Ui),
+) -> egui::Rect {
+    const BADGE: f32 = 40.0;
+    let lead = FontId::new(scale::LEAD, semibold());
+    let mut title_size = Vec2::ZERO;
+    let (mark, shown) = text_and_controls(
+        ui,
+        BADGE + 12.0,
+        controls,
+        |ui, room| {
+            let small = FontId::proportional(scale::SMALL);
+            let beside = status.map_or(0.0, |(text, colour)| wrapped(ui, text, small.clone(), colour, room).size().x + 26.0);
+            let mut lines = vec![wrapped(ui, title, lead, TEXT, (room - beside).max(60.0))];
+            title_size = lines[0].size();
+            lines.extend(notes.iter().map(|(colour, note)| wrapped(ui, note, small.clone(), *colour, room)));
+            lines
+        },
+        true,
+        0.0,
+        add,
+    );
+    let mark = egui::Rect::from_center_size(mark.center(), Vec2::splat(BADGE));
+    badge(ui.painter(), mark);
+    let text = shown.response.rect;
+    if let Some((status, colour)) = status {
+        let at = egui::Rect::from_min_size(
+            egui::pos2(text.left() + title_size.x + 10.0, text.top() + title_size.y / 2.0 - 11.0),
+            Vec2::new((text.right() - text.left() - title_size.x).max(1.0), 22.0),
+        );
+        pill(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), status, colour);
+    }
+    egui::Rect::from_min_max(mark.min, text.max.max(mark.max))
+}
+
+/// An icon on a soft accent square, the size and shape of a name badge.
+pub fn paint_mark(painter: &egui::Painter, rect: egui::Rect, mark: &str, bright: bool) {
+    painter.rect_filled(rect, rect.width() * 0.18, if bright { ACCENT_SOFT } else { HOVER });
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        mark,
+        FontId::proportional(rect.width() * 0.45),
+        if bright { ACCENT } else { MUTED },
+    );
 }
 
 pub fn form(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
@@ -2056,6 +2226,23 @@ pub fn duration_text(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reg_1222_n4_a_named_area_that_takes_clicks_is_a_button() {
+        let ctx = egui::Context::default();
+        let drawn = crate::ui::tests::draw_headless(&ctx, Vec2::new(400.0, 300.0), Vec::new(), &mut |ui| {
+            let area = |y: f32| egui::Rect::from_min_size(egui::pos2(10.0, y), Vec2::splat(20.0));
+            spoken(ui.interact(area(100.0), egui::Id::unique("row"), Sense::click()), "Open ArkAPI");
+            spoken(ui.interact(area(150.0), egui::Id::unique("mark"), Sense::hover()), "A mark");
+            spoken(ui.checkbox(&mut true, ""), "A tick");
+            spoken(ui.label("x"), "A label");
+        });
+        let role = |name: &str| drawn.named(name).map(|node| node.0);
+        assert_eq!(role("Open ArkAPI"), Some(Role::Button));
+        assert_eq!(role("A mark"), Some(Role::Unknown));
+        assert_eq!(role("A tick"), Some(Role::CheckBox));
+        assert!(drawn.nodes.iter().any(|node| node.0 == Role::Label));
+    }
 
     #[test]
     fn every_ui_icon_has_a_glyph() {

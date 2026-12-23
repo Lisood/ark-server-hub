@@ -5,7 +5,9 @@ use crate::{
     engine::{Engine, Live, State},
     supervise,
 };
-use chrono::{Days, TimeZone, Timelike};
+#[cfg(test)]
+use chrono::Timelike;
+use chrono::{Days, TimeZone};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -195,7 +197,7 @@ impl Timers {
                 .timed_due
                 .filter(|(_, hours)| running && *hours == server.restart_every_hours.min(TIMED_HOURS_MOST))
                 .map(|(due, _)| at(due)),
-            backup: live.next_backup.map(at),
+            backup: live.next_backup.filter(|_| running).map(at),
             settings: live.next_settings_backup.map(at),
             dinos: live.next_dino_wipe.filter(|_| running).map(at),
             check: live
@@ -271,10 +273,11 @@ impl Forecast {
         } else if s.restart_enabled {
             let times = restart_offsets(s);
             let mut wipe = schedule::wipe_that_will_run(s.next_wipe.as_deref(), true, s.restart_days);
-            if let Some(due) = timers.waiting.filter(|due| *due < until) {
-                self.add(Action::Restart, now, due.max(now), "Scheduled restart waiting for its turn");
-                if wipe == Some(due.date_naive()) {
-                    self.add(Action::Wipe, due.max(now), due.max(now), "Conditional on the waiting restart");
+            if let Some(due) = timers.waiting.filter(|due| (*due).max(now) < until) {
+                let clamped = due.max(now);
+                self.add(Action::Restart, now, clamped, "Scheduled restart waiting for its turn");
+                if wipe == Some(clamped.date_naive()) {
+                    self.add(Action::Wipe, clamped, clamped, "Conditional on the waiting restart");
                     wipe = None;
                 }
             }
@@ -282,14 +285,19 @@ impl Forecast {
             let handled = timers.handled.filter(|t| *t < now.timestamp() + 86_400);
             while let Some(due) = next.filter(|at| *at < until && !self.truncated) {
                 let start = schedule::countdown_start(due, countdown);
-                if due >= now && handled.is_none_or(|done| due.timestamp() > done) && timers.started.is_none_or(|began| began <= start) {
+                if due >= now
+                    && timers.waiting != Some(due)
+                    && handled.is_none_or(|done| due.timestamp() > done)
+                    && timers.started.is_none_or(|began| began <= start)
+                {
                     self.add(Action::Restart, start.max(now), due, "Scheduled countdown to restart if running");
                     if wipe == Some(due.date_naive()) {
                         self.add(Action::Wipe, due, due, "Only if this scheduled restart runs");
                         wipe = None;
                     }
                 }
-                next = schedule::next_restart_at(due.max(now), &times, s.restart_days, 0);
+                let cursor = due.max(now);
+                next = schedule::next_restart_at(cursor, &times, s.restart_days, 0).filter(|at| *at > cursor);
             }
         }
         if s.restart_every_hours > 0 {
@@ -393,12 +401,7 @@ impl Forecast {
     }
 
     fn profiles(&mut self, s: &Server, now: At, until: At) {
-        if let Some(expiry) = s
-            .dynamic_override_until
-            .filter(|_| dynamic::override_profile(s, now).is_some())
-            .and_then(|ts| Local.timestamp_opt(ts, 0).single())
-            .filter(|at| *at < until)
-        {
+        if let Some(expiry) = active_override_expiry(s, now, until) {
             self.add(Action::Profile, expiry, expiry, "Temporary override expires, schedule resumes");
         }
         for (a, b) in dynamic::overlaps(s, now) {
@@ -407,7 +410,7 @@ impl Forecast {
                 format!("Possible overlap within 14 days: {a} and {b}. The calendar shows the winning profile."),
             );
         }
-        let mut at = now.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(now);
+        let mut at = now;
         while at < until && !self.truncated {
             let next = dynamic::next_change(s, at);
             if let Some(name) = dynamic::active_names(s, at).first() {
@@ -426,29 +429,59 @@ impl Forecast {
     }
 
     fn finish(&mut self) {
+        #[derive(PartialEq, Eq, Hash)]
+        enum InstallKey<'a> {
+            Install(&'a str),
+            Target(usize),
+        }
+
         self.rows.sort_by_key(|row| (row.start, row.action != Action::Restart));
-        let mut latest = HashMap::<&str, usize>::new();
+        let mut latest = HashMap::<InstallKey<'_>, usize>::new();
         for i in 0..self.rows.len() {
-            let row = &self.rows[i];
-            if !matches!(row.action, Action::Restart | Action::Command | Action::Message) {
+            let (action, target_idx, start, end) = (self.rows[i].action, self.rows[i].target, self.rows[i].start, self.rows[i].end);
+            if !matches!(
+                action,
+                Action::Restart | Action::Command | Action::Message | Action::Dinos | Action::Backup
+            ) {
                 continue;
             }
-            let target = &self.targets[row.target];
-            let key = if target.install.is_empty() {
-                &target.endpoint
+            let target = &self.targets[target_idx];
+            let key = if !target.install.is_empty() {
+                InstallKey::Install(&target.install)
+            } else if !target.endpoint.is_empty() {
+                InstallKey::Install(&target.endpoint)
             } else {
-                &target.install
+                InstallKey::Target(target_idx)
             };
-            let previous = latest.get(key.as_str()).copied();
-            if row.action == Action::Restart && previous.is_none_or(|j| self.rows[j].end <= row.end) {
+            let previous = latest.get(&key).copied();
+            if action == Action::Restart && previous.is_none_or(|j| self.rows[j].end <= end) {
                 latest.insert(key, i);
             }
-            if let Some(j) = previous.filter(|j| self.rows[*j].end >= row.start) {
+            if let Some(j) = previous.filter(|j| self.rows[*j].end >= start) {
                 self.rows[i].conflict = true;
                 self.rows[j].conflict = true;
             }
         }
     }
+}
+
+fn active_override_expiry(s: &Server, now: At, until: At) -> Option<At> {
+    let profile = dynamic::override_profile(s, now)?;
+    let expiry = s
+        .dynamic_override_until
+        .and_then(|ts| Local.timestamp_opt(ts, 0).single())
+        .filter(|at| *at > now && *at < until)?;
+    if dynamic::active_names(s, now).first() != Some(&profile.name) {
+        return None;
+    }
+    if profile.kind == dynamic::KIND_ONE_OFF
+        && profile.delete_when_done
+        && !profile.paused
+        && dynamic::next_window(profile, now).is_some_and(|(_, stop)| stop <= expiry.naive_local())
+    {
+        return None;
+    }
+    Some(expiry)
 }
 
 fn forecast(engine: &Engine) -> Forecast {
@@ -1467,6 +1500,62 @@ mod tests {
     }
 
     #[test]
+    fn workload_5000_occurrences_keeps_exact_paging_and_filtered_totals() {
+        use crate::ui::tests::{draw_headless, test_app, TALL};
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut app = test_app(&ctx);
+        let base = midnight(Local::now().date_naive()).unwrap() + TimeDelta::hours(1);
+        let mut forecast = Forecast::default();
+        for i in 0..12 {
+            forecast.targets.push(Target {
+                endpoint: format!("e{i}"),
+                label: format!("Server {i:02}"),
+                map: "TheIsland_WP".into(),
+                cluster: format!("Group {}", i % 2),
+                install: format!("install{i}"),
+            });
+        }
+        for i in (0..5000).rev() {
+            let start = base + TimeDelta::minutes(i);
+            forecast.rows.push(Row {
+                target: (i % 12) as usize,
+                start,
+                end: start + TimeDelta::minutes(5),
+                action: Action::Restart,
+                detail: "Scheduled restart".into(),
+                conflict: false,
+            });
+        }
+        let started = Instant::now();
+        forecast.finish();
+        let elapsed = started.elapsed();
+        let result = Arc::new(forecast);
+        let mut draw = |cluster: &str, expected: &str| {
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::unique("host-calendar"),
+                    Calendar {
+                        cluster: cluster.into(),
+                        last: Some(Instant::now()),
+                        result: result.clone(),
+                        ..Default::default()
+                    },
+                )
+            });
+            let start = Instant::now();
+            let view = draw_headless(&ctx, TALL, vec![], &mut |ui| show(&mut app, ui, 0));
+            let time = start.elapsed();
+            assert!(view.text.contains(expected), "expected {expected}");
+            time
+        };
+        let cold = draw("", "Showing 1 to 50 of 5000");
+        let cached = draw("", "Page 1 of 100");
+        let filtered = draw("Group 1", "Showing 1 to 50 of 2500");
+        eprintln!("5,000 occurrences: sort and conflicts {elapsed:?}, first draw {cold:?}, cached {cached:?}, filtered {filtered:?}");
+    }
+
+    #[test]
     fn planner_calendar_renders_horizon_groups_wipes_narrow_paging_and_edit_navigation() {
         use crate::ui::tests::{click_named, draw_headless, test_app, TALL};
         let ctx = egui::Context::default();
@@ -1571,5 +1660,157 @@ mod tests {
 
         click_named(&ctx, TALL, "Edit World wipe for The Island PvE", &mut |ui| show(&mut app, ui, 0));
         assert!(app.page == Page::Schedule && app.tab == 1, "Edit World wipe should open Wipes tab");
+    }
+
+    #[test]
+    fn missed_wipe_slot_advances_to_next_remaining_restart_and_waiting_uses_stop_day() {
+        let now = Local.with_ymd_and_hms(2028, 2, 29, 1, 55, 0).earliest().unwrap();
+        let s = Server {
+            restart_enabled: true,
+            auto_times: false,
+            restart_days: schedule::ALL_DAYS,
+            manual_times: vec!["02:00".into(), "14:00".into()],
+            next_wipe: Some("2028-02-29".into()),
+            ..Default::default()
+        };
+        let mut fresh = Forecast::default();
+        fresh.project(
+            &s,
+            Timers {
+                started: Some(Local.with_ymd_and_hms(2028, 2, 29, 1, 52, 0).earliest().unwrap()),
+                ..Default::default()
+            },
+            now,
+            10,
+            None,
+        );
+        let wipe = fresh.rows.iter().find(|r| r.action == Action::Wipe).unwrap();
+        assert_eq!(wipe.start.hour(), 14);
+        assert_eq!(wipe.start.day(), 29);
+
+        // Waiting restart scheduled yesterday evening that runs after midnight wipes today, not yesterday.
+        let after_midnight = Local.with_ymd_and_hms(2028, 3, 1, 0, 5, 0).earliest().unwrap();
+        let yesterday_due = Local.with_ymd_and_hms(2028, 2, 29, 23, 55, 0).earliest().unwrap();
+        let mut delayed = Forecast::default();
+        delayed.project(
+            &s,
+            Timers {
+                waiting: Some(yesterday_due),
+                ..Default::default()
+            },
+            after_midnight,
+            10,
+            None,
+        );
+        assert!(delayed.rows.iter().all(|r| r.action != Action::Wipe));
+
+        let mut wipe_today = s.clone();
+        wipe_today.next_wipe = Some("2028-03-01".into());
+        let mut carried = Forecast::default();
+        carried.project(
+            &wipe_today,
+            Timers {
+                waiting: Some(yesterday_due),
+                ..Default::default()
+            },
+            after_midnight,
+            10,
+            None,
+        );
+        let wipe = carried.rows.iter().find(|r| r.action == Action::Wipe).unwrap();
+        assert_eq!(wipe.start, after_midnight);
+        assert_eq!(carried.rows.iter().filter(|r| r.action == Action::Wipe).count(), 1);
+    }
+
+    #[test]
+    fn finished_override_is_suppressed_and_unconfigured_servers_do_not_falsely_conflict() {
+        let now = Local.with_ymd_and_hms(2027, 1, 9, 12, 0, 0).earliest().unwrap();
+        let finished = DynamicProfile {
+            name: "DoneOnce".into(),
+            kind: dynamic::KIND_ONE_OFF,
+            delete_when_done: true,
+            start_date: "2027-01-09".into(),
+            end_date: "2027-01-09".into(),
+            from: "10:00".into(),
+            to: "11:00".into(),
+            ..Default::default()
+        };
+        let s = Server {
+            dynamic_enabled: true,
+            dynamic_profiles: vec![finished],
+            dynamic_override: "DoneOnce".into(),
+            dynamic_override_until: Some((now + TimeDelta::hours(2)).timestamp()),
+            ..Default::default()
+        };
+        let mut all = Forecast::default();
+        all.project(&s, Timers::default(), now, 10, None);
+        assert!(all.rows.iter().all(|r| !r.detail.contains("Temporary override expires")));
+
+        // Two unconfigured servers with empty folder and empty endpoint must not collide.
+        let unconfigured = Server {
+            restart_enabled: true,
+            auto_times: false,
+            restart_days: schedule::ALL_DAYS,
+            manual_times: vec!["04:00".into()],
+            ..Default::default()
+        };
+        let mut separate = Forecast::default();
+        separate.project(&unconfigured, Timers::default(), now, 10, None);
+        separate.project(&unconfigured, Timers::default(), now, 10, None);
+        separate.finish();
+        assert!(separate.rows.iter().all(|r| !r.conflict));
+
+        // A dino wipe or backup overlapping a restart on a shared install is flagged as a conflict.
+        let shared = Server {
+            folder: "C:/Shared".into(),
+            dino_wipe: true,
+            dino_wipe_minutes: 1440,
+            ..unconfigured
+        };
+        let mut overlapping = Forecast::default();
+        let overlap_at = Local.with_ymd_and_hms(2027, 1, 10, 3, 55, 0).earliest().unwrap();
+        overlapping.project(&shared, Timers::default(), now, 10, None);
+        overlapping.project(
+            &Server {
+                restart_enabled: false,
+                ..shared
+            },
+            Timers {
+                dinos: Some(overlap_at),
+                backup: Some(overlap_at),
+                ..Default::default()
+            },
+            now,
+            10,
+            None,
+        );
+        overlapping.finish();
+        assert!(overlapping.rows.iter().any(|r| r.action == Action::Dinos && r.conflict));
+        assert!(overlapping.rows.iter().any(|r| r.action == Action::Backup && r.conflict));
+    }
+
+    #[test]
+    fn planner_forecast_is_read_only_and_never_schedules_extra_jobs() {
+        let server = Server {
+            endpoint: "alpha".into(),
+            restart_enabled: true,
+            auto_times: false,
+            restart_days: schedule::ALL_DAYS,
+            manual_times: vec!["03:00".into()],
+            ..Default::default()
+        };
+        let engine = Engine::new(
+            crate::config::Config {
+                servers: vec![server],
+                no_save: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let first = forecast(&engine);
+        let second = forecast(&engine);
+        assert_eq!(first.rows.len(), second.rows.len());
+        assert!(engine.live()[0].next_restart.is_none());
+        assert!(engine.live()[0].restart_wanted.is_none());
     }
 }

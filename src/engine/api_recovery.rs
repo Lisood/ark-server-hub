@@ -6,8 +6,8 @@ use std::time::SystemTime;
 const OBSERVE: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_secs(5);
 const MARKER: &[u8] = b"ArkAPI cache recovery attempted\n";
-const WARNING: &str = "ArkAPI keeps failing to download a cache for this game build and has no verified local copy. Stop the server to start once without ArkAPI from Server plugins.";
-const CHANGED: &str = "The profile or its start changed. Check Server plugins before trying again.";
+const WARNING: &str = "ArkAPI keeps failing to download a cache for this game build and has no verified local copy. Stop the server, then use Start once without plugins in Server plugins, ArkAPI tab.";
+const CHANGED: &str = "The server's settings or its start changed. Check Server plugins, ArkAPI tab, before trying again.";
 
 fn layout(server: &Server) -> Result<(), String> {
     if !cfg!(windows) || server.folder.trim().is_empty() || !server.server_exe().is_file() {
@@ -15,7 +15,7 @@ fn layout(server: &Server) -> Result<(), String> {
     }
     match fs::symlink_metadata(server.win64().join("Version.dll")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err("Cannot bypass ArkAPI. Version.dll may load it even on a direct start. Check the Win64 folder.".into()),
+        _ => Err("Can't start without plugins, as Version.dll in the server's Win64 folder may load them anyway. See Server plugins, ArkAPI tab.".into()),
     }
 }
 

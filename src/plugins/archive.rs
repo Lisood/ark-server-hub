@@ -56,7 +56,7 @@ pub(super) fn dll_layout(path: &str) -> Result<(String, String)> {
     if !prefix.is_empty() {
         let base = prefix
             .strip_suffix(&format!("{name}/"))
-            .ok_or("The plugin DLL and wrapper folder must match.")?;
+            .ok_or("The plugin's DLL must be at the top of the ZIP, or in a folder with the same name as the DLL.")?;
         if ![
             "",
             "Plugins/",
@@ -68,7 +68,7 @@ pub(super) fn dll_layout(path: &str) -> Result<(String, String)> {
         .iter()
         .any(|allowed| base.eq_ignore_ascii_case(allowed))
         {
-            return Err("Use one matching plugin folder, optionally under ArkApi/Plugins.".into());
+            return Err("The plugin's folder must be at the top of the ZIP, or under ArkApi/Plugins.".into());
         }
     }
     Ok((name.into(), prefix.into()))
@@ -130,13 +130,17 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
         }
         total += entry.size();
         let lower = path.to_ascii_lowercase();
+        if matches!(lower.rsplit('/').next(), Some("asaapiloader.exe" | "asaapi.dll")) {
+            return Err("This ZIP is ArkAPI itself, not a plugin. Install or update it on the ArkAPI tab instead.".into());
+        }
         if lower.ends_with(".dll") {
             if dll.is_some() {
-                return Err("Expected one plugin DLL. Separate packages and library bundles require manual review.".into());
+                return Err("This ZIP holds more than one DLL, and the Hub adds one plugin at a time. If it is a bundle, make a ZIP of each plugin's folder and add those.".into());
             }
             let (name, prefix) = dll_layout(&path)?;
-            dll = Some((name, path.clone(), prefix));
+            dll = Some((name, path.clone(), prefix, (entry.crc32(), entry.size())));
         } else if lower.rsplit('/').next() != Some("license")
+            && !lower.ends_with(".dll.arkapi")
             && (!matches!(
                 lower.rsplit('.').next(),
                 Some(
@@ -160,7 +164,7 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
             ) || lower.ends_with("offsetcrash.json"))
         {
             return Err(format!(
-                "Unsupported plugin package file {path}. Remove installers, scripts, databases and crash markers."
+                "This ZIP holds {path}, which the Hub won't put in a plugin folder. Check that you chose the plugin itself, not a tool or installer for it."
             ));
         }
     }
@@ -172,9 +176,11 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
             return Err("Not enough space for the expanded package and plugin candidate.".into());
         }
     }
-    let (name, dll, prefix) = dll.ok_or("The package is missing its plugin DLL.")?;
+    let (name, dll, prefix, dll_sum) =
+        dll.ok_or("This ZIP has no plugin DLL in it. If you downloaded source code, get the release ZIP from the publisher instead.")?;
     let mut files = Vec::new();
     let mut plugin = Plugin::default();
+    let mut changelog: Option<(usize, Changelog)> = None;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(err)?;
         let path = entry.name().map_err(err)?.replace('\\', "/");
@@ -193,8 +199,18 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
         if developer_lib && !rel.eq_ignore_ascii_case(&format!("ONLY FOR DEVELOPERS/{name}.lib")) {
             return Err(format!("Unsupported library in plugin package: {rel}"));
         }
+        // Many publishers add a second copy of the DLL, which ArkAPI swaps in while a server runs.
+        // The Hub installs the DLL itself, and refuses to start a server with that copy left waiting.
+        let reload_copy = rel.to_ascii_lowercase().ends_with(".dll.arkapi");
+        if reload_copy && (!rel.eq_ignore_ascii_case(&format!("{name}.dll.ArkApi")) || (entry.crc32(), entry.size()) != dll_sum) {
+            return Err(format!(
+                "{rel} in this ZIP isn't a copy of {name}.dll, so the Hub can't tell which one to install. Ask the publisher which to use."
+            ));
+        }
+        let not_installed = developer_lib || reload_copy;
         let is_info = rel.eq_ignore_ascii_case("PluginInfo.json");
-        let is_config = settings(rel);
+        let is_config = listed_settings(rel);
+        let changelog_match = changelog_rank(rel);
         let limit = if is_info {
             MAX_META
         } else if is_config {
@@ -205,7 +221,7 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
         if entry.size() > limit {
             return Err(format!("{rel} exceeds the {limit} byte limit."));
         }
-        let mut output: Box<dyn Write> = if let Some(dir) = dest.filter(|_| !developer_lib) {
+        let mut output: Box<dyn Write> = if let Some(dir) = dest.filter(|_| !not_installed) {
             let target = dir.join(rel);
             check_path(dir, &target)?;
             fs::create_dir_all(target.parent().unwrap()).map_err(err)?;
@@ -217,6 +233,8 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
             (1 << 20) + 26
         } else if is_info || is_config {
             limit
+        } else if changelog_match.is_some() {
+            MAX_CHANGELOG + 1
         } else {
             0
         };
@@ -229,7 +247,7 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
         if copied != expected_len {
             return Err("Incomplete ZIP entry.".into());
         }
-        if developer_lib {
+        if not_installed {
             continue;
         }
         if path == dll {
@@ -237,12 +255,27 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
         } else if is_info {
             metadata::parse(&head, &mut plugin)?
         } else if is_config {
-            metadata::check_config(rel, &crate::ini::decode_checked(&head).map_err(err)?)?
+            metadata::check_config(rel, &crate::ini::decode_checked(&head).map_err(err)?)
+                .map_err(|e| format!("The settings file {rel} in this ZIP has a mistake, so the plugin may not start. Ask the publisher for a corrected ZIP. {e}"))?
+        } else if let Some(rank) = changelog_match {
+            if changelog.as_ref().is_none_or(|(best, _)| rank < *best) {
+                let oversize = expected_len > MAX_CHANGELOG;
+                let slice = if head.len() as u64 > MAX_CHANGELOG {
+                    &head[..MAX_CHANGELOG as usize]
+                } else {
+                    &head
+                };
+                if let Some(parsed) = decode_changelog(rel, slice, oversize) {
+                    changelog = Some((rank, parsed));
+                }
+            }
         }
         files.push(rel.to_owned());
     }
     if plugin.version.is_empty() {
-        return Err("Missing PluginInfo.json.".into());
+        return Err(
+            "This ZIP has no PluginInfo.json, so the Hub can't tell which version it is. Ask the publisher for a complete ZIP.".into(),
+        );
     }
     drop(archive);
     if expected.is_some() {
@@ -253,6 +286,7 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
     }
     files.sort();
     Ok(Package {
+        schema: crate::plugin_schema::lookup(&name, &plugin.full_name, &plugin.version, "config.json"),
         name,
         version: plugin.version,
         sha256,
@@ -260,5 +294,6 @@ pub(super) fn unpack(path: &Path, dest: Option<&Path>, expected: Option<&str>) -
         dependencies: plugin.dependencies,
         files,
         size: total,
+        changelog: changelog.map(|(_, parsed)| parsed),
     })
 }

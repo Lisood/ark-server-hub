@@ -221,7 +221,7 @@ impl App {
             }
             State::Stopped => {
                 if menu_item_if(ui, known, "Start", LOOKING) {
-                    self.start_server(index);
+                    self.request_start_server(index);
                 }
                 if menu_item_if(ui, known, "Update", LOOKING) {
                     self.engine.update(index, false);

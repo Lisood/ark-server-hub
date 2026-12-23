@@ -491,7 +491,7 @@ fn an_unreadable_shared_draft_file_is_left_intact() {
     let session = session(&stub, &dir);
     wait_for(&session, "live", |v| v.machine.conn.is_live());
     session.send(Command::PersistDrafts);
-    wait_for(&session, "draft warning", |v| v.draft_write_failed);
+    wait_for(&session, "draft warning", |v| v.draft_write_failed && v.draft_read_failed);
     assert_eq!(std::fs::read(&path).unwrap(), b"{");
     std::fs::remove_file(&path).unwrap();
     session.send(Command::PersistDrafts);
@@ -506,12 +506,14 @@ fn private_ini_drafts_never_persist_either_copy() {
     let private = "[Settings]\r;ServerAdminPassword=private-value";
     for (base, value) in [(private, "Port=1"), ("Port=1", private)] {
         assert!(view.set_ini_draft("one", "Game.ini", "r1", base, value));
+        assert!(view.ini_storage("one", "Game.ini").unwrap().contains("Memory only"));
         assert!(!view.drafts.is_empty());
         store_drafts(&dir.0, "stub-host", &view.drafts).unwrap();
         assert!(!std::fs::read_to_string(dir.0.join(DRAFTS_FILE)).unwrap().contains("private-value"));
         view.drafts.clear();
     }
     assert!(view.set_ini_draft("one", "Game.ini", "r1", "Port=1", "Port=2"));
+    assert_eq!(view.ini_storage("one", "Game.ini"), Some("Saving draft on this PC"));
     store_drafts(&dir.0, "stub-host", &view.drafts).unwrap();
     assert_eq!(load_drafts(&dir.0, "stub-host"), view.drafts);
 }
@@ -600,6 +602,7 @@ fn closing_names_unsaved_edits_and_unanswered_commands() {
         outcome: Outcome::Unknown,
         profile: "one".into(),
         operation: "stop",
+        restore_plan: None,
         path: String::new(),
         body: Value::Null,
     });
@@ -1294,6 +1297,41 @@ fn preview_fatal_auth_error_transitions_connection_state() {
     wait_for(&session, "denied after preview 401", |view| {
         matches!(view.machine.conn, Conn::Denied(_))
     });
+    assert!(session.stop(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_settled_restore_keeps_only_its_plan_id_after_scrubbing_the_body() {
+    let stub = stub(|line, _| match line {
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        "GET /api/host/capabilities" => {
+            let mut result = caps();
+            result["operations"]["backupRestore"] = json!(1);
+            Some((200, result))
+        }
+        "POST /api/host/1/profiles/one/backups/restore/execute" => Some((202, json!({"hostId":"stub-host","jobId":"job-1"}))),
+        _ => None,
+    });
+    let dir = Dir::new();
+    let session = session(&stub, &dir);
+    wait_for(&session, "live", |view| view.machine.conn.is_live());
+    session.send(Command::Call(Call {
+        profile: Some("one".into()),
+        label: "Restore survivor".into(),
+        operation: "backupRestore",
+        path: "/api/host/1/profiles/one/backups/restore/execute".into(),
+        body: json!({"planId":"reviewed-plan"}),
+    }));
+    wait_for(&session, "accepted restore", |view| {
+        view.commands
+            .first()
+            .is_some_and(|c| matches!(&c.outcome, Outcome::Accepted { job: Some(job) } if job == "job-1"))
+    });
+    {
+        let view = lock(&session.view);
+        assert_eq!(view.commands[0].body, Value::Null);
+        assert_eq!(view.commands[0].plan_id(), Some("reviewed-plan"));
+    }
     assert!(session.stop(Duration::from_secs(5)));
 }
 

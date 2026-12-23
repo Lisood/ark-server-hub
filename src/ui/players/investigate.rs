@@ -11,7 +11,7 @@ use crate::banlist::{valid_id, ID_HELP};
 use crate::config::{HistoryEntry, Server};
 use crate::engine::{active_data_profile, same_folder, Live, State};
 use crate::launch;
-use crate::paths::{is_reparse, reachable, resolve, valid_transfer_component};
+use crate::paths::{is_reparse, open_scan_dir, valid_transfer_component, ScanDir};
 use crate::ui::theme::{
     banner, busy_line, card, card_title, chip, entry_row, map_name, no_faster, pill, plural, primary, scale, when_text, BAD, GOOD, LINK,
     MUTED, TEXT, WARN,
@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+
+mod recovery;
 
 /// Maximum world backup archives scanned per deduplicated backup root so slow shares stay bounded.
 const MAX_WORLD_ARCHIVES_PER_ROOT: usize = 200;
@@ -74,6 +76,7 @@ pub(super) struct ProfileTarget {
     pub(super) name: String,
     pub(super) map: String,
     pub(super) cluster_id: String,
+    pub(super) invalid_cluster_id: bool,
     pub(super) live_state: State,
     pub(super) roster_uncertain: bool,
     pub(super) online_now: bool,
@@ -118,10 +121,14 @@ impl ProfileTarget {
 
         let active_binds = live.and_then(Live::active_binds).cloned();
         let effective_server = active_profile.as_ref().unwrap_or(server);
-        let cluster_id = active_binds.as_ref().map_or_else(
-            || launch::cluster_place(effective_server).0,
-            |binds| launch::cluster_place_of(binds.clone(), effective_server).0,
-        );
+        let launched = active_binds.unwrap_or_else(|| launch::effective(effective_server));
+        let raw_cluster_id = if !launched.cluster_id.trim().is_empty() {
+            launched.cluster_id.trim()
+        } else {
+            effective_server.cluster_id.trim()
+        };
+        let invalid_cluster_id = !raw_cluster_id.is_empty() && !launch::valid_cluster_id(raw_cluster_id);
+        let cluster_id = launch::cluster_place_of(launched.clone(), effective_server).0;
         let eff_has_folder = !effective_server.folder.trim().is_empty();
         let eff_has_backup = !effective_server.backup_dir.trim().is_empty();
 
@@ -138,7 +145,7 @@ impl ProfileTarget {
         let active_cluster_dir = if run_resolution_error.is_some() {
             None
         } else {
-            cluster_transfer_dir(effective_server, active_binds)
+            cluster_transfer_dir(effective_server, Some(launched))
         };
         let backup_base = (eff_has_folder || eff_has_backup).then(|| listing_base(effective_server).to_path_buf());
 
@@ -147,6 +154,7 @@ impl ProfileTarget {
             name: server.name.clone(),
             map: effective_server.map.clone(),
             cluster_id,
+            invalid_cluster_id,
             live_state,
             roster_uncertain,
             online_now: online_entry.is_some(),
@@ -206,8 +214,11 @@ pub(super) fn retain_transfer_cluster(
         .map(|p| p.cluster_id.trim().to_owned())
         .filter(|id| !id.is_empty());
     if let Some(cluster) = cluster {
-        profiles
-            .retain(|p| p.cluster_id.trim() == cluster || source == Some(p.endpoint.as_str()) || destination == Some(p.endpoint.as_str()));
+        profiles.retain(|p| {
+            p.cluster_id.trim().eq_ignore_ascii_case(&cluster)
+                || source == Some(p.endpoint.as_str())
+                || destination == Some(p.endpoint.as_str())
+        });
     }
 }
 
@@ -258,8 +269,9 @@ pub(in crate::ui) struct SourceIssue {
 }
 
 /// Live profile file observed in a server's save root.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct LiveProfileFinding {
+    pub(in crate::ui) local_revision: Option<backup::ArchiveStamp>,
     pub(in crate::ui) endpoints: Vec<String>,
     pub(in crate::ui) server_names: Vec<String>,
     pub(in crate::ui) map: String,
@@ -330,6 +342,8 @@ pub(in crate::ui) struct BackupCandidate {
     pub(in crate::ui) entry_name: String,
     pub(in crate::ui) entry_size: u64,
     pub(in crate::ui) archive_size: u64,
+    pub(in crate::ui) archive_stamp: Option<backup::ArchiveStamp>,
+    pub(in crate::ui) recovery_revision: Option<String>,
     pub(in crate::ui) profile_crc32: Option<String>,
     pub(in crate::ui) timestamp: Option<DateTime<Local>>,
     pub(in crate::ui) manual: bool,
@@ -471,13 +485,19 @@ pub(super) fn run_investigation(
         }
         let problem = if let Some(why) = &profile.run_resolution_error {
             Some((SourceIssueKind::UnverifiedRun, why.clone()))
+        } else if let Some(detail) = backup::investigation::coverage_problem(
+            &profile.install,
+            profile.active_saves.as_deref(),
+            profile.active_cluster_dir.as_deref(),
+        ) {
+            Some((SourceIssueKind::Unreadable, detail.to_owned()))
+        } else if profile.invalid_cluster_id || (!profile.cluster_id.trim().is_empty() && profile.active_cluster_dir.is_none()) {
+            Some((
+                SourceIssueKind::Unreadable,
+                "Could not identify the active cluster transfer folder. Check the cluster ID and directory options.".to_owned(),
+            ))
         } else {
-            backup::investigation::coverage_problem(
-                &profile.install,
-                profile.active_saves.as_deref(),
-                profile.active_cluster_dir.as_deref(),
-            )
-            .map(|detail| (SourceIssueKind::Unreadable, detail.to_owned()))
+            None
         };
         if let Some((kind, detail)) = problem {
             truncated = true;
@@ -726,13 +746,14 @@ fn finalize_report(
     unreadable_archives: usize,
     truncated: bool,
     tribe_files_seen: usize,
-    live_profiles: Vec<LiveProfileFinding>,
+    mut live_profiles: Vec<LiveProfileFinding>,
     transfer_clues: Vec<TransferClue>,
     mut candidates: Vec<BackupCandidate>,
     uncertain_leads: Vec<UncertainLead>,
     mut timeline: Vec<TimelineEvent>,
     issues: Vec<SourceIssue>,
 ) -> InvestigationReport {
+    live_profiles.sort_by(|a, b| a.path.cmp(&b.path));
     rank_candidates(
         &mut candidates,
         request.source_endpoint.as_deref(),
@@ -843,28 +864,19 @@ fn deduplicate_roots<'a>(items: impl IntoIterator<Item = (PathBuf, &'a ProfileTa
     groups
 }
 
-/// Validates that `dir` is reachable, is a real directory, and is not a reparse point / symlink.
-fn check_readable_dir(scope: &str, dir: &Path, issues: &mut Vec<SourceIssue>, truncated: &mut bool) -> Option<fs::ReadDir> {
-    if !reachable(dir) {
-        *truncated = true;
-        push_issue(
-            issues,
-            truncated,
-            SourceIssue {
-                scope: scope.to_string(),
-                path: Some(dir.to_path_buf()),
-                kind: SourceIssueKind::Unreachable,
-                detail: "Folder is offline or unreachable".into(),
-            },
-        );
-        return None;
-    }
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        // A broken junction above the leaf also looks missing. Resolve the
-        // existing ancestors before treating this as a first save or transfer.
-        Err(err) if err.kind() == io::ErrorKind::NotFound && resolve(dir).is_ok() => return None,
-        Err(err) => {
+/// Validates that `dir` (and `base`, plus every existing component between them) is reachable,
+/// a real directory, and not a reparse point / symlink.
+fn check_readable_dir(
+    scope: &str,
+    dir: &Path,
+    base: Option<&Path>,
+    issues: &mut Vec<SourceIssue>,
+    truncated: &mut bool,
+) -> Option<fs::ReadDir> {
+    match open_scan_dir(dir, base) {
+        ScanDir::Readable(entries) => Some(*entries),
+        ScanDir::Absent => None,
+        ScanDir::Unreachable => {
             *truncated = true;
             push_issue(
                 issues,
@@ -872,59 +884,13 @@ fn check_readable_dir(scope: &str, dir: &Path, issues: &mut Vec<SourceIssue>, tr
                 SourceIssue {
                     scope: scope.to_string(),
                     path: Some(dir.to_path_buf()),
-                    kind: SourceIssueKind::Unreadable,
-                    detail: format!("Could not inspect folder: {err}"),
+                    kind: SourceIssueKind::Unreachable,
+                    detail: "Folder is offline or unreachable".into(),
                 },
             );
-            return None;
+            None
         }
-    };
-    if is_reparse(&meta) {
-        *truncated = true;
-        push_issue(
-            issues,
-            truncated,
-            SourceIssue {
-                scope: scope.to_string(),
-                path: Some(dir.to_path_buf()),
-                kind: SourceIssueKind::SymlinkSkipped,
-                detail: "Skipped symbolic link or junction without following it".into(),
-            },
-        );
-        return None;
-    }
-    if !meta.is_dir() {
-        *truncated = true;
-        push_issue(
-            issues,
-            truncated,
-            SourceIssue {
-                scope: scope.to_string(),
-                path: Some(dir.to_path_buf()),
-                kind: SourceIssueKind::Unreadable,
-                detail: "Expected a folder, found another type of file".into(),
-            },
-        );
-        return None;
-    }
-    // Also verify resolved path succeeds so dangling intermediate links are flagged.
-    if let Err(err) = resolve(dir) {
-        *truncated = true;
-        push_issue(
-            issues,
-            truncated,
-            SourceIssue {
-                scope: scope.to_string(),
-                path: Some(dir.to_path_buf()),
-                kind: SourceIssueKind::Unreadable,
-                detail: format!("Could not resolve folder path: {err}"),
-            },
-        );
-        return None;
-    }
-    match fs::read_dir(dir) {
-        Ok(entries) => Some(entries),
-        Err(err) => {
+        ScanDir::Symlink => {
             *truncated = true;
             push_issue(
                 issues,
@@ -932,8 +898,26 @@ fn check_readable_dir(scope: &str, dir: &Path, issues: &mut Vec<SourceIssue>, tr
                 SourceIssue {
                     scope: scope.to_string(),
                     path: Some(dir.to_path_buf()),
+                    kind: SourceIssueKind::SymlinkSkipped,
+                    detail: "Skipped symbolic link or junction without following it".into(),
+                },
+            );
+            None
+        }
+        ScanDir::Unreadable(err) => {
+            *truncated = true;
+            let detail = match err.kind() {
+                io::ErrorKind::NotADirectory => "Expected a folder, found another type of file".into(),
+                _ => format!("Could not inspect or list folder: {err}"),
+            };
+            push_issue(
+                issues,
+                truncated,
+                SourceIssue {
+                    scope: scope.to_string(),
+                    path: Some(dir.to_path_buf()),
                     kind: SourceIssueKind::Unreadable,
-                    detail: format!("Could not list folder: {err}"),
+                    detail,
                 },
             );
             None
@@ -997,7 +981,21 @@ fn scan_save_root(
         *truncated = true;
         return;
     }
-    let Some(entries) = check_readable_dir(&scope, &group.path, issues, truncated) else {
+    let base = group
+        .profiles
+        .first()
+        .map(|p| p.install.as_path())
+        .filter(|p| !p.as_os_str().is_empty());
+    let entries = check_readable_dir(&scope, &group.path, base, issues, truncated);
+    for profile in group.profiles.iter().skip(1) {
+        if let Some(other_path) = profile.active_saves.as_deref() {
+            let other_base = (!profile.install.as_os_str().is_empty()).then_some(profile.install.as_path());
+            if other_path != group.path.as_path() || other_base != base {
+                let _ = check_readable_dir(&profile.name, other_path, other_base, issues, truncated);
+            }
+        }
+    }
+    let Some(entries) = entries else {
         return;
     };
 
@@ -1140,6 +1138,11 @@ fn scan_save_root(
 
     for (path, kind, size, modified) in matched {
         live_profiles.push(LiveProfileFinding {
+            local_revision: if any_running || save_in_progress {
+                None
+            } else {
+                fs::File::open(&path).and_then(|file| backup::ArchiveStamp::read(&file)).ok()
+            },
             endpoints: endpoints.clone(),
             server_names: server_names.clone(),
             map: map.clone(),
@@ -1168,7 +1171,16 @@ fn scan_cluster_root(
         *truncated = true;
         return;
     }
-    let Some(entries) = check_readable_dir(&scope, &group.path, issues, truncated) else {
+    let base = group.path.ancestors().nth(2);
+    let entries = check_readable_dir(&scope, &group.path, base, issues, truncated);
+    for profile in group.profiles.iter().skip(1) {
+        if let Some(other_path) = profile.active_cluster_dir.as_deref() {
+            if other_path != group.path.as_path() {
+                let _ = check_readable_dir(&scope, other_path, other_path.ancestors().nth(2), issues, truncated);
+            }
+        }
+    }
+    let Some(entries) = entries else {
         return;
     };
     let any_running = group.profiles.iter().any(|p| p.is_running_or_transitional());
@@ -1326,23 +1338,17 @@ fn scan_backup_root(
         *truncated = true;
         return;
     }
-    let Some(world_entries) = check_readable_dir(&scope, &group.path, issues, truncated) else {
-        let base = group.profiles[0].backup_base.as_deref().unwrap_or(&group.path);
-        if fs::symlink_metadata(&group.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-            && !fs::symlink_metadata(base).is_ok_and(|m| m.is_dir() && !is_reparse(&m))
-        {
-            *truncated = true;
-            push_issue(
-                issues,
-                truncated,
-                SourceIssue {
-                    scope: scope.clone(),
-                    path: Some(group.path.clone()),
-                    kind: SourceIssueKind::Unreadable,
-                    detail: "Backup base is missing or inaccessible".into(),
-                },
-            );
+    let base = group.profiles.first().and_then(|p| p.backup_base.as_deref());
+    let world_entries = check_readable_dir(&scope, &group.path, base, issues, truncated);
+    for profile in group.profiles.iter().skip(1) {
+        if let Some(other_path) = profile.active_backups.as_deref() {
+            let other_base = profile.backup_base.as_deref();
+            if other_path != group.path.as_path() || other_base != base {
+                let _ = check_readable_dir(&scope, other_path, other_base, issues, truncated);
+            }
         }
+    }
+    let Some(world_entries) = world_entries else {
         return;
     };
 
@@ -1365,7 +1371,7 @@ fn scan_backup_root(
         *truncated = true;
         return;
     }
-    if let Some(entries) = check_readable_dir(&scope, &player_dir, issues, truncated) {
+    if let Some(entries) = check_readable_dir(&scope, &player_dir, Some(&group.path), issues, truncated) {
         let unambiguous = group.profiles.len() == 1 && claims.unique_owner(&group.path);
         let listing = backup::investigation::newest(
             entries,
@@ -1429,6 +1435,7 @@ fn scan_backup_root(
                     }
                     if inspected.archive_unreadable {
                         *unreadable_archives += 1;
+                        *truncated = true;
                         let detail = inspected
                             .archive_issue
                             .as_deref()
@@ -1462,6 +1469,8 @@ fn scan_backup_root(
                                     entry_name,
                                     entry_size,
                                     archive_size,
+                                    archive_stamp: None,
+                                    recovery_revision: None,
                                     profile_crc32: Some(format!("{crc32:08x}")),
                                     timestamp: pb.at,
                                     manual: false,
@@ -1645,6 +1654,7 @@ fn scan_backup_root(
         *tribe_files_seen += inspected.tribe_entries;
         if inspected.archive_unreadable {
             *unreadable_archives += 1;
+            *truncated = true;
             let detail = inspected
                 .archive_issue
                 .as_deref()
@@ -1693,6 +1703,8 @@ fn scan_backup_root(
                         entry_name,
                         entry_size,
                         archive_size,
+                        archive_stamp: inspected.stamp,
+                        recovery_revision: None,
                         profile_crc32: Some(format!("{crc32:08x}")),
                         timestamp: Some(when),
                         manual,
@@ -1786,6 +1798,7 @@ enum ExactProfileStatus {
 }
 
 struct ZipInspection {
+    stamp: Option<backup::ArchiveStamp>,
     owner: Option<String>,
     profile: ExactProfileStatus,
     other_leads: Vec<(String, String)>,
@@ -1942,6 +1955,7 @@ fn inspect_zip_profile_with_bounds(
     }
     let file = File::open(path)?;
     let _read = crate::paths::ArchiveRead::claim(&file)?;
+    let stamp = backup::ArchiveStamp::read(&file).ok();
     let mut zip = zip::ZipArchive::new(file).map_err(io::Error::other)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(io::Error::new(
@@ -1966,6 +1980,7 @@ fn inspect_zip_profile_with_bounds(
         }
         if cancel.load(Ordering::Relaxed) {
             return Ok(ZipInspection {
+                stamp: None,
                 owner,
                 profile: ExactProfileStatus::Missing,
                 other_leads,
@@ -2077,6 +2092,7 @@ fn inspect_zip_profile_with_bounds(
     };
 
     Ok(ZipInspection {
+        stamp,
         owner,
         profile,
         other_leads,
@@ -2418,10 +2434,21 @@ pub(super) struct InvestigationUiContext<'a> {
     pub(super) backups_refusal: Option<&'a str>,
     pub(super) player_backups_refusal: Option<&'a str>,
     pub(super) can_verify_download: bool,
+    pub(super) can_review_host: bool,
 }
 
 /// Actions emitted by the O10 read-only UI for the parent `Players` page.
 pub(super) enum InvestigationAction {
+    ConfirmRecovery,
+    ReviewHost {
+        endpoint: String,
+        map: String,
+        archive: String,
+        entry: String,
+        revision: String,
+        crc: String,
+        incident: String,
+    },
     /// Start or rerun the read-only investigation with current inputs.
     RunScan,
     /// Cancel an in-flight investigation (local worker or remote host request).
@@ -2433,13 +2460,21 @@ pub(super) enum InvestigationAction {
         archive_path: PathBuf,
     },
     /// Open the target server's Backups -> Test a download O4 verifier (connected host only).
-    OpenDownloadVerifier { endpoint: String, map: String },
+    OpenDownloadVerifier {
+        endpoint: String,
+        map: String,
+    },
     /// Open the target server's Backups page (read-only navigation; never mutates player files).
-    OpenServerBackups { endpoint: String, map: String, player_tab: bool },
+    OpenServerBackups {
+        endpoint: String,
+        map: String,
+        player_tab: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct InvestigationInputs {
+pub(in crate::ui) struct InvestigationInputs {
+    anchor: Option<String>,
     eos_id: String,
     source_endpoint: Option<String>,
     destination_endpoint: Option<String>,
@@ -2457,7 +2492,7 @@ struct CandidateVerificationKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CandidateVerificationOutcome {
     /// Full read-only O4 archive verification ran and passed.
-    Verified(String),
+    Verified(String, Option<backup::ArchiveStamp>),
     /// Full read-only O4 archive verification ran and the archive failed verification.
     ArchiveFailed(String),
     /// Verification could not be started (for example, a UNC/network path); archive was not tested.
@@ -2491,9 +2526,14 @@ struct PendingJob {
     total: usize,
 }
 
-/// In-memory UI state for O10 "Find survivor". Never persisted; strictly read-only.
+/// Scan and review evidence stays in memory. Only explicit confirmation starts a restore.
 #[derive(Default)]
 pub(super) struct InvestigationState {
+    sidebar: Option<String>,
+    scan_started: Option<std::time::Instant>,
+    last_frame: Option<u64>,
+    recovery: recovery::Recovery,
+    scanned: Option<InvestigationRequest>,
     pub(super) eos_id_input: String,
     pub(super) known_names: Vec<String>,
     pub(super) source_endpoint: Option<String>,
@@ -2513,8 +2553,29 @@ pub(super) struct InvestigationState {
 }
 
 impl InvestigationState {
-    fn current_inputs(&self) -> InvestigationInputs {
+    pub(super) fn set_sidebar(&mut self, endpoint: Option<&str>) -> bool {
+        let changed = self.sidebar.is_some()
+            && self.sidebar.as_deref() != endpoint
+            && self.scope == InvestigationScope::ClusterOrAll
+            && self.source_endpoint.is_none()
+            && self.destination_endpoint.is_none();
+        if changed {
+            self.cancel_in_flight();
+        }
+        self.sidebar = endpoint.map(str::to_owned);
+        changed
+    }
+
+    pub(in crate::ui) fn current_inputs(&self) -> InvestigationInputs {
         InvestigationInputs {
+            anchor: if self.scope == InvestigationScope::ClusterOrAll
+                && self.source_endpoint.is_none()
+                && self.destination_endpoint.is_none()
+            {
+                self.sidebar.clone()
+            } else {
+                None
+            },
             eos_id: self.eos_id_input.trim().to_ascii_lowercase(),
             source_endpoint: self.source_endpoint.clone(),
             destination_endpoint: self.destination_endpoint.clone(),
@@ -2523,8 +2584,16 @@ impl InvestigationState {
         }
     }
 
+    pub(super) fn begin_host_scan(&mut self) {
+        self.invalidate_report();
+        self.report_inputs = Some(self.current_inputs());
+    }
+
     /// Drops any displayed report and per-candidate O4 verification state tied to it.
     pub(super) fn invalidate_report(&mut self) {
+        self.scan_started = None;
+        self.scanned = None;
+        self.recovery.reset_review();
         self.report = None;
         self.report_inputs = None;
         self.cancel_verification();
@@ -2594,6 +2663,7 @@ impl InvestigationState {
     /// Starts a read-only O4 archive verification drill against a local world backup candidate.
     /// Writes no receipts, touches no live server files, and performs no restore.
     pub(super) fn start_candidate_verification(&mut self, archive_path: PathBuf, endpoint: String, map: String) {
+        self.recovery.reset_review();
         self.cancel_verification();
         let key = CandidateVerificationKey {
             archive_path,
@@ -2620,6 +2690,7 @@ impl InvestigationState {
     /// Clears all in-memory state and cancels any worker on access change (e.g. remote client mode).
     pub(super) fn clear_for_access_change(&mut self) {
         self.cancel_in_flight();
+        self.sidebar = None;
         self.eos_id_input.clear();
         self.known_names.clear();
         self.source_endpoint = None;
@@ -2631,6 +2702,8 @@ impl InvestigationState {
     /// Starts a read-only worker investigation for `request`.
     pub(super) fn start_worker(&mut self, request: InvestigationRequest, ctx: &egui::Context) {
         self.cancel_in_flight();
+        self.scan_started = Some(std::time::Instant::now());
+        self.scanned = Some(request.clone());
         self.report_inputs = Some(self.current_inputs());
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2664,12 +2737,12 @@ impl InvestigationState {
             .verification
             .as_ref()
             .and_then(|ver| ver.worker.poll_result().map(|res| (ver.key.clone(), res)));
-        if let Some((key, (outcome, detail))) = finished_ver {
+        if let Some((key, (outcome, detail, stamp))) = finished_ver {
             use crate::offsite::ArchiveOutcome;
             self.verification = None;
             let update = match outcome {
                 ArchiveOutcome::Failed => Some(CandidateVerificationOutcome::ArchiveFailed(detail)),
-                ArchiveOutcome::Verified => Some(CandidateVerificationOutcome::Verified(detail)),
+                ArchiveOutcome::Verified => Some(CandidateVerificationOutcome::Verified(detail, stamp)),
                 ArchiveOutcome::Unavailable
                     if !matches!(
                         self.verification_outcomes.get(&key),
@@ -2742,6 +2815,13 @@ impl InvestigationState {
     ) -> Option<InvestigationAction> {
         let is_remote = ctx.remote_host.is_some();
         if !is_remote {
+            let frame = ui.ctx().cumulative_frame_nr();
+            if self.last_frame.replace(frame).is_some_and(|prior| frame.saturating_sub(prior) > 1) {
+                self.recovery.reset_review();
+            }
+            if let Some(action) = self.recovery_status(ui) {
+                return action;
+            }
             self.poll();
             if self.verification.is_some() {
                 ui.ctx().request_repaint_after(no_faster(Duration::from_millis(250)));
@@ -2801,7 +2881,7 @@ impl InvestigationState {
                     ui.colored_label(MUTED, format!("On {host}"));
                 }
             });
-            ui.colored_label(MUTED, "Check saves, cluster transfers and backups for a missing survivor. No files will change.");
+            ui.colored_label(MUTED, "Check saves, cluster transfers and backups for a missing survivor. Scanning and verification leave files unchanged.");
 
             if let Some(why) = ctx.capability_refusal {
                 ui.add_space(4.0);
@@ -2925,8 +3005,7 @@ impl InvestigationState {
                     let label = if self.report.is_some() { "Scan again" } else { "Investigate" };
                     let run_btn = ui.add_enabled(can_run, crate::ui::theme::styled(label, crate::ui::theme::Look::Primary));
                     if run_btn.on_disabled_hover_text(disabled_why).clicked() {
-                        self.invalidate_report();
-                        self.report_inputs = Some(self.current_inputs());
+                        self.begin_host_scan();
                         action = Some(InvestigationAction::RunScan);
                     }
                 } else {
@@ -2977,11 +3056,25 @@ impl InvestigationState {
                 }
 
                 // Readiness and identity summary card.
+                let rescan = if is_remote {
+                    None
+                } else if self.scan_started.is_some_and(|at| at.elapsed() > Duration::from_secs(300)) {
+                    Some("This scan is over five minutes old. Scan again before restoring a survivor.")
+                } else if self.scanned.as_ref().is_some_and(|r| r.profiles.iter().any(|p| p.live_state != State::Stopped)) {
+                    Some("Stop every map in this scan and scan again before restoring a survivor.")
+                } else {
+                    None
+                };
+                if rescan.is_some() {
+                    self.recovery.reset_review();
+                }
                 card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         card_title(ui, "Identity and recovery readiness");
                         if report.readiness.is_blocked() {
                             pill(ui, "Restore review blocked", WARN);
+                        } else if rescan.is_some() {
+                            pill(ui, "Rescan required", WARN);
                         } else {
                             pill(ui, "Ready for manual restore review", GOOD);
                         }
@@ -3031,12 +3124,18 @@ impl InvestigationState {
                         for blocker in &report.readiness.blockers {
                             banner(ui, WARN, &format!("{}: {}", blocker.title, blocker.detail), None);
                         }
+                    } else if let Some(why) = rescan {
+                        banner(ui, WARN, why, None);
                     } else {
                         ui.add_space(4.0);
                         banner(
                             ui,
                             GOOD,
-                            "No blockers detected in this read-only scan. Verify the archive on the Backups page before confirming any restore, then rescan and verify the survivor in game.",
+                            if report.remote_host.is_some() {
+                                "No scan blockers found. Test the archive in Backups before reviewing a restore on the host."
+                            } else {
+                                "No scan blockers found. Verify a world backup below to review recovery. After restoring, check the survivor in game."
+                            },
                             None,
                         );
                     }
@@ -3216,7 +3315,7 @@ impl InvestigationState {
                                             pill(ui, &format!("CRC {crc}"), GOOD);
                                         }
                                         match &ver_outcome_here {
-                                            Some(CandidateVerificationOutcome::Verified(_)) if !ver_running_here => {
+                                            Some(CandidateVerificationOutcome::Verified(..)) if !ver_running_here => {
                                                 pill(ui, "Archive verified", GOOD);
                                             }
                                             Some(CandidateVerificationOutcome::ArchiveFailed(_)) => {
@@ -3254,6 +3353,19 @@ impl InvestigationState {
                                                     }
                                                 }
                                             } else {
+                                                if ctx.can_review_host && !report.readiness.is_blocked() {
+                                                    if let (Some(revision),Some(crc))=(&candidate.recovery_revision,&candidate.profile_crc32) {
+                                                        if ui.button("Review recovery on host").clicked() {
+                                                            action=Some(InvestigationAction::ReviewHost {
+                                                                endpoint:candidate.endpoint.clone(), map:candidate.map.clone(),
+                                                                archive:candidate.archive_path.to_string_lossy().into_owned(), entry:candidate.entry_name.clone(),
+                                                                revision:revision.clone(), crc:crc.clone(),incident:self.incident_time_input.clone(),
+                                                            });
+                                                        }
+                                                    } else {
+                                                        ui.label(RichText::new("For guided recovery, stop the cluster, clear transfer blockers, test this ZIP in Backups and rescan within five minutes. You need recovery access on every affected map.").color(MUTED).size(scale::SMALL));
+                                                    }
+                                                }
                                                 let download_why = if !ctx.can_verify_download {
                                                     ctx.backups_refusal.unwrap_or("Backup verification is unavailable for this host")
                                                 } else {
@@ -3309,11 +3421,18 @@ impl InvestigationState {
                                         busy_line(ui, RichText::new("Running read-only archive verification...").color(MUTED));
                                     } else if let Some(outcome) = &ver_outcome_here {
                                         let (detail, colour) = match outcome {
-                                            CandidateVerificationOutcome::Verified(detail) => (detail.as_str(), GOOD),
+                                            CandidateVerificationOutcome::Verified(detail, _) => (detail.as_str(), GOOD),
                                             CandidateVerificationOutcome::ArchiveFailed(detail) => (detail.as_str(), BAD),
                                             CandidateVerificationOutcome::Unavailable(detail) => (detail.as_str(), WARN),
                                         };
                                         ui.label(RichText::new(detail).size(scale::SMALL).color(colour));
+                                        if let (false, false, Some(request), CandidateVerificationOutcome::Verified(_, Some(stamp))) =
+                                            (is_remote, ver_running_any, &self.scanned, outcome)
+                                        {
+                                            if rescan.is_none() && self.recovery.review(ui, request, &report, candidate, stamp) {
+                                                action = Some(InvestigationAction::ConfirmRecovery);
+                                            }
+                                        }
                                     }
                                     let archive_name = candidate
                                         .archive_path
@@ -3448,10 +3567,10 @@ mod tests {
     use crate::paths::own_dir;
     use chrono::TimeZone;
 
-    const EOS_ID: &str = "000e11a3b2c4d5e6f708192a3b4c5d6e";
-    const OTHER_ID: &str = "111e11a3b2c4d5e6f708192a3b4c5d6e";
+    pub(super) const EOS_ID: &str = "000e11a3b2c4d5e6f708192a3b4c5d6e";
+    pub(super) const OTHER_ID: &str = "111e11a3b2c4d5e6f708192a3b4c5d6e";
 
-    fn make_server(root: &Path, endpoint: &str, name: &str, map: &str, cluster: &str) -> Server {
+    pub(super) fn make_server(root: &Path, endpoint: &str, name: &str, map: &str, cluster: &str) -> Server {
         Server {
             endpoint: endpoint.into(),
             name: name.into(),
@@ -3463,7 +3582,7 @@ mod tests {
         }
     }
 
-    fn write_zip(path: &Path, owner: Option<&str>, entries: &[(&str, &[u8])]) {
+    pub(super) fn write_zip(path: &Path, owner: Option<&str>, entries: &[(&str, &[u8])]) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -3709,6 +3828,8 @@ mod tests {
             entry_name: format!("{EOS_ID}.arkprofile"),
             entry_size: 1024,
             archive_size: 4096,
+            archive_stamp: None,
+            recovery_revision: None,
             profile_crc32: None,
             timestamp: Some(Local.with_ymd_and_hms(2026, 11, 24, h, m, 0).unwrap()),
             manual: false,
@@ -3998,7 +4119,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         match state.verification_outcomes.get(&ok_key) {
-            Some(CandidateVerificationOutcome::Verified(detail)) => {
+            Some(CandidateVerificationOutcome::Verified(detail, _)) => {
                 assert!(detail.contains("Archive verified"), "{detail}");
             }
             other => panic!("expected matching archive to verify, got {other:?}"),
@@ -4086,7 +4207,7 @@ mod tests {
         wait_ver(&mut state);
         assert!(matches!(
             state.verification_outcomes.get(&good_key),
-            Some(CandidateVerificationOutcome::Verified(_))
+            Some(CandidateVerificationOutcome::Verified(..))
         ));
         assert!(
             matches!(
@@ -4118,7 +4239,7 @@ mod tests {
         ));
         assert!(matches!(
             state.verification_outcomes.get(&good_key),
-            Some(CandidateVerificationOutcome::Verified(_))
+            Some(CandidateVerificationOutcome::Verified(..))
         ));
     }
 
@@ -4285,5 +4406,218 @@ mod tests {
             },
         );
         assert!(state.report.is_none(), "remote error must invalidate prior report");
+    }
+
+    #[test]
+    fn missing_ancestors_and_unreadable_siblings_block_desktop_readiness_while_preserving_absent_leaves() {
+        let root = own_dir("desktop-r5-ancestors-siblings");
+        let cluster = root.join("cluster-shared");
+        let island_backup_base = root.join("island-backups");
+        let rag_backup_base = root.join("rag-backups");
+        let mut island = make_server(&root, "island", "Island", "TheIsland_WP", "alpha");
+        let mut rag = make_server(&root, "rag", "Ragnarok", "Ragnarok_WP", "alpha");
+        island.backup_dir = island_backup_base.to_string_lossy().into_owned();
+        rag.backup_dir = rag_backup_base.to_string_lossy().into_owned();
+
+        for dir in [
+            Path::new(&island.folder),
+            Path::new(&rag.folder),
+            cluster.as_path(),
+            island_backup_base.as_path(),
+            rag_backup_base.as_path(),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let island_backups = island.backups_dir();
+        write_zip(
+            &island_backups.join("TheIsland_WP_24.11.2026_14.00.00.zip"),
+            Some("island"),
+            &[("TheIsland_WP.ark", b"world"), (&format!("{EOS_ID}.arkprofile"), b"profile")],
+        );
+
+        let scan_servers = |servers: &[Server]| -> InvestigationReport {
+            let request = InvestigationRequest {
+                eos_id: EOS_ID.into(),
+                known_names: Vec::new(),
+                source_endpoint: Some("island".into()),
+                destination_endpoint: Some("rag".into()),
+                incident_time: None,
+                profiles: servers.iter().map(|s| ProfileTarget::capture(s, None, EOS_ID)).collect(),
+                backup_claims: backup_claims(servers, &[]),
+                requested_at: Local::now(),
+            };
+            run_investigation(&request, &AtomicBool::new(false), |_, _, _| {})
+        };
+
+        // Valid bases with absent normal leaves (saves, cluster transfer leaf, sibling backups, PlayerProfile) stay ready.
+        let clean = scan_servers(&[island.clone(), rag.clone()]);
+        assert_eq!(clean.candidates.len(), 1);
+        assert!(!clean.truncated && !clean.readiness.is_blocked(), "{:?}", clean.readiness.blockers);
+
+        // Missing sibling backup base blocks readiness until restored.
+        fs::remove_dir(&rag_backup_base).unwrap();
+        let missing_backup = scan_servers(&[island.clone(), rag.clone()]);
+        assert!(missing_backup.truncated && missing_backup.readiness.is_blocked());
+        fs::create_dir(&rag_backup_base).unwrap();
+        assert!(!scan_servers(&[island.clone(), rag.clone()]).readiness.is_blocked());
+
+        // Regular file at an intermediate ancestor below valid install blocks readiness.
+        let rag_game = Path::new(&rag.folder).join("ShooterGame");
+        fs::create_dir_all(&rag_game).unwrap();
+        let rag_saved = rag_game.join("Saved");
+        fs::write(&rag_saved, b"not-a-dir").unwrap();
+        let bad_ancestor = scan_servers(&[island.clone(), rag.clone()]);
+        assert!(bad_ancestor.truncated && bad_ancestor.readiness.is_blocked());
+        fs::remove_file(&rag_saved).unwrap();
+        assert!(!scan_servers(&[island.clone(), rag.clone()]).readiness.is_blocked());
+
+        // Regular file at cluster/clusters blocks readiness.
+        let clusters_file = cluster.join("clusters");
+        fs::write(&clusters_file, b"not-a-dir").unwrap();
+        let bad_clusters = scan_servers(&[island.clone(), rag.clone()]);
+        assert!(bad_clusters.truncated && bad_clusters.readiness.is_blocked());
+        fs::remove_file(&clusters_file).unwrap();
+        assert!(!scan_servers(&[island.clone(), rag.clone()]).readiness.is_blocked());
+
+        // Regular file at PlayerProfile or an unreadable 0-byte sibling archive blocks readiness.
+        let bad_player_dir = island_backups.join(PLAYER_FOLDER);
+        fs::write(&bad_player_dir, b"not-a-dir").unwrap();
+        let bad_player = scan_servers(&[island.clone(), rag.clone()]);
+        assert!(bad_player.truncated && bad_player.readiness.is_blocked());
+        fs::remove_file(&bad_player_dir).unwrap();
+
+        let empty_sibling_zip = island_backups.join("TheIsland_WP_24.11.2026_14.05.00.zip");
+        fs::write(&empty_sibling_zip, b"").unwrap();
+        let bad_zip = scan_servers(&[island.clone(), rag.clone()]);
+        assert!(bad_zip.truncated && bad_zip.readiness.is_blocked());
+        fs::remove_file(&empty_sibling_zip).unwrap();
+        assert!(!scan_servers(&[island.clone(), rag.clone()]).readiness.is_blocked());
+
+        // Non-empty invalid cluster ID (configured or via launch override) cannot silently bypass cluster transfer scanning.
+        let mut bad_cluster_rag = rag.clone();
+        bad_cluster_rag.cluster_id = "../bad".into();
+        let invalid_cluster = scan_servers(&[island.clone(), bad_cluster_rag]);
+        assert!(invalid_cluster.truncated && invalid_cluster.readiness.is_blocked());
+
+        let mut bad_override_rag = rag.clone();
+        bad_override_rag.extra_args = "-clusterID=../bad".into();
+        let invalid_override = scan_servers(&[island.clone(), bad_override_rag]);
+        assert!(invalid_override.truncated && invalid_override.readiness.is_blocked());
+
+        #[cfg(unix)]
+        {
+            let target = root.join("sym-target");
+            fs::create_dir_all(&target).unwrap();
+            let sym = rag_game.join("Saved");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            let live_sym = scan_servers(&[island.clone(), rag.clone()]);
+            assert!(live_sym.truncated && live_sym.readiness.is_blocked());
+            assert!(live_sym.issues.iter().any(|i| i.kind == SourceIssueKind::SymlinkSkipped));
+            fs::remove_dir_all(&target).unwrap();
+            let dangling_sym = scan_servers(&[island.clone(), rag.clone()]);
+            assert!(dangling_sym.truncated && dangling_sym.readiness.is_blocked());
+            assert!(dangling_sym.issues.iter().any(|i| i.kind == SourceIssueKind::SymlinkSkipped));
+            fs::remove_file(&sym).unwrap();
+            assert!(!scan_servers(&[island, rag]).readiness.is_blocked());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctions_below_install_cluster_and_backup_bases_block_desktop_readiness() {
+        let root = own_dir("desktop-r5-junctions");
+        let cluster = root.join("cluster-shared");
+        let island_backup_base = root.join("island-backups");
+        let rag_backup_base = root.join("rag-backups");
+        let mut island = make_server(&root, "island", "Island", "TheIsland_WP", "alpha");
+        let mut rag = make_server(&root, "rag", "Ragnarok", "TheIsland_WP", "alpha");
+        island.backup_dir = island_backup_base.to_string_lossy().into_owned();
+        rag.backup_dir = rag_backup_base.to_string_lossy().into_owned();
+
+        fs::create_dir_all(Path::new(&island.folder).join("ShooterGame")).unwrap();
+        fs::create_dir_all(&rag.folder).unwrap();
+        fs::create_dir_all(&cluster).unwrap();
+        fs::create_dir_all(&island_backup_base).unwrap();
+        fs::create_dir_all(&rag_backup_base).unwrap();
+
+        let island_backups = island.backups_dir();
+        write_zip(
+            &island_backups.join("TheIsland_WP_24.11.2026_14.00.00.zip"),
+            Some("island"),
+            &[("TheIsland_WP.ark", b"world"), (&format!("{EOS_ID}.arkprofile"), b"profile")],
+        );
+
+        let scan = |servers: &[Server]| -> InvestigationReport {
+            let request = InvestigationRequest {
+                eos_id: EOS_ID.into(),
+                known_names: Vec::new(),
+                source_endpoint: Some("island".into()),
+                destination_endpoint: Some("rag".into()),
+                incident_time: None,
+                profiles: servers.iter().map(|s| ProfileTarget::capture(s, None, EOS_ID)).collect(),
+                backup_claims: backup_claims(servers, &[]),
+                requested_at: Local::now(),
+            };
+            run_investigation(&request, &AtomicBool::new(false), |_, _, _| {})
+        };
+        let servers = [island.clone(), rag.clone()];
+        let check = |blocked: bool, expect_symlink: bool| {
+            let report = scan(&servers);
+            assert_eq!(report.candidates.len(), 1);
+            assert_eq!(report.truncated, blocked, "{:?}", report.issues);
+            assert_eq!(report.readiness.is_blocked(), blocked, "{:?}", report.readiness.blockers);
+            if expect_symlink {
+                assert!(
+                    report.issues.iter().any(|issue| issue.kind == SourceIssueKind::SymlinkSkipped),
+                    "expected SymlinkSkipped issue: {:?}",
+                    report.issues
+                );
+            }
+        };
+
+        check(false, false);
+
+        // Live and dangling junction below a valid install base.
+        let saved_target = root.join("redirect-saved");
+        fs::create_dir_all(saved_target.join("SavedArks").join("TheIsland_WP")).unwrap();
+        let saved_link = Path::new(&island.folder).join("ShooterGame").join("Saved");
+        if !crate::paths::junction(&saved_link, &saved_target) {
+            eprintln!("skipped: couldn't make a junction");
+            return;
+        }
+        check(true, true);
+        fs::remove_dir_all(&saved_target).unwrap();
+        check(true, true);
+        fs::remove_dir(&saved_link).unwrap();
+        check(false, false);
+
+        // Live and dangling junction below a valid cluster base.
+        let cluster_target = root.join("redirect-clusters");
+        fs::create_dir_all(cluster_target.join("alpha")).unwrap();
+        let clusters_link = cluster.join("clusters");
+        assert!(crate::paths::junction(&clusters_link, &cluster_target));
+        check(true, true);
+        fs::remove_dir_all(&cluster_target).unwrap();
+        check(true, true);
+        fs::remove_dir(&clusters_link).unwrap();
+        check(false, false);
+
+        // Dangling junction at PlayerProfile beneath the backup root.
+        let player_target = root.join("redirect-player");
+        fs::create_dir_all(&player_target).unwrap();
+        let player_link = island_backups.join(PLAYER_FOLDER);
+        assert!(crate::paths::junction(&player_link, &player_target));
+        fs::remove_dir_all(&player_target).unwrap();
+        check(true, true);
+        fs::remove_dir(&player_link).unwrap();
+        check(false, false);
+
+        // Live junction-aliased sibling backup base cannot hide behind deduplication.
+        fs::remove_dir(&rag_backup_base).unwrap();
+        assert!(crate::paths::junction(&rag_backup_base, &island_backup_base));
+        check(true, true);
+        fs::remove_dir(&rag_backup_base).unwrap();
+        fs::create_dir(&rag_backup_base).unwrap();
+        check(false, false);
     }
 }

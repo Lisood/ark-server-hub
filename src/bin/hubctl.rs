@@ -48,7 +48,20 @@ const OPERATOR_KEYS: &str = "/api/host/1/operator-keys";
 const PROFILES: &str = "/api/host/1/profiles";
 const FACTS: &str = "/api/host/1/facts";
 const FOLDERS: &str = "/api/host/1/folders";
-const KEY_SETS: &[&str] = &["read", "operate", "configure", "files", "credentials", "host"];
+const KEY_SETS: &[&str] = &[
+    "read",
+    "operate",
+    "configure",
+    "files",
+    "credentials",
+    "host",
+    "backuplist",
+    "backupdownload",
+    "backupverify",
+    "backuprestore",
+    "backupprune",
+    "backupwipe",
+];
 const LOCAL_IDENTITY: &str = "Get identity from the local Linux socket or run hubctl identity over SSH.";
 
 #[derive(Default)]
@@ -234,6 +247,7 @@ impl HostBackupAction {
     fn operation(&self) -> &'static str {
         match self {
             Self::List => "backups",
+            Self::Download { .. } => "backupDownload",
             Self::Create { .. } => "backupCreate",
             Self::Search { .. } => "backupPlayerSearch",
             Self::Restore { .. } => "backupRestore",
@@ -270,6 +284,10 @@ impl HostBackupAction {
 
 enum HostBackupAction {
     List,
+    Download {
+        file: String,
+        output: String,
+    },
     Create {
         kind: String,
     },
@@ -1460,6 +1478,7 @@ fn parse_host_profile_lifecycle(words: &[String]) -> Option<Result<(HostAction, 
             matches!(
                 word.as_str(),
                 "create"
+                    | "download"
                     | "search"
                     | "prune"
                     | "players"
@@ -1541,6 +1560,7 @@ fn parse_host_backup(words: &[String], remote: Option<RemoteOptions>) -> Option<
         ("backups", _) if words.iter().any(|w| w == "--all") => return None,
         ("backups", _) => ("backups", &words[1..]),
         ("backup", Some("create")) => ("backup create", &words[2..]),
+        ("backup", Some("download")) => ("backup download", &words[2..]),
         ("backup", Some("search")) => ("backup search", &words[2..]),
         ("backup", Some("prune")) => ("backup prune", &words[2..]),
         (
@@ -1652,7 +1672,18 @@ fn parse_host_backup_args(verb: &str, rest: &[String], remote: Option<RemoteOpti
                 }
                 file = Some(val.to_owned());
             }
-            "--file" if verb == "restore" || (SIDE_CHANGES.contains(&verb) && verb != "backup folder") => {
+            "--output" if verb == "backup download" => {
+                if target.is_some() {
+                    return Err("Repeated option --output".into());
+                }
+                target = Some(
+                    iter.next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .ok_or("Missing value for --output")?
+                        .to_owned(),
+                );
+            }
+            "--file" if matches!(verb, "restore" | "backup download") || (SIDE_CHANGES.contains(&verb) && verb != "backup folder") => {
                 if file.is_some() {
                     return Err("Repeated option --file".into());
                 }
@@ -1691,6 +1722,10 @@ fn parse_host_backup_args(verb: &str, rest: &[String], remote: Option<RemoteOpti
     let profile_id = profile_id.ok_or_else(|| format!("Missing server id for {verb}"))?;
     let action = match verb {
         "backups" => HostBackupAction::List,
+        "backup download" => HostBackupAction::Download {
+            file: file.ok_or("Missing required option --file")?,
+            output: target.ok_or("Missing required option --output")?,
+        },
         "backup create" => HostBackupAction::Create {
             kind: kind.unwrap_or_else(|| "full".into()),
         },
@@ -2748,6 +2783,10 @@ fn help(tool: Option<&Tool>, name: &str) {
             println!("  {:<23} Check this machine's packages, accounts, units and folders", "doctor");
             println!("  {:<23} Create a manual or full backup", "backup create <id>");
             println!("  {:<23} Search backups for a player or tribe", "backup search <id>");
+            println!(
+                "  {:<23} Save a private ZIP with --file <archive> --output <new-file>",
+                "backup download <id>"
+            );
             println!("  {:<23} Preview and prune old automatic backups", "backup prune <id>");
             println!("  {:<23} List a server's player profile backups", "backup players <id>");
             println!("  {:<23} List a server's settings file backups", "backup settings <id>");
@@ -3372,6 +3411,7 @@ fn host_post(path: &str, body: Value) -> mcp::PipeRequest {
     request.timeout = Duration::from_secs(match path.rsplit('/').next() {
         Some("kick" | "ban" | "unban" | "message" | "rcon") => 35,
         Some("player-search") => 25,
+        Some("download") => 60,
         _ => 10,
     });
     request
@@ -4810,6 +4850,38 @@ fn run_host_backup(
                         .map_err(output_error)?;
                     }
                 }
+            }
+            Ok(())
+        }
+        HostBackupAction::Download { file, output } => {
+            check_capability(&caps, "backupDownload")?;
+            let listing = local_body(transport(mcp::get(&format!("{base}/backups"), "cli", CLIENT))?)?;
+            if listing["hostId"] != host_id || listing["profileId"] != cmd.profile_id || listing["backupGrants"]["download"] != true {
+                return Err(ClientError::Invalid(
+                    "The selected host and operator must allow backup downloads.".into(),
+                ));
+            }
+            let row = listing["backups"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["fileName"] == file))
+                .ok_or_else(|| ClientError::Invalid("Backup not found on the selected server.".into()))?;
+            let failed = |e: io::Error| match e.kind() {
+                io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput => ClientError::Invalid(e.to_string()),
+                _ => ClientError::Internal(format!("Could not save the selected backup: {e}")),
+            };
+            let mut download =
+                host_client::download::Download::new(&host_id, &cmd.profile_id, row, std::path::Path::new(&output)).map_err(failed)?;
+            loop {
+                let reply = post_host_json(transport, &format!("{base}/backups/download"), download.request())?;
+                if download.receive(&reply).map_err(failed)? {
+                    break;
+                }
+            }
+            let (bytes, _) = download.progress();
+            if cmd.json {
+                writeln!(stdout, "{}", json!({"fileName":file,"sizeBytes":bytes,"saved":true})).map_err(output_error)?;
+            } else {
+                writeln!(stdout, "Saved {bytes} bytes to {output}").map_err(output_error)?;
             }
             Ok(())
         }
@@ -8980,6 +9052,13 @@ mod tests {
     #[test]
     fn host_backup_cli_parses_all_backup_restore_undo_wipe_search_and_prune_commands() {
         assert!(matches!(
+            linux_cli(&["backup","download","alpha","--file","archive.zip","--output","new.zip"]),
+            Ok(Cli::HostBackup(cmd)) if cmd.profile_id == "alpha" && matches!(&cmd.action,
+                HostBackupAction::Download{file,output} if file == "archive.zip" && output == "new.zip")
+        ));
+        assert!(linux_cli(&["backup", "download", "alpha", "--file", "archive.zip"]).is_err());
+        assert!(linux_cli(&["backup", "download", "alpha", "--output", "new.zip"]).is_err());
+        assert!(matches!(
             linux_cli(&["backups", "alpha", "--json"]),
             Ok(Cli::HostBackup(cmd)) if cmd.profile_id == "alpha" && cmd.json && matches!(cmd.action, HostBackupAction::List)
         ));
@@ -9044,6 +9123,38 @@ mod tests {
         ] {
             assert!(linux_cli(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn host_backup_cli_download_pins_the_listing_and_saves_only_the_selected_bytes() {
+        let dest = std::env::temp_dir().join(format!("hubctl-backup-{}.zip", std::process::id()));
+        let Ok(Cli::HostBackup(cmd)) = linux_cli(&[
+            "backup",
+            "download",
+            "alpha",
+            "--file",
+            "file.zip",
+            "--output",
+            dest.to_str().unwrap(),
+        ]) else {
+            panic!("expected backup download");
+        };
+        let ticket = format!("123.{}", "a".repeat(64));
+        let mut out = Vec::new();
+        run_host_backup(cmd, &mut |req| match req.path.as_str() {
+            CAPABILITIES => answer(200, json!({"hostId":"hub","operations":{"backups":1,"backupDownload":1}})),
+            "/api/host/1/profiles/alpha/backups" => answer(200, json!({"hostId":"hub","profileId":"alpha","backupGrants":{"download":true},
+                "backups":[{"fileName":"file.zip","sizeBytes":3,"owner":"this_server","ownerEndpoint":"alpha","incomplete":false,"verified":true,"downloadTicket":ticket}]})),
+            "/api/host/1/profiles/alpha/backups/download" => {
+                assert_eq!(req.body, json!({"hostId":"hub","fileName":"file.zip","offset":0,"ticket":ticket}));
+                answer(200, json!({"hostId":"hub","profileId":"alpha","fileName":"file.zip","sizeBytes":3,"offset":0,
+                    "ticketDigest":sha256_hex(&serde_json::to_vec(&ticket).unwrap()),"nextTicket":null,"data":"616263","sha256":sha256_hex(b"abc")}))
+            }
+            path => panic!("unexpected path {path}"),
+        }, &mut io::empty(), false, &mut out, &mut Vec::new()).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        std::fs::remove_file(&dest).unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains(&ticket));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Pinned HTTPS transport for hubctl's remote mode.
+pub mod download;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};

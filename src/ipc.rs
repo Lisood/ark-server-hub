@@ -503,6 +503,14 @@ pub(crate) fn same_tool_path(first: &Path, second: &Path) -> bool {
 }
 
 pub(crate) fn write_access(engine: &Engine, server: &Server, action: &str) -> Result<(), String> {
+    checked_write_access(engine, server, action, true)
+}
+
+pub(crate) fn legacy_wipe_access(engine: &Engine, server: &Server) -> Result<(), String> {
+    checked_write_access(engine, server, "wipe", false)
+}
+
+fn checked_write_access(engine: &Engine, server: &Server, action: &str, pipe: bool) -> Result<(), String> {
     let config = engine.config();
     let Some(current) = config
         .servers
@@ -511,8 +519,12 @@ pub(crate) fn write_access(engine: &Engine, server: &Server, action: &str) -> Re
     else {
         return Err(crate::engine::LIST_MOVED.into());
     };
-    if !config.cli_enabled || !controls(current) || (action == "wipe" && !config.cli_allow_risky) {
-        return Err(NO_LONGER_ALLOWED.into());
+    if (pipe && !config.cli_enabled) || !controls(current) || (action == "wipe" && !config.cli_allow_risky) {
+        return Err(if pipe {
+            NO_LONGER_ALLOWED.into()
+        } else {
+            "Control access and permission for risky actions are required to wipe a world.".into()
+        });
     }
     drop(config);
     if shares_with_uncontrolled(engine, server, action) {
@@ -782,7 +794,15 @@ fn answer(engine: &Arc<Engine>, line: &[u8], peer: &Peer) -> String {
                 return refusal(400, "invalid_request", "Send a version 1 JSON request.");
             };
             let (status, body) = crate::host::api::serve_socket(engine, &request.method, &request.path, &body, cred.uid, administrator);
-            action = if post { "host mutation" } else { "host read" };
+            // The host records protected access before releasing the first chunk.
+            // Successful continuation reads must not crowd out other audit entries.
+            action = if post && request.path.ends_with("/backups/download") {
+                "backup download"
+            } else if post {
+                "host mutation"
+            } else {
+                "host read"
+            };
             return (status[..3].parse().unwrap_or(500), body);
         }
         if !enabled && !administrator {
@@ -878,7 +898,7 @@ fn answer(engine: &Arc<Engine>, line: &[u8], peer: &Peer) -> String {
     }
     // A flood of refused requests would otherwise fill the log and push everything else out of the activity list.
     let quiet = status == 429 && !lock(&engine.tool_limits).tell_refusal(Instant::now());
-    if (post || status >= 400) && !quiet {
+    if ((post && action != "backup download") || status >= 400) && !quiet {
         let code = body["error"].as_str().unwrap_or("");
         let caller = Caller {
             client: &client,

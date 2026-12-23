@@ -111,6 +111,80 @@ fn a_full_queue_sheds_only_waiting_automatic_jobs_whose_source_was_removed() {
 }
 
 #[test]
+fn confirmed_copies_are_kept_per_server_and_a_full_queue_reports_skips_once() {
+    let world = |endpoint: &str, name: &str| Item::World {
+        dir: "backups".into(),
+        map: "TheIsland_WP".into(),
+        endpoint: endpoint.into(),
+        path: name.into(),
+    };
+    let copies = |s: &Saved, endpoint: &str| s.servers.iter().find(|c| c.endpoint == endpoint).unwrap().clone();
+    let mut s = saved();
+    s.note("Earlier cleanup warning".into());
+    s.enqueue(world("a", "first.zip"), true).unwrap();
+    s.enqueue(Item::Test, false).unwrap();
+    let (first, test) = (s.jobs[0].clone(), s.jobs[1].clone());
+    // A destination test proves access, not a copy of any server.
+    s.confirm(&test, "checks/test.txt");
+    assert!(s.latest_upload.is_none() && s.servers.is_empty());
+    for n in s.jobs.len()..LIMIT {
+        s.enqueue(Item::Hub(format!("{n}.json").into()), true).unwrap();
+    }
+    // A duplicate is already covered by its queued job, so it is not a skip.
+    s.enqueue_auto(world("a", "first.zip"));
+    assert!(s.servers.is_empty() && s.recent[0].ends_with("already queued."));
+    s.enqueue_auto(world("a", "second.zip"));
+    s.enqueue_auto(world("a", "third.zip"));
+    s.enqueue_auto(world("b", "other.zip"));
+    assert_eq!(s.jobs.len(), LIMIT);
+    assert_eq!(s.recent.iter().filter(|r| r.ends_with(FULL)).count(), 1);
+    assert!(s.recent.iter().any(|r| r.ends_with("Earlier cleanup warning")));
+    assert_eq!((copies(&s, "a").skipped, copies(&s, "b").skipped), (2, 1));
+    assert!(copies(&s, "a").last_skipped.contains("third.zip") && copies(&s, "a").confirmed.is_none());
+    // A copy queued before the skips is confirmed without hiding them.
+    s.confirm(&first, "ark/worlds/id/first.zip");
+    assert!(s.latest_upload.as_deref().unwrap().ends_with("ark/worlds/id/first.zip"));
+    assert!(copies(&s, "a").confirmed.unwrap().ends_with("first.zip"));
+    assert_eq!(copies(&s, "a").skipped, 2);
+    // Only a copy queued after them clears the count, and only for its own server.
+    let later = Job {
+        id: "99990101T000000Z-later".into(),
+        ..first
+    };
+    s.confirm(
+        &Job {
+            auto: false,
+            ..later.clone()
+        },
+        "ark/worlds/manual/old.zip",
+    );
+    assert_eq!(copies(&s, "a").skipped, 2);
+    s.confirm(&later, "ark/worlds/later/first.zip");
+    assert!(copies(&s, "a").skipped == 0 && copies(&s, "a").last_skipped.is_empty());
+    assert_eq!(copies(&s, "b").skipped, 1);
+    assert!(copies(&s, "b").confirmed.is_none());
+}
+
+#[test]
+fn saves_respect_the_new_automatic_copy_settings_and_legacy_defaults() {
+    let mut s: Saved = serde_json::from_str("{}").unwrap();
+    let pending = || vec![Item::Hub("settings.json".into())];
+    assert!(!s.after_save(pending(), false));
+    assert!(s.servers.is_empty() && s.latest_upload.is_none() && s.recent.is_empty());
+    s.settings.remote = "destination".into();
+    s.settings.auto_hub = false;
+    assert!(!s.after_save(pending(), false));
+    s.settings.auto_hub = true;
+    assert!(s.after_save(pending(), false));
+    assert!(s.jobs.is_empty());
+    assert_eq!(s.servers[0].skipped, 1);
+    assert!(s.after_save(pending(), true));
+    assert_eq!(s.jobs.len(), 1);
+    assert!(s.jobs[0].auto);
+    assert_eq!(s.servers[0].skipped, 1);
+}
+
+#[test]
 fn a_lost_network_folder_fails_cleanly_and_the_same_job_succeeds_after_reconnect() {
     let root = TestDir::new("offsite-lost-share");
     let (dir, remote, offline) = (root.join("local"), root.join("remote"), root.join("offline"));
@@ -221,6 +295,17 @@ fn nas_probe_creates_once_and_never_overwrites() {
 
 #[test]
 fn encrypted_world_upload_and_private_recovery_leave_original_untouched() {
+    verify_folder_round_trip(None);
+}
+
+#[test]
+#[ignore = "requires a stopped Island world under HUB_DRILL_CLUSTER"]
+fn stopped_worlds_encrypted_folder_drill() {
+    let storage = std::env::var_os("HUB_DRILL_CLUSTER").unwrap_or_else(|| "target/b4-dragon/B4Storage".into());
+    verify_folder_round_trip(Some(std::path::Path::new(&storage).join("B4Island/TheIsland_WP/TheIsland_WP.ark")));
+}
+
+fn verify_folder_round_trip(world: Option<std::path::PathBuf>) {
     let root = TestDir::new("offsite-roundtrip");
     let dir = root.join("local");
     let remote = root.join("remote");
@@ -231,7 +316,11 @@ fn encrypted_world_upload_and_private_recovery_leave_original_untouched() {
     zip.set_comment("ArkServerHub backup v1 owner=local-player").unwrap();
     zip.start_file("TheIsland_WP.ark", zip::write::SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(&vec![77; 150000]).unwrap();
+    if let Some(world) = world {
+        assert!(std::io::copy(&mut fs::File::open(world).unwrap(), &mut zip).unwrap() > 0);
+    } else {
+        zip.write_all(&vec![77; 150000]).unwrap();
+    }
     drop(zip.finish().unwrap());
     let original = fs::read(&path).unwrap();
     let mut s = saved();
@@ -257,7 +346,7 @@ fn encrypted_world_upload_and_private_recovery_leave_original_untouched() {
     assert!(transfer::decrypt_file(&copy, &output, "incorrect password", &Default::default()).is_err());
     assert!(!output.exists());
     transfer::decrypt_file(&copy, &output, &s.secrets.password, &Default::default()).unwrap();
-    assert_eq!(fs::read(&output).unwrap(), original);
+    assert!(fs::read(&output).unwrap() == original);
     fs::write(&output, b"keep this file").unwrap();
     assert!(transfer::decrypt_file(&copy, &output, &s.secrets.password, &Default::default()).is_err());
     assert_eq!(fs::read(&output).unwrap(), b"keep this file");
@@ -297,7 +386,7 @@ fn encrypted_world_upload_and_private_recovery_leave_original_untouched() {
     assert!(fetch("wrong password").is_err());
     assert!(!download.exists());
     assert!(matches!(fetch(&s.secrets.password).unwrap(), browse::Outcome::Saved(_)));
-    assert_eq!(fs::read(&download).unwrap(), original);
+    assert!(fs::read(&download).unwrap() == original);
     assert!(reader.settings().quiet_now());
     assert_eq!(reader.settings().kib_per_second, s.settings.kib_per_second);
     fs::write(&download, b"keep").unwrap();
@@ -311,8 +400,8 @@ fn encrypted_world_upload_and_private_recovery_leave_original_untouched() {
     let plain = transfer::send(&s.jobs[0], &s.settings, &s.secrets, &Control::for_test()).unwrap();
     let plain = remote.join(plain);
     assert_eq!(plain.file_name(), path.file_name());
-    assert_eq!(fs::read(plain).unwrap(), original);
-    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(fs::read(plain).unwrap() == original);
+    assert!(fs::read(path).unwrap() == original);
 }
 
 #[test]
@@ -375,11 +464,12 @@ fn provider_disconnect_truncation_and_cancelled_recovery_leave_no_partial_files(
     let Ok(browse::Outcome::Listed(mut page)) = list() else { panic!() };
     let entry = page.items.pop().unwrap();
     let saved_to = out.join("world.zip");
-    let fetch = || {
+    let fetch_entry = |entry: &browse::Entry| {
         let action = browse::Action::Save(saved_to.clone());
         let task = service.fetch(entry.clone(), password.clone(), action, true).unwrap();
         task.rx.recv_timeout(wait).unwrap()
     };
+    let fetch = || fetch_entry(&entry);
     let empty = || assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "a partial file was left");
 
     // Disconnected after the operator selected a copy.
@@ -394,6 +484,16 @@ fn provider_disconnect_truncation_and_cancelled_recovery_leave_no_partial_files(
     assert!(fetch().is_err());
     empty();
     fs::write(&copy, &encrypted).unwrap();
+
+    // Even a valid, same-size file with a different timestamp requires a fresh selection.
+    fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+        .unwrap();
+    assert!(matches!(fetch(), Err(why) if why.contains("changed")));
+    empty();
 
     // Cancellation wins over a readable copy and the right password.
     let cancelled = std::sync::atomic::AtomicBool::new(true);
@@ -415,6 +515,7 @@ fn provider_disconnect_truncation_and_cancelled_recovery_leave_no_partial_files(
     empty();
 
     // A reconnected provider recovers normally after every failure above.
-    assert!(matches!(fetch(), Ok(browse::Outcome::Saved(_))));
+    let Ok(browse::Outcome::Listed(mut fresh)) = list() else { panic!() };
+    assert!(matches!(fetch_entry(&fresh.items.pop().unwrap()), Ok(browse::Outcome::Saved(_))));
     assert_eq!(fs::read(&saved_to).unwrap(), original);
 }

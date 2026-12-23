@@ -48,7 +48,15 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     let mut at = full.as_path();
     loop {
         match fs::canonicalize(at) {
-            Ok(real) => return Ok(tail.iter().rev().fold(real, |path, part| path.join(part))),
+            Ok(real) => {
+                if !tail.is_empty() && !fs::metadata(&real)?.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        format!("{} is not a folder", at.display()),
+                    ));
+                }
+                return Ok(tail.iter().rev().fold(real, |path, part| path.join(part)));
+            }
             Err(error) if !missing(&error) => return Err(error),
             Err(_) if fs::symlink_metadata(at).is_ok() => {
                 return Err(io::Error::new(
@@ -772,5 +780,15 @@ mod tests {
             assert!(!contains_folder(Path::new("/srv/a"), Path::new("/srv/a/../b")));
             assert!(!refused(Path::new("/srv/a")));
         }
+    }
+
+    #[test]
+    fn resolve_rejects_paths_traversing_a_regular_file() {
+        let temp = TempDir::new();
+        let file = temp.0.join("not-a-dir");
+        fs::write(&file, b"plain").unwrap();
+        assert!(resolve(&file).is_ok());
+        let err = resolve(&file.join("child")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
     }
 }

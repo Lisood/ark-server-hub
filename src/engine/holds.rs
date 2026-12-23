@@ -167,6 +167,63 @@ impl Engine {
         Ok(Sharing { engine: self, held })
     }
 
+    /// Holds the server at `index` (still matching `endpoint` and `folder`) and every peer sharing its
+    /// install folder or INI directory for an exclusive settings file conversion. Every held server must
+    /// be stopped, free of file work, and not launching; otherwise nothing is held.
+    pub(crate) fn hold_for_legacy_conversion(&self, index: usize, endpoint: &str, folder: &str) -> Result<Sharing<'_>, String> {
+        let servers = self.config().servers.clone();
+        let own = servers
+            .get(index)
+            .filter(|s| s.endpoint == endpoint && s.folder == folder)
+            .ok_or_else(|| LIST_MOVED.to_string())?;
+        if own.folder.trim().is_empty() {
+            return Err("Choose an install folder first".into());
+        }
+        let listed: Vec<_> = servers
+            .iter()
+            .enumerate()
+            .filter(|(i, other)| {
+                *i == index
+                    || (!other.folder.trim().is_empty()
+                        && (same_folder(Path::new(&own.folder), Path::new(&other.folder))
+                            || crate::ipc::same_tool_path(&own.ini_dir(), &other.ini_dir())))
+            })
+            .collect();
+        let refusal = {
+            let config = self.config();
+            let mut live = self.live();
+            let matches = |s: &Server, old: &Server| s.endpoint == old.endpoint && s.folder == old.folder;
+            if config.servers.len() != servers.len()
+                || !config.servers.iter().zip(&servers).all(|(s, old)| matches(s, old))
+                || !listed.iter().all(|(i, _)| live.get(*i).is_some())
+            {
+                return Err(LIST_MOVED.into());
+            }
+            if listed
+                .iter()
+                .all(|(i, _)| live[*i].state == State::Stopped && live[*i].free_of_file_work() && !live[*i].launching)
+            {
+                for (i, _) in &listed {
+                    live[*i].state = State::Busy;
+                }
+                return Ok(Sharing {
+                    engine: self,
+                    held: listed.into_iter().map(|(i, _)| i).collect(),
+                });
+            }
+            if listed.iter().any(|(i, _)| live[*i].launching) {
+                Some("The server or another one on its install is starting, which writes the same files. Try again in a moment".into())
+            } else {
+                None
+            }
+        };
+        if let Some(message) = refusal {
+            return Err(message);
+        }
+        let sharing: Vec<_> = listed.into_iter().map(|(i, s)| (i, s.endpoint.clone(), s.name.clone())).collect();
+        Err(self.hold_refusal(&sharing, "as it uses the same settings files"))
+    }
+
     /// Holds the server at `index`, still with id `endpoint`, for writing a whole settings file, with the other
     /// servers on its install, as they read the same files, until `release_settings` of the list returned.
     /// Those that are stopped are held Busy. One that's running is marked `writing_settings`, so no backup,

@@ -11,6 +11,8 @@ use std::sync::{
 const FOLDER: &str = "Cannot read the backup folder. Check the share, permissions and connection.";
 const CANCELLED: &str = "Download cancelled. No backup was restored.";
 const STAGE: &str = "Cannot stage this backup. Check free space and permissions in the private temporary folder.";
+const SAVE: &str = "Could not write the saved copy. Check free space and permissions in the chosen folder.";
+const CHANGED: &str = "The remote copy changed during the download. Refresh the list and try again.";
 const INVALID: &str = "This item is not a supported Hub backup in the configured folder.";
 const LIMIT_BYTES: u64 = 256 << 30;
 const SCAN_LIMIT: usize = 50_000;
@@ -30,6 +32,8 @@ pub(crate) struct Entry {
     pub encrypted: bool,
     pub size: u64,
     pub when: String,
+    // Obtained from the directory listing without opening every file on a share.
+    modified: Option<std::time::SystemTime>,
 }
 pub(crate) struct Page {
     pub items: Vec<Entry>,
@@ -105,6 +109,7 @@ pub(crate) fn parse(prefix: &str, key: &str, size: u64) -> Option<Entry> {
         encrypted,
         size,
         when,
+        modified: None,
     })
 }
 
@@ -126,6 +131,7 @@ fn entries(base: &Path, root: &Path) -> Result<Option<fs::ReadDir>, String> {
 
 // Walk exactly the three known folders and one generated directory per upload.
 fn folders(settings: &Settings, cancel: &AtomicBool, progress: &AtomicU64) -> Result<Vec<Entry>, String> {
+    settings.check_folder()?;
     let root = Path::new(&settings.remote);
     paths::reject_reparse_root(root).map_err(|_| FOLDER)?;
     if !root.is_dir() {
@@ -151,12 +157,15 @@ fn folders(settings: &Settings, cancel: &AtomicBool, progress: &AtomicU64) -> Re
                 continue;
             };
             if date(&id).is_none()
-                || !dir.file_type().is_ok_and(|m| m.is_dir())
+                || !dir.file_type().map_err(|_| FOLDER)?.is_dir()
                 || paths::reject_reparse_beneath(&dir.path(), root).is_err()
             {
                 continue;
             }
-            for child in fs::read_dir(dir.path()).map_err(|_| FOLDER)?.take(16) {
+            for (index, child) in fs::read_dir(dir.path()).map_err(|_| FOLDER)?.enumerate() {
+                if index >= 16 {
+                    return Err(LIMIT_ERROR.into());
+                }
                 let child = child.map_err(|_| FOLDER)?;
                 let Some(file) = child.file_name().to_str().map(str::to_owned) else {
                     continue;
@@ -171,7 +180,8 @@ fn folders(settings: &Settings, cancel: &AtomicBool, progress: &AtomicU64) -> Re
                 } else {
                     format!("{}/{key}", settings.prefix)
                 };
-                if let Some(item) = parse(&settings.prefix, &key, meta.len()) {
+                if let Some(mut item) = parse(&settings.prefix, &key, meta.len()) {
+                    item.modified = Some(meta.modified().map_err(|_| FOLDER)?);
                     items.push(item);
                     break;
                 }
@@ -182,6 +192,7 @@ fn folders(settings: &Settings, cancel: &AtomicBool, progress: &AtomicU64) -> Re
     if !root.is_dir() {
         return Err(FOLDER.into());
     }
+    settings.check_folder()?;
     Ok(items)
 }
 
@@ -231,6 +242,8 @@ struct Writer<'a> {
     expected: u64,
     probe: Option<&'a str>,
     auth_failed: bool,
+    // The private staging file failed, not the share or provider being read.
+    stage_failed: bool,
 }
 impl Write for Writer<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -251,20 +264,20 @@ impl Write for Writer<'_> {
             }
             thread::sleep(left.min(Duration::from_millis(100)));
         }
-        self.file.write_all(&buf[..count])?;
+        self.file.write_all(&buf[..count]).inspect_err(|_| self.stage_failed = true)?;
         let total = self.progress.fetch_add(count as u64, Ordering::Relaxed) + count as u64;
         if total >= (1024 * 1024 + 84) {
             if let Some(password) = self.probe.take() {
                 // Stop a long download promptly on a bad password. Only the complete
                 // second pass below authorizes publication of a recovered file.
-                self.file.rewind()?;
+                self.file.rewind().inspect_err(|_| self.stage_failed = true)?;
                 let mut probe = FirstChunk(false);
                 let _ = crypto::decrypt(self.file, &mut probe, password);
                 if !probe.0 {
                     self.auth_failed = true;
                     return Err(io::Error::other("Authentication failed"));
                 }
-                self.file.seek(io::SeekFrom::End(0))?;
+                self.file.seek(io::SeekFrom::End(0)).inspect_err(|_| self.stage_failed = true)?;
             }
         }
         Ok(count)
@@ -327,7 +340,9 @@ fn fetch(
     cancel: &AtomicBool,
     progress: &AtomicU64,
 ) -> Result<Outcome, String> {
-    if parse(&settings.prefix, &entry.key, entry.size).as_ref() != Some(entry) {
+    let mut parsed = parse(&settings.prefix, &entry.key, entry.size).ok_or(INVALID)?;
+    parsed.modified = entry.modified;
+    if &parsed != entry || settings.region.is_empty() != entry.modified.is_some() {
         return Err(INVALID.into());
     }
     if entry.size > LIMIT_BYTES {
@@ -363,8 +378,20 @@ fn fetch(
         expected: entry.size,
         probe: (entry.encrypted && entry.size > 1024 * 1024 + 84).then_some(password),
         auth_failed: false,
+        stage_failed: false,
+    };
+    let check_transfer = |writer: &Writer<'_>| -> Result<(), String> {
+        check(cancel)?;
+        if settings.hold(false, Local::now().hour() as u8).is_some() {
+            return Err("Quiet hours started. Retry this download later.".into());
+        }
+        if writer.stage_failed {
+            return Err(STAGE.into());
+        }
+        Ok(())
     };
     let result = if settings.region.is_empty() {
+        settings.check_folder()?;
         let root = Path::new(&settings.remote);
         // Construct native components so the strict open check sees the same path
         // when it reconstructs the selected file (S3 keys always use '/').
@@ -373,21 +400,39 @@ fn fetch(
             .and_then(|_| paths::reject_reparse_beneath(&path, root))
             .map_err(|_| FOLDER)?;
         let file = source::downloaded(&path)?;
-        if file.metadata().map_err(|_| FOLDER)?.len() != entry.size {
-            return Err(INVALID.into());
+        let matches_listing = |file: &fs::File| -> Result<bool, String> {
+            let meta = file.metadata().map_err(|_| FOLDER)?;
+            Ok(meta.len() == entry.size && Some(meta.modified().map_err(|_| FOLDER)?) == entry.modified)
+        };
+        if !matches_listing(&file)? {
+            return Err(CHANGED.into());
         }
-        io::copy(&mut file.take(entry.size + 1), &mut writer)
-            .map(|_| ())
-            .map_err(|_| FOLDER.to_owned())
+        let identity = paths::FileId::of(&file).ok();
+        let stamp = paths::change_time(&file).ok();
+        let copied = io::copy(&mut (&file).take(entry.size + 1), &mut writer);
+        // A share may reconnect to a different file while the old handle is still readable.
+        // Even a failed copy can mean a new revision, including an early authentication failure.
+        check_transfer(&writer)?;
+        settings.check_folder()?;
+        let current = source::downloaded(&path).map_err(|_| FOLDER)?;
+        if !matches_listing(&current)?
+            || identity
+                .as_ref()
+                .map(|_| paths::FileId::of(&current))
+                .transpose()
+                .map_err(|_| FOLDER)?
+                != identity
+            || stamp.map(|_| paths::change_time(&current)).transpose().map_err(|_| FOLDER)? != stamp
+        {
+            return Err(CHANGED.into());
+        }
+        copied.map(|_| ()).map_err(|_| FOLDER.to_owned())
     } else {
         s3::download(settings, secrets, &entry.key, entry.size, &mut writer)
     };
-    check(cancel)?;
+    check_transfer(&writer)?;
     if writer.auth_failed {
         return Err("Authentication failed at the start of the download. Check the original recovery password and copy.".into());
-    }
-    if settings.hold(false, Local::now().hour() as u8).is_some() {
-        return Err("Quiet hours started. Retry this download later.".into());
     }
     result?;
     if progress.load(Ordering::Relaxed) != entry.size {
@@ -402,8 +447,12 @@ fn fetch(
     }
     let mut plain = if entry.encrypted {
         let mut stage = disaster::temporary().map_err(|_| STAGE)?;
-        let result = crypto::decrypt(&mut Cancellable(&mut raw, cancel), &mut stage, password);
+        let mut out = crypto::Sink(&mut stage, false);
+        let result = crypto::decrypt(&mut Cancellable(&mut raw, cancel), &mut out, password);
         check(cancel)?;
+        if out.1 {
+            return Err(STAGE.into());
+        }
         result.map_err(|_| "Authentication failed. Check the recovery password, file integrity and free space.")?;
         drop(raw);
         stage
@@ -431,9 +480,9 @@ fn fetch(
                     if n == 0 {
                         break;
                     }
-                    file.write_all(&buf[..n]).map_err(|_| STAGE)?;
+                    file.write_all(&buf[..n]).map_err(|_| SAVE)?;
                 }
-                file.sync_all().map_err(|_| STAGE)?;
+                file.sync_all().map_err(|_| SAVE)?;
                 check(cancel)
             })();
             drop(file);
@@ -574,9 +623,17 @@ mod tests {
         let root = paths::TestDir::new("remote-lost-share");
         let share = root.join("share");
         fs::create_dir_all(&share).unwrap();
+        let mut settings = Settings {
+            region: String::new(),
+            remote: share.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        settings.identify_folder().unwrap();
         assert!(entries(&share.join("settings"), &share).unwrap().is_none());
         fs::rename(&share, root.join("offline")).unwrap();
         assert_eq!(entries(&share.join("settings"), &share).err().unwrap(), FOLDER);
+        fs::create_dir(&share).unwrap();
+        assert!(folders(&settings, &AtomicBool::new(false), &AtomicU64::new(0)).is_err_and(|why| why.contains("folder changed")));
     }
 
     #[test]
@@ -597,10 +654,39 @@ mod tests {
             expected: crypto::encrypted_size(3 << 20).unwrap(),
             probe: Some("incorrect"),
             auth_failed: false,
+            stage_failed: false,
         };
         assert!(io::copy(&mut encrypted, &mut writer).is_err());
-        assert!(writer.auth_failed);
+        assert!(writer.auth_failed && !writer.stage_failed);
         assert!(progress.load(Ordering::Relaxed) < 2 << 20);
+    }
+
+    #[test]
+    fn a_staging_write_failure_is_not_blamed_on_the_share_or_password() {
+        let root = paths::TestDir::new("remote-stage-failure");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("stage");
+        fs::write(&path, b"").unwrap();
+        // A read-only handle stands in for a full or failing temporary disk.
+        let mut file = fs::File::open(&path).unwrap();
+        let settings = Settings {
+            kib_per_second: 0,
+            ..Settings::default()
+        };
+        let mut writer = Writer {
+            file: &mut file,
+            progress: &AtomicU64::new(0),
+            cancel: &AtomicBool::new(false),
+            settings: &settings,
+            expected: 100,
+            probe: None,
+            auth_failed: false,
+            stage_failed: false,
+        };
+        assert!(writer.write(b"copy").is_err());
+        assert!(writer.stage_failed && !writer.auth_failed);
+        let mut out = crypto::Sink(&mut file, false);
+        assert!(out.write_all(b"copy").is_err() && out.1);
     }
 
     #[test]

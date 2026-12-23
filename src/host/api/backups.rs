@@ -14,25 +14,83 @@ use serde_json::{json, Value};
 use crate::{
     backup::{self, Pick, Retention},
     config::Server,
-    engine::{lock, BackupKind, Engine, Live, State},
+    engine::{lock, restore::RecoveryAccess, BackupKind, Engine, Live, State},
 };
 
 use super::{
     super::{
         audit::{AuditEvent, AuditOutcome, MutationPolicy, SafetyAction},
         canonical_digest,
-        error::ErrorCode,
+        error::{ErrorCode, HostError},
         jobs::JobState,
     },
     error, identity, invalid_field, job_reply, profiles, stops, validate_host_path_arg, ApiFailure, ApiState, Caller, HostApi, Input,
-    Result, ACCEPTED, OK,
+    Result, Route, ACCEPTED, OK,
 };
+
+mod download;
 
 const MAX_SEARCH_QUERY_BYTES: usize = 128;
 const MAX_SEARCH_RESULTS: usize = 500;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BACKUP_NAME_BYTES: usize = 255;
 const MAX_TARGET_FILE_BYTES: usize = 512;
+
+fn visible_profile(engine: &Engine, id: &str, caller: &Caller) -> Result<Server> {
+    let (server, _, _) = profiles::snapshot(engine, id)?;
+    if caller.tool_controls && !crate::ipc::visible(&server) {
+        return Err(profiles::no_server());
+    }
+    Ok(server)
+}
+
+fn controlled_profile(engine: &Engine, id: &str, caller: &Caller, action: Route<'_>) -> Result<Server> {
+    let server = visible_profile(engine, id, caller)?;
+    if !caller.allows_backup_route(action) || (caller.tool_controls && !crate::ipc::controls(&server)) {
+        return Err(error(
+            ErrorCode::PermissionRequired,
+            "Control access is required for this backup or recovery action",
+        ));
+    }
+    Ok(server)
+}
+
+fn recovery_access(engine: &Engine, id: &str, caller: &Caller, action: Route<'_>) -> Result<RecoveryAccess> {
+    if caller.tool_controls {
+        // The specific action is checked in the snapshot. This is the additional legacy control gate.
+        controlled_profile(engine, id, caller, action)?;
+        if !engine.config().cli_allow_risky {
+            return Err(error(ErrorCode::PermissionRequired, "Risky actions are disabled in App settings."));
+        }
+    }
+    Ok(RecoveryAccess::host(caller.tool_controls))
+}
+
+fn stale_or_denied(why: HostError) -> HostError {
+    if why.code == ErrorCode::PermissionRequired {
+        why
+    } else {
+        error(ErrorCode::PlanStale, why.message)
+    }
+}
+
+/// The servers a limited caller may see, by endpoint. A backup one of the others made is hidden from that caller.
+fn visible_endpoints(engine: &Engine) -> HashSet<String> {
+    let config = engine.config();
+    let visible = config.servers.iter().filter(|s| crate::ipc::visible(s));
+    visible.map(|s| s.endpoint.clone()).collect()
+}
+
+fn no_archive() -> super::super::error::HostError {
+    error(ErrorCode::BackupNotFound, "Backup archive not found").with_fields(["backupFileName"])
+}
+
+fn recheck_location(before: &Server, after: &Server) -> Result<()> {
+    if after.map != before.map || after.folder != before.folder || after.backup_dir != before.backup_dir {
+        return Err(error(ErrorCode::OperationRefused, "Server changed. Refresh the backup list."));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 type RestoreHook = Box<dyn FnOnce() + Send + 'static>;
@@ -126,8 +184,73 @@ impl HostApi<'_> {
         Ok((zone, local.offset().local_minus_utc(), utc))
     }
 
-    pub(super) fn list_backups(&self, engine: &Engine, id: &str) -> Result<(u16, Value)> {
+    // Re-read the key after filesystem work, before exposing results or using a
+    // plan. Verify the full snapshot since scope-specific decisions may have
+    // relied on extra permissions such as Configure or Credentials.
+    pub(super) fn recheck_backup_operator(&self, caller: &Caller) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = &caller.operator {
+            let dir = lock(&self.state).dir.clone();
+            if !Utc
+                .timestamp_millis_opt(self.clock.now_ms())
+                .single()
+                .is_some_and(|now| caller.sets.as_ref().is_some_and(|sets| binding.verify(&dir, sets, now)))
+            {
+                return Err(error(
+                    ErrorCode::PermissionRequired,
+                    "The operator key changed or expired. Sign in again.",
+                ));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = caller;
+        Ok(())
+    }
+
+    pub(super) fn test_backup(&self, engine: &Arc<Engine>, id: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
+        let input = Input::read(body, &["hostId", "fileName"], &["jobId", "cancel"])?;
+        self.check_host(&input)?;
+        let file = input.text("fileName")?;
+        let query = match (input.0.get("jobId"), input.0.get("cancel")) {
+            (None, None) => String::new(),
+            (Some(_), None) => format!("job={}", input.text("jobId")?),
+            (Some(_), Some(Value::Bool(true))) => format!("cancel={}", input.text("jobId")?),
+            _ => return Err(invalid_field("cancel", "Cancellation requires a jobId and cancel set to true")),
+        };
         let id = crate::web::decoded(id);
+        let authorized = || {
+            self.recheck_backup_operator(caller)?;
+            controlled_profile(engine, &id, caller, Route::TestBackup(&id))
+        };
+        let server = authorized()?;
+        let (index, _) = profiles::find(engine, &id)?;
+        let result = crate::web::host_backup_test(engine, index, &server, file, &query);
+        if let Err(why) = authorized().and_then(|current| recheck_location(&server, &current)) {
+            if query.is_empty() {
+                if let Some(job) = result.as_ref().ok().and_then(|reply| reply["jobId"].as_str()) {
+                    crate::web::abandon_backup_test(engine, job);
+                }
+            }
+            return Err(why);
+        }
+        let mut reply = result.map_err(|(code, why)| {
+            let code = match code.as_str() {
+                "invalid_backup" | "invalid_job" => ErrorCode::InvalidRequest,
+                "unknown_job" => ErrorCode::JobNotFound,
+                "worker_unavailable" => ErrorCode::StateUnavailable,
+                "server_changed" => ErrorCode::RevisionConflict,
+                _ => ErrorCode::OperationRefused,
+            };
+            error(code, why)
+        })?;
+        reply["profileId"] = json!(id);
+        reply["fileName"] = json!(file);
+        Ok((OK, reply))
+    }
+
+    pub(super) fn list_backups(&self, engine: &Engine, id: &str, caller: &Caller) -> Result<(u16, Value)> {
+        let id = crate::web::decoded(id);
+        let before = visible_profile(engine, &id, caller)?;
         let (index, _) = profiles::find(engine, &id)?;
         let server = engine
             .backup_profile(index, &id)
@@ -142,14 +265,24 @@ impl HostApi<'_> {
         } else {
             Vec::new()
         };
-        let backups: Vec<Value> = archives
+        let download = !caller.tool_controls && caller.allows_backup_route(Route::DownloadBackup(&id));
+        let mut backups: Vec<Value> = archives
             .into_iter()
             .map(|(path, when, size)| {
                 let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                 let manual = backup::is_manual(&path);
                 let incomplete = backup::is_incomplete(&path, &server.map);
                 let map = archive_map_name(&file_name);
-                let (verified, owner, owner_endpoint) = match backup::archive_owner(&path) {
+                let listing = if download && !incomplete {
+                    self.download_listing(caller, &server, &path, size)
+                } else {
+                    backup::archive_owner(&path).map(|owner| (owner, None))
+                };
+                let (ownership, ticket) = match listing {
+                    Ok((owner, ticket)) => (Ok(owner), ticket),
+                    Err(err) => (Err(err), None),
+                };
+                let (verified, owner, owner_endpoint) = match ownership {
                     Ok(Some(endpoint)) => (
                         !incomplete,
                         if endpoint == server.endpoint {
@@ -163,6 +296,7 @@ impl HostApi<'_> {
                     Err(_) => (false, "unreadable", None),
                 };
                 json!({
+                    "downloadTicket": ticket,
                     "fileName": file_name,
                     "utc": when.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Secs, true),
                     "sizeBytes": size,
@@ -176,6 +310,17 @@ impl HostApi<'_> {
                 })
             })
             .collect();
+        let current = visible_profile(engine, &id, caller)?;
+        recheck_location(&before, &current)?;
+        self.recheck_backup_operator(caller)?;
+        let control = !caller.tool_controls || crate::ipc::controls(&current);
+        let risky = control && (!caller.tool_controls || engine.config().cli_allow_risky);
+        let restore = risky && caller.allows_backup_route(Route::PreviewRestore(&id));
+        let can_undo = can_undo && restore;
+        if caller.tool_controls {
+            let visible = visible_endpoints(engine);
+            backups.retain(|row| row["ownerEndpoint"].as_str().is_none_or(|owner| visible.contains(owner)));
+        }
         let backing_up = engine.live().get(index).is_none_or(|live| live.backing_up);
         Ok((
             OK,
@@ -187,6 +332,16 @@ impl HostApi<'_> {
                 "utcOffsetSeconds": offset,
                 "hostTimeUtc": host_time_utc,
                 "canUndoRestore": can_undo,
+                "backupGrants": {
+                    "list": true,
+                    "download": download,
+                    "manageRemoteCopies": false,
+                    "verify": control && caller.allows_backup_route(Route::TestBackup(&id)),
+                    "restore": restore,
+                    "wipe": risky && caller.allows_backup_route(Route::PreviewWipe(&id)),
+                    "prune": control && caller.allows_backup_route(Route::PreviewPrune(&id)),
+                    "create": control && caller.allows_backup_route(Route::CreateBackup(&id)),
+                },
                 "backups": backups,
             }),
         ))
@@ -201,12 +356,15 @@ impl HostApi<'_> {
             _ => return Err(invalid_field("kind", "Kind must be \"manual\" or \"full\"")),
         };
         let id = crate::web::decoded(id);
+        let before = controlled_profile(engine, &id, caller, Route::CreateBackup(&id))?;
         let policy = MutationPolicy::Privileged;
         self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
             let (index, name) = profiles::find(engine, &id)?;
             let _server = engine
                 .backup_profile(index, &id)
                 .map_err(|why| error(ErrorCode::OperationRefused, why))?;
+            recheck_location(&before, &controlled_profile(engine, &id, caller, Route::CreateBackup(&id))?)?;
+            self.recheck_backup_operator(caller)?;
 
             event.operation = "backup_create".into();
             event.profile_id = Some(id.clone());
@@ -233,7 +391,7 @@ impl HostApi<'_> {
         })
     }
 
-    pub(super) fn search_backups(&self, engine: &Arc<Engine>, id: &str, body: &str) -> Result<(u16, Value)> {
+    pub(super) fn search_backups(&self, engine: &Arc<Engine>, id: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
         let input = Input::read(body, &["hostId", "query"], &["limit"])?;
         self.check_host(&input)?;
         let raw_query = input.text("query")?;
@@ -252,15 +410,19 @@ impl HostApi<'_> {
             None => MAX_SEARCH_RESULTS,
         };
         let id = crate::web::decoded(id);
-        let _ = profiles::find(engine, &id)?;
+        let before = visible_profile(engine, &id, caller)?;
         let (zone, offset, host_time_utc) = self.host_time_info()?;
-        let search = engine
-            .search_backups(&id, query)
-            .map_err(|why| error(ErrorCode::OperationRefused, why))?;
+        let permitted = caller.tool_controls.then(|| visible_endpoints(engine));
+        // Both routes register the worker with the engine. Dropping its handle cancels it.
+        let search = if let Some(visible) = &permitted {
+            engine.search_backups_among(&id, query, Some(visible.clone()))
+        } else {
+            engine.search_backups(&id, query)
+        }
+        .map_err(|why| error(ErrorCode::OperationRefused, why))?;
         let found = match search.recv_timeout(SEARCH_TIMEOUT) {
             Ok(found) => found,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                search.cancel();
                 return Err(error(
                     ErrorCode::OperationRefused,
                     "Backup player search timed out before completing",
@@ -270,6 +432,12 @@ impl HostApi<'_> {
                 return Err(error(ErrorCode::OperationRefused, "Backup player search stopped unexpectedly"));
             }
         };
+        recheck_location(&before, &visible_profile(engine, &id, caller)?)?;
+        self.recheck_backup_operator(caller)?;
+        // Counts and truncation can also include archives that became hidden during the read.
+        if permitted.is_some_and(|initial| initial != visible_endpoints(engine)) {
+            return Err(error(ErrorCode::RevisionConflict, "Server access changed. Run the search again."));
+        }
         let truncated = found.cut_short || found.found.len() > limit;
         let results: Vec<Value> = found
             .found
@@ -306,7 +474,11 @@ impl HostApi<'_> {
     }
 
     pub(super) fn preview_restore(&self, engine: &Engine, id: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
-        let input = Input::read(body, &["hostId", "backupFileName", "scope"], &["file", "allowOtherOwner"])?;
+        let input = Input::read(
+            body,
+            &["hostId", "backupFileName", "scope"],
+            &["file", "allowOtherOwner", "recoveryRevision"],
+        )?;
         self.check_host(&input)?;
         let backup_file_name = validate_backup_filename(input.text("backupFileName")?)?;
         let scope = input.text("scope")?;
@@ -315,7 +487,17 @@ impl HostApi<'_> {
         #[cfg(target_os = "linux")]
         check_restore_permissions(caller, &parse_restore_pick(scope, file)?, allow_other)?;
         let id = crate::web::decoded(id);
-        let snap = self.restore_snapshot(engine, &id, backup_file_name, scope, file, allow_other)?;
+        let snap = self.restore_snapshot(engine, &id, backup_file_name, (scope, file), allow_other, caller)?;
+        if let Some(review) = &snap.survivor {
+            if input.text("recoveryRevision")? != review.revision {
+                return Err(error(
+                    ErrorCode::PlanStale,
+                    "The survivor evidence changed. Scan all servers again.",
+                ));
+            }
+        } else if input.0.get("recoveryRevision").is_some() {
+            return Err(invalid_field("recoveryRevision", "Use survivor scope for a guided recovery."));
+        }
         let plan = lock(&self.plans).preview(
             &caller.id,
             &self.host_id,
@@ -331,6 +513,7 @@ impl HostApi<'_> {
         let input = Input::read(body, &["hostId", "requestId", "planId"], &[])?;
         let plan_id = input.text("planId")?;
         let id = crate::web::decoded(id);
+        let access = recovery_access(engine, &id, caller, Route::ExecuteRestore(&id))?;
         let policy = MutationPolicy::Privileged;
         self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
             let preview = lock(&self.plans).claim(plan_id, &caller.id, &self.host_id, "backup_restore")?;
@@ -350,8 +533,8 @@ impl HostApi<'_> {
             #[cfg(target_os = "linux")]
             check_restore_permissions(caller, &parse_restore_pick(&scope, file.as_deref())?, allow_other)?;
             let snap = self
-                .restore_snapshot(engine, &id, &backup_file_name, &scope, file.as_deref(), allow_other)
-                .map_err(|why| error(ErrorCode::PlanStale, why.message))?;
+                .restore_snapshot(engine, &id, &backup_file_name, (&scope, file.as_deref()), allow_other, caller)
+                .map_err(stale_or_denied)?;
             if snap.targets != preview.targets || snap.revisions != preview.revisions {
                 return Err(error(
                     ErrorCode::PlanStale,
@@ -371,7 +554,11 @@ impl HostApi<'_> {
                 let mut state = lock(&self.state);
                 self.start_job(&mut state, event, policy, precreated_job, request_recorded, false)?
             };
-            let started = start_restore_job(engine, &id, archive_path, pick, allow_other);
+            let started = if let Some(review) = snap.survivor {
+                engine.start_restore_task(&id, move |engine, _| review.execute(engine, access))
+            } else {
+                start_restore_job(engine, &id, archive_path, pick, allow_other, access)
+            };
             let handle = match started {
                 Ok(handle) => handle,
                 Err(why) => {
@@ -417,19 +604,14 @@ impl HostApi<'_> {
         let input = Input::read(body, &["hostId", "requestId", "planId"], &[])?;
         let plan_id = input.text("planId")?;
         let id = crate::web::decoded(id);
+        let access = recovery_access(engine, &id, caller, Route::ExecuteUndoRestore(&id))?;
         let policy = MutationPolicy::Privileged;
         self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
             let preview = lock(&self.plans).claim(plan_id, &caller.id, &self.host_id, "backup_undo_restore")?;
             if preview.targets["profileId"].as_str() != Some(id.as_str()) {
                 return Err(error(ErrorCode::PlanStale, "Plan targets a different profile").into());
             }
-            let (targets, current_revisions, _) = self.undo_snapshot(engine, &id, caller).map_err(|why| {
-                if why.code == ErrorCode::PermissionRequired {
-                    why
-                } else {
-                    error(ErrorCode::PlanStale, why.message)
-                }
-            })?;
+            let (targets, current_revisions, _) = self.undo_snapshot(engine, &id, caller).map_err(stale_or_denied)?;
             if targets != preview.targets || current_revisions != preview.revisions {
                 return Err(error(
                     ErrorCode::PlanStale,
@@ -449,7 +631,7 @@ impl HostApi<'_> {
                 let mut state = lock(&self.state);
                 self.start_job(&mut state, event, policy, precreated_job, request_recorded, false)?
             };
-            let handle = match engine.start_undo_restore(&id) {
+            let handle = match engine.start_undo_restore_as(&id, access) {
                 Ok(handle) => handle,
                 Err(why) => {
                     let mut state = lock(&self.state);
@@ -474,7 +656,7 @@ impl HostApi<'_> {
         let input = Input::read(body, &["hostId"], &[])?;
         self.check_host(&input)?;
         let id = crate::web::decoded(id);
-        let snap = self.wipe_snapshot(engine, &id)?;
+        let snap = self.wipe_snapshot(engine, &id, caller)?;
         let plan = lock(&self.plans).preview(&caller.id, &self.host_id, "wipe", snap.targets, snap.revisions, snap.warnings);
         Ok((OK, json!({"plan": plan})))
     }
@@ -483,15 +665,14 @@ impl HostApi<'_> {
         let input = Input::read(body, &["hostId", "requestId", "planId"], &[])?;
         let plan_id = input.text("planId")?;
         let id = crate::web::decoded(id);
+        let access = recovery_access(engine, &id, caller, Route::ExecuteWipe(&id))?;
         let policy = MutationPolicy::Privileged;
         self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
             let preview = lock(&self.plans).claim(plan_id, &caller.id, &self.host_id, "wipe")?;
             if preview.targets["profileId"].as_str() != Some(id.as_str()) {
                 return Err(error(ErrorCode::PlanStale, "Plan targets a different profile").into());
             }
-            let snap = self
-                .wipe_snapshot(engine, &id)
-                .map_err(|why| error(ErrorCode::PlanStale, why.message))?;
+            let snap = self.wipe_snapshot(engine, &id, caller).map_err(stale_or_denied)?;
             if snap.targets != preview.targets || snap.revisions != preview.revisions {
                 return Err(error(
                     ErrorCode::PlanStale,
@@ -507,7 +688,7 @@ impl HostApi<'_> {
             event.revisions = revisions;
             self.run_job(event, policy, precreated_job, request_recorded, || {
                 engine
-                    .wipe_as(index, &expected, false)
+                    .wipe_with_access(index, &expected, access)
                     .map_err(|why| error(ErrorCode::OperationRefused, why))?;
                 Ok(json!({"result": "wiped", "backupKept": true}))
             })
@@ -519,7 +700,7 @@ impl HostApi<'_> {
         let input = Input::read(body, &["hostId"], &[])?;
         self.check_host(&input)?;
         let id = crate::web::decoded(id);
-        let snap = self.prune_snapshot(engine, &id)?;
+        let snap = self.prune_snapshot(engine, &id, caller)?;
         let plan = lock(&self.plans).preview(
             &caller.id,
             &self.host_id,
@@ -543,15 +724,16 @@ impl HostApi<'_> {
         let input = Input::read(body, &["hostId", "requestId", "planId"], &[])?;
         let plan_id = input.text("planId")?;
         let id = crate::web::decoded(id);
+        if caller.tool_controls {
+            controlled_profile(engine, &id, caller, Route::ExecutePrune(&id))?;
+        }
         let policy = MutationPolicy::Safety(SafetyAction::DeleteOldBackups);
         let work = |event: &mut AuditEvent, precreated_job: Option<String>, request_recorded: bool| {
             let preview = lock(&self.plans).claim(plan_id, &caller.id, &self.host_id, "backup_prune")?;
             if preview.targets["profileId"].as_str() != Some(id.as_str()) {
                 return Err(error(ErrorCode::PlanStale, "Plan targets a different profile").into());
             }
-            let snap = self
-                .prune_snapshot(engine, &id)
-                .map_err(|why| error(ErrorCode::PlanStale, why.message))?;
+            let snap = self.prune_snapshot(engine, &id, caller).map_err(stale_or_denied)?;
             if snap.targets != preview.targets || snap.revisions != preview.revisions {
                 return Err(error(
                     ErrorCode::PlanStale,
@@ -618,16 +800,22 @@ impl HostApi<'_> {
         self.mutate_with_job(engine, &input, caller, path, policy, work)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn restore_snapshot(
         &self,
         engine: &Engine,
         id: &str,
         backup_file_name: &str,
-        scope: &str,
-        file: Option<&str>,
+        selection: (&str, Option<&str>),
         allow_other: bool,
+        caller: &Caller,
     ) -> Result<RestoreSnapshot> {
+        let before = controlled_profile(engine, id, caller, Route::PreviewRestore(id))?;
+        let (scope, file) = selection;
         let pick = parse_restore_pick(scope, file)?;
+        if scope == "survivor" && allow_other {
+            return Err(invalid_field("allowOtherOwner", "Guided recovery requires the exact backup owner."));
+        }
         let allow_running = matches!(&pick, Pick::One(target) if crate::engine::restore::safe_while_running(target));
         let (index, server, state, players, run_digest, backing_up) = profile_live_snapshot(engine, id)?;
         if state != State::Stopped && !allow_running {
@@ -651,6 +839,10 @@ impl HostApi<'_> {
         }
         let owner = backup::archive_owner(&archive_path)
             .map_err(|why| error(ErrorCode::OperationRefused, format!("Backup archive could not be read: {why}")))?;
+        // Before the owner refusal below, which would confirm that a hidden server's backup is there.
+        if caller.tool_controls && owner.as_deref().is_some_and(|owner| !visible_endpoints(engine).contains(owner)) {
+            return Err(no_archive());
+        }
         if owner.as_deref() != Some(id) && !allow_other {
             return Err(error(
                 ErrorCode::OperationRefused,
@@ -669,6 +861,22 @@ impl HostApi<'_> {
             components.insert("server setup");
         }
         let mut matched: Vec<String> = entries.into_iter().filter(|name| backup::would_restore(name, &pick)).collect();
+        let survivor = if scope == "survivor" {
+            matched.retain(|name| Some(name.as_str()) == file);
+            Some(
+                super::player_ops::recovery::Reviewed::capture(
+                    engine,
+                    id,
+                    backup_file_name,
+                    file.unwrap_or_default(),
+                    caller.tool_controls,
+                    false,
+                )
+                .map_err(|why| error(ErrorCode::OperationRefused, why))?,
+            )
+        } else {
+            None
+        };
         matched.sort();
         let has_mods = matches!(pick, Pick::ModData)
             && backup::mod_list(&archive_path)
@@ -682,7 +890,7 @@ impl HostApi<'_> {
         }
         let size = meta.len();
         let modified_nanos = modified_nanos(&meta);
-        let targets = json!({
+        let mut targets = json!({
             "profileId": id,
             "name": server.name,
             "state": state.label().to_ascii_lowercase(),
@@ -704,6 +912,15 @@ impl HostApi<'_> {
             canonical_digest(&json!([archive_path.to_string_lossy(), size, modified_nanos, owner, matched,])),
         );
         let mut warnings = vec!["Files replaced by this restore are saved to the profile undo snapshot before overwriting".into()];
+        if let Some(review) = &survivor {
+            targets["recoveryRevision"] = json!(review.revision);
+            targets["replacesProfile"] = json!(review.replaces);
+            targets["map"] = json!(server.map);
+            targets["profileCrc32"] = json!(format!("{:08x}", review.crc));
+            revisions.insert("survivor".into(), review.revision.clone());
+            let action = if review.replaces { "Replace" } else { "Create" };
+            warnings.push(format!("{action} only {} on {}. Keep all {} servers stopped. The spare and transfer files stay unchanged. Rescan and check in game after recovery.",file.unwrap_or_default(),server.map,review.endpoints.len()));
+        }
         if backup::is_incomplete(&archive_path, &server.map) {
             warnings.push("This backup is incomplete. Some files were unavailable when it was made.".into());
         }
@@ -719,7 +936,13 @@ impl HostApi<'_> {
         if players > 0 {
             warnings.push("Players are currently online".into());
         }
+        recheck_location(&before, &controlled_profile(engine, id, caller, Route::PreviewRestore(id))?)?;
+        self.recheck_backup_operator(caller)?;
+        if caller.tool_controls && owner.as_deref().is_some_and(|owner| !visible_endpoints(engine).contains(owner)) {
+            return Err(no_archive());
+        }
         Ok(RestoreSnapshot {
+            survivor,
             archive_path,
             pick,
             targets,
@@ -728,7 +951,8 @@ impl HostApi<'_> {
         })
     }
 
-    fn undo_snapshot(&self, engine: &Engine, id: &str, _caller: &Caller) -> Result<(Value, BTreeMap<String, String>, Vec<String>)> {
+    fn undo_snapshot(&self, engine: &Engine, id: &str, caller: &Caller) -> Result<(Value, BTreeMap<String, String>, Vec<String>)> {
+        let before = controlled_profile(engine, id, caller, Route::PreviewUndoRestore(id))?;
         let (_, server, state, players, run_digest, backing_up) = profile_live_snapshot(engine, id)?;
         if state != State::Stopped {
             return Err(error(ErrorCode::OperationRefused, "Stop the server before undoing a restore"));
@@ -760,18 +984,18 @@ impl HostApi<'_> {
         #[cfg(target_os = "linux")]
         {
             use super::operators::Set;
-            if !(_caller.allows(Set::Host) && _caller.allows(Set::Configure) && _caller.allows(Set::Credentials))
+            if !(caller.allows(Set::Host) && caller.allows(Set::Configure) && caller.allows(Set::Credentials))
                 && backup::undo_touches_tree(&restore_targets, &restore_targets.staged_settings())
             {
-                check_restore_permissions(_caller, &Pick::ServerSetup, false)?;
+                check_restore_permissions(caller, &Pick::ServerSetup, false)?;
             }
-            if !(_caller.allows(Set::Configure) && _caller.allows(Set::Credentials))
+            if !(caller.allows(Set::Configure) && caller.allows(Set::Credentials))
                 && (has_note || backup::undo_touches_tree(&restore_targets, &server.ini_dir()))
             {
-                check_restore_permissions(_caller, &Pick::Settings, false)?;
+                check_restore_permissions(caller, &Pick::Settings, false)?;
             }
-            if !_caller.allows(Set::Configure) && backup::undo_touches_tree(&restore_targets, &server.save_games_dir()) {
-                check_restore_permissions(_caller, &Pick::ModData, false)?;
+            if !caller.allows(Set::Configure) && backup::undo_touches_tree(&restore_targets, &server.save_games_dir()) {
+                check_restore_permissions(caller, &Pick::ModData, false)?;
             }
         }
         let targets = json!({
@@ -800,10 +1024,13 @@ impl HostApi<'_> {
             "Undoing the last restore overwrites the restored files with the snapshot captured before that restore".into(),
             "This undo snapshot can only be used once".into(),
         ];
+        recheck_location(&before, &controlled_profile(engine, id, caller, Route::PreviewUndoRestore(id))?)?;
+        self.recheck_backup_operator(caller)?;
         Ok((targets, revisions, warnings))
     }
 
-    fn wipe_snapshot(&self, engine: &Engine, id: &str) -> Result<WipeSnapshot> {
+    fn wipe_snapshot(&self, engine: &Engine, id: &str, caller: &Caller) -> Result<WipeSnapshot> {
+        let before = controlled_profile(engine, id, caller, Route::PreviewWipe(id))?;
         let (index, server, state, players, run_digest, backing_up) = profile_live_snapshot(engine, id)?;
         if state != State::Stopped {
             return Err(error(ErrorCode::OperationRefused, "Stop the server before wiping"));
@@ -853,6 +1080,8 @@ impl HostApi<'_> {
         if players > 0 {
             warnings.push("Players are currently online".into());
         }
+        recheck_location(&before, &controlled_profile(engine, id, caller, Route::PreviewWipe(id))?)?;
+        self.recheck_backup_operator(caller)?;
         Ok(WipeSnapshot {
             index,
             server,
@@ -862,7 +1091,8 @@ impl HostApi<'_> {
         })
     }
 
-    fn prune_snapshot(&self, engine: &Engine, id: &str) -> Result<PruneSnapshot> {
+    fn prune_snapshot(&self, engine: &Engine, id: &str, caller: &Caller) -> Result<PruneSnapshot> {
+        let before = controlled_profile(engine, id, caller, Route::PreviewPrune(id))?;
         let (index, server, state, players, run_digest, _) = profile_live_snapshot(engine, id)?;
         let active_profile = engine
             .backup_profile(index, id)
@@ -878,8 +1108,10 @@ impl HostApi<'_> {
         let mut warnings = vec!["Manual backups and the newest verified automatic backup are never deleted by prune".into()];
 
         if let Some(other) = shared {
+            // shares_backups can include profiles this caller cannot see.
+            let sibling = if caller.tool_controls { "another server" } else { &other };
             warnings.push(format!(
-                "Backup folder is shared with {other}; automatic pruning is skipped to protect shared archives"
+                "Backup folder is shared with {sibling}. Pruning is skipped to protect shared archives."
             ));
         } else {
             let latest = Local::now() + chrono::Duration::minutes(1);
@@ -950,6 +1182,8 @@ impl HostApi<'_> {
                 kept_count,
             ])),
         );
+        recheck_location(&before, &controlled_profile(engine, id, caller, Route::PreviewPrune(id))?)?;
+        self.recheck_backup_operator(caller)?;
         Ok(PruneSnapshot {
             server: active_profile,
             newest_whole,
@@ -962,6 +1196,7 @@ impl HostApi<'_> {
 }
 
 struct RestoreSnapshot {
+    survivor: Option<super::player_ops::recovery::Reviewed>,
     archive_path: PathBuf,
     pick: Pick,
     targets: Value,
@@ -992,6 +1227,7 @@ fn start_restore_job(
     archive_path: PathBuf,
     pick: Pick,
     allow_other: bool,
+    access: RecoveryAccess,
 ) -> std::result::Result<crate::engine::restore::RestoreHandle, String> {
     #[cfg(test)]
     if let Some(hook) = lock(&RESTORE_TEST_HOOK).take() {
@@ -999,13 +1235,13 @@ fn start_restore_job(
         return engine.start_restore_task(&endpoint, move |engine, server| {
             hook();
             let allow_running = matches!(&pick, Pick::One(file) if crate::engine::restore::safe_while_running(file));
-            let held = engine.reserve_restore(&server.endpoint, Some(&pick), allow_running)?;
+            let held = engine.reserve_restore_as(&server.endpoint, Some(&pick), allow_running, access)?;
             backup::restore_owned(&archive_path, &held.targets, &pick, allow_other)
                 .map(|count| crate::engine::restore::restored_message(count, false))
                 .map_err(|why| format!("Restore failed: {why}"))
         });
     }
-    engine.start_restore(endpoint, archive_path, pick, allow_other)
+    engine.start_restore_as(endpoint, archive_path, pick, allow_other, access)
 }
 
 fn profile_live_snapshot(engine: &Engine, id: &str) -> Result<(usize, Server, State, usize, String, bool)> {
@@ -1104,7 +1340,7 @@ fn check_restore_permissions(caller: &Caller, pick: &Pick, allow_other: bool) ->
 }
 
 fn parse_restore_pick(scope: &str, file: Option<&str>) -> Result<Pick> {
-    if scope == "one" {
+    if matches!(scope, "one" | "survivor") {
         let target = file.ok_or_else(|| invalid_field("file", "Scope \"one\" requires a file target"))?;
         let target = validate_restore_target_file(target)?;
         return Ok(Pick::One(target.to_owned()));
@@ -1135,7 +1371,7 @@ fn resolve_archive_in_dir(folder: &Path, file_name: &str) -> Result<PathBuf> {
         .into_iter()
         .map(|(path, _, _)| path)
         .find(|path| path.file_name().is_some_and(|name| name == file_name))
-        .ok_or_else(|| error(ErrorCode::BackupNotFound, "Backup archive not found").with_fields(["backupFileName"]))?;
+        .ok_or_else(no_archive)?;
     crate::paths::ensure_inside(&found, folder)
         .map_err(|_| error(ErrorCode::OperationRefused, "Backup archive is outside the backup folder").with_fields(["backupFileName"]))?;
     Ok(found)
@@ -1387,6 +1623,7 @@ mod tests {
                 "backups",
                 "backupCreate",
                 "backupPlayerSearch",
+                "backupTest",
                 "backupRestore",
                 "backupUndoRestore",
                 "wipe",
@@ -1395,6 +1632,400 @@ mod tests {
                 assert_eq!(caps["operations"][op], 1, "missing capability {op}: {caps}");
             }
             assert!(caps["operations"].get("restore").is_none());
+        });
+    }
+
+    #[test]
+    fn guided_survivor_rechecks_evidence_and_restores_only_the_reviewed_entry() {
+        let _guard = lock(&crate::web::BACKUP_TEST_LOCK);
+        with_fixture("guided-host", |api, engine, _, root| {
+            let mut profile = engine.config().servers[0].clone();
+            profile.cluster_id = "South".into();
+            let sibling = |id: &str, cluster: &str| {
+                let s = Server {
+                    endpoint: id.into(),
+                    folder: root.join(id).to_string_lossy().into_owned(),
+                    cluster_id: cluster.into(),
+                    map: "Aberration_WP".into(),
+                    ..Server::default()
+                };
+                fs::create_dir_all(s.saves_dir()).unwrap();
+                fs::create_dir_all(s.backups_dir()).unwrap();
+                s
+            };
+            let engine = &Engine::new(
+                Config {
+                    servers: vec![profile.clone(), sibling("beta", "south"), sibling("other", "North")],
+                    no_save: true,
+                    ..Config::default()
+                },
+                false,
+            );
+            engine.live()[2].state = State::Updating;
+            let saves = profile.saves_dir();
+            let eos = "1234567890abcdef1234567890abcdef";
+            let entry = format!("{eos}.arkprofile");
+            let spare = format!("{eos}.profilebak");
+            let name = "TheIsland_WP_01.01.2026_12.00.00_Manual.zip";
+            make_zip(
+                &profile.backups_dir(),
+                name,
+                Some("alpha"),
+                &[("TheIsland_WP.ark", b"world"), (&entry, b"rescued"), (&spare, b"not reviewed")],
+            );
+            fs::write(saves.join(&entry), b"initial").unwrap();
+            fs::write(saves.join(&spare), b"untouched").unwrap();
+            let investigate = || {
+                expect(
+                    call(
+                        api,
+                        engine,
+                        "/players/investigate",
+                        json!({"hostId":HOST_ID,"scope":"cluster","anchorProfileId":"alpha","eosId":eos}),
+                    ),
+                    "200 OK",
+                )
+            };
+            let scan = investigate();
+            assert!(scan["candidates"][0]["recoveryRevision"].is_null(), "{scan}");
+            let test = "/profiles/alpha/backups/test";
+            let start = expect(call(api, engine, test, json!({"hostId":HOST_ID,"fileName":name})), "200 OK");
+            wait_until(|| {
+                expect(
+                    call(api, engine, test, json!({"hostId":HOST_ID,"fileName":name,"jobId":start["jobId"]})),
+                    "200 OK",
+                )["verified"]
+                    == true
+            });
+            let (cluster, base) = crate::launch::cluster_place(&profile);
+            let transfers = base.join("clusters").join(cluster);
+            fs::create_dir_all(&transfers).unwrap();
+            fs::write(transfers.join(eos), b"upload").unwrap();
+            assert!(investigate()["candidates"][0]["recoveryRevision"].is_null());
+            fs::remove_file(transfers.join(eos)).unwrap();
+            let scan = investigate();
+            let token = &scan["candidates"][0]["recoveryRevision"];
+            assert!(token.is_string(), "{scan}");
+            let preview = |token: &Value| {
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/backups/restore/preview",
+                    json!({"hostId":HOST_ID,"scope":"survivor","file":entry,"backupFileName":name,"recoveryRevision":token}),
+                )
+            };
+            let plan = expect(preview(token), "200 OK");
+            assert_eq!(plan["plan"]["targets"]["matchedFiles"], json!([entry]));
+            let execute = |plan: &Value, request: &str| {
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/backups/restore/execute",
+                    json!({"hostId":HOST_ID,"planId":plan["plan"]["id"],"requestId":request}),
+                )
+            };
+            fs::write(saves.join(&entry), b"changed").unwrap();
+            assert_eq!(execute(&plan, "guided-stale").0, "409 Conflict");
+            assert_eq!(preview(token).0, "409 Conflict");
+            let scan = investigate();
+            let plan = expect(preview(&scan["candidates"][0]["recoveryRevision"]), "200 OK");
+            let job = expect(execute(&plan, "guided-confirm"), "202 Accepted");
+            let wait_job = |job: &Value| {
+                let path = format!("/jobs/{}", job["jobId"].as_str().unwrap());
+                wait_until(|| {
+                    let reply = expect(call(api, engine, &path, Value::Null), "200 OK");
+                    assert_ne!(reply["job"]["state"], "failed", "{reply}");
+                    reply["job"]["state"] == "succeeded"
+                });
+            };
+            wait_job(&job);
+            assert_eq!(engine.live()[2].state, State::Updating);
+            engine.live()[2].state = State::Stopped;
+            assert_eq!(fs::read(saves.join(&entry)).unwrap(), b"rescued");
+            assert_eq!(fs::read(saves.join(&spare)).unwrap(), b"untouched");
+            let undo = expect(
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/backups/undo-restore/preview",
+                    json!({"hostId":HOST_ID}),
+                ),
+                "200 OK",
+            );
+            wait_job(&expect(
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/backups/undo-restore/execute",
+                    json!({"hostId":HOST_ID,"planId":undo["plan"]["id"],"requestId":"guided-undo"}),
+                ),
+                "202 Accepted",
+            ));
+            assert_eq!(fs::read(saves.join(&entry)).unwrap(), b"changed");
+            assert_eq!(fs::read(saves.join(&spare)).unwrap(), b"untouched");
+            fs::remove_file(saves.join(&entry)).unwrap();
+            let scan = investigate();
+            let plan = expect(preview(&scan["candidates"][0]["recoveryRevision"]), "200 OK");
+            wait_job(&expect(execute(&plan, "guided-create"), "202 Accepted"));
+            assert_eq!(fs::read(saves.join(&entry)).unwrap(), b"rescued");
+            let undo = expect(
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/backups/undo-restore/preview",
+                    json!({"hostId":HOST_ID}),
+                ),
+                "200 OK",
+            );
+            wait_job(&expect(
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/backups/undo-restore/execute",
+                    json!({"hostId":HOST_ID,"planId":undo["plan"]["id"],"requestId":"guided-undo-create"}),
+                ),
+                "202 Accepted",
+            ));
+            assert!(!saves.join(&entry).exists());
+            assert_eq!(fs::read(saves.join(&spare)).unwrap(), b"untouched");
+        });
+    }
+
+    #[test]
+    fn archive_test_scopes_the_job_and_rechecks_access_and_identity() {
+        let _guard = lock(&crate::web::BACKUP_TEST_LOCK);
+        with_fixture("archive-test", |api, engine, _, _| {
+            let name = "TheIsland_WP_01.01.2026_12.00.00_Manual.zip";
+            let dir = engine.config().servers[0].backups_dir();
+            let path = make_zip(&dir, name, Some("alpha"), &[("TheIsland_WP.ark", b"world")]);
+            let post = |body: Value| {
+                api.dispatch_authenticated(
+                    engine,
+                    "POST",
+                    &format!("{BASE}/profiles/alpha/backups/test"),
+                    &body.to_string(),
+                    super::super::Authentication::Legacy(AUTH),
+                    None,
+                )
+            };
+            engine.config().servers[0].tool_access = crate::config::CONTROL;
+            let start = json!({"hostId": HOST_ID, "fileName": name});
+            for (field, value) in [
+                ("hostId", json!("wrong")),
+                ("fileName", json!("../save.zip")),
+                ("passphrase", json!("forbidden")),
+                ("cancel", json!(true)),
+                ("jobId", json!("")),
+            ] {
+                let mut bad = start.clone();
+                bad[field] = value;
+                assert_ne!(post(bad).0, "200 OK", "{field}");
+            }
+            let mut unknown = start.clone();
+            unknown["jobId"] = json!("abcdef0123456789");
+            expect(post(unknown), "404 Not Found");
+            let started = expect(post(start.clone()), "200 OK");
+            assert_eq!(started["status"], "started");
+            let mut poll = start;
+            poll["jobId"] = started["jobId"].clone();
+            wait_until(|| {
+                let reply = expect(post(poll.clone()), "200 OK");
+                if reply["status"] == "running" {
+                    return false;
+                }
+                assert_eq!(reply["hostId"], HOST_ID);
+                assert_eq!(reply["profileId"], "alpha");
+                assert_eq!(reply["fileName"], name);
+                assert_eq!(reply["verified"], true, "{reply}");
+                true
+            });
+            engine.config().servers[0].tool_access = crate::config::WATCH_ONLY;
+            expect(post(poll.clone()), "403 Forbidden");
+            engine.config().servers[0].tool_access = 0;
+            expect(post(poll.clone()), "404 Not Found");
+            engine.config().servers[0].tool_access = crate::config::CONTROL;
+            fs::write(path, b"replacement").unwrap();
+            assert_eq!(expect(post(poll), "200 OK")["verified"], false);
+        });
+    }
+
+    #[test]
+    fn restricted_backup_reads_omit_hidden_profiles_and_their_player_matches() {
+        with_fixture("hidden-backup", |api, engine, _, _| {
+            let dir = engine.config().servers[0].backups_dir();
+            let name = "TheIsland_WP_01.01.2026_12.00.00_Manual.zip";
+            make_zip(&dir, name, Some("alpha"), &[("0002abc.arkprofile", b"player")]);
+            make_zip(
+                &dir,
+                &name.replace("12.00", "11.00"),
+                Some("hidden"),
+                &[("0002abc.arkprofile", b"private")],
+            );
+            let read = |search: bool| {
+                let (method, route, body) = if search {
+                    (
+                        "POST",
+                        "backups/player-search",
+                        json!({"hostId": HOST_ID, "query": "0002abc"}).to_string(),
+                    )
+                } else {
+                    ("GET", "backups", String::new())
+                };
+                api.dispatch_authenticated(
+                    engine,
+                    method,
+                    &format!("{BASE}/profiles/alpha/{route}"),
+                    &body,
+                    super::super::Authentication::Legacy(AUTH),
+                    None,
+                )
+            };
+            engine.config().servers[0].tool_access = crate::config::WATCH_ONLY;
+            for (search, key) in [(false, "backups"), (true, "results")] {
+                let body = expect(read(search), "200 OK");
+                assert_eq!(body[key].as_array().unwrap().len(), 1, "{body}");
+                assert!(body.to_string().contains(name));
+            }
+            engine.config().servers[0].tool_access = 0;
+            for search in [false, true] {
+                expect(read(search), "404 Not Found");
+            }
+        });
+    }
+
+    #[test]
+    fn legacy_control_is_required_for_backup_changes_even_after_a_successful_preview() {
+        with_fixture("backup-control", |api, engine, _, _| {
+            let server = engine.config().servers[0].clone();
+            let name = "TheIsland_WP_01.01.2026_10.00.00_Manual.zip";
+            let archive = make_zip(&server.backups_dir(), name, Some("alpha"), &[("TheIsland_WP.ark", b"archived")]);
+            let post = |route: &str, body: Value| {
+                api.dispatch_authenticated(
+                    engine,
+                    "POST",
+                    &format!("{BASE}/profiles/alpha/{route}"),
+                    &body.to_string(),
+                    super::super::Authentication::Legacy(AUTH),
+                    None,
+                )
+            };
+            let preview = json!({"hostId": HOST_ID, "backupFileName": name, "scope": "world"});
+            engine.config().servers[0].tool_access = crate::config::CONTROL;
+            let plan = expect(post("backups/restore/preview", preview.clone()), "200 OK");
+            let execute = json!({"hostId": HOST_ID, "requestId": "revoked-restore", "planId": plan["plan"]["id"]});
+            let entries = || {
+                fs::read_dir(server.backups_dir())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let before = entries();
+            engine.config().cli_allow_risky = false;
+            expect(post("backups/restore/execute", execute.clone()), "403 Forbidden");
+            engine.config().cli_allow_risky = true;
+            for (access, status) in [(crate::config::WATCH_ONLY, "403 Forbidden"), (0, "404 Not Found")] {
+                engine.config().servers[0].tool_access = access;
+                expect(
+                    post(
+                        "backups/create",
+                        json!({"hostId": HOST_ID, "requestId": "restricted-create", "kind": "manual"}),
+                    ),
+                    status,
+                );
+                expect(post("backups/restore/preview", preview.clone()), status);
+                expect(post("backups/restore/execute", execute.clone()), status);
+                for action in ["backups/undo-restore", "wipe", "backups/prune"] {
+                    expect(post(&format!("{action}/preview"), json!({"hostId": HOST_ID})), status);
+                    expect(post(&format!("{action}/execute"), execute.clone()), status);
+                }
+            }
+            assert_eq!(fs::read(server.saves_dir().join("TheIsland_WP.ark")).unwrap(), b"live-world-data");
+            assert!(archive.exists());
+            assert_eq!(entries(), before);
+        });
+    }
+
+    #[test]
+    fn restricted_search_and_previews_hide_a_configured_hidden_sibling_but_not_a_visible_one() {
+        with_fixture("hidden-sibling", |api, engine, _, root| {
+            let alpha = engine.config().servers[0].clone();
+            let dir = alpha.backups_dir();
+            let beta = Server {
+                name: "Private sibling".into(),
+                backup_dir: dir.parent().unwrap().to_string_lossy().into_owned(),
+                endpoint: "beta".into(),
+                map: alpha.map.clone(),
+                folder: root.join("beta").to_string_lossy().into_owned(),
+                ..Server::default()
+            };
+            let engine = &Engine::new(
+                Config {
+                    servers: vec![alpha, beta],
+                    no_save: true,
+                    ..Config::default()
+                },
+                false,
+            );
+            let theirs = "TheIsland_WP_01.01.2026_12.00.00_Manual.zip";
+            let ours = "TheIsland_WP_01.01.2026_11.00.00_Manual.zip";
+            // The newer backup alone fills the result limit.
+            let names: Vec<String> = (0..super::MAX_SEARCH_RESULTS).map(|n| format!("{n}abc.arkprofile")).collect();
+            let mut files: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), b"private".as_slice())).collect();
+            files.push(("TheIsland_WP.ark", b"world".as_slice()));
+            make_zip(&dir, theirs, Some("beta"), &files);
+            make_zip(&dir, ours, Some("alpha"), &[("0002abc.arkprofile", b"player")]);
+            let post = |route: &str, body: Value| {
+                api.dispatch_authenticated(
+                    engine,
+                    "POST",
+                    &format!("{BASE}/profiles/alpha/{route}"),
+                    &body.to_string(),
+                    super::super::Authentication::Legacy(AUTH),
+                    None,
+                )
+            };
+            let search = || expect(post("backups/player-search", json!({"hostId": HOST_ID, "query": "abc"})), "200 OK");
+            let restore = |name: &str| {
+                post(
+                    "backups/restore/preview",
+                    json!({"hostId": HOST_ID, "backupFileName": name, "scope": "world"}),
+                )
+            };
+            engine.config().servers[0].tool_access = crate::config::CONTROL;
+
+            engine.config().servers[1].tool_access = 0;
+            let prune = expect(post("backups/prune/preview", json!({"hostId": HOST_ID})), "200 OK");
+            assert_eq!(prune["plan"]["targets"]["deleteFiles"], json!([]));
+            assert!(prune.to_string().contains("shared with another server"), "{prune}");
+            assert!(!prune.to_string().contains("Private sibling"), "{prune}");
+            let body = search();
+            assert_eq!(body["results"].as_array().unwrap().len(), 1, "{body}");
+            assert_eq!(body["results"][0]["backupFileName"], ours);
+            assert_eq!(body["truncated"], false, "hidden matches must not fill the limit");
+            let missing = restore("TheIsland_WP_01.01.2026_10.00.00_Manual.zip");
+            let hidden = restore(theirs);
+            assert!(missing.1["error"].is_string(), "{}", missing.1);
+            assert_eq!(hidden.0, missing.0, "{}", hidden.1);
+            assert_eq!(hidden.1["error"], missing.1["error"]);
+            assert_eq!(hidden.1["message"], missing.1["message"]);
+            assert_eq!(hidden.1["fields"], missing.1["fields"]);
+
+            engine.config().servers[1].tool_access = crate::config::WATCH_ONLY;
+            let body = search();
+            assert_eq!(body["results"].as_array().unwrap().len(), super::MAX_SEARCH_RESULTS, "{body}");
+            assert_eq!(body["truncated"], true);
+            let refused = expect_error(restore(theirs), "409 Conflict", "operation_refused");
+            assert_eq!(refused["fields"], json!(["allowOtherOwner"]));
+
+            let previews = ["backups/undo-restore/preview", "wipe/preview", "backups/prune/preview"];
+            for route in previews {
+                assert_ne!(post(route, json!({"hostId": HOST_ID})).0, "404 Not Found", "{route}");
+            }
+            engine.config().servers[0].tool_access = 0;
+            expect(restore(ours), "404 Not Found");
+            for route in previews {
+                expect(post(route, json!({"hostId": HOST_ID})), "404 Not Found");
+            }
         });
     }
 
@@ -1413,6 +2044,62 @@ mod tests {
             let missing = list();
             assert_eq!(missing["listingComplete"], false);
             assert_eq!(missing["backups"], json!([]));
+        });
+    }
+
+    #[test]
+    fn download_requires_same_caller_archive_revision_and_ordered_receipts() {
+        with_fixture("download-revision", |api, engine, clock, root| {
+            let dir = engine.config().servers[0].backups_dir();
+            let name = "TheIsland_WP_01.01.2026_12.00.00.zip";
+            let data = crate::secure::random_bytes(500_000);
+            let zip = make_zip(&dir, name, Some("alpha"), &[("TheIsland_WP.ark", &data)]);
+            make_zip(
+                &dir,
+                "TheIsland_WP_01.01.2026_11.00.00.zip",
+                Some("beta"),
+                &[("TheIsland_WP.ark", b"w")],
+            );
+            let list = || expect(call(api, engine, "/profiles/alpha/backups", Value::Null), "200 OK");
+            let listing = list();
+            let row = &listing["backups"][0];
+            assert!(listing["backups"][1]["downloadTicket"].is_null());
+            let path = "/profiles/alpha/backups/download";
+            let dest = root.join("recovered.zip");
+            let start = |row: &Value| crate::host_client::download::Download::new(HOST_ID, "alpha", row, &dest).unwrap();
+            let mut download = start(row);
+            let first = download.request();
+            expect_error(
+                request(api, engine, path, first.clone(), OTHER),
+                "409 Conflict",
+                "revision_conflict",
+            );
+            let mut wrong = first.clone();
+            wrong["offset"] = json!(1);
+            expect_error(call(api, engine, path, wrong), "409 Conflict", "revision_conflict");
+            let chunk = expect(call(api, engine, path, first.clone()), "200 OK");
+            assert!(!download.receive(&chunk).unwrap());
+            assert!(!dest.exists());
+            assert!(download.receive(&chunk).is_err());
+            let last = expect(call(api, engine, path, download.request()), "200 OK");
+            assert!(download.receive(&last).unwrap());
+            assert!(fs::read(&dest).unwrap() == fs::read(&zip).unwrap());
+            assert!(crate::host_client::download::Download::new(HOST_ID, "alpha", row, &dest).is_err());
+            fs::remove_file(&dest).unwrap();
+            let mut interrupted = start(row);
+            assert!(!interrupted.receive(&chunk).unwrap());
+            fs::remove_file(&zip).unwrap();
+            make_zip(&dir, name, Some("alpha"), &[("TheIsland_WP.ark", &data)]);
+            expect_error(call(api, engine, path, interrupted.request()), "409 Conflict", "revision_conflict");
+            drop(interrupted);
+            assert!(!dest.exists());
+            assert!(!fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".part")));
+            let fresh = start(&list()["backups"][0]);
+            clock.advance(600_001);
+            expect_error(call(api, engine, path, fresh.request()), "409 Conflict", "revision_conflict");
         });
     }
 
@@ -2017,6 +2704,10 @@ mod tests {
                 ("POST", &path, &body.to_string(), AUTH, None),
             )
         };
+        // dispatch_at uses legacy tool access even while the state database is unavailable.
+        engine.config().servers[0].tool_access = 0;
+        expect(post("backups/prune/preview", json!({"hostId": identity.id})), "404 Not Found");
+        engine.config().servers[0].tool_access = crate::config::CONTROL;
         let plan = expect(post("backups/prune/preview", json!({"hostId": identity.id})), "200 OK");
         let reply = expect(
             post(
@@ -2128,10 +2819,130 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn scoped_restore_jobs_require_the_issuing_key_and_a_current_grant() {
+        use crate::host::{
+            api::{operators, Authentication},
+            requests::{BeginRequestJob, Request, RequestRetention},
+        };
+        with_fixture("scoped-job", |api, engine, clock, root| {
+            let dir = root.join("state");
+            let now = chrono::Utc::now();
+            let mint = |id: &str, set| {
+                let (_, token) = operators::mint(&dir, id.into(), vec![set], 1, id.into(), now).unwrap();
+                operators::authenticate(&dir, Some(&format!("Bearer {token}")), now).unwrap()
+            };
+            let owner = mint("restore-owner", operators::Set::BackupRestore);
+            let other = mint("other-key", operators::Set::BackupRestore);
+            let start = |id: &str, op: &str| {
+                let request = Request {
+                    id,
+                    caller: &owner.id,
+                    host: HOST_ID,
+                    operation: op,
+                    body: &json!({"hostId": HOST_ID}),
+                };
+                let BeginRequestJob::Recorded(job) = lock(&api.state)
+                    .db_mut()
+                    .begin_request_with_job(request, RequestRetention::default(), clock, api.random)
+                    .unwrap()
+                else {
+                    panic!("expected a new job")
+                };
+                job.id
+            };
+            let poll = |id: &str, key: &operators::Key| {
+                api.dispatch_authenticated(
+                    engine,
+                    "GET",
+                    &format!("/api/host/1/jobs/{id}"),
+                    "",
+                    Authentication::Operator(key),
+                    None,
+                )
+            };
+            let restore = start("restore-1", "/api/host/1/profiles/alpha/backups/restore/execute");
+            let wipe = start("wipe-1", "/api/host/1/profiles/alpha/wipe/execute");
+            expect(poll(&restore, &owner), "200 OK");
+            expect(poll(&restore, &other), "404 Not Found");
+            expect(poll(&wipe, &owner), "404 Not Found");
+            operators::revoke(&dir, &owner.id).unwrap();
+            expect_error(poll(&restore, &owner), "403 Forbidden", "permission_required");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backup_download_requires_explicit_access_and_stops_after_revocation() {
+        use crate::host::api::{
+            operators::{self, Set},
+            Authentication,
+        };
+        with_fixture("backup-download-access", |api, engine, _, root| {
+            let dir = root.join("state");
+            let now = chrono::Utc::now();
+            let mint = |id: &str, sets| {
+                let (_, token) = operators::mint(&dir, id.into(), sets, 1, id.into(), now).unwrap();
+                operators::authenticate(&dir, Some(&format!("Bearer {token}")), now).unwrap()
+            };
+            let limited = mint("zip", vec![Set::BackupList, Set::BackupDownload]);
+            let broad = mint("operator", vec![Set::Read, Set::Operate, Set::BackupVerify]);
+            let name = "TheIsland_WP_01.01.2026_12.00.00.zip";
+            make_zip(
+                &engine.config().servers[0].backups_dir(),
+                name,
+                Some("alpha"),
+                &[("TheIsland_WP.ark", &crate::secure::random_bytes(500_000))],
+            );
+            let list = |key: &operators::Key| {
+                expect(
+                    api.dispatch_authenticated(
+                        engine,
+                        "GET",
+                        "/api/host/1/profiles/alpha/backups",
+                        "",
+                        Authentication::Operator(key),
+                        None,
+                    ),
+                    "200 OK",
+                )
+            };
+            let read = |key: &operators::Key, request: Value| {
+                api.dispatch_authenticated(
+                    engine,
+                    "POST",
+                    "/api/host/1/profiles/alpha/backups/download",
+                    &request.to_string(),
+                    Authentication::Operator(key),
+                    None,
+                )
+            };
+            let denied = list(&broad);
+            assert_eq!(denied["backupGrants"]["download"], false);
+            assert!(denied["backups"][0]["downloadTicket"].is_null());
+            let allowed = list(&limited);
+            assert_eq!(allowed["backupGrants"]["download"], true);
+            let mut receiver =
+                crate::host_client::download::Download::new(HOST_ID, "alpha", &allowed["backups"][0], &root.join("file.zip")).unwrap();
+            expect_error(read(&broad, receiver.request()), "403 Forbidden", "permission_required");
+            assert!(!receiver.receive(&expect(read(&limited, receiver.request()), "200 OK")).unwrap());
+            let (_, token) = operators::rotate(&dir, &limited.id, None, None, None, now).unwrap();
+            let rotated = operators::authenticate(&dir, Some(&format!("Bearer {token}")), now).unwrap();
+            expect_error(read(&rotated, receiver.request()), "409 Conflict", "revision_conflict");
+            let refreshed = list(&rotated);
+            let mut fresh =
+                crate::host_client::download::Download::new(HOST_ID, "alpha", &refreshed["backups"][0], &root.join("fresh.zip")).unwrap();
+            assert!(!fresh.receive(&expect(read(&rotated, fresh.request()), "200 OK")).unwrap());
+            operators::revoke(&dir, &rotated.id).unwrap();
+            expect_error(read(&rotated, fresh.request()), "403 Forbidden", "permission_required");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn backup_routes_enforce_read_and_operate_permission_sets() {
         use crate::host::api::{operators, Authentication};
         with_fixture("backup-permissions", |api, engine, _, root| {
-            let dir = root.join("keys");
+            let dir = root.join("state");
             fs::create_dir_all(&dir).unwrap();
             let now = chrono::Utc::now();
             let (_, read_token) = operators::mint(&dir, "k-read".into(), vec![operators::Set::Read], 1, "r".into(), now).unwrap();
@@ -2146,6 +2957,75 @@ mod tests {
                 Some("alpha"),
                 &[("TheIsland_WP.ark", b"w")],
             );
+
+            // Each narrow grant is independent. Invalid requests are still useful here:
+            // only the authorized route should reach request validation.
+            for (i, (grant, granted)) in [
+                (operators::Set::BackupList, "list"),
+                (operators::Set::BackupDownload, "download"),
+                (operators::Set::BackupVerify, "verify"),
+                (operators::Set::BackupRestore, "restore"),
+                (operators::Set::BackupWipe, "wipe"),
+                (operators::Set::BackupPrune, "prune"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (_, token) = operators::mint(&dir, format!("narrow-{i}"), vec![grant], 1, "limited".into(), now).unwrap();
+                let key = operators::authenticate(&dir, Some(&format!("Bearer {token}")), now).unwrap();
+                assert!(!key.reads() && !key.operates());
+                let call = |method: &str, tail: &str, body: &str| {
+                    api.dispatch_authenticated(
+                        engine,
+                        method,
+                        &format!("/api/host/1/profiles/alpha/{tail}"),
+                        body,
+                        Authentication::Operator(&key),
+                        None,
+                    )
+                };
+                let listing = call("GET", "backups", "");
+                if granted == "list" {
+                    let body = expect(listing, "200 OK");
+                    assert_eq!(
+                        body["backupGrants"],
+                        json!({
+                            "list":true, "verify":false, "restore":false, "wipe":false, "prune":false, "create":false,
+                            "download":false, "manageRemoteCopies":false
+                        })
+                    );
+                } else {
+                    expect_error(listing, "403 Forbidden", "permission_required");
+                }
+                for (action, route) in [
+                    ("list", "backups/player-search"),
+                    ("download", "backups/download"),
+                    ("verify", "backups/test"),
+                    ("restore", "backups/restore/preview"),
+                    ("restore", "backups/undo-restore/preview"),
+                    ("wipe", "wipe/preview"),
+                    ("prune", "backups/prune/preview"),
+                    ("create", "backups/create"),
+                    ("start", "start"),
+                ] {
+                    let reply = call("POST", route, "{}");
+                    if granted == action {
+                        assert_ne!(reply.0, "403 Forbidden", "{granted} {route}");
+                    } else {
+                        expect_error(reply, "403 Forbidden", "permission_required");
+                    }
+                }
+                if granted == "restore" {
+                    expect(
+                        call(
+                            "POST",
+                            "backups/restore/preview",
+                            &json!({"hostId": HOST_ID, "backupFileName": zip_name, "scope":"world"}).to_string(),
+                        ),
+                        "200 OK",
+                    );
+                }
+            }
 
             // Read key allowed on GET /backups and POST /backups/player-search
             expect(

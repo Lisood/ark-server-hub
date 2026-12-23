@@ -549,7 +549,13 @@ pub(crate) fn finish_shutdown(engine: &Arc<Engine>) {
 
 pub(crate) fn finish_shutdown_with_bounds(engine: &Arc<Engine>, bounds: ShutdownBounds) {
     let closing = engine.clone();
-    within(bounds.bot_close, move || bot::on_exit(&closing));
+    within(bounds.bot_close, move || {
+        // Both jobs share the same deadline. A slow Discord request must not delay the local flush.
+        std::thread::scope(|scope| {
+            scope.spawn(|| closing.write_history(&[]));
+            bot::on_exit(&closing);
+        });
+    });
     flush_log_within(bounds.log_flush);
 }
 

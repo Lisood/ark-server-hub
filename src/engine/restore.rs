@@ -3,6 +3,25 @@ use super::*;
 use crate::backup::{self, Pick, Targets};
 use crate::config::{HistoryEntry, QueuedEdits};
 
+/// Operator keys have their own grants. Legacy web callers share the per-server
+/// and risky-action controls with the pipe, without requiring the CLI to be on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryAccess {
+    Direct,
+    Legacy,
+    Pipe,
+}
+
+impl RecoveryAccess {
+    pub(crate) fn host(tool_controls: bool) -> Self {
+        if tool_controls {
+            Self::Legacy
+        } else {
+            Self::Direct
+        }
+    }
+}
+
 /// Handle to a host-owned restore or undo-restore job.
 /// Dropping this handle disconnects the client without cancelling the host job.
 pub(crate) struct RestoreHandle {
@@ -241,9 +260,16 @@ fn undo_last_restore_with_targets(engine: &Engine, endpoint: &str, targets: &Tar
     Ok(format!("Put back {}{unsaved}", plural(undone.len(), "file")))
 }
 
-fn restore_backup(engine: &Arc<Engine>, endpoint: &str, path: &Path, pick: Pick, allow_other: bool) -> Result<String, String> {
+fn restore_backup(
+    engine: &Arc<Engine>,
+    endpoint: &str,
+    path: &Path,
+    pick: Pick,
+    allow_other: bool,
+    access: RecoveryAccess,
+) -> Result<String, String> {
     let allow_running = matches!(&pick, Pick::One(file) if safe_while_running(file));
-    let held = engine.reserve_restore(endpoint, Some(&pick), allow_running)?;
+    let held = engine.reserve_restore_as(endpoint, Some(&pick), allow_running, access)?;
     let targets = &held.targets;
     let folder = held.server.backups_dir();
     if !path.parent().is_some_and(|parent| same_folder(parent, &folder))
@@ -398,6 +424,29 @@ impl Engine {
 
     /// Starts a backup restore on the host for `endpoint`. Dropping the returned handle disconnects
     /// without cancelling the host job.
+    pub(crate) fn start_restore_as(
+        self: &Arc<Self>,
+        endpoint: &str,
+        path: PathBuf,
+        pick: Pick,
+        allow_other: bool,
+        access: RecoveryAccess,
+    ) -> Result<RestoreHandle, String> {
+        self.spawn_restore_job(endpoint, move |engine, server| {
+            restore_backup(engine, &server.endpoint, &path, pick, allow_other, access)
+        })
+    }
+
+    /// Starts an undo-restore on the host for `endpoint`. Dropping the returned handle disconnects
+    /// without cancelling the host job.
+    pub(crate) fn start_undo_restore_as(self: &Arc<Self>, endpoint: &str, access: RecoveryAccess) -> Result<RestoreHandle, String> {
+        self.spawn_restore_job(endpoint, move |engine, server| {
+            let held = engine.reserve_restore_as(&server.endpoint, None, false, access)?;
+            undo_last_restore_with_targets(engine, &held.server.endpoint, &held.targets)
+        })
+    }
+
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn start_restore(
         self: &Arc<Self>,
         endpoint: &str,
@@ -405,21 +454,14 @@ impl Engine {
         pick: Pick,
         allow_other: bool,
     ) -> Result<RestoreHandle, String> {
-        self.spawn_restore_job(endpoint, move |engine, server| {
-            restore_backup(engine, &server.endpoint, &path, pick, allow_other)
-        })
+        self.start_restore_as(endpoint, path, pick, allow_other, RecoveryAccess::Direct)
     }
 
-    /// Starts an undo-restore on the host for `endpoint`. Dropping the returned handle disconnects
-    /// without cancelling the host job.
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn start_undo_restore(self: &Arc<Self>, endpoint: &str) -> Result<RestoreHandle, String> {
-        self.spawn_restore_job(endpoint, move |engine, server| {
-            let held = engine.reserve_restore(&server.endpoint, None, false)?;
-            undo_last_restore_with_targets(engine, &held.server.endpoint, &held.targets)
-        })
+        self.start_undo_restore_as(endpoint, RecoveryAccess::Direct)
     }
 
-    #[cfg(test)]
     pub(crate) fn start_restore_task(
         self: &Arc<Self>,
         endpoint: &str,
@@ -431,6 +473,17 @@ impl Engine {
     /// Searches a server's backups on a host worker for players or tribes matching `term`,
     /// resolved by permanent `endpoint`. Dropping the returned handle cancels the search.
     pub(crate) fn search_backups(self: &Arc<Self>, endpoint: &str, term: &str) -> Result<BackupSearch, String> {
+        self.search_backups_among(endpoint, term, None)
+    }
+
+    /// Keep restricted searches in the same cancellation registry and apply the
+    /// visibility snapshot before an archive can consume any of the hit limit.
+    pub(crate) fn search_backups_among(
+        self: &Arc<Self>,
+        endpoint: &str,
+        term: &str,
+        permitted: Option<std::collections::HashSet<String>>,
+    ) -> Result<BackupSearch, String> {
         let server = self.backup_profile_for(endpoint)?;
         let words = search_words(term, &server.history);
         let (sender, receiver) = mpsc::channel();
@@ -451,7 +504,13 @@ impl Engine {
             .spawn(move || {
                 let hold = hold;
                 let search = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut search = backup::find_player(&server.backups_dir(), &words, &stopped);
+                    let dir = server.backups_dir();
+                    let mut search = match permitted {
+                        Some(visible) => {
+                            backup::find_player_among(&dir, &words, &stopped, |owner| owner.is_none_or(|id| visible.contains(id)))
+                        }
+                        None => backup::find_player(&dir, &words, &stopped),
+                    };
                     for item in &mut search.found {
                         item.who = found_label(&item.file, &server.history);
                     }
@@ -769,7 +828,7 @@ mod tests {
             }
             let archive = make_backup_zip(&server, "TheIsland_WP_01.01.2026_00.00.00.zip", &files);
             engine.fail_saves.store(true, Ordering::SeqCst);
-            let error = restore_backup(&engine, &server.endpoint, &archive, Pick::ModData, false).unwrap_err();
+            let error = restore_backup(&engine, &server.endpoint, &archive, Pick::ModData, false, RecoveryAccess::Direct).unwrap_err();
             assert!(error.contains("mod list could not be saved"), "{error}");
             assert_eq!(error.contains("Restored 1"), with_files, "{error}");
             assert_eq!(server.save_games_dir().join("example.sav").exists(), with_files);

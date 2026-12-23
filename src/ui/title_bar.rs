@@ -126,6 +126,51 @@ fn elevated() -> bool {
     *ELEVATED.get_or_init(process::is_elevated)
 }
 
+// Only on the install worker and at final handoff. Never probe remote folders
+// or do filesystem work while painting the update dialog.
+pub(super) fn check_revert_data(engine: &crate::engine::Engine, reverting: bool) -> Result<(), String> {
+    check_install_state(engine, reverting)?;
+    if !reverting || engine.refuse_on_client_copy().is_err() {
+        return Ok(());
+    }
+    let roots: std::collections::BTreeSet<_> = engine
+        .config()
+        .servers
+        .iter()
+        .filter(|s| !s.folder.trim().is_empty())
+        .map(|s| s.win64())
+        .collect();
+    for root in roots {
+        crate::plugins::lifecycle_guard(&root)
+            .map_err(|why| format!("Check Server plugins in {} before reverting. {why}", root.display()))?;
+    }
+    check_install_state(engine, reverting)
+}
+
+fn check_install_state(engine: &crate::engine::Engine, reverting: bool) -> Result<(), String> {
+    if engine.refuse_on_client_copy().is_err() {
+        return Ok(());
+    }
+    let states: Vec<_> = engine.live().iter().map(|l| l.state).collect();
+    crate::selfupdate::settled(states, engine.queued(), reverting)?;
+    check_revert_queue(engine, reverting)
+}
+
+// An earlier Hub can quarantine an unfamiliar protected file and silently drop
+// its queued replacement. Check again after staging and after any close dialog.
+fn check_revert_queue(engine: &crate::engine::Engine, reverting: bool) -> Result<(), String> {
+    if reverting
+        && engine
+            .config()
+            .servers
+            .iter()
+            .any(|s| !s.pending_files.is_empty() || !s.ini_guards.is_empty() || !s.foreign_pending.is_empty() || !s.pending_ini.is_empty())
+    {
+        return Err("resolve queued INI edits in Game settings before reverting. An earlier Hub may discard them".into());
+    }
+    Ok(())
+}
+
 impl App {
     /// The window edge under the pointer, if any. Worked out before anything is drawn, so the title
     /// bar doesn't also start moving the window when an edge is grabbed.
@@ -416,8 +461,7 @@ impl App {
         if self.file_work_running() {
             return Some("a backup, restore or other file task is still in progress".into());
         }
-        let states: Vec<_> = self.engine.live().iter().map(|l| l.state).collect();
-        crate::selfupdate::settled(states, self.engine.queued(), reverting)
+        check_install_state(&self.engine, reverting)
             .err()
             .or_else(|| self.app_install.file_in_use())
     }
@@ -443,10 +487,7 @@ impl App {
     fn start_install(&mut self, ctx: &egui::Context, release: crate::appupdate::Release, revert_to: Option<String>) {
         let (engine, told, ctx) = (self.engine.clone(), self.engine.clone(), ctx.clone());
         let reverting = revert_to.is_some();
-        let settled = move || {
-            let states: Vec<_> = engine.live().iter().map(|l| l.state).collect();
-            crate::selfupdate::settled(states, engine.queued(), reverting)
-        };
+        let settled = move || check_revert_data(&engine, reverting);
         let started = self.app_install.start(
             release,
             revert_to,
@@ -1686,6 +1727,45 @@ fn notice_row(ui: &mut Ui, notice: &notices::Notice, now: chrono::DateTime<chron
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverting_rechecks_the_queue_after_staging_but_forward_updates_keep_it() {
+        let ctx = egui::Context::default();
+        let app = super::super::tests::test_app(&ctx);
+        let engine = &app.engine;
+        check_revert_queue(engine, true).unwrap();
+        engine.config().servers[0].pending_files.push(["Game.ini".into(), "draft".into()]);
+        check_revert_queue(engine, false).unwrap();
+        assert!(check_revert_queue(engine, true).unwrap_err().contains("queued INI"));
+        engine.config().servers[0].pending_files.clear();
+        check_revert_queue(engine, true).unwrap();
+    }
+
+    #[test]
+    fn unfinished_plugin_cleanup_blocks_revert_even_after_staging() {
+        let ctx = egui::Context::default();
+        let app = super::super::tests::test_app(&ctx);
+        let engine = &app.engine;
+        let temp = crate::paths::TestDir::new("revert-journal");
+        let root = {
+            let mut config = engine.config();
+            config.servers.truncate(1);
+            config.servers[0].folder = temp.to_string_lossy().into_owned();
+            config.servers[0].win64()
+        };
+        check_revert_data(engine, true).unwrap();
+        engine.live()[0].state = State::Running;
+        check_revert_data(engine, false).unwrap();
+        assert!(check_revert_data(engine, true).unwrap_err().contains("stop all local servers"));
+        engine.live()[0].state = State::Stopped;
+        let store = root.join(".hub-plugins");
+        std::fs::create_dir_all(&store).unwrap();
+        let intent = store.join("intent.json");
+        std::fs::write(&intent, b"unfinished").unwrap();
+        check_revert_data(engine, false).unwrap();
+        assert!(check_revert_data(engine, true).unwrap_err().contains("Server plugins"));
+        assert_eq!(std::fs::read(intent).unwrap(), b"unfinished");
+    }
 
     #[test]
     fn caught_up_only_announces_the_text() {

@@ -23,10 +23,12 @@ use crate::{
     engine::{active_data_profile, same_folder, Engine, Live, State},
     ipc::{self, Redactor},
     launch,
-    paths::{is_reparse, reachable, resolve, valid_transfer_component},
+    paths::{is_reparse, open_scan_dir, valid_transfer_component, ScanDir},
 };
 
 use super::{invalid_field, profiles, Caller, HostApi, Input, Result, OK};
+
+pub(super) mod recovery;
 
 /// Hard wall-clock budget for a single HTTP investigation request so slow drives stay well within
 /// the desktop client's 10-second request wait and return partial findings instead of timing out.
@@ -57,6 +59,7 @@ struct ProfileTarget {
     name: String,
     map: String,
     cluster_id: String,
+    invalid_cluster_id: bool,
     live_state: State,
     roster_uncertain: bool,
     online_now: bool,
@@ -82,6 +85,7 @@ impl ProfileTarget {
         let current = Self::capture(server, live, eos_id);
         self.map == current.map
             && self.cluster_id == current.cluster_id
+            && self.invalid_cluster_id == current.invalid_cluster_id
             && self.live_state == current.live_state
             && self.online_now == current.online_now
             && self.roster_uncertain == current.roster_uncertain
@@ -121,10 +125,14 @@ impl ProfileTarget {
 
         let active_binds = live.and_then(Live::active_binds).cloned();
         let effective_server = active_profile.as_ref().unwrap_or(server);
-        let cluster_id = active_binds.as_ref().map_or_else(
-            || launch::cluster_place(effective_server).0,
-            |binds| launch::cluster_place_of(binds.clone(), effective_server).0,
-        );
+        let launched = active_binds.unwrap_or_else(|| launch::effective(effective_server));
+        let raw_cluster_id = if !launched.cluster_id.trim().is_empty() {
+            launched.cluster_id.trim()
+        } else {
+            effective_server.cluster_id.trim()
+        };
+        let invalid_cluster_id = !raw_cluster_id.is_empty() && !launch::valid_cluster_id(raw_cluster_id);
+        let cluster_id = launch::cluster_place_of(launched.clone(), effective_server).0;
         let eff_has_folder = !effective_server.folder.trim().is_empty();
         let eff_has_backup = !effective_server.backup_dir.trim().is_empty();
 
@@ -141,7 +149,7 @@ impl ProfileTarget {
         let active_cluster_dir = if run_resolution_error.is_some() {
             None
         } else {
-            cluster_transfer_dir(effective_server, active_binds)
+            cluster_transfer_dir(effective_server, Some(launched))
         };
         let backup_base = (eff_has_folder || eff_has_backup).then(|| listing_base(effective_server).to_path_buf());
 
@@ -150,6 +158,7 @@ impl ProfileTarget {
             name: server.name.clone(),
             map: effective_server.map.clone(),
             cluster_id,
+            invalid_cluster_id,
             live_state,
             roster_uncertain,
             online_now: online_entry.is_some(),
@@ -195,8 +204,11 @@ fn retain_transfer_cluster(profiles: &mut Vec<ProfileTarget>, source: Option<&st
         .map(|p| p.cluster_id.trim().to_owned())
         .filter(|id| !id.is_empty());
     if let Some(cluster) = cluster {
-        profiles
-            .retain(|p| p.cluster_id.trim() == cluster || source == Some(p.endpoint.as_str()) || destination == Some(p.endpoint.as_str()));
+        profiles.retain(|p| {
+            p.cluster_id.trim().eq_ignore_ascii_case(&cluster)
+                || source == Some(p.endpoint.as_str())
+                || destination == Some(p.endpoint.as_str())
+        });
     }
 }
 
@@ -724,89 +736,56 @@ fn inspect_zip_profile_with_bounds(
     }))
 }
 
-fn check_readable_dir(scope: &str, dir: &Path, issues: &mut Vec<SourceIssue>, truncated: &mut bool) -> Option<fs::ReadDir> {
-    if !reachable(dir) {
-        *truncated = true;
-        push_issue(
-            issues,
-            truncated,
-            SourceIssue {
-                scope: scope.to_string(),
-                kind: IssueKind::Unreachable,
-                detail: "Folder is offline or unreachable on the host".into(),
-            },
-        );
-        return None;
-    }
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        // A broken junction above the leaf also looks missing. Resolve the
-        // existing ancestors before treating this as a first save or transfer.
-        Err(err) if err.kind() == io::ErrorKind::NotFound && resolve(dir).is_ok() => return None,
-        Err(_) => {
+fn check_readable_dir(
+    scope: &str,
+    dir: &Path,
+    base: Option<&Path>,
+    issues: &mut Vec<SourceIssue>,
+    truncated: &mut bool,
+) -> Option<fs::ReadDir> {
+    match open_scan_dir(dir, base) {
+        ScanDir::Readable(entries) => Some(*entries),
+        ScanDir::Absent => None,
+        ScanDir::Unreachable => {
             *truncated = true;
             push_issue(
                 issues,
                 truncated,
                 SourceIssue {
                     scope: scope.to_string(),
-                    kind: IssueKind::Unreadable,
-                    detail: "Could not inspect folder on the host".into(),
+                    kind: IssueKind::Unreachable,
+                    detail: "Folder is offline or unreachable on the host".into(),
                 },
             );
-            return None;
+            None
         }
-    };
-    if is_reparse(&meta) {
-        *truncated = true;
-        push_issue(
-            issues,
-            truncated,
-            SourceIssue {
-                scope: scope.to_string(),
-                kind: IssueKind::SymlinkSkipped,
-                detail: "Skipped symbolic link or junction without following it".into(),
-            },
-        );
-        return None;
-    }
-    if !meta.is_dir() {
-        *truncated = true;
-        push_issue(
-            issues,
-            truncated,
-            SourceIssue {
-                scope: scope.to_string(),
-                kind: IssueKind::Unreadable,
-                detail: "Expected a folder, found another type of file".into(),
-            },
-        );
-        return None;
-    }
-    if resolve(dir).is_err() {
-        *truncated = true;
-        push_issue(
-            issues,
-            truncated,
-            SourceIssue {
-                scope: scope.to_string(),
-                kind: IssueKind::Unreadable,
-                detail: "Could not resolve folder path on the host".into(),
-            },
-        );
-        return None;
-    }
-    match fs::read_dir(dir) {
-        Ok(entries) => Some(entries),
-        Err(_) => {
+        ScanDir::Symlink => {
             *truncated = true;
             push_issue(
                 issues,
                 truncated,
                 SourceIssue {
                     scope: scope.to_string(),
+                    kind: IssueKind::SymlinkSkipped,
+                    detail: "Skipped symbolic link or junction without following it".into(),
+                },
+            );
+            None
+        }
+        ScanDir::Unreadable(err) => {
+            *truncated = true;
+            let detail = match err.kind() {
+                io::ErrorKind::NotADirectory => "Expected a folder, found another type of file",
+                io::ErrorKind::NotFound => "Base or ancestor folder is missing or inaccessible on the host",
+                _ => "Could not inspect or list folder on the host",
+            };
+            push_issue(
+                issues,
+                truncated,
+                SourceIssue {
+                    scope: scope.to_string(),
                     kind: IssueKind::Unreadable,
-                    detail: "Could not list folder on the host".into(),
+                    detail: detail.into(),
                 },
             );
             None
@@ -865,7 +844,21 @@ fn scan_save_root(
         *truncated = true;
         return;
     }
-    let Some(entries) = check_readable_dir(&scope, &group.path, issues, truncated) else {
+    let base = group
+        .profiles
+        .first()
+        .map(|p| p.install.as_path())
+        .filter(|p| !p.as_os_str().is_empty());
+    let entries = check_readable_dir(&scope, &group.path, base, issues, truncated);
+    for profile in group.profiles.iter().skip(1) {
+        if let Some(other_path) = profile.active_saves.as_deref() {
+            let other_base = (!profile.install.as_os_str().is_empty()).then_some(profile.install.as_path());
+            if other_path != group.path.as_path() || other_base != base {
+                let _ = check_readable_dir(&profile.name, other_path, other_base, issues, truncated);
+            }
+        }
+    }
+    let Some(entries) = entries else {
         return;
     };
 
@@ -1028,7 +1021,16 @@ fn scan_cluster_root(
         *truncated = true;
         return;
     }
-    let Some(entries) = check_readable_dir(&scope, &group.path, issues, truncated) else {
+    let base = group.path.ancestors().nth(2);
+    let entries = check_readable_dir(&scope, &group.path, base, issues, truncated);
+    for profile in group.profiles.iter().skip(1) {
+        if let Some(other_path) = profile.active_cluster_dir.as_deref() {
+            if other_path != group.path.as_path() {
+                let _ = check_readable_dir(&scope, other_path, other_path.ancestors().nth(2), issues, truncated);
+            }
+        }
+    }
+    let Some(entries) = entries else {
         return;
     };
     let any_running = group.profiles.iter().any(|p| p.is_running_or_transitional());
@@ -1173,22 +1175,17 @@ fn scan_backup_root(
         *truncated = true;
         return;
     }
-    let Some(world_entries) = check_readable_dir(&scope, &group.path, issues, truncated) else {
-        let base = group.profiles[0].backup_base.as_deref().unwrap_or(&group.path);
-        if fs::symlink_metadata(&group.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-            && !fs::symlink_metadata(base).is_ok_and(|m| m.is_dir() && !is_reparse(&m))
-        {
-            *truncated = true;
-            push_issue(
-                issues,
-                truncated,
-                SourceIssue {
-                    scope: scope.clone(),
-                    kind: IssueKind::Unreadable,
-                    detail: "Backup base is missing or inaccessible".into(),
-                },
-            );
+    let base = group.profiles.first().and_then(|p| p.backup_base.as_deref());
+    let world_entries = check_readable_dir(&scope, &group.path, base, issues, truncated);
+    for profile in group.profiles.iter().skip(1) {
+        if let Some(other_path) = profile.active_backups.as_deref() {
+            let other_base = profile.backup_base.as_deref();
+            if other_path != group.path.as_path() || other_base != base {
+                let _ = check_readable_dir(&scope, other_path, other_base, issues, truncated);
+            }
         }
+    }
+    let Some(world_entries) = world_entries else {
         return;
     };
 
@@ -1212,7 +1209,7 @@ fn scan_backup_root(
         *truncated = true;
         return;
     }
-    if let Some(entries) = check_readable_dir(&scope, &player_dir, issues, truncated) {
+    if let Some(entries) = check_readable_dir(&scope, &player_dir, Some(&group.path), issues, truncated) {
         let unambiguous = group.profiles.len() == 1 && claims.unique_owner(&group.path);
         let listing = backup::investigation::newest(
             entries,
@@ -1290,6 +1287,7 @@ fn scan_backup_root(
                     }
                     if inspected.archive_unreadable {
                         *unreadable_archives += 1;
+                        *truncated = true;
                         let detail = inspected
                             .archive_issue
                             .as_deref()
@@ -1517,6 +1515,7 @@ fn scan_backup_root(
         *tribe_files_seen += inspected.tribe_entries;
         if inspected.archive_unreadable {
             *unreadable_archives += 1;
+            *truncated = true;
             let detail = inspected
                 .archive_issue
                 .as_deref()
@@ -2057,13 +2056,19 @@ impl HostApi<'_> {
             }
             let problem = if let Some(why) = &profile.run_resolution_error {
                 Some((IssueKind::UnverifiedRun, redactor.text(why, MAX_DETAIL_FIELD)))
+            } else if let Some(detail) = backup::investigation::coverage_problem(
+                &profile.install,
+                profile.active_saves.as_deref(),
+                profile.active_cluster_dir.as_deref(),
+            ) {
+                Some((IssueKind::Unreadable, detail.to_owned()))
+            } else if profile.invalid_cluster_id || (!profile.cluster_id.trim().is_empty() && profile.active_cluster_dir.is_none()) {
+                Some((
+                    IssueKind::Unreadable,
+                    "Could not identify the active cluster transfer folder. Check the cluster ID and directory options.".to_owned(),
+                ))
             } else {
-                backup::investigation::coverage_problem(
-                    &profile.install,
-                    profile.active_saves.as_deref(),
-                    profile.active_cluster_dir.as_deref(),
-                )
-                .map(|detail| (IssueKind::Unreadable, detail.to_owned()))
+                None
             };
             if let Some((kind, detail)) = problem {
                 truncated = true;
@@ -2311,6 +2316,12 @@ impl HostApi<'_> {
             })
             .collect();
 
+        let complete = blockers.is_empty()
+            && transfer_clues.is_empty()
+            && issues.is_empty()
+            && !truncated
+            && !timed_out
+            && caller.allows_backup_route(super::Route::PreviewRestore(""));
         let candidates_json: Vec<Value> = candidates
             .iter()
             .map(|c| {
@@ -2323,6 +2334,8 @@ impl HostApi<'_> {
                     "archiveName": clean(&c.archive_name, MAX_TEXT_FIELD),
                     "entryName": clean(&c.entry_name, MAX_TEXT_FIELD),
                     "entrySizeBytes": c.entry_size,
+                    "recoveryRevision": if complete { recovery::candidate_revision(engine, c, &profiles_list, &live_profiles, caller.tool_controls) } else {None},
+                    "incidentTimeUtc": utc_opt(incident_time),
                     "archiveSizeBytes": c.archive_size,
                     "profileCrc32": format!("{:08x}", c.profile_crc32),
                     "timestampUtc": utc_opt(c.timestamp),
@@ -3040,6 +3053,192 @@ mod tests {
             );
             assert_eq!(s, "200 OK", "{reply}");
             assert_eq!(reply["eosId"], EOS_ID);
+        });
+    }
+
+    #[test]
+    fn missing_ancestors_and_unreadable_siblings_block_host_readiness_while_preserving_absent_leaves() {
+        let root = own_dir("host-r5-ancestors-siblings");
+        let cluster = root.join("cluster");
+        let island_install = root.join("island");
+        let rag_install = root.join("rag");
+        let island_backup_base = root.join("island-backups");
+        let rag_backup_base = root.join("rag-backups");
+        for dir in [&cluster, &island_install, &rag_install, &island_backup_base, &rag_backup_base] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let island = Server {
+            endpoint: "island".into(),
+            name: "Island".into(),
+            map: "TheIsland_WP".into(),
+            cluster_id: "alpha".into(),
+            cluster_dir: cluster.to_string_lossy().into_owned(),
+            folder: island_install.to_string_lossy().into_owned(),
+            backup_dir: island_backup_base.to_string_lossy().into_owned(),
+            tool_access: crate::config::CONTROL,
+            ..Default::default()
+        };
+        let rag = Server {
+            endpoint: "rag".into(),
+            name: "Ragnarok".into(),
+            map: "Ragnarok_WP".into(),
+            cluster_id: "alpha".into(),
+            cluster_dir: cluster.to_string_lossy().into_owned(),
+            folder: rag_install.to_string_lossy().into_owned(),
+            backup_dir: rag_backup_base.to_string_lossy().into_owned(),
+            tool_access: crate::config::CONTROL,
+            ..Default::default()
+        };
+        let island_backups = island.backups_dir();
+        write_zip(
+            &island_backups.join("TheIsland_WP_24.11.2026_14.00.00.zip"),
+            Some("island"),
+            &[("TheIsland_WP.ark", b"world"), (&format!("{EOS_ID}.arkprofile"), b"profile")],
+        );
+
+        with_api(vec![island, rag], |api, engine, _| {
+            let check = |blocked: bool| {
+                let req = json!({"hostId": HOST_ID, "eosId": EOS_ID, "scope": "all"});
+                let (status, body) = api.dispatch(engine, "POST", "/api/host/1/players/investigate", &req.to_string(), AUTH, None);
+                assert_eq!(status, "200 OK", "{body}");
+                assert_eq!(body["candidates"].as_array().unwrap().len(), 1, "{body}");
+                assert_eq!(body["truncated"], blocked, "{body}");
+                assert_eq!(body["readiness"]["blocked"], blocked, "{body}");
+                assert!(
+                    !body.to_string().contains("host-r5-ancestors-siblings"),
+                    "raw host path leaked: {body}"
+                );
+            };
+
+            // Absent normal leaves under valid install, cluster and backup bases stay ready.
+            check(false);
+
+            // Missing sibling backup base blocks readiness until restored.
+            fs::remove_dir(&rag_backup_base).unwrap();
+            check(true);
+            fs::create_dir(&rag_backup_base).unwrap();
+            check(false);
+
+            // Regular file standing in for an intermediate ancestor below a valid install blocks readiness.
+            let rag_game = rag_install.join("ShooterGame");
+            fs::create_dir_all(&rag_game).unwrap();
+            let rag_saved = rag_game.join("Saved");
+            fs::write(&rag_saved, b"not-a-dir").unwrap();
+            check(true);
+            fs::remove_file(&rag_saved).unwrap();
+            check(false);
+
+            // Regular file standing in for PlayerProfile or a 0-byte sibling archive blocks readiness.
+            let bad_player_dir = island_backups.join(PLAYER_FOLDER);
+            fs::write(&bad_player_dir, b"not-a-dir").unwrap();
+            check(true);
+            fs::remove_file(&bad_player_dir).unwrap();
+            check(false);
+
+            let empty_sibling_zip = island_backups.join("TheIsland_WP_24.11.2026_14.05.00.zip");
+            fs::write(&empty_sibling_zip, b"").unwrap();
+            check(true);
+            fs::remove_file(&empty_sibling_zip).unwrap();
+            check(false);
+
+            // Invalid cluster ID (configured or via launch override) cannot silently bypass cluster transfer scanning.
+            engine.config().servers[1].cluster_id = "../bad".into();
+            check(true);
+            engine.config().servers[1].cluster_id = "alpha".into();
+            check(false);
+            engine.config().servers[1].extra_args = "-clusterID=../bad".into();
+            check(true);
+            engine.config().servers[1].extra_args.clear();
+            check(false);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctions_below_install_cluster_and_backup_bases_block_host_readiness() {
+        let root = own_dir("host-r5-junctions");
+        let install = root.join("install");
+        let cluster = root.join("transfer");
+        let backup_base = root.join("archives");
+        fs::create_dir_all(install.join("ShooterGame")).unwrap();
+        fs::create_dir_all(&cluster).unwrap();
+        fs::create_dir_all(&backup_base).unwrap();
+
+        let server = Server {
+            endpoint: "island".into(),
+            name: "Island".into(),
+            map: "TheIsland_WP".into(),
+            cluster_id: "alpha".into(),
+            cluster_dir: cluster.to_string_lossy().into_owned(),
+            folder: install.to_string_lossy().into_owned(),
+            backup_dir: backup_base.to_string_lossy().into_owned(),
+            tool_access: crate::config::CONTROL,
+            ..Default::default()
+        };
+        let backups = server.backups_dir();
+        write_zip(
+            &backups.join("TheIsland_WP_24.11.2026_14.00.00.zip"),
+            Some("island"),
+            &[("TheIsland_WP.ark", b"world"), (&format!("{EOS_ID}.arkprofile"), b"profile")],
+        );
+
+        with_api(vec![server], |api, engine, _| {
+            let check = |blocked: bool, expect_symlink: bool| {
+                let req = json!({"hostId": HOST_ID, "eosId": EOS_ID, "scope": "all"});
+                let (status, body) = api.dispatch(engine, "POST", "/api/host/1/players/investigate", &req.to_string(), AUTH, None);
+                assert_eq!(status, "200 OK", "{body}");
+                assert_eq!(body["candidates"].as_array().unwrap().len(), 1, "{body}");
+                assert_eq!(body["truncated"], blocked, "{body}");
+                assert_eq!(body["readiness"]["blocked"], blocked, "{body}");
+                if expect_symlink {
+                    assert!(
+                        body["issues"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|issue| issue["kind"] == "symlink_skipped"),
+                        "expected symlink_skipped issue: {body}"
+                    );
+                }
+                assert!(!body.to_string().contains("host-r5-junctions"), "raw host path leaked: {body}");
+            };
+
+            check(false, false);
+
+            // Live and dangling junction below a valid install base.
+            let saved_target = root.join("redirect-saved");
+            fs::create_dir_all(saved_target.join("SavedArks").join("TheIsland_WP")).unwrap();
+            let saved_link = install.join("ShooterGame").join("Saved");
+            if !crate::paths::junction(&saved_link, &saved_target) {
+                eprintln!("skipped: couldn't make a junction");
+                return;
+            }
+            check(true, true);
+            fs::remove_dir_all(&saved_target).unwrap();
+            check(true, true);
+            fs::remove_dir(&saved_link).unwrap();
+            check(false, false);
+
+            // Live and dangling junction below a valid cluster base.
+            let cluster_target = root.join("redirect-clusters");
+            fs::create_dir_all(cluster_target.join("alpha")).unwrap();
+            let clusters_link = cluster.join("clusters");
+            assert!(crate::paths::junction(&clusters_link, &cluster_target));
+            check(true, true);
+            fs::remove_dir_all(&cluster_target).unwrap();
+            check(true, true);
+            fs::remove_dir(&clusters_link).unwrap();
+            check(false, false);
+
+            // Dangling junction at PlayerProfile beneath the backup root.
+            let player_target = root.join("redirect-player");
+            fs::create_dir_all(&player_target).unwrap();
+            let player_link = backups.join(PLAYER_FOLDER);
+            assert!(crate::paths::junction(&player_link, &player_target));
+            fs::remove_dir_all(&player_target).unwrap();
+            check(true, true);
+            fs::remove_dir(&player_link).unwrap();
+            check(false, false);
         });
     }
 }

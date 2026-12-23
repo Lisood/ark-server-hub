@@ -67,10 +67,82 @@ fn lines(text: &str, repeatable: &[String]) -> Lines {
 struct Settings {
     found: BTreeMap<(String, String), (String, String, Found)>,
     hidden: HashSet<(String, String)>,
+    ambiguous_points: bool,
+}
+
+const POINTS: &str = "OverridePlayerLevelEngramPoints";
+const MODE: &str = "/script/shootergame.shootergamemode";
+
+fn ambiguous_points(text: &str) -> bool {
+    ini::rows(text)
+        .map(str::trim)
+        .filter(|line| line.starts_with('[') && line.trim_matches(['[', ']']).eq_ignore_ascii_case(MODE))
+        .nth(1)
+        .is_some()
+        || ini::in_section(text, MODE).any(|line| {
+            let key = line.split_once('=').map_or(line, |pair| pair.0).trim();
+            key.starts_with(['+', '-', '!', '.']) && key.trim_start_matches(['+', '-', '!', '.']).trim().eq_ignore_ascii_case(POINTS)
+        })
+}
+
+/// Replace just the reviewed entries, retaining the spelling and bytes of
+/// unrelated keys (including any with the same prefix), comments and endings.
+fn replace_points(text: &str, values: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut inside = false;
+    let mut placed = false;
+    let append = |out: &mut String, newline: &str| {
+        for value in values {
+            out.push_str(POINTS);
+            out.push('=');
+            out.push_str(value);
+            out.push_str(newline);
+        }
+    };
+    let mut newline = if text.contains("\r\n") {
+        "\r\n"
+    } else if text.contains('\r') {
+        "\r"
+    } else {
+        "\n"
+    };
+    for row in ini::rows(text) {
+        let line = row.trim();
+        if line.starts_with('[') {
+            inside = line.trim_matches(['[', ']']).eq_ignore_ascii_case(MODE);
+            out.push_str(row);
+            if inside && !values.is_empty() {
+                if row.ends_with("\r\n") {
+                    newline = "\r\n";
+                } else if row.ends_with('\r') {
+                    newline = "\r";
+                } else if row.ends_with('\n') {
+                    newline = "\n";
+                } else {
+                    out.push_str(newline);
+                }
+                append(&mut out, newline);
+                placed = true;
+            }
+        } else if !(inside && line.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(POINTS))) {
+            out.push_str(row);
+        }
+    }
+    if !placed && !values.is_empty() {
+        if !out.is_empty() && !out.ends_with(['\r', '\n']) {
+            out.push_str(newline);
+        }
+        out.push_str(&format!("[{MODE}]{newline}"));
+        append(&mut out, newline);
+    }
+    out
 }
 
 fn settings(disk: &str, next: &str, repeatable: &[String]) -> Settings {
-    let mut out = Settings::default();
+    let mut out = Settings {
+        ambiguous_points: ambiguous_points(next),
+        ..Settings::default()
+    };
     let mut on_disk = lines(disk, repeatable);
     let mut waiting = lines(next, repeatable);
     let keys: BTreeSet<_> = on_disk.keys().chain(waiting.keys()).cloned().collect();
@@ -349,6 +421,9 @@ pub(super) fn compare_settings(profiles: &[Profile]) -> SettingRows {
                 .iter()
                 .map(|p| {
                     let settings = p.settings[file].as_ref().ok()?;
+                    if file == 0 && key.0 == MODE && key.1.eq_ignore_ascii_case(POINTS) && settings.ambiguous_points {
+                        return None;
+                    }
                     Some(settings.found.get(key).map(|(_, _, found)| found.clone()).unwrap_or_default())
                 })
                 .collect();
@@ -390,6 +465,8 @@ pub(super) struct Change {
     /// What the server had when this was reviewed. Anything else by the time it is written stops the write.
     pub seen: Option<String>,
     pub want: Option<String>,
+    /// Exact target and reference sequences. Duplicates occupy distinct levels.
+    pub ordered: Option<[Vec<String>; 2]>,
 }
 
 /// The change that gives the server at `target` the reference's value, or why it can't be made here.
@@ -400,10 +477,20 @@ pub(super) fn change(row: &Row, target: usize) -> Result<Change, &'static str> {
     if target == 0 || row.status[target] == Match::Same {
         return Err("These already match.");
     }
-    if reference.list || other.list {
+    let ordered = row.key.file == 0 && row.key.section == MODE && row.key.name.eq_ignore_ascii_case(POINTS);
+    if ordered {
+        if [&reference.next, &other.next].iter().any(|entries| {
+            entries.len() > 4096
+                || entries
+                    .iter()
+                    .any(|n| !n.bytes().all(|b| b.is_ascii_digit()) || n.parse::<u32>().is_err())
+        }) {
+            return Err("Review the engram points on the Raw files tab. Only lists of up to 4,096 whole numbers can be copied here.");
+        }
+    } else if reference.list || other.list {
         return Err("This setting is a list. Copy it from the Copy and import tab.");
     }
-    if reference.next.len() > 1 || other.next.len() > 1 {
+    if !ordered && (reference.next.len() > 1 || other.next.len() > 1) {
         return Err("This setting is in a file more than once. Remove the extra lines on the Raw files tab first.");
     }
     Ok(Change {
@@ -412,6 +499,7 @@ pub(super) fn change(row: &Row, target: usize) -> Result<Change, &'static str> {
         name: row.name.clone(),
         seen: other.next.first().cloned(),
         want: reference.next.first().cloned(),
+        ordered: ordered.then(|| [other.next.clone(), reference.next.clone()]),
     })
 }
 
@@ -426,7 +514,11 @@ pub(super) fn revise(old: String, file: &str, changes: &[Change], repeatable: &[
     for change in changes {
         let now = current.remove(&(change.key.section.clone(), change.key.name.clone()));
         let values = now.map(|line| line.values).unwrap_or_default();
-        if values.len() > 1 || values.first() != change.seen.as_ref() {
+        let stale = match &change.ordered {
+            Some([seen, _]) => file != FILES[0] || ambiguous_points(&old) || &values != seen,
+            None => values.len() > 1 || values.first() != change.seen.as_ref(),
+        };
+        if stale {
             return Err(format!("{} changed since you reviewed it. Refresh the comparison.", change.name));
         }
         if change
@@ -439,7 +531,11 @@ pub(super) fn revise(old: String, file: &str, changes: &[Change], repeatable: &[
     }
     let mut text = old;
     for change in changes {
-        text = settings_file::apply_key(text, file, &change.section, &change.name, change.want.as_deref())?;
+        text = if let Some([_, want]) = &change.ordered {
+            replace_points(&text, want)
+        } else {
+            settings_file::apply_key(text, file, &change.section, &change.name, change.want.as_deref())?
+        };
     }
     settings_file::check_ini(file, &text)?;
     Ok(text)
@@ -965,6 +1061,37 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_engram_points_replace_the_exact_sequence_or_refuse_a_stale_or_ambiguous_target() {
+        let list = format!("[{GAME}]\n{POINTS}=2\n{POINTS}=2\n{POINTS}=1\n");
+        let target = format!("[{GAME}]\r; keep\r{POINTS}=3\r{POINTS}Extra=7\r{POINTS}=1\r[Other]\n{POINTS}=8");
+        let review = |source: &str, target: &str| {
+            let mut a = profile("a");
+            let mut b = profile("b");
+            a.settings[0] = Ok(settings(source, source, &[]));
+            b.settings[0] = Ok(settings(target, target, &[]));
+            change(row(&compare_settings(&[a, b]).rows, POINTS), 1)
+        };
+        let changes = [review(&list, &target).unwrap()];
+        let apply = |s: String| revise(s, FILES[0], &changes, &[]);
+        assert_eq!(
+            apply(target.clone()).unwrap(),
+            format!("[{GAME}]\r{POINTS}=2\r{POINTS}=2\r{POINTS}=1\r; keep\r{POINTS}Extra=7\r[Other]\n{POINTS}=8")
+        );
+        assert!(apply(target.replacen("=1", "=5", 1)).is_err());
+        assert!(apply(target.replace("; keep", &format!("!{POINTS}=ClearArray"))).is_err());
+        assert!(review(&format!("{list}+{POINTS}=4"), &target).is_err());
+        assert!(review(&format!("{list}[{GAME}]"), &target).is_err());
+        assert!(review(&list.replace("=2", "=-2"), &target).is_err());
+        assert!(revise(String::new(), FILES[0], &[review(&list, "").unwrap()], &[])
+            .unwrap()
+            .ends_with(&format!("{POINTS}=1\n")));
+        assert_eq!(
+            revise(list.clone(), FILES[0], &[review("", &list).unwrap()], &[]).unwrap(),
+            format!("[{GAME}]\n")
+        );
+    }
+
+    #[test]
     fn the_next_start_is_compared_and_a_waiting_change_is_told_from_the_disk() {
         let made = settings("[ServerSettings]\nXPMultiplier=1\n", "[ServerSettings]\nXPMultiplier=3\n", &[]);
         let (_, _, found) = made.found.values().next().unwrap();
@@ -1018,6 +1145,33 @@ mod tests {
             ..server
         };
         assert_eq!(mods_on(&launch::arguments(&replaced)), active(&[99]));
+    }
+
+    #[test]
+    fn workload_12_maps_with_200_mods_keeps_reference_order_and_distinct_additions() {
+        let profiles: Vec<_> = (0..12u64)
+            .map(|i| {
+                let mut p = profile(&format!("Map-{i}"));
+                let mut ids: Vec<_> = (1..=180).chain((201 + i * 20)..(221 + i * 20)).collect();
+                ids[..180].rotate_left(i as usize);
+                p.mods = active(&ids);
+                p
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let rows = compare_mods(&profiles);
+        let elapsed = started.elapsed();
+        assert_eq!(rows.len(), 180 + 12 * 20);
+        assert!(rows.iter().take(200).map(|r| r.id).eq(profiles[0].mods.iter().map(|m| m.id)));
+        assert!(rows.iter().all(|r| r.cells.len() == 12 && !r.cells[0].differs));
+        assert!(rows[..180].iter().all(|r| r.cells[1..].iter().all(|c| c.differs)));
+        let started = std::time::Instant::now();
+        let matches = rows.iter().filter(|r| r.name.contains("Mod 44")).count();
+        eprintln!(
+            "12 maps × 200 mods: compare {elapsed:?}, cached name filter {:?}",
+            started.elapsed()
+        );
+        assert_eq!(matches, 2); // 44 and 440
     }
 
     #[test]

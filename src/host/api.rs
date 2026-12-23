@@ -15,6 +15,7 @@ mod player_ops;
 mod players;
 mod profile_edit;
 mod profiles;
+mod standards;
 mod stops;
 mod transfers;
 
@@ -326,6 +327,8 @@ enum Route<'a> {
     Backups(&'a str),
     CreateBackup(&'a str),
     PlayerSearch(&'a str),
+    TestBackup(&'a str),
+    DownloadBackup(&'a str),
     PreviewRestore(&'a str),
     ExecuteRestore(&'a str),
     PreviewUndoRestore(&'a str),
@@ -347,6 +350,8 @@ enum Route<'a> {
     AdminsEdit(&'a str),
     Rcon(&'a str),
     Logs(&'a str),
+    StandardRead(&'a str),
+    StandardSave(&'a str),
     IniRead(&'a str),
     IniEdit(&'a str),
     ProfileFolder(&'a str),
@@ -457,6 +462,8 @@ impl<'a> Route<'a> {
             ("GET", ["profiles", id, "backups"]) => Self::Backups(id),
             ("POST", ["profiles", id, "backups", "create"]) => Self::CreateBackup(id),
             ("POST", ["profiles", id, "backups", "player-search"]) => Self::PlayerSearch(id),
+            ("POST", ["profiles", id, "backups", "test"]) => Self::TestBackup(id),
+            ("POST", ["profiles", id, "backups", "download"]) => Self::DownloadBackup(id),
             ("POST", ["profiles", id, "backups", "restore", "preview"]) => Self::PreviewRestore(id),
             ("POST", ["profiles", id, "backups", "restore", "execute"]) => Self::ExecuteRestore(id),
             ("POST", ["profiles", id, "backups", "undo-restore", "preview"]) => Self::PreviewUndoRestore(id),
@@ -478,6 +485,8 @@ impl<'a> Route<'a> {
             ("POST", ["profiles", id, "admins"]) => Self::AdminsEdit(id),
             ("POST", ["profiles", id, "rcon"]) => Self::Rcon(id),
             ("GET", ["profiles", id, "logs"]) => Self::Logs(id),
+            ("GET", ["profiles", id, "standard"]) => Self::StandardRead(id),
+            ("POST", ["profiles", id, "standard"]) => Self::StandardSave(id),
             ("GET", ["profiles", id, "ini"]) => Self::IniRead(id),
             ("POST", ["profiles", id, "ini"]) => Self::IniEdit(id),
             ("POST", ["profiles", id, "folder"]) => Self::ProfileFolder(id),
@@ -498,10 +507,26 @@ impl<'a> Route<'a> {
     }
 
     #[cfg(target_os = "linux")]
+    fn narrower_backup_permission(&self) -> Option<operators::Set> {
+        use operators::Set;
+        Some(match self {
+            Self::Backups(_) | Self::PlayerSearch(_) => Set::BackupList,
+            Self::TestBackup(_) => Set::BackupVerify,
+            Self::PreviewRestore(_) | Self::ExecuteRestore(_) | Self::PreviewUndoRestore(_) | Self::ExecuteUndoRestore(_) => {
+                Set::BackupRestore
+            }
+            Self::PreviewWipe(_) | Self::ExecuteWipe(_) => Set::BackupWipe,
+            Self::PreviewPrune(_) | Self::ExecutePrune(_) => Set::BackupPrune,
+            _ => return None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
     fn permission(&self) -> Option<operators::Set> {
         use operators::Set;
         Some(match self {
             Self::Capabilities | Self::ApplyCheckFix(_, _) | Self::TransferList | Self::TransferStatus(_) => return None,
+            Self::DownloadBackup(_) => Set::BackupDownload,
             Self::Profiles
             | Self::Profile(_)
             | Self::Events
@@ -515,6 +540,7 @@ impl<'a> Route<'a> {
             | Self::BansGet(_)
             | Self::AdminsGet(_)
             | Self::Logs(_)
+            | Self::StandardRead(_)
             | Self::IniRead(_)
             | Self::HostFacts
             | Self::AppSettings
@@ -525,6 +551,7 @@ impl<'a> Route<'a> {
             | Self::ServerApi(_) => Set::Read,
             Self::ProfileEdit(_)
             | Self::ProfileRename(_)
+            | Self::StandardSave(_)
             | Self::IniEdit(_)
             | Self::ProfileSettingsCopy(_)
             | Self::AdminsEdit(_)
@@ -554,6 +581,7 @@ impl<'a> Route<'a> {
             | Self::ModUpdate(_)
             | Self::ModCopy(_)
             | Self::CreateBackup(_)
+            | Self::TestBackup(_)
             | Self::PreviewRestore(_)
             | Self::ExecuteRestore(_)
             | Self::PreviewUndoRestore(_)
@@ -660,6 +688,19 @@ impl Caller {
     #[cfg(target_os = "linux")]
     fn allows(&self, set: operators::Set) -> bool {
         self.sets.as_ref().is_none_or(|sets| sets.contains(&set))
+    }
+
+    /// Narrow grants never confer general Read or Operate access.
+    fn allows_backup_route(&self, route: Route<'_>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            route.permission().is_some_and(|set| self.allows(set)) || route.narrower_backup_permission().is_some_and(|set| self.allows(set))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = route;
+            true
+        }
     }
 
     fn allows_host_changes(&self) -> bool {
@@ -857,7 +898,11 @@ impl<'a> HostApi<'a> {
             }
             #[cfg(target_os = "linux")]
             Authentication::Operator(key) => {
-                if route.permission().is_some_and(|set| !key.allows(set)) {
+                if route.permission().is_some_and(|set| !key.allows(set))
+                    && !route.narrower_backup_permission().is_some_and(|set| key.allows(set))
+                    && !matches!(route, Route::Job(_) if [operators::Set::BackupRestore, operators::Set::BackupWipe, operators::Set::BackupPrune]
+                        .iter().any(|set| key.allows(*set)))
+                {
                     self.record_denied(address);
                     return (
                         "403 Forbidden",
@@ -941,7 +986,7 @@ impl<'a> HostApi<'a> {
             Route::Profiles => {
                 let profiles = self.profile_views(engine);
                 let local = chrono::Local.timestamp_millis_opt(self.clock.now_ms()).single();
-                let schedules = self.schedule_views(engine, caller, &profiles, local.and_then(crate::web::calendar::WeekClock::host));
+                let schedules = self.schedule_views(engine, caller, &profiles, local);
                 let mut list = json!({"profiles": profiles, "scheduleVersion": 1, "schedules": schedules});
                 // The saved timetable uses the host's calendar. Keep the roster usable
                 // even when the operating system cannot identify the time zone.
@@ -1018,7 +1063,23 @@ impl<'a> HostApi<'a> {
             }
             Route::Events => Ok((OK, self.read_events(engine, query)?)),
             Route::Job(id) => {
+                #[cfg(target_os = "linux")]
+                if !caller.allows(operators::Set::Read) {
+                    self.recheck_backup_operator(caller)?;
+                }
                 let mut state = lock(&self.state);
+                #[cfg(target_os = "linux")]
+                if !caller.allows(operators::Set::Read) {
+                    let origin = state.db().own_job_operation(id, &caller.id)?;
+                    let permitted = origin
+                        .as_deref()
+                        .and_then(|path| Route::parse("POST", path))
+                        .and_then(|action| action.narrower_backup_permission())
+                        .is_some_and(|grant| caller.allows(grant));
+                    if !permitted {
+                        return Err(error(ErrorCode::JobNotFound, "No job has that id on this host").with_fields(["jobId"]));
+                    }
+                }
                 state.refresh_stops(engine, self.clock.as_ref())?;
                 Ok((OK, json!({"job": state.job(&self.host_id, id)?})))
             }
@@ -1138,9 +1199,11 @@ impl<'a> HostApi<'a> {
             Route::ExecuteModDeleteCache(id) => {
                 self.mod_destructive_execute(engine, (id, path, body), caller, mods::DestructiveModKind::DeleteCache, unavailable)
             }
-            Route::Backups(id) => self.list_backups(engine, id),
+            Route::Backups(id) => self.list_backups(engine, id, caller),
             Route::CreateBackup(id) => self.create_backup(engine, id, path, body, caller),
-            Route::PlayerSearch(id) => self.search_backups(engine, id, body),
+            Route::PlayerSearch(id) => self.search_backups(engine, id, body, caller),
+            Route::TestBackup(id) => self.test_backup(engine, id, body, caller),
+            Route::DownloadBackup(id) => self.download_backup(engine, id, body, caller),
             Route::PreviewRestore(id) => self.preview_restore(engine, id, body, caller),
             Route::ExecuteRestore(id) => self.execute_restore(engine, id, path, body, caller),
             Route::PreviewUndoRestore(id) => self.preview_undo_restore(engine, id, body, caller),
@@ -1149,7 +1212,7 @@ impl<'a> HostApi<'a> {
             Route::ExecuteWipe(id) => self.execute_wipe(engine, id, path, body, caller),
             Route::PreviewPrune(id) => self.preview_prune(engine, id, body, caller),
             Route::ExecutePrune(id) => self.execute_prune(engine, id, path, body, caller, unavailable.as_ref()),
-            Route::Players(id) => self.list_players(engine, id, query),
+            Route::Players(id) => self.list_players(engine, id, query, caller),
             Route::PlayerKick(id) => self.kick_player(engine, id, path, body, caller, unavailable.as_ref()),
             Route::PlayerBan(id) => self.ban_or_unban_player(engine, id, path, body, caller, true, unavailable.as_ref()),
             Route::PlayerUnban(id) => self.ban_or_unban_player(engine, id, path, body, caller, false, None),
@@ -1162,6 +1225,8 @@ impl<'a> HostApi<'a> {
             Route::AdminsEdit(id) => self.edit_admins(engine, id, path, body, caller),
             Route::Rcon(id) => self.run_rcon(engine, id, path, body, caller, unavailable.as_ref()),
             Route::Logs(id) => self.read_logs(engine, id, query),
+            Route::StandardRead(id) => self.standard_read(engine, id, caller),
+            Route::StandardSave(id) => self.standard_save(engine, id, path, body, caller),
             Route::IniRead(id) => self.ini_read(engine, id, query, caller),
             Route::IniEdit(id) => self.ini_edit(engine, id, path, body, caller),
             Route::ProfileFolder(id) => self.profile_folder(engine, id, path, body, caller),
@@ -1303,7 +1368,13 @@ impl<'a> HostApi<'a> {
 
     fn capabilities(&self) -> Result<Value> {
         #[cfg(target_os = "linux")]
-        const PLATFORM_OPS: &[&str] = &["operatorKeys", "operatorKeyCreate", "operatorKeyRevoke", "operatorKeyRotate"];
+        const PLATFORM_OPS: &[&str] = &[
+            "operatorKeys",
+            "operatorKeyCreate",
+            "operatorKeyRevoke",
+            "operatorKeyRotate",
+            "backupDownload",
+        ];
         #[cfg(not(target_os = "linux"))]
         const PLATFORM_OPS: &[&str] = &[];
         let timestamp = chrono::Local
@@ -1352,6 +1423,7 @@ impl<'a> HostApi<'a> {
                 "backups",
                 "backupCreate",
                 "backupPlayerSearch",
+                "backupTest",
                 "backupRestore",
                 "backupUndoRestore",
                 "wipe",
@@ -1369,8 +1441,13 @@ impl<'a> HostApi<'a> {
                 "adminsEdit",
                 "rcon",
                 "logs",
+                "standardRead",
+                "standardSave",
                 "iniRead",
                 "iniEdit",
+                "iniLossless",
+                "iniGuardedQueue",
+                "iniHistory",
                 "profileFolder",
                 "profileCopy",
                 "settingsCopy",
@@ -1385,6 +1462,7 @@ impl<'a> HostApi<'a> {
                 "cancelCountdown",
                 "playerHistory",
                 "survivorInvestigate",
+                "survivorRecovery",
                 "serverStats",
                 "statsEvents",
                 "holdEmptyMods",
@@ -1460,11 +1538,14 @@ impl<'a> HostApi<'a> {
         engine: &Engine,
         caller: &Caller,
         profiles: &[Value],
-        week_clock: Option<crate::web::calendar::WeekClock>,
+        local: Option<chrono::DateTime<chrono::Local>>,
     ) -> Map<String, Value> {
+        let week_clock = local.and_then(crate::web::calendar::WeekClock::host);
+        let mut transitions = Vec::new();
         let mut schedules = Map::new();
         let config = engine.config();
         let live = engine.live();
+        let clean = crate::ipc::Redactor::with_live_secrets(config.secret_values(), &live);
         let can_edit = caller.allows_check_permission(crate::checks::Permission::Configure);
         for (profile, (server, state)) in profiles
             .iter()
@@ -1475,8 +1556,10 @@ impl<'a> HostApi<'a> {
             if profile["id"] != server.endpoint || (caller.tool_controls && !crate::config::usable_access(server.tool_access)) {
                 continue;
             }
+            let (running_map, cluster_id) = active_search_membership(server, Some(state), &clean);
             let mut schedule = json!({
-                "clusterId": server.cluster_id,
+                "clusterId": cluster_id,
+                "runningMap": running_map,
                 "canEdit": can_edit && (!caller.tool_controls || server.tool_access == crate::config::CONTROL),
                 "canEditShared": can_edit && !caller.tool_controls,
                 "canEditCommands": can_edit && caller.allows_check_permission(crate::checks::Permission::Operate),
@@ -1493,7 +1576,36 @@ impl<'a> HostApi<'a> {
                 }
             }
             schedule["deliveredRates"] = Value::Object(rates);
+            if server.dynamic_enabled && !server.dynamic_profiles.is_empty() && local.is_some() {
+                // Copy just the scheduling inputs. Do the calendar calculation outside
+                // the supervisor locks and disclose only the transition instant.
+                transitions.push((
+                    server.endpoint.clone(),
+                    crate::config::Server {
+                        dynamic_enabled: true,
+                        dynamic_paused: server.dynamic_paused,
+                        schedule_events: server.schedule_events,
+                        events: server.events.clone(),
+                        dynamic_profiles: server.dynamic_profiles.clone(),
+                        dynamic_override: server.dynamic_override.clone(),
+                        dynamic_override_id: server.dynamic_override_id.clone(),
+                        dynamic_override_until: server.dynamic_override_until,
+                        ..Default::default()
+                    },
+                ));
+            }
             schedules.insert(server.endpoint.clone(), schedule);
+        }
+        drop(live);
+        drop(config);
+        if let Some(now) = local {
+            for (id, inputs) in transitions {
+                if let Some(change) = crate::dynamic::next_change(&inputs, now) {
+                    if let Some(schedule) = schedules.get_mut(&id) {
+                        schedule["nextLiveChange"] = json!(change.timestamp());
+                    }
+                }
+            }
         }
         schedules
     }
@@ -2352,5 +2464,160 @@ fn status_line(status: u16) -> &'static str {
     }
 }
 
+/// Resolves the active running map (when running with verified launch options) and effective
+/// cluster ID for a server profile. Returns `cluster_id: None` when an active run's launch
+/// arguments were guessed and cannot be confirmed, and never exposes raw secrets or paths.
+fn active_search_membership(
+    server: &crate::config::Server,
+    live: Option<&crate::engine::Live>,
+    clean: &crate::ipc::Redactor,
+) -> (Option<String>, Option<String>) {
+    let clean_cluster = |raw: String| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            clean.text(trimmed, 64)
+        }
+    };
+    if let Some(entry) = live.filter(|e| {
+        matches!(
+            e.state,
+            crate::engine::State::Starting | crate::engine::State::Running | crate::engine::State::Stopping
+        )
+    }) {
+        if let Some(active) = crate::engine::active_data_profile(server, entry).ok().flatten() {
+            let running_map = (!active.map.trim().is_empty()).then(|| clean.text(active.map.trim(), 256));
+            return (running_map, Some(clean_cluster(active.cluster_id)));
+        }
+        if let Some(binds) = entry.active_binds() {
+            if binds.guessed {
+                return (None, None);
+            }
+            let running_map = crate::launch::file_options(&entry.applied_line)
+                .map(|(map, _)| map)
+                .filter(|map| !map.trim().is_empty())
+                .map(|map| clean.text(map.trim(), 256));
+            let cluster = crate::launch::cluster_place_of(binds.clone(), server).0;
+            return (running_map, Some(clean_cluster(cluster)));
+        }
+        return (None, None);
+    }
+    let cluster = crate::launch::cluster_place(server).0;
+    (None, Some(clean_cluster(cluster)))
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod search_membership_tests {
+    use super::*;
+    use crate::{
+        config::{Config, Server},
+        engine::{RunFiles, State},
+        host::{TestClock, TestRandom},
+        launch::Effective,
+        paths::own_dir,
+    };
+
+    const AUTH: &str = "Bearer synthetic-search-membership";
+
+    fn with_api(servers: Vec<Server>, test: impl FnOnce(&HostApi<'_>, &Arc<Engine>)) {
+        let dir = own_dir("host-api-search-membership");
+        let clock = Arc::new(TestClock::new(10_000));
+        let random = TestRandom::new(71);
+        let api = HostApi::open_with_key(&dir, "membership-host".into(), b"membership-key", &clock, &random, 4).unwrap();
+        let engine = Engine::new(
+            Config {
+                servers,
+                no_save: true,
+                ..Config::default()
+            },
+            false,
+        );
+        test(&api, &engine);
+    }
+
+    #[test]
+    fn schedules_report_active_map_and_cluster_for_running_servers_and_unknown_for_guessed_runs() {
+        let running = Server {
+            name: "Island".into(),
+            endpoint: "one".into(),
+            map: "TheIsland_WP".into(),
+            cluster_id: "next-beta".into(),
+            rcon_password: "TopSecretRconPassword".into(),
+            extra_args: "?ServerAdminPassword=TopSecretRconPassword".into(),
+            tool_access: crate::config::WATCH_ONLY,
+            ..Server::default()
+        };
+        let extra_only = Server {
+            name: "Scorched".into(),
+            endpoint: "two".into(),
+            map: "ScorchedEarth_WP".into(),
+            cluster_id: String::new(),
+            extra_args: "-ClusterID=extra-gamma".into(),
+            tool_access: crate::config::WATCH_ONLY,
+            ..Server::default()
+        };
+        let hidden = Server {
+            name: "Hidden".into(),
+            endpoint: "hidden".into(),
+            map: "Aberration_WP".into(),
+            cluster_id: "secret-cluster".into(),
+            tool_access: 0,
+            ..Server::default()
+        };
+        with_api(vec![running.clone(), extra_only, hidden], |api, engine| {
+            // Server "one" is running on Ragnarok_WP in live-alpha, differing from its next-start config.
+            {
+                let mut live = engine.live();
+                live[0].state = State::Running;
+                live[0].recovery_run = RunFiles::capture(&running, "Ragnarok_WP?listen -clusterID=live-alpha");
+            }
+
+            let (status, body) = api.dispatch_authenticated(engine, "GET", "/api/host/1/profiles", "", Authentication::Legacy(AUTH), None);
+            assert_eq!(status, "200 OK");
+            assert_eq!(body["schedules"]["one"]["runningMap"], "Ragnarok_WP");
+            assert_eq!(body["schedules"]["one"]["clusterId"], "live-alpha");
+            assert_eq!(body["schedules"]["two"]["runningMap"], Value::Null);
+            assert_eq!(body["schedules"]["two"]["clusterId"], "extra-gamma");
+            assert!(
+                body["schedules"].get("hidden").is_none(),
+                "hidden profile must never appear in schedules"
+            );
+            assert!(
+                !body.to_string().contains("TopSecretRconPassword"),
+                "secrets must never leak in profile schedule responses"
+            );
+
+            // Guessed/unverified running process reports unknown cluster and no active runningMap override.
+            {
+                let mut live = engine.live();
+                live[0].recovery_run = None;
+                live[0].run_binds = Some(Effective {
+                    guessed: true,
+                    cluster_id: "guessed-cluster".into(),
+                    ..Effective::default()
+                });
+            }
+            let (_, guessed_body) =
+                api.dispatch_authenticated(engine, "GET", "/api/host/1/profiles", "", Authentication::Legacy(AUTH), None);
+            assert_eq!(guessed_body["schedules"]["one"]["runningMap"], Value::Null);
+            assert_eq!(guessed_body["schedules"]["one"]["clusterId"], Value::Null);
+
+            // Stopping server "one" switches back to effective next-start config, and clearing extra_args unclusters "two".
+            {
+                let mut live = engine.live();
+                live[0].state = State::Stopped;
+                live[0].run_binds = None;
+            }
+            engine.config().servers[1].extra_args.clear();
+            let (_, stopped_body) =
+                api.dispatch_authenticated(engine, "GET", "/api/host/1/profiles", "", Authentication::Legacy(AUTH), None);
+            assert_eq!(stopped_body["schedules"]["one"]["runningMap"], Value::Null);
+            assert_eq!(stopped_body["schedules"]["one"]["clusterId"], "next-beta");
+            assert_eq!(stopped_body["schedules"]["two"]["clusterId"], "");
+        });
+    }
+}

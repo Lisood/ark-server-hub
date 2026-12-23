@@ -2,7 +2,10 @@
 use super::client::HostIni;
 use super::theme::{card, card_title, pill, primary, GOOD, LINK, MUTED, WARN};
 use super::App;
-use crate::web::breeding::{event_rates, from_ini, Rates, Seconds, Species, DEFAULT_SELECTION, KEYS, SPECIES};
+use crate::web::breeding::{
+    event_rates, from_ini, has_queued_ini, Rates, Seconds, Species, DEFAULT_SELECTION, KEYS, REFERENCE_CHECKED, REFERENCE_LIMITATIONS,
+    REFERENCE_SOURCE, REFERENCE_VERSION, SPECIES,
+};
 use crate::{catalog, config::Server, dynamic, launch, settings_file};
 use chrono::{DateTime, Local};
 use eframe::egui::{self, Ui};
@@ -17,11 +20,88 @@ fn duration(Seconds(seconds): Seconds) -> String {
 }
 
 #[derive(Clone)]
+struct LocalGuard {
+    endpoint: String,
+    folder: String,
+    map: String,
+    disk_digests: [[u8; 32]; 2],
+    override_digest: [u8; 32],
+    queued: bool,
+}
+
+#[derive(Clone)]
 struct Report {
     read_at: DateTime<Local>,
     normal: Rates,
     scenarios: Vec<(String, Result<Rates, String>)>,
     transition: Option<DateTime<Local>>,
+    local: Option<LocalGuard>,
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+fn override_digest(server: &Server, normal: Rates, at: DateTime<Local>) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut add = |bytes: &[u8]| {
+        ctx.update(&(bytes.len() as u64).to_le_bytes());
+        ctx.update(bytes);
+    };
+    add(&[
+        u8::from(server.dynamic_enabled),
+        u8::from(server.dynamic_paused),
+        u8::from(server.schedule_events),
+    ]);
+    add(server.active_event.as_bytes());
+    add(server.dynamic_base.as_bytes());
+    add(server.dynamic_override.as_bytes());
+    add(server.dynamic_override_id.as_bytes());
+    add(&server.dynamic_override_until.unwrap_or(i64::MIN).to_le_bytes());
+    add(&(server.dynamic_profiles.len() as u64).to_le_bytes());
+    for profile in &server.dynamic_profiles {
+        add(profile.id.as_bytes());
+        add(profile.name.as_bytes());
+        add(&[
+            profile.kind,
+            u8::from(profile.paused),
+            u8::from(profile.delete_when_done),
+            profile.days,
+            u8::from(profile.monthly),
+        ]);
+        add(&profile.month_day.to_le_bytes());
+        for day in &profile.month_days {
+            add(&day.to_le_bytes());
+        }
+        add(profile.start_date.as_bytes());
+        add(profile.end_date.as_bytes());
+        add(profile.from.as_bytes());
+        add(profile.to.as_bytes());
+        add(profile.ini.as_bytes());
+    }
+    if server.dynamic_enabled {
+        for name in dynamic::active_names(server, at) {
+            add(name.as_bytes());
+        }
+        match event_rates(server, normal, at) {
+            Ok(live) => {
+                add(&[1]);
+                for rate in live.0 {
+                    add(&rate.to_bits().to_le_bytes());
+                }
+            }
+            Err(error) => {
+                add(&[0]);
+                add(error.as_bytes());
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
 }
 
 // The host's INI read already overlays queued changes. It never includes a second
@@ -43,6 +123,7 @@ fn host_report([game, user]: [&HostIni; 2]) -> Result<Report, String> {
         normal,
         scenarios: vec![(label.into(), Ok(normal))],
         transition: None,
+        local: None,
     })
 }
 
@@ -69,7 +150,7 @@ fn snapshot(server: &Server, index: usize, port: u16) -> Result<Report, String> 
         let text = if file == "Game.ini" { game } else { user };
         launch::waiting_over(server, index, port, file, text)
     });
-    let queued = !server.pending_files.is_empty() || !server.pending_ini.is_empty();
+    let queued = has_queued_ini(server);
     let next_rates = if queued && next.iter().all(Option::is_none) {
         Err("Check the pending settings in Game settings.".into())
     } else {
@@ -100,6 +181,14 @@ fn snapshot(server: &Server, index: usize, port: u16) -> Result<Report, String> 
         normal,
         scenarios,
         transition,
+        local: Some(LocalGuard {
+            endpoint: server.endpoint.clone(),
+            folder: server.folder.clone(),
+            map: server.map.clone(),
+            disk_digests: [sha256(game.as_bytes()), sha256(user.as_bytes())],
+            override_digest: override_digest(server, normal, now),
+            queued,
+        }),
     })
 }
 
@@ -165,7 +254,8 @@ fn show_rates(ui: &mut Ui, label: &str, rates: Rates, selected: &[&Species]) {
             format!("Hatch / gestation ×{h}    Growth ×{g}    Care interval ×{c}    Amount ×{a}"),
         );
     });
-    if let Some(warning) = rates.review_warning() {
+    let warning = rates.review_warning();
+    if let Some(warning) = warning {
         ui.colored_label(WARN, warning);
     }
     let wide = ui.available_width() >= 830.0;
@@ -181,7 +271,7 @@ fn show_rates(ui: &mut Ui, label: &str, rates: Rates, selected: &[&Species]) {
     let table = ui.next_auto_id();
     let row = |ui: &mut Ui, species: &Species| {
         let f = rates.forecast(species);
-        let tone = if f.near_boundary || f.percent < 100.0 || f.available == 0 {
+        let tone = if warning.is_some() || f.near_boundary || f.percent < 100.0 || f.available == 0 {
             WARN
         } else {
             GOOD
@@ -191,10 +281,12 @@ fn show_rates(ui: &mut Ui, label: &str, rates: Rates, selected: &[&Species]) {
             duration(f.mature),
             duration(f.first),
             f.available.to_string(),
-            f.imprint_label(),
+            rates.imprint_label(&f),
             if f.available == 0 { "Too late".into() } else { duration(f.margin) },
         ];
-        ui.strong(species.name).on_hover_text(species.class);
+        let build = species.verified_build.unwrap_or("ASA build unverified");
+        ui.strong(species.name)
+            .on_hover_text(format!("{} variant, {}, {build}", species.variant, species.class));
         for (i, value) in values.into_iter().enumerate() {
             let stage = if species.gestates { "Gestation" } else { "Incubation" };
             let heading = if i == 0 { stage } else { headers[i + 1] };
@@ -212,7 +304,7 @@ fn show_rates(ui: &mut Ui, label: &str, rates: Rates, selected: &[&Species]) {
         egui::Grid::new(table)
             .striped(true)
             .min_col_width(0.0)
-            .spacing([((ui.available_width() - 615.0) / 7.0).clamp(14.0, 48.0), 8.0])
+            .spacing([((ui.available_width() - 615.0) / 6.0).clamp(14.0, 48.0), 8.0])
             .show(ui, |ui| {
                 for header in headers {
                     ui.colored_label(MUTED, header);
@@ -255,13 +347,21 @@ impl App {
                 ui.colored_label(WARN, "Waiting for both host files and their revisions.");
                 return;
             };
-            // New revisions invalidate the previous proposal, even if a
-            // different setting changed. Never cache the host's file text here.
+            // New revisions or live-settings changes invalidate the previous proposal,
+            // even if a different setting changed. Never cache the host's file text here.
+            let live_rev = self.client.as_ref().and_then(|link| {
+                crate::remote_host::lock(&link.session.view)
+                    .settings
+                    .get(endpoint)
+                    .and_then(|saved| saved["revisions"]["live_settings"].as_str())
+                    .map(str::to_owned)
+            });
             let id = ui.make_persistent_id((
                 "host-breeding-state",
                 host,
                 endpoint,
                 pair.map(|file| (&file.revision, file.waiting)),
+                live_rev,
             ));
             let mut state = ui.data_mut(|data| data.get_temp::<Comparison>(id).unwrap_or_default());
             ui.scope(|ui| {
@@ -318,6 +418,12 @@ impl App {
         {
             return Some("Reopen the selected host profile before reviewing.".into());
         }
+        if pair.iter().any(|file| file.waiting) {
+            return Some("Resolve queued host settings and refresh before staging breeding rates.".into());
+        }
+        if from_ini(&pair[0].content, &pair[1].content).is_err() {
+            return Some("Both host INI files must be valid without overrides or single-player tuning.".into());
+        }
         let view = crate::remote_host::lock(&link.session.view);
         if view.host_id.is_none() || !view.servers.iter().any(|server| server.id == endpoint) {
             return Some("Wait for the host to confirm this profile.".into());
@@ -334,14 +440,84 @@ impl App {
             .get(&crate::remote_host::ini_key(endpoint))
             .and_then(|fetch| fetch.result.as_ref().ok());
         if current.is_none_or(|body| {
-            body.get("profileId").is_some_and(|p| p != endpoint)
-                || pair
-                    .iter()
-                    .any(|f| body["files"][f.name]["revision"].as_str() != Some(f.revision.as_str()))
+            body.get("hostId")
+                .and_then(|h| h.as_str())
+                .is_some_and(|h| Some(h) != view.host_id.as_deref())
+                || body.get("profileId").is_some_and(|p| p != endpoint)
+                || pair.iter().any(|f| {
+                    body["files"][f.name]["revision"].as_str() != Some(f.revision.as_str())
+                        || body["files"][f.name]["waitingForNextStart"] == true
+                })
         }) {
             return Some("Host settings changed. Wait for the refreshed comparison.".into());
         }
         None
+    }
+
+    fn local_breeding_refusal(&self, index: usize, report: &Report) -> Option<String> {
+        let Some(guard) = &report.local else {
+            return Some("Refresh the breeding rates before applying.".into());
+        };
+        if self.client.is_some() {
+            return Some("Use the host draft workflow while connected.".into());
+        }
+        if self.locked
+            || self.settings.raw_unsaved()
+            || self.settings.unsaved()
+            || self.settings.drafts_unsaved()
+            || self.engine.state_of(index) != Some(crate::engine::State::Stopped)
+        {
+            return Some("To apply, stop the server, unlock settings and finish pending edits. Refresh before reviewing.".into());
+        }
+        if self.settings.loaded_for != Some(index) || self.settings.loaded_endpoint.as_deref() != Some(guard.endpoint.as_str()) {
+            return Some("Reopen Game settings for this server and refresh the rates before applying.".into());
+        }
+        let Some(server) = self
+            .engine
+            .server(index)
+            .filter(|s| s.endpoint == guard.endpoint && s.folder == guard.folder && s.map == guard.map)
+        else {
+            return Some("The server changed. Refresh the rates before applying.".into());
+        };
+        if guard.queued
+            || has_queued_ini(&server)
+            || settings_file::FILES
+                .iter()
+                .any(|file| self.engine.has_staged_ini(&server.endpoint, file))
+        {
+            return Some("Resolve queued settings and refresh the rates before applying.".into());
+        }
+        let files = settings_file::read_files(&server);
+        if files.error.is_some() {
+            return Some("Could not re-read both settings files. Refresh the rates before applying.".into());
+        }
+        let [(_, disk_game), (_, disk_user)] = files.texts.as_slice() else {
+            return Some("Both settings files are required before applying breeding rates.".into());
+        };
+        if [sha256(disk_game.as_bytes()), sha256(disk_user.as_bytes())] != guard.disk_digests {
+            return Some("Game.ini or GameUserSettings.ini changed on disk. Refresh the rates before applying.".into());
+        }
+        if self.settings.game_ini() != disk_game || self.settings.game_user_settings_ini() != disk_user {
+            return Some("Game settings no longer match disk. Refresh the rates before applying.".into());
+        }
+        if from_ini(disk_game, disk_user).ok() != Some(report.normal) {
+            return Some("Breeding rates or overrides changed in the INI files. Refresh before applying.".into());
+        }
+        let now = Local::now();
+        if report.transition.is_some_and(|at| at <= now) || override_digest(&server, report.normal, now) != guard.override_digest {
+            return Some("Live settings overrides or schedules changed. Refresh the rates before applying.".into());
+        }
+        None
+    }
+
+    fn apply_local_breeding(&mut self, index: usize, report: &Report, edits: &[(&'static catalog::Setting, &str)]) -> Result<(), String> {
+        if let Some(reason) = self.local_breeding_refusal(index, report) {
+            return Err(reason);
+        }
+        if !self.apply_batch(index, edits) {
+            return Err("Game settings changed. Refresh the rates before applying.".into());
+        }
+        Ok(())
     }
 
     fn stage_host_breeding(
@@ -440,9 +616,11 @@ impl App {
             ui.colored_label(MUTED, format!("Rates read {}", report.read_at.format("%d %b %H:%M:%S")));
         });
         ui.label("Choose creatures to compare their growth and care windows. Try different rates below before reviewing changes.");
-        ui.small(
-            "Standard variants only. Builds and mods are unverified. Assumes constant rates and immediate care. Actual imprint can vary.",
-        );
+        ui.small(format!(
+            "Dataset v{} ({}). Standard variants only. No ASA build verified yet. Source {}.",
+            REFERENCE_VERSION, REFERENCE_CHECKED, REFERENCE_SOURCE
+        ));
+        ui.small(REFERENCE_LIMITATIONS.join(" "));
         if let Some(change) = report.transition {
             ui.colored_label(
                 WARN,
@@ -462,7 +640,12 @@ impl App {
             .get_or_insert_with(|| std::array::from_fn(|i| DEFAULT_SELECTION & (1 << i) != 0));
         ui.horizontal_wrapped(|ui| {
             for (enabled, species) in checked.iter_mut().zip(&SPECIES) {
-                if ui.selectable_label(*enabled, species.name).on_hover_text(species.class).clicked() {
+                let build = species.verified_build.unwrap_or("ASA build unverified");
+                if ui
+                    .selectable_label(*enabled, species.name)
+                    .on_hover_text(format!("{} variant, {}, {build}", species.variant, species.class))
+                    .clicked()
+                {
                     *enabled = !*enabled;
                     state.review = None;
                 }
@@ -608,8 +791,9 @@ impl App {
                 || self.settings.raw_unsaved()
                 || self.settings.unsaved()
                 || self.settings.drafts_unsaved()
-                || !server.pending_files.is_empty()
-                || !server.pending_ini.is_empty()
+                || has_queued_ini(server)
+                || report.local.as_ref().is_some_and(|g| g.queued)
+                || report.transition.is_some_and(|at| at <= Local::now())
                 || self.engine.state_of(index) != Some(crate::engine::State::Stopped)
             {
                 ui.label("To apply, stop the server, unlock settings and finish pending edits. Refresh before reviewing.");
@@ -619,11 +803,15 @@ impl App {
             if !ui.button("Apply listed changes to Game.ini").clicked() {
                 return;
             }
-            if from_ini(self.settings.game_ini(), self.settings.game_user_settings_ini()).ok() != Some(report.normal) {
-                self.engine.toast("Game settings changed. Refresh the rates before applying.");
-            } else if self.apply_batch(index, &edits) {
-                state.review = None;
-                self.engine.toast("Breeding rates staged. Refresh after Game settings saves.");
+            match self.apply_local_breeding(index, &report, &edits) {
+                Err(reason) => {
+                    state.review = None;
+                    self.engine.toast_error(reason);
+                }
+                Ok(()) => {
+                    state.review = None;
+                    self.engine.toast("Breeding rates staged. Refresh after Game settings saves.");
+                }
             }
         });
     }
@@ -753,5 +941,138 @@ mod tests {
         for key in KEYS {
             assert!(catalog::all().iter().any(|row| row.key == key && row.file == "Game.ini"));
         }
+    }
+
+    #[test]
+    fn local_apply_rechecks_both_inis_queued_edits_and_live_overrides_together() {
+        use crate::ui::tests::{draw_headless, test_app, TALL};
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut app = test_app(&ctx);
+        let root = crate::paths::own_dir("local-breeding-safeguards");
+        app.engine.config().servers[0].folder = root.to_string_lossy().into_owned();
+        let server = app.engine.server(0).unwrap();
+        let dir = server.ini_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let game_path = dir.join("Game.ini");
+        let user_path = dir.join("GameUserSettings.ini");
+        let original_game = "[/Script/ShooterGame.ShooterGameMode]\nBabyMatureSpeedMultiplier=3\n";
+        let original_user = "[ServerSettings]\nDifficultyOffset=1\n";
+        std::fs::write(&game_path, original_game).unwrap();
+        std::fs::write(&user_path, original_user).unwrap();
+        for _ in 0..100 {
+            draw_headless(&ctx, TALL, vec![], &mut |ui| app.game_settings(ui, 0));
+            if app.settings.loaded_for == Some(0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.settings.loaded_for, Some(0));
+
+        let port = app.engine.config().dynamic_port;
+        let report = snapshot(&server, 0, port).unwrap();
+        let edits = [(
+            catalog::all().iter().find(|s| s.key == KEYS[1] && s.file == "Game.ini").unwrap(),
+            "5",
+        )];
+
+        // External edit to Game.ini on disk invalidates approval even while editor buffer is stale.
+        std::fs::write(&game_path, "[/Script/ShooterGame.ShooterGameMode]\nBabyMatureSpeedMultiplier=4\n").unwrap();
+        assert!(app.apply_local_breeding(0, &report, &edits).is_err());
+        std::fs::write(&game_path, original_game).unwrap();
+
+        // External edit to GameUserSettings.ini (override or single-player tuning) invalidates approval.
+        std::fs::write(&user_path, "[ServerSettings]\nbUseSingleplayerSettings=True\n").unwrap();
+        assert!(app.apply_local_breeding(0, &report, &edits).is_err());
+        std::fs::write(&user_path, "[ServerSettings]\nDifficultyOffset=2\n").unwrap();
+        assert!(app.apply_local_breeding(0, &report, &edits).is_err());
+        std::fs::write(&user_path, original_user).unwrap();
+
+        // Queued edit or ini_guard invalidates approval.
+        app.engine.config().servers[0]
+            .ini_guards
+            .insert("Game.ini".into(), "guard-1".into());
+        assert!(app.apply_local_breeding(0, &report, &edits).is_err());
+        app.engine.config().servers[0].ini_guards.clear();
+
+        // Live settings override change invalidates approval.
+        app.engine.config().servers[0].dynamic_enabled = true;
+        app.engine.config().servers[0].dynamic_base = "BabyMatureSpeedMultiplier=x2".into();
+        assert!(app.apply_local_breeding(0, &report, &edits).is_err());
+        app.engine.config().servers[0].dynamic_enabled = false;
+        app.engine.config().servers[0].dynamic_base.clear();
+
+        // Elapsed transition invalidates approval.
+        let mut stale_transition = report.clone();
+        stale_transition.transition = Some(Local::now() - chrono::TimeDelta::seconds(5));
+        assert!(app.apply_local_breeding(0, &stale_transition, &edits).is_err());
+
+        // Unchanged state applies only the reviewed edit to Game.ini.
+        app.apply_local_breeding(0, &report, &edits).unwrap();
+        assert!(app.settings.game_ini().contains("BabyMatureSpeedMultiplier=5"));
+        assert_eq!(app.settings.game_user_settings_ini(), original_user);
+    }
+
+    #[test]
+    fn connected_refuses_queued_host_files_cross_host_reply_and_user_file_overrides() {
+        use crate::remote_host::{lock, Fetched};
+        use crate::ui::tests::{draw_headless, TALL};
+        use serde_json::json;
+        let (mut app, _commands) = crate::ui::client::live_host(&["iniRead", "iniEdit"], json!({}));
+        let ctx = egui::Context::default();
+        let session = app.client.as_ref().unwrap().session.view.clone();
+        let reply = json!({"hostId":"stub-host", "profileId":"one", "files":{
+            "Game.ini":{"revision":"g1","waitingForNextStart":false,"content":"[/Script/ShooterGame.ShooterGameMode]\nBabyMatureSpeedMultiplier=3\n"},
+            "GameUserSettings.ini":{"revision":"u1","waitingForNextStart":false,"content":""}
+        }});
+        lock(&session).reads.insert(
+            "ini:one".into(),
+            Fetched {
+                at: std::time::Instant::now(),
+                result: Ok(reply.clone()),
+            },
+        );
+        let files = app.client_ini(0).unwrap().unwrap();
+        draw_headless(&ctx, TALL, vec![], &mut |ui| app.game_settings(ui, 0));
+        let edits = [(
+            catalog::all().iter().find(|s| s.key == KEYS[1] && s.file == "Game.ini").unwrap(),
+            "5",
+        )];
+
+        let copy = |items: &[HostIni]| -> Vec<HostIni> {
+            items
+                .iter()
+                .map(|file| HostIni {
+                    name: file.name,
+                    revision: file.revision.clone(),
+                    content: file.content.clone(),
+                    waiting: file.waiting,
+                })
+                .collect()
+        };
+
+        // Queued file on either Game.ini or GameUserSettings.ini blocks staging.
+        let mut waiting_files = copy(&files);
+        waiting_files[1].waiting = true;
+        assert!(app
+            .stage_host_breeding(0, "one", host_pair(&waiting_files).unwrap(), &edits)
+            .is_err());
+
+        // Single-player tuning in GameUserSettings.ini blocks staging.
+        let mut sp_files = copy(&files);
+        sp_files[1].content = "[ServerSettings]\nbUseSingleplayerSettings=True\n".into();
+        assert!(app.stage_host_breeding(0, "one", host_pair(&sp_files).unwrap(), &edits).is_err());
+
+        // A hostId mismatch or newly waiting flag in the latest reply blocks staging.
+        let pair = host_pair(&files).unwrap();
+        let mut wrong_host = reply.clone();
+        wrong_host["hostId"] = json!("other-host");
+        lock(&session).reads.get_mut("ini:one").unwrap().result = Ok(wrong_host);
+        assert!(app.stage_host_breeding(0, "one", pair, &edits).is_err());
+
+        let mut now_waiting = reply;
+        now_waiting["files"]["Game.ini"]["waitingForNextStart"] = json!(true);
+        lock(&session).reads.get_mut("ini:one").unwrap().result = Ok(now_waiting);
+        assert!(app.stage_host_breeding(0, "one", pair, &edits).is_err());
     }
 }

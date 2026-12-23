@@ -1,12 +1,13 @@
 //! Read-only schedule and public guide projection. Never serialize a profile, a
 //! launch line, messages, custom labels or arbitrary dynamic settings.
 use crate::{
+    backup,
     config::Server,
     dynamic,
     engine::{Engine, Live, State},
     events, schedule, supervise,
 };
-use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta, TimeZone};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Instant};
 
@@ -106,7 +107,11 @@ impl WeekClock {
 #[cfg(any(feature = "desktop", test))]
 impl WeekClock {
     pub(crate) fn at(&self, utc: i64) -> Option<DateTime<chrono::FixedOffset>> {
-        let (_, offset) = self.periods.iter().rev().find(|(start, _)| *start <= utc)?;
+        let (_, offset) = self
+            .periods
+            .iter()
+            .filter(|(start, _)| *start <= utc)
+            .max_by_key(|(start, _)| *start)?;
         chrono::FixedOffset::east_opt(*offset)?.timestamp_opt(utc, 0).single()
     }
 
@@ -120,10 +125,13 @@ impl WeekClock {
     pub(crate) fn resolve(&self, wall: chrono::NaiveDateTime) -> Option<DateTime<chrono::FixedOffset>> {
         [0, 3600].into_iter().find_map(|retry| {
             let nominal = wall.and_utc().timestamp() + retry;
-            self.periods.iter().find_map(|&(_, offset)| {
-                self.at(nominal - i64::from(offset))
-                    .filter(|at| at.offset().local_minus_utc() == offset)
-            })
+            self.periods
+                .iter()
+                .filter_map(|&(_, offset)| {
+                    self.at(nominal - i64::from(offset))
+                        .filter(|at| at.offset().local_minus_utc() == offset)
+                })
+                .min_by_key(|at| at.timestamp())
         })
     }
 }
@@ -169,41 +177,173 @@ fn public_events(s: &Server, today: NaiveDate) -> Vec<Value> {
         .collect()
 }
 
-fn forecast(s: &Server, now: DateTime<Local>, countdown: u32, live: Vec<(DateTime<Local>, &'static str)>) -> (Vec<Value>, bool) {
-    let mut rows = live;
-    let dense = s.restart_enabled
+#[derive(Default)]
+struct RestartLive {
+    fixed: Option<DateTime<Local>>,
+    waiting: Option<DateTime<Local>>,
+    started: Option<DateTime<Local>>,
+    handled: Option<i64>,
+}
+
+fn dense_restarts(s: &Server) -> bool {
+    s.restart_enabled
         && if s.auto_times {
             s.restarts_per_day > 96
         } else {
             s.manual_times.len() > 96
-        };
+        }
+}
+
+fn install_key(folder: &str) -> String {
+    let trimmed = folder.trim().trim_end_matches(['/', '\\']);
+    if cfg!(windows) || trimmed.starts_with("\\\\") || trimmed.as_bytes().get(1) == Some(&b':') {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        trimmed.into()
+    }
+}
+
+fn restart_live(s: &Server, state: &Live, now: DateTime<Local>, tick: Instant, saved_handled: Option<i64>) -> RestartLive {
+    let running = state.state == State::Running;
+    RestartLive {
+        fixed: if dense_restarts(s) {
+            None
+        } else {
+            supervise::restart_forecast(s, Some(state), now, 0).map(|(due, _)| due)
+        },
+        waiting: state.scheduled_restart_due.filter(|_| state.restart_wanted.is_some()),
+        started: state.started.filter(|_| running).map(|t| now - tick.saturating_duration_since(t)),
+        handled: state.restart_handled.map(|due| due.timestamp()).max(saved_handled),
+    }
+}
+
+struct RestartWindow {
+    warning: DateTime<Local>,
+    start: DateTime<Local>,
+    due: DateTime<Local>,
+    waiting: bool,
+}
+
+fn restart_windows(s: &Server, live: &RestartLive, now: DateTime<Local>, countdown: u32, end: NaiveDate) -> (Vec<RestartWindow>, bool) {
+    let dense = dense_restarts(s);
+    if !s.restart_enabled || dense {
+        return (Vec::new(), dense);
+    }
+    let mut windows = Vec::new();
+    if let Some(due) = live.waiting.filter(|d| (*d).max(now).date_naive() < end) {
+        let clamped = due.max(now);
+        windows.push(RestartWindow {
+            warning: now,
+            start: now,
+            due: clamped,
+            waiting: true,
+        });
+    }
+    let mut next = live.fixed.or_else(|| supervise::next_restart(s, now, 0));
+    let handled = live.handled.filter(|t| *t < now.timestamp() + 86_400);
+    while let Some(due) = next.filter(|d| d.date_naive() < end) {
+        let warning = schedule::countdown_start(due, countdown);
+        if due >= now
+            && live.waiting != Some(due)
+            && handled.is_none_or(|done| due.timestamp() > done)
+            && live.started.is_none_or(|began| began <= warning)
+        {
+            windows.push(RestartWindow {
+                warning,
+                start: warning.max(now),
+                due,
+                waiting: false,
+            });
+        }
+        let cursor = due.max(now);
+        next = supervise::next_restart(s, cursor, 0).filter(|d| *d > cursor);
+    }
+    (windows, false)
+}
+
+fn active_override_expiry(s: &Server, now: DateTime<Local>, end: NaiveDate) -> Option<DateTime<Local>> {
+    let profile = dynamic::override_profile(s, now)?;
+    let expiry = s
+        .dynamic_override_until
+        .and_then(|ts| Local.timestamp_opt(ts, 0).single())
+        .filter(|at| *at > now && at.date_naive() < end)?;
+    if dynamic::active_names(s, now).first() != Some(&profile.name) {
+        return None;
+    }
+    if profile.kind == dynamic::KIND_ONE_OFF
+        && profile.delete_when_done
+        && !profile.paused
+        && dynamic::next_window(profile, now).is_some_and(|(_, stop)| stop <= expiry.naive_local())
+    {
+        return None;
+    }
+    Some(expiry)
+}
+
+fn forecast(
+    s: &Server,
+    now: DateTime<Local>,
+    countdown: u32,
+    restart: &RestartLive,
+    sibling_restarts: &[(DateTime<Local>, DateTime<Local>)],
+    live: Vec<(DateTime<Local>, &'static str)>,
+) -> (Vec<Value>, bool) {
+    let mut rows: Vec<(DateTime<Local>, &'static str, bool)> = live.into_iter().map(|(at, action)| (at, action, false)).collect();
     let end = now.date_naive() + chrono::Days::new(7);
-    if s.restart_enabled && !dense {
-        let mut at = now;
-        let mut wipe = schedule::wipe_that_will_run(s.next_wipe.as_deref(), true, s.restart_days);
-        while let Some(next) = supervise::next_restart(s, at, 0).filter(|d| *d > at && d.date_naive() < end) {
-            let warning = schedule::countdown_start(next, countdown);
-            if warning > now && warning < next {
-                rows.push((warning, "Restart countdown"));
+    let (windows, dense) = restart_windows(s, restart, now, countdown, end);
+    let mut wipe = schedule::wipe_that_will_run(s.next_wipe.as_deref(), s.restart_enabled, s.restart_days);
+    for RestartWindow {
+        warning,
+        start,
+        due,
+        waiting,
+    } in windows
+    {
+        let overlaps = sibling_restarts
+            .iter()
+            .any(|&(other_start, other_end)| start <= other_end && other_start <= due);
+        if waiting {
+            rows.push((due, "Scheduled restart waiting for its turn", overlaps));
+        } else {
+            if warning > now && warning < due {
+                rows.push((warning, "Restart countdown", overlaps));
             }
-            rows.push((next, "Scheduled restart if running"));
-            if Some(next.date_naive()) == wipe {
-                rows.push((next, "World wipe if restart runs"));
-                wipe = None;
-            }
-            at = next;
+            rows.push((due, "Scheduled restart if running", overlaps));
+        }
+        if Some(due.date_naive()) == wipe {
+            rows.push((due, "World wipe if restart runs", false));
+            wipe = None;
         }
     }
     if s.dynamic_enabled {
-        if let Some(at) = dynamic::next_change(s, now) {
-            rows.push((at, "Next planned live settings change"));
+        let expiry = active_override_expiry(s, now, end);
+        if let Some(at) = expiry {
+            rows.push((at, "Temporary override expires", false));
+        }
+        let mut at = now;
+        let mut emitted = 0usize;
+        while emitted < 256 {
+            let Some(next) = dynamic::next_change(s, at).filter(|t| *t > at && t.date_naive() < end) else {
+                break;
+            };
+            if expiry != Some(next) {
+                rows.push((next, "Next planned live settings change", false));
+            }
+            at = next;
+            emitted += 1;
         }
     }
-    rows.retain(|(at, _)| *at >= now && at.date_naive() < end);
-    rows.sort_by_key(|(at, _)| *at);
+    rows.retain(|(at, _, _)| *at >= now && at.date_naive() < end);
+    rows.sort_by_key(|(at, _, _)| *at);
     let rows = rows
         .iter()
-        .map(|(at, action)| json!({"at":at.format("%Y-%m-%d %H:%M %:z").to_string(),"action":action}))
+        .map(|(at, action, conflict)| {
+            let mut item = json!({"at":at.format("%Y-%m-%d %H:%M %:z").to_string(),"action":action});
+            if *conflict {
+                item["conflict"] = json!(true);
+            }
+            item
+        })
         .collect();
     (rows, dense)
 }
@@ -211,7 +351,8 @@ fn forecast(s: &Server, now: DateTime<Local>, countdown: u32, live: Vec<(DateTim
 pub(super) fn preview(engine: &Arc<Engine>, index: usize, expected: &Server) -> Result<Value, String> {
     let now = Local::now();
     let tick = Instant::now();
-    let (s, countdown, rates, timers) = {
+    let end = now.date_naive() + chrono::Days::new(7);
+    let (s, countdown, rates, timers, restart, sibling_restarts) = {
         let config = engine.config();
         let live = engine.live();
         let s = config
@@ -222,36 +363,66 @@ pub(super) fn preview(engine: &Arc<Engine>, index: usize, expected: &Server) -> 
         let state = live.get(index).ok_or("The server state is unavailable.")?;
         let mut timers = Vec::new();
         let running = state.state == State::Running;
-        for (due, label) in [
-            (state.next_backup, "Next planned world backup"),
+        let settings_cap = TimeDelta::minutes(i64::from(
+            s.settings_backup_minutes
+                .clamp(*backup::SETTINGS_MINUTES.start(), *backup::SETTINGS_MINUTES.end()),
+        ));
+        let dino_cap = TimeDelta::minutes(i64::from(s.dino_wipe_minutes.clamp(1, schedule::DINO_WIPE_MOST)));
+        let update_due = state
+            .next_update_check
+            .or_else(|| state.last_update_check.map(|t| t + supervise::update_check_wait(s)));
+        let timed_hours = s.restart_every_hours.min(supervise::TIMED_HOURS_MOST);
+        for (due, label, cap) in [
+            (state.next_backup.filter(|_| running), "Next planned world backup", None),
             (
                 state.next_settings_backup.filter(|_| s.settings_backup),
                 "Next planned settings backup",
+                Some(settings_cap),
             ),
             (
                 state.next_dino_wipe.filter(|_| running && s.dino_wipe),
                 "Next planned wild dino wipe",
+                Some(dino_cap),
             ),
-            (state.next_update_check, "Next Steam check"),
+            (update_due, "Next Steam check", None),
             (
                 state
                     .timed_due
-                    .filter(|(_, hours)| running && *hours == s.restart_every_hours && *hours > 0)
+                    .filter(|(_, hours)| running && s.restart_every_hours > 0 && *hours == timed_hours)
                     .map(|(due, _)| due),
                 "Uptime restart if still running",
+                None,
             ),
         ] {
             if let Some(due) = due {
-                timers.push((now + due.saturating_duration_since(tick), label));
+                let projected = now + due.saturating_duration_since(tick);
+                let projected = cap.map_or(projected, |limit| projected.min(now + limit));
+                timers.push((projected, label));
+            }
+        }
+        let restart = restart_live(s, state, now, tick, config.restarts_handled.get(&s.endpoint).copied());
+        let my_install = install_key(&s.folder);
+        let mut sibling_restarts = Vec::new();
+        if !my_install.is_empty() {
+            for (other_index, other) in config.servers.iter().enumerate() {
+                if other_index == index || other.hide_from_status || install_key(&other.folder) != my_install {
+                    continue;
+                }
+                let Some(other_state) = live.get(other_index) else {
+                    continue;
+                };
+                let other_live = restart_live(other, other_state, now, tick, config.restarts_handled.get(&other.endpoint).copied());
+                let (windows, _) = restart_windows(other, &other_live, now, config.restart_countdown, end);
+                sibling_restarts.extend(windows.into_iter().map(|window| (window.start, window.due)));
             }
         }
         let rates = RATES
             .into_iter()
             .filter_map(|(label, key)| delivered(Some(state), key).map(|value| json!({"label":label,"value":value})))
             .collect::<Vec<_>>();
-        (s.clone(), config.restart_countdown, rates, timers)
+        (s.clone(), config.restart_countdown, rates, timers, restart, sibling_restarts)
     };
-    let (rows, partial) = forecast(&s, now, countdown, timers);
+    let (rows, partial) = forecast(&s, now, countdown, &restart, &sibling_restarts, timers);
     let mods = public_mods(&s).into_iter().map(|id| id.to_string()).collect::<Vec<_>>();
     Ok(json!({
         "map":public_map(&s),"hostTime":now.format("%Y-%m-%d %H:%M %:z").to_string(),
@@ -336,5 +507,187 @@ mod tests {
         }
         s.endpoint = "different".into();
         assert!(preview(&engine, 0, &s).is_err());
+    }
+
+    #[test]
+    fn handled_or_fresh_slot_moves_wipe_to_next_remaining_restart_and_never_spills_day() {
+        let day = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
+        let now = Local.with_ymd_and_hms(2028, 2, 29, 1, 55, 0).earliest().unwrap();
+        let s = Server {
+            restart_enabled: true,
+            auto_times: false,
+            restart_days: schedule::ALL_DAYS,
+            manual_times: vec!["02:00".into(), "14:00".into()],
+            next_wipe: Some(day.to_string()),
+            ..Default::default()
+        };
+        let two_am = Local.with_ymd_and_hms(2028, 2, 29, 2, 0, 0).earliest().unwrap();
+        let fresh = RestartLive {
+            started: Some(Local.with_ymd_and_hms(2028, 2, 29, 1, 52, 0).earliest().unwrap()),
+            ..Default::default()
+        };
+        let (rows, partial) = forecast(&s, now, 10, &fresh, &[], vec![]);
+        assert!(!partial);
+        let wipe = rows.iter().find(|r| r["action"] == "World wipe if restart runs").unwrap();
+        assert!(wipe["at"].as_str().unwrap().starts_with("2028-02-29 14:00"), "{wipe}");
+        assert!(!rows.iter().any(|r| r["at"].as_str().unwrap().starts_with("2028-02-29 02:00")));
+
+        let handled = RestartLive {
+            handled: Some(two_am.timestamp()),
+            ..Default::default()
+        };
+        let (rows, _) = forecast(&s, now, 10, &handled, &[], vec![]);
+        let wipe = rows.iter().find(|r| r["action"] == "World wipe if restart runs").unwrap();
+        assert!(wipe["at"].as_str().unwrap().starts_with("2028-02-29 14:00"), "{wipe}");
+
+        // If the only remaining slot on wipe day is handled, no wipe is projected on the next day.
+        let both_handled = RestartLive {
+            handled: Some(Local.with_ymd_and_hms(2028, 2, 29, 14, 0, 0).earliest().unwrap().timestamp()),
+            ..Default::default()
+        };
+        let (rows, _) = forecast(&s, now, 10, &both_handled, &[], vec![]);
+        assert!(!rows.iter().any(|r| r["action"] == "World wipe if restart runs"));
+    }
+
+    #[test]
+    fn shared_install_conflict_flags_overlap_without_leaking_siblings_or_hidden_profiles() {
+        let base = Server {
+            endpoint: "alpha".into(),
+            map: "TheIsland_WP".into(),
+            folder: "C:/Servers/Shared/".into(),
+            restart_enabled: true,
+            auto_times: false,
+            restart_days: schedule::ALL_DAYS,
+            manual_times: vec!["04:00".into()],
+            ..Default::default()
+        };
+        let visible_sibling = Server {
+            endpoint: "secret-sibling-id".into(),
+            name: "Secret Sibling Name".into(),
+            map: "Ragnarok_WP".into(),
+            folder: "c:\\servers\\shared".into(),
+            manual_times: vec!["04:05".into()],
+            ..base.clone()
+        };
+        let hidden_sibling = Server {
+            endpoint: "hidden-sibling".into(),
+            name: "Hidden Sibling".into(),
+            hide_from_status: true,
+            manual_times: vec!["04:05".into()],
+            ..base.clone()
+        };
+        let engine = Engine::new(
+            crate::config::Config {
+                servers: vec![base.clone(), visible_sibling],
+                restart_countdown: 10,
+                no_save: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let data = preview(&engine, 0, &base).unwrap();
+        let text = data.to_string();
+        assert!(!text.contains("Secret Sibling") && !text.contains("secret-sibling-id") && !text.contains("Ragnarok_WP"));
+        assert!(data["calendar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["action"] == "Scheduled restart if running" && row["conflict"] == true));
+        // Preview must remain read-only and never schedule extra jobs or timers.
+        assert!(engine.live()[0].restart_wanted.is_none());
+        assert!(engine.live()[0].next_restart.is_none());
+
+        let hidden_engine = Engine::new(
+            crate::config::Config {
+                servers: vec![base.clone(), hidden_sibling],
+                restart_countdown: 10,
+                no_save: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let hidden_data = preview(&hidden_engine, 0, &base).unwrap();
+        assert!(!hidden_data["calendar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["conflict"] == true));
+    }
+
+    #[test]
+    fn live_settings_transitions_omit_finished_override_and_hide_profile_names() {
+        let now = Local.with_ymd_and_hms(2027, 1, 9, 12, 0, 0).earliest().unwrap();
+        let timed = crate::config::DynamicProfile {
+            name: "SecretTimed".into(),
+            days: schedule::ALL_DAYS,
+            from: "11:00".into(),
+            to: "14:59".into(),
+            ..Default::default()
+        };
+        let boost = crate::config::DynamicProfile {
+            name: "SecretBoost".into(),
+            days: 0,
+            ..Default::default()
+        };
+        let s = Server {
+            dynamic_enabled: true,
+            dynamic_profiles: vec![timed, boost],
+            dynamic_override: "SecretBoost".into(),
+            dynamic_override_until: Some((now + TimeDelta::seconds(1817)).timestamp()),
+            ..Default::default()
+        };
+        for second in [10, 40] {
+            let boundary = dynamic::next_change(&s, now + TimeDelta::seconds(second)).unwrap();
+            assert_eq!(boundary.timestamp(), s.dynamic_override_until.unwrap());
+            assert_eq!(dynamic::next_change(&s, boundary), Some(now + TimeDelta::hours(3)));
+        }
+        let (rows, _) = forecast(&s, now, 10, &RestartLive::default(), &[], vec![]);
+        let text = json!(&rows).to_string();
+        assert!(!text.contains("SecretTimed") && !text.contains("SecretBoost"));
+        assert!(rows.iter().any(|r| r["action"] == "Temporary override expires"));
+        assert!(rows.iter().any(|r| r["action"] == "Next planned live settings change"));
+
+        // A finished delete-when-done one-off override is no longer in force.
+        let finished = crate::config::DynamicProfile {
+            name: "DoneOnce".into(),
+            kind: dynamic::KIND_ONE_OFF,
+            delete_when_done: true,
+            start_date: "2027-01-09".into(),
+            end_date: "2027-01-09".into(),
+            from: "10:00".into(),
+            to: "11:00".into(),
+            ..Default::default()
+        };
+        let expired_override = Server {
+            dynamic_enabled: true,
+            dynamic_profiles: vec![finished],
+            dynamic_override: "DoneOnce".into(),
+            dynamic_override_until: Some((now + TimeDelta::hours(2)).timestamp()),
+            ..Default::default()
+        };
+        let (rows, _) = forecast(&expired_override, now, 10, &RestartLive::default(), &[], vec![]);
+        assert!(!rows.iter().any(|r| r["action"] == "Temporary override expires"));
+    }
+
+    #[test]
+    fn week_clock_handles_half_hour_dst_and_unsorted_periods() {
+        let day = NaiveDate::from_ymd_opt(2027, 10, 3).unwrap();
+        let change = day.and_hms_opt(15, 30, 0).unwrap().and_utc().timestamp() - 86400;
+        let table = WeekClock::build(day, 37800, |t| Some(if t < change { 37800 } else { 39600 })).unwrap();
+        let gap = table.resolve(day.and_hms_opt(2, 15, 0).unwrap()).unwrap();
+        assert_eq!(gap.format("%H:%M %:z").to_string(), "03:15 +11:00");
+
+        let fall = NaiveDate::from_ymd_opt(2027, 11, 7).unwrap();
+        let change = fall.and_hms_opt(6, 0, 0).unwrap().and_utc().timestamp();
+        let reversed: WeekClock = serde_json::from_value(json!({
+            "current": -14400,
+            "periods": [[change, -18000], [0, -14400]]
+        }))
+        .unwrap();
+        // Even with reversed period order, resolve must pick the first occurrence in the fold.
+        let due = reversed.resolve(fall.and_hms_opt(1, 30, 0).unwrap()).unwrap();
+        assert_eq!(due.timestamp(), change - 1800);
+        assert!(due > reversed.sample(fall.and_hms_opt(1, 10, 0).unwrap()).unwrap());
+        assert_eq!(reversed.at(change + 1800).unwrap().format("%H:%M %:z").to_string(), "01:30 -05:00");
     }
 }

@@ -140,22 +140,31 @@ If a server stays in **Starting**, check its console and log or stop it to let t
 ## Check a cluster before a restart
 
 1. Select the map you want to use as a reference. Open **Game settings → Compare servers and check mods**. Review the next-start settings, mod order and available installed file IDs. On a connected desktop, check for warnings about an older host or missing file information.
-2. Review each proposed change before applying it. Maps that share an installation can share the same files. Refresh the comparison if someone else edits those files. Accepted differences and saved cluster standards stay on the computer where you reviewed them.
+2. Review each proposed change before applying it. Maps that share an installation can share the same files. Refresh the comparison if someone else edits those files. Open a setting to see a confirmed live delivery when available. Expand **Compare unsaved draft** to check a local edit without including it in the next start. Accepted differences and standards stay on this computer by default.
+
+   On a connected desktop or the browser, choose **Review shared cluster standard** to read the host's version. Operators with permission can publish the reviewed values or share an accepted difference. Publishing replaces the shared standard and clears its accepted differences. A changed value needs a fresh review. If another operator saves first, reload and check their changes before trying again. Sharing a standard does not edit server files.
 3. Open **Server stats → Since last successful start** to compare launches. Use the event markers on the performance graph to check when a launch reached game readiness. RCON can answer at a different time.
 
 By default, the Hub warns if the previous successful start used active mods and the next start has none. Scheduled restarts can still run. To prevent this on a particular map, open **Mods** and enable **Hold starts and restarts if all active mods disappear**.
 
 **Starting without required mods can permanently remove structures, items and creatures.** Restore the mod list and check your backups first. If removing every active mod is intentional, stop the server and review **Start once without active mods** under **Since last successful start**. That exception covers one immediate attempt. The hold stays enabled for later restarts. If the Hub cannot verify the installation or startup history, investigate that warning before proceeding.
 
+For a single local **Start**, a change to the previously working mod list can open a review. **Review mods** leaves the server stopped. **Back up first** waits for a successful world backup and checks the launch again. **Continue once** approves the reviewed start without taking a new backup. **Cancel** closes the review. Automatic and group starts still respect an enabled empty-list hold.
+
 In a browser, open the server's **Server tools** and choose **Startup and mods** or **Compare**. The browser supports selected settings and configured mod lists. Available controls depend on the host version and your access.
 
 ## Investigate a missing survivor
 
-1. In **Players → All servers**, search by name or EOS ID. Match the account ID before choosing **Find survivor**. Two players can share a name. An incomplete live roster leaves their online status uncertain.
+1. In **Players → All servers**, search by name or EOS ID. Match the account ID before choosing **Find survivor**. Two players can share a name. An incomplete live roster leaves their online status uncertain. If a host cannot confirm the cluster, use the all-clusters view. A specific cluster filter excludes unknown memberships.
 2. Enter the expected source, destination and transfer time if you know them. In a browser, use **Server tools → Find player** and expand **Transfer details**. Check the timeline, transfer clues and archive ownership. A possible match is a lead until verified.
-3. Resolve missing folders, active transfers, unreadable archives or conflicting live copies. Stop affected maps before recovery and scan again. Investigation never restores files or deletes transfer data.
-4. Test the chosen backup. On a connected desktop, download the archive to a local drive and open **Backups → Test a download**. The browser's **Test backup** checks supported unencrypted archives on the host. A readable archive can still contain a world that fails to load in ASA.
-5. Confirm the map, account and backup time before following [Restore one survivor](README.md#restore-one-survivor). Keep a current backup and verify the survivor in game.
+3. Resolve missing folders, active transfers, unreadable archives or conflicting live copies. Stop every map in the scan and scan again. Scanning and testing leave the server files unchanged.
+4. Test the exact world ZIP tagged for the intended server. On the local desktop, choose **Verify archive** beside the candidate. From a connected desktop or browser, use the host test described below and repeat the investigation within five minutes of the pass. Keep affected maps stopped. An unclustered recovery can require stopping every map on the host.
+5. Choose **Review recovery** or **Review recovery on host**. Match the EOS ID, map, archive time and proposed creation or replacement. Keep a separate current backup. The next restore replaces the previous Undo point. Confirm only after checking the details. A change to the evidence can stop the restore even after confirmation. Only the reviewed `.arkprofile` changes. The `.profilebak` spare stays untouched.
+6. Wait for the job result. The connected desktop checks the host job and rescans if you still have the same search open. If you switched away, repeat **Find survivor**. If you lose the connection, check the original job on the host before retrying. If you need **Backups → Undo last restore**, keep the maps stopped and undo before playing. The Hub checks again for transfers and conflicting copies. It refuses to overwrite a profile that has changed since recovery. Once satisfied with the files, start the map and verify ownership in game.
+
+On a connected desktop, open **Backups → World backups** and select **Test** beside a complete ZIP tagged for this server. The browser offers **Test backup**. Both check the archive on the host without stopping the server or restoring files. You need control access. If the file changes, refresh the list and test it again. For encrypted copies, network shares or older hosts without **Test**, download the archive to a local drive and open **Backups → Test a download**. The passphrase stays on your computer. A readable archive can still contain a world that fails to load in ASA.
+
+The guided restore is local only. For other cases follow [Restore one survivor](README.md#restore-one-survivor) and verify the account, map and backup time manually.
 
 ## Plan events and share server rules
 
@@ -168,6 +177,12 @@ Open **Restarts & Events → Export guide** and check the public preview, especi
 Open **Game settings** for common rates and rules. For a custom setting, open **Raw files**, select **Game.ini** or **GameUserSettings.ini**, and find the key in **Outline**. Use **Inspect** to change a known value or type directly in the file. **Ctrl+F** finds text, **Ctrl+H** opens replacement, **Ctrl+G** jumps to a line and **Ctrl+Space** opens insertion.
 
 Review **Problems**, **Changes** and **Tools → Next start** before saving. The Hub applies managed values such as passwords at startup. A local raw save while the server runs waits for shutdown. If the game changes the same value, review the waiting edits before retrying. **Tools → History** lets you review earlier local versions. Keep a separate backup before making large changes.
+
+If another program edited the file, choose **Review changes** after the save is refused. Compare the original, your draft and the disk version. Pick the version to keep for each conflict, then review the combined result. Saving checks the disk version again. If you see **Preview conversion** for a legacy file, stop every server sharing the installation first. Check the highlighted characters before selecting **Convert and keep backup**. Conversion preserves a private byte-for-byte copy of the original. Undefined Windows-1252 characters need manual repair.
+
+The local editor accepts up to 64 MiB per file. Across all servers, queued file text must total less than 150 MiB before compression. The complete saved Hub settings must also fit under 150 MiB after compression and protection. If a save is too large, keep a separate copy of your edits and apply waiting changes on a stopped server before trying again. Resolve queued edits before reverting to an older Hub that cannot read compressed drafts.
+
+On a connected desktop, check the draft status before closing the app. A draft kept on this PC has not been applied on the host. Hosts that support **History** show a limited view of earlier numeric and toggle settings. Recheck any waiting changes after an outside edit. An INI file saved from a connected desktop or browser while the server runs is written again at the next start, and replaces anything the game changed in it while closing.
 
 Search by what you want to change, such as **wood** or **hatching**. Select the information icon beside a setting for its effect, accepted input, default and reference where available. In **Raw files**, place the cursor on a setting and press **Ctrl+I**. The editor identifies settings by file, section and key.
 
@@ -198,36 +213,109 @@ Open **Game settings → Settings → Dragontopia**, or search for **Dragontopia
 
 ## Manage an ArkAPI plugin
 
-On the Windows host, open **Server plugins** and check the affected profiles. Maps sharing an installation share its plugins and settings. Choose **Review and adopt** beside a local plugin to record an existing installation. For a new plugin, choose **Install from ZIP**.
+Plugins add features such as shops, permissions and chat tags to your server. The Hub manages them on the Windows host only. **Server plugins** has three tabs: **Plugins** for your list, **ArkAPI** for the add-on that loads them, and **History** for the changes made here.
 
-* Choose **Settings** in the plugin’s row. Type directly in the list, or use **Ctrl+F**, the arrow keys and **Enter** to reach a field. Use **Edited in draft** to check edits together. The **Raw files** and **Structure** tabs are available for advanced edits. After editing, choose **Stage for maintenance** to save a proposal for later. Open **Settings** again when the maps are stopped to review and apply it.
-* Back up external databases and stop every map using the installation before applying changes. Click the switch beside **Settings** and check which dependencies would change before confirming.
-* To update, choose **Update from ZIP** on the **Updates** tab or in the plugin’s **•••** menu. Obtain the ZIP from a publisher you trust. Check the version, compatibility, settings changes and recovery options before confirming. This build has no independently verified online plugin packages.
-* With two or more eligible plugins, choose **Update multiple ZIPs** and select one archive per plugin, up to 16. Review each package. Disabled plugins stay off. Where previous defaults are available, use **Reveal and compare** to review a JSON file and opt into safe changes. Conflicting values stay local.
-* For ArkShop and Permissions, **Updates** offers an optional comparison with the public source on GitHub. The hourly option runs while Server plugins is open. GitHub can see your IP and the projects checked. The source version can be ahead of or behind the downloadable ZIP. Check the publisher page before downloading. Use the row menu to pin the installed version or skip a source version.
-* The switch controls the next ArkAPI start. Each row can show what ArkAPI 2.11 reported during this run’s startup. Choose **Refresh** after launch. Missing, ambiguous, oversized or custom-path logs can leave the result unverified. Check the console for later errors and the publisher’s data migration instructions before rolling back a plugin that has run.
+**First, install ArkAPI.** Plugins need this free add-on. The card at the top of the page says whether it is installed. Stop the server and choose **Install ArkAPI**. The **ArkAPI** tab has updates, removal and [help for a server that won't start](#when-arkapi-cannot-start).
+
+**Next, turn on Load plugins.** The switch is in the same card. It starts off, so **turn it on or your plugins won't load**. A `Version.dll` in the server's `Win64` folder is [the one exception](#start-once-without-plugins). The change counts from the next start. If plugins are turned on while this switch is off, the card says so.
+
+**Then add your plugins.** Each plugin has one row with its name, version, a **Settings** button and an on/off switch. Plugins with a problem come first. The arrow on a row shows that it opens. Click the row for the plugin's own page. Maps that share an installation share its plugins and settings, and the page names the other servers before you change anything.
+
+### Add or update plugins
+
+1. Get the plugin ZIP from a publisher you trust. No online plugin package has been independently verified for this build, so you supply the ZIPs.
+2. Back up the plugin's data, including any external database.
+3. Choose **Add plugin** and pick a ZIP (or up to 16 ZIPs to update plugins you already have), or drop them on the list. A plugin that is off stays off.
+4. Read what will change and confirm. The Hub asks for a tick before it uses a ZIP nobody has verified, or an older version. **Package details** shows the version, compatibility and SHA-256. To add several new plugins, add them one at a time, starting with any that the others need.
+
+When the previous defaults are available, **Compare config.json with the new defaults** shows how they differ from your JSON settings, so you can accept the safe changes. Where both sides changed, your value stays. Passwords and other private values stay hidden until you show them.
+
+A ZIP with an older version or an unfamiliar version format may not work with the current database. If the Hub finds a SQLite database during this check, it refuses the install. Ask the publisher which database versions the older program can read.
+
+### Change settings
+
+Choose **Settings** in the plugin's row, edit the values and choose **Save**. Press **Ctrl+F** to find a setting. Passwords and other secrets stay masked until you reveal them. Use the menu beside **Save** for raw text, entries and comparing with the defaults.
+
+**Save for later** on the confirm screen keeps your changes without applying them while maps are running or share the installation. Open the plugin, choose **Open and apply**, then **Apply now** when you are ready. If the file has changed since you saved, the Hub warns you instead of overwriting it.
+
+### Turn a plugin on or off
+
+Use the switch in its row. The change counts from the next start with ArkAPI. If other plugins depend on it, the Hub shows which ones change with it. Some plugins are essential and can't be turned off or removed.
+
+With every map stopped and only one server using the installation, a switch or a settings change applies straight away once the Hub tracks that plugin. Everything else asks you to confirm first.
+
+### If maps are running
+
+The confirm screen lists the running maps. Stop them yourself, or let the Hub do it. It checks the package, gives players five minutes' warning, asks each map to save and waits for every game and loader to exit. It never forces an exit. If a map takes too long, the change stops there. Cancelling can't undo an exit already requested or a change already made.
+
+Leave **Start them again afterwards** on to bring those maps back one at a time, even if the change is refused after they stop. If the plugin files changed while the servers were stopping, they come back with the files as they are. If a change is half finished and needs recovery, the maps stay stopped until you choose **Finish the change**. If a start or a plugin load can't be confirmed, check Overview, Console and the ArkAPI log before you start the rest.
+
+### Once the Hub tracks a plugin
+
+Looking at a plugin changes nothing. The first time you confirm a change to it, the Hub also starts keeping track of its files. From then on, update that plugin here and not by copying files by hand.
+
+If you replace a tracked plugin's DLL or `PluginInfo.json` by hand, the list marks the plugin and the Hub blocks the next start with ArkAPI. Changes to other files the Hub installed, such as a README, can block a switch, update or removal even when the list looks fine.
+
+If you made the changes yourself, choose **Use these files** on the plugin's page or in its menu. Check the fingerprints and any deletions before confirming. The Hub stops tracking deleted files. A later update can replace files you accepted. If you didn't make the changes, put the original files back instead.
+
+### Check that a plugin loaded
+
+A row shows what ArkAPI 2.11 reported when this run started. A plugin that is on can still fail to load. The list checks again by itself once the server has started or stopped. A missing, unclear, very large or custom-path log can leave the result unknown, so check Console for later errors too. The last version known to work comes from a run where the game was ready and the plugin was seen loading.
+
+### Undo, remove and restore
+
+* The plugin's page can undo the last change or go back to the previous version. Before you go back on a plugin that has already run, read the publisher's data migration instructions.
+* **Remove** takes the plugin off the server and keeps a backup. Choose **Show removed plugins** at the bottom of the list to find it.
+* From there you can restore the plugin, copy its backup to a local folder outside the server installation, or delete the backup. The Hub verifies the copy, which includes settings and local data. Keep it safe, as it can contain passwords.
+* To delete a backup, stop every map on the installation, select a verified copy and read the separate confirmation. You then lose the plugin's undo, its previous package and its saved defaults. The copy holds only the last removed folder. A record of the files from when the Hub first tracked the plugin can remain.
+
+### Check for new versions
+
+For ArkShop and Permissions, **Check for updates** compares your version with the public source on GitHub, or turn on **More → Check every hour** while Server plugins is open. GitHub can see your IP address and which projects you check. The source can be ahead of or behind the ZIP you can download, so look at the publisher's page first. On the plugin's page you can choose **Skip this version**, or use the menu on the plugin's page for **Lock version** and **Stop skipping a version**.
+
+A plugin's page also has its changelog, the size of its folder and its history under **More details**. If a plugin change was interrupted, finish it first. The page shows how. The plugin store can move with its installation on the same drive. The Hub refuses a copying move that would leave the store behind.
 
 ### Local privacy and recovery
 
 The Windows desktop protects queued INI originals and local INI history with the current Windows account. Each file keeps up to 20 revisions. History previews have a 24 MiB text budget. Passwords and private values can appear in raw text and earlier versions, so check your screen before sharing it.
 
-The plugin manager stores its manifest, disabled plugins, recovery copies and staged settings in `ShooterGame/Binaries/Win64/.hub-plugins`. Preserve this folder with the installation. Do not copy it to a different server or share it with a support report. Plugin files and older import or removal backups may contain credentials and databases.
+The Hub keeps its record of each plugin, plugins that are off, backups and settings saved for later in `ShooterGame/Binaries/Win64/.hub-plugins`. Preserve this folder with the installation. Do not copy it to a different server or share it with a support report. Plugin files and older import or removal backups may contain credentials and databases.
 
 ## When ArkAPI cannot start
 
-On a Windows host with ArkAPI 2.11, open **Server plugins → ArkAPI → ArkAPI CDN health → Check now**. The Hub checks the exact installed game build, validates both local cache files and tries to verify one complete archive from the configured public mirrors. Expand **Mirror details** for each result. A missing archive can mean a new build has not been published yet. Check again after a game update, since the result for the previous build no longer applies.
+ArkAPI downloads files made for your exact game version. After a game update those files may not exist yet, and ArkAPI can get stuck while the server starts. On the Windows host, stop the server and open **Server plugins → ArkAPI**.
 
-Windows hosts check public mirrors in the background for enabled ArkAPI 2.11 installations even when automatic recovery is off. Background checks usually read only ZIP headers. Healthy results last five minutes. During an outage the Hub retries every minute and posts a notification when downloads return. Custom mirror addresses are skipped. These checks never install files, stop a server or authorize a bypass. Restoring a server backup keeps the destination profile's recovery choice.
+### Start once without plugins
 
-On the Windows host, stop the affected server and open **Server plugins**. Choose **Start once without ArkAPI** and confirm the start for the named server. The next normal start uses the saved API preference. To leave it off across starts, clear **Use ArkAPI on normal starts**. A local `Win64/Version.dll` can still load ArkAPI directly, so the one-time action is blocked when that file is present. Finish pending automatic game updates first.
+Choose **Start once without plugins**, then **Start without plugins**. The next normal start loads them again. To leave plugins off for longer, turn off **Load plugins when this server starts**. Your plugins stay installed. Finish pending automatic game updates first.
 
-**A direct start skips all ArkAPI plugins.** Leave automatic recovery off if you depend on plugin permissions, protections, economy or cluster rules. Game mods and plugin files stay in place.
+**Without ArkAPI, no plugin runs.** That includes plugins for permissions, protections, the economy and cluster rules. Game mods and plugin files stay in place.
 
-For unattended recovery, enable **Automatically retry once without ArkAPI** separately on each suitable profile. The Hub needs at least three failed AsaApi 2.11 cache rounds for the same game build, with no verified local cache and a fresh retry at least five minutes after the first observed failure. It checks the current game and loader again before stopping that startup. A slow map, failed mirror, old log or unsuccessful update check cannot trigger a bypass. Reattached games, shared installs, custom log paths and pending one-use options require manual intervention. The existing startup timeout runs independently and may restart the normal launch first.
+A `Version.dll` in the server's `Win64` folder can load ArkAPI by itself. While it is there, the Hub can't start the server without plugins, and plugins can load even with the switch off.
 
-If the recovery attempt fails, **Keep running** pauses for this incident. Check the console, fix the cause and start manually. A successful start observed by the Hub resets the allowance. The Hub never switches a running game back to plugins when connectivity returns. Check plugins separately after the next normal start.
+### Check the downloads
 
-Automatic API package updates are separate. The Hub prepares and checks the release before asking a running server to stop. If release information is unavailable or the package fails validation, the server stays up.
+With ArkAPI 2.11, choose **Check now** under **Download check**. The Hub checks the installed game build, validates both files saved on this server and tries to verify one full download from the known public download sites in ArkAPI's configuration. **Details** shows each result. If no download exists, the files for a new game build may not be published yet. Check again after a game update, as the earlier result no longer applies.
+
+While plugins are on for an ArkAPI 2.11 server, the Hub also checks in the background, even when automatic recovery is off. Background checks usually read only the first bytes of each ZIP. Good results last five minutes. During an outage the Hub retries every minute and tells you when downloads return. Custom download addresses are skipped. These checks never install files, stop a server or start it without plugins.
+
+### Let the Hub recover by itself
+
+Turn on **If ArkAPI gets stuck, try once without plugins** for each server where that is safe. It is off by default. Leave it off if you rely on plugins for permissions, protections, the economy or cluster rules. Restoring a server backup keeps the choice you made on the server you restore to.
+
+The Hub needs at least three failed ArkAPI 2.11 download rounds for the same game build, no usable copy on the server, and a fresh retry at least five minutes after the first failure it saw. It checks the current game and loader again before stopping that start. A slow map, a failed download site, an old log or a failed update check can't trigger it. Reconnected games, shared installations, custom log paths and pending one-time launch options need you to step in. The normal startup timeout runs separately and may restart the server with plugins first.
+
+If the recovery start fails too, **Keep running** pauses. Check Console, fix the cause and start the server yourself. A successful start seen by the Hub allows it to try again another time. The Hub never switches a running game back to plugins when downloads return. Check your plugins after the next normal start.
+
+### Automatic ArkAPI updates
+
+**Update ArkAPI automatically** is separate and also needs automatic game updates. The Hub downloads and checks the release before it asks a running server to stop. If it can't get the release information or the package fails its checks, the server stays up.
+
+### On a connected host
+
+While this window is connected to a Windows host, **Server plugins** shows ArkAPI on that host. You can install, update or remove it, and change **Load plugins when this server starts** and **Update ArkAPI automatically**. To add or change the plugins themselves, open Ark Server Hub on that host. This page never touches plugin folders on this PC.
+
+The Hub only manages plugins on Windows hosts. On a Linux host you can still install, update or remove ArkAPI, but not manage plugins.
 
 ## Update the Hub
 
@@ -238,6 +326,10 @@ New desktop installs check `Lisood/ark-server-hub` at startup and every hour. If
 For a manual check, choose **Home** > **More** > **Tools** > **Check for app updates**, or **Check now** in **App settings** > **General** > **App updates**. With automatic checks off, **Check now** checks the official project once.
 
 On Windows, select **Choose version** to see compatible official Hub packages from Beta 2 onward, including betas. Beta 1 lacks the startup check used for rollback. The list includes the installed version even if it is unpublished. Choosing a version leaves your automatic checks unchanged.
+
+Resolve queued INI changes in **Game settings** before switching to an older Hub. Older versions cannot read the new compressed drafts and may discard them. For an unreadable draft, use the original machine and account to recover it before downgrading.
+
+Finish any interrupted changes in **Server plugins**. The Hub checks local plugin stores and waiting INI changes again before it restarts. If a store is locked or unavailable, finish the operation or reconnect the drive before retrying. Keep the recovery files in place.
 
 Before reverting, stop local servers and make a separate copy of the Hub settings and data. An older Hub can drop unfamiliar settings and may lack recent security fixes. Choose **Review downgrade**, check the version, then download it. The Hub verifies the signature and package before offering **Restart now**. This changes the Hub program files only. It does not restore settings, worlds, plugins or game versions. To return from Beta 2, enable **Include test releases** and check for updates once the newer beta is public, or use your saved matching program and data.
 
@@ -280,9 +372,42 @@ Choose **Watch only** or **Control** under **Access keys**. Check older keys bef
 | **Control** (including legacy keys) | Start, stop, update or wipe servers. Change mods, settings and schedules, send chat and broadcasts, or connect another Hub. |
 | Web password | Full dashboard control. |
 
+**Do not share the web password or a Control key to delegate access to just one map.** These credentials give broad dashboard access through `/api/v1` even if you hide a server from tools.
+
+The host API at `/api/host/1` applies separate per-server tool permissions to legacy connections. A visible server allows listing and searching backups. Grant **Control** on the server to create or test a backup or preview a recovery action. Restore, Undo and wipe also require the risky actions switch and **Control** on any other server whose files the operation affects. You can leave the local CLI disabled.
+
 The web page is off by default, needs a password and only listens on this PC unless you allow your network. On this PC alone it uses plain HTTP; once your network is allowed it only answers HTTPS, with a self-signed certificate made for this install (its SHA-256 fingerprint is shown in the web settings so you can check it the first time your browser warns). Don't expose it to the internet. Saved keys and tokens are encrypted for your Windows user. Windows DPAPI protects server passwords in the app's settings. The game reads plaintext passwords from `GameUserSettings.ini`, so protect that file and any copies of it.
 
 The Discord bot accepts commands only from the Discord server you choose. The web page requires a long password for network access and locks out an address after repeated failed attempts.
+
+### Linux backup permissions
+
+When creating a Linux operator key with `ark-server-hubctl key create`, use `--sets backuplist,backupverify` for an operator who needs to list and test backups. These permissions do not allow a restore, cleanup or wipe. A connected desktop may also need `read` to discover servers and show the dashboard.
+
+These grants apply across the host. Choose only the operations the operator needs.
+
+| Host API grant | What the operator can do |
+| --- | --- |
+| `backuplist` | List archives and search for a survivor. |
+| `backupdownload` | Download a listed ZIP owned by the selected server. Pair with `backuplist` or `read`. |
+| `backupverify` | Start, follow or cancel a ZIP test. A passing result gives no permission to restore. |
+| `backuprestore` | Preview and confirm a restore or Undo. Settings and credentials still require separate permissions. |
+| `backupprune` | Preview and confirm pruning old backups. |
+| `backupwipe` | Preview and confirm a world wipe. |
+
+Creating a backup requires `operate`. Adding a narrow grant to a key that already has `read` or `operate` leaves its broader permissions in place. A key with only a narrow grant may need a profile ID supplied by an administrator.
+
+The host backup list reports available actions in `backupGrants`. Grant **download** only to operators trusted with the entire archive, including private settings and player data. Listing, testing and operating a server do not grant download access. These permissions leave remote storage settings private.
+
+On a supported Linux host, use **Download a host backup** on the connected desktop’s Backups page or **Download backup** under Server tools in a browser that supports streaming to a local file. Choose a new file in a private folder. For the CLI, use the exact profile ID and filename from the listing. For example, with a connection already configured, run
+
+```text
+ark-server-hubctl backup download alpha --file TheIsland_WP_01.01.2026_12.00.00_Manual.zip --output recovered.zip
+```
+
+The host logs access when it authorises the first chunk and checks permission and file identity throughout the transfer. Each ticket expires after ten minutes. If the selection expires or the file changes, refresh the list and select it again. The desktop and CLI publish the chosen filename only after checking every chunk. A forced exit can leave a private `.part` file, and a cancelled browser download can leave an empty file. Discard these incomplete files before retrying.
+
+For an encrypted recovery test, use **Remote copies** on the Windows host to save a copy, then test that file locally. Keep the recovery password on the machine doing the test.
 
 ### Linux recovery key
 

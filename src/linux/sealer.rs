@@ -71,9 +71,13 @@ impl Key {
     }
 
     pub fn seal(&self, profile_id: &str, field: &str, value: &str) -> io::Result<String> {
+        self.seal_bytes(profile_id, field, value.as_bytes())
+    }
+
+    pub(crate) fn seal_bytes(&self, profile_id: &str, field: &str, value: &[u8]) -> io::Result<String> {
         let id = self.id();
         let nonce = random()?;
-        let cipher = encrypt(&self.0, nonce, &aad(&id, profile_id, field), value.as_bytes())?;
+        let cipher = encrypt(&self.0, nonce, &aad(&id, profile_id, field), value)?;
         let text = format!("{PREFIX}{}:{field}:{}:{}", to_hex(&id), to_hex(&nonce), to_hex(&cipher));
         if !is_linux_sealed(&text) {
             return Err(io::Error::new(ErrorKind::InvalidInput, "invalid Linux secret field"));
@@ -82,6 +86,20 @@ impl Key {
     }
 
     pub fn open(&self, profile_id: &str, field: &str, text: &str) -> io::Result<String> {
+        self.open_with(profile_id, field, text, |plain| {
+            std::str::from_utf8(plain)
+                .map(str::to_owned)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid Linux secret envelope"))
+        })
+    }
+
+    pub(crate) fn open_with<T>(
+        &self,
+        profile_id: &str,
+        field: &str,
+        text: &str,
+        decode: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> io::Result<T> {
         let malformed = || io::Error::new(ErrorKind::InvalidData, "invalid Linux secret envelope");
         if !is_linux_sealed(text) {
             return Err(malformed());
@@ -97,8 +115,7 @@ impl Key {
         }
         let nonce = unhex(nonce)?.try_into().map_err(|_| malformed())?;
         let mut cipher = unhex(cipher)?;
-        let result = decrypt(&self.0, nonce, &aad(&key_id, profile_id, field), &mut cipher)
-            .and_then(|plain| std::str::from_utf8(plain).map(str::to_owned).map_err(|_| malformed()));
+        let result = decrypt(&self.0, nonce, &aad(&key_id, profile_id, field), &mut cipher).and_then(decode);
         zeroize(&mut cipher);
         result
     }

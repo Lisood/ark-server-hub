@@ -1,7 +1,7 @@
 [package]
 name = "ark-server-hub"
 default-run = "ark-server-hub"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.5"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"

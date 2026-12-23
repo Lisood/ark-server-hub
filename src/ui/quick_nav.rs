@@ -71,12 +71,14 @@ pub(super) fn tasks(page: Page, remote: bool) -> &'static [(&'static str, &'stat
         Page::Mods => &[("Installed mods", "load order"), ("Browse CurseForge", "find mods")],
         Page::ServerApi if !remote && crate::engine::Engine::API_BYPASS_SUPPORTED => &[
             (
-                "Installed plugins",
-                "addon addons manage enable disable configure settings config json adopt",
+                "Plugins",
+                "addon addons installed manage adopt enable disable turn on off configure settings config json add install update updates zip download release remove undo rollback",
             ),
-            ("Plugin updates", "addon install zip download release"),
+            (
+                "ArkAPI",
+                "asaapi loader core options install update remove recovery bypass direct start once without stuck download check cdn version.dll",
+            ),
             ("Plugin history", "addon activity changes"),
-            ("ArkAPI", "asaapi loader core recovery bypass direct start"),
         ],
         _ => &[],
     }

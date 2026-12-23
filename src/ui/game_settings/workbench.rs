@@ -1,4 +1,7 @@
 //! Source workbench shared by local and connected profiles.
+mod guides;
+mod search;
+mod undo;
 use super::document::{self, Document};
 use super::*;
 use std::ops::Range;
@@ -55,13 +58,25 @@ struct Replacement {
 
 struct ReplacementPreview {
     revision: u64,
+    scope: Scope,
+    primary_scope: Range<usize>,
     term: String,
     replacement: String,
     case: bool,
     word: bool,
     selection: Range<usize>,
     header: Option<usize>,
+    page: usize,
+    page_size: usize,
+    page_starts: Vec<search::ReplaceCursor>,
+    next: Option<search::ReplaceCursor>,
     hits: Vec<Replacement>,
+}
+
+struct PendingEdit {
+    label: &'static str,
+    next: String,
+    other: Option<String>,
 }
 
 #[derive(Default)]
@@ -80,6 +95,31 @@ struct Tab {
     page_generation: u64,
     // Byte offset within a read-only, oversized source line.
     long_offset: usize,
+    // Active windowed plain edit inside a giant line (never overwrites the complete file).
+    long_edit: Option<undo::LongLineEdit>,
+    // Current page of hunks shown in the Changes drawer.
+    hunk_page: usize,
+    // Per-document undo/redo journal bounded to 32 MiB.
+    undo: undo::DocumentUndo,
+    // Last widget undoer cap configured for this tab's active TextEdit.
+    undoer_cap: Option<(egui::Id, usize)>,
+}
+
+fn push_back(tab: &mut Tab, line: usize) {
+    if tab.back.last().copied() != Some(line) {
+        tab.back.push(line);
+        if tab.back.len() > 32 {
+            tab.back.remove(0);
+        }
+    }
+}
+
+fn reveal_line(doc: &Document, tab: &mut Tab, outline: &mut Option<(String, Vec<usize>)>, line: usize) {
+    if let Some(header) = doc.lines.get(line).and_then(|l| l.header) {
+        if tab.folded.remove(&header) {
+            *outline = None;
+        }
+    }
 }
 
 type ComparedLines = Vec<(String, String)>;
@@ -106,6 +146,9 @@ pub(super) struct Workspace {
     pub other: Option<Draft>,
     pub joined: [bool; 2],
     pub status: [Option<&'static str>; 2],
+    /// The open review of an outside edit against the draft on screen.
+    pub review: Option<super::merge::Review>,
+    pub legacy: super::legacy::Conversion,
     session: String,
     generation: u64,
     revision: u64,
@@ -121,8 +164,11 @@ pub(super) struct Workspace {
     navigate: Option<&'static Setting>,
     catalogue: Option<(String, Vec<&'static Setting>)>,
     whitespace: bool,
+    hide_indent_guides: bool,
     find_visible: bool,
     focus_source: bool,
+    // The source editor as last drawn, so Undo and Redo keys reach the journal only from there.
+    source_id: Option<egui::Id>,
     indent_tab: bool,
     focus_insert: bool,
     goto: String,
@@ -132,6 +178,9 @@ pub(super) struct Workspace {
     replace: String,
     scope: Scope,
     preview: Option<ReplacementPreview>,
+    search: Option<search::PagedSearch>,
+    oversized: Option<undo::OversizedEdit>,
+    replace_all_error: Option<&'static str>,
     launch: Option<Comparisons>,
     launching: Option<Shared<Comparisons>>,
     comparisons: crate::background::Background,
@@ -140,17 +189,32 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    /// The text of this file was replaced from outside its journal, so no patch in it applies any more.
+    /// A new editor id leaves egui's own undo snapshots of the old text behind.
+    pub fn drop_undo(&mut self, at: usize) {
+        let tab = &mut self.tab[at];
+        tab.undo.clear();
+        tab.undoer_cap = None;
+        tab.page_generation += 1;
+    }
+
     pub fn invalidate(&mut self) {
         self.revision += 1;
+        // A review is of one draft of one file as it stood.
+        self.review = None;
         for tab in &mut self.tab {
             tab.page_window = None;
             tab.long_offset = 0;
+            tab.long_edit = None;
         }
         self.document = None;
         self.indexer.due = None;
         self.indexer.error = None;
         self.outline = None;
         self.preview = None;
+        self.search = None;
+        self.oversized = None;
+        self.replace_all_error = None;
         self.inspect = None;
         self.insert_limit = None;
         self.launch = None;
@@ -170,6 +234,12 @@ impl Workspace {
             };
         } else {
             self.generation += 1;
+            self.legacy = Default::default();
+            for tab in &mut self.tab {
+                tab.undo.clear();
+                tab.undoer_cap = None;
+                tab.hunk_page = 0;
+            }
             self.invalidate();
         }
     }
@@ -317,6 +387,12 @@ impl SettingsState {
     }
 
     pub(super) fn change_manual(&mut self, file: &str, text: String) {
+        self.work.drop_undo(slot(file));
+        self.put_draft(file, text);
+    }
+
+    /// `change_manual` for an edit its caller has recorded in the journal of that file.
+    fn put_draft(&mut self, file: &str, text: String) {
         let at = slot(file);
         self.work.invalidate();
         self.text_changed();
@@ -336,7 +412,7 @@ impl SettingsState {
     }
 }
 
-fn safe_row(row: &str) -> String {
+pub(super) fn safe_row(row: &str) -> String {
     if document::sensitive(row) {
         return "Sensitive line hidden".into();
     }
@@ -349,6 +425,7 @@ fn excerpt(text: &str) -> String {
     }
     display.join("\n")
 }
+#[cfg(test)]
 fn replacements(text: &str, term: &str, case: bool, word: bool, at: usize, scope: Range<usize>) -> Vec<Replacement> {
     let mut hits = Vec::new();
     if term.is_empty() || term.contains(['\r', '\n']) || scope.is_empty() {
@@ -468,7 +545,7 @@ impl SettingsState {
                                         self.work.navigate = Some(s);
                                         ui.close();
                                     }
-                                    ui.colored_label(MUTED, s.file);
+                                    ui.colored_label(MUTED, format!("{}   {}", s.file, setting_provenance_line(s)));
                                 }
                             });
                         });
@@ -511,6 +588,7 @@ impl SettingsState {
                 }
                 ui.spacing_mut().item_spacing.y = 2.;
                 egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
                     .id_salt("outline")
                     .show_rows(ui, BUTTON_HEIGHT, rows.len(), |ui, range| {
                         for &i in &rows[range] {
@@ -579,7 +657,20 @@ impl SettingsState {
                                         .on_hover_ui(|ui| {
                                             ui.strong(format!("Line {}", i + 1));
                                             if let Some(s) = row.setting {
-                                                setting_tip(ui, s);
+                                                let raw_value = &text[row.value.clone()];
+                                                let secret = crate::settings_file::is_secret(key, raw_value)
+                                                    || crate::backup::credential_line(&text[row.bytes.clone()]);
+                                                setting_tip_with_status(
+                                                    ui,
+                                                    s,
+                                                    undocumented_value_label(s, true, raw_value).filter(|_| !secret),
+                                                );
+                                            } else if !header {
+                                                if catalog::DINO_STAT_KEYS.iter().any(|k| key.starts_with(k)) {
+                                                    ui.colored_label(MUTED, "Managed in Game data (Dino stats).");
+                                                } else {
+                                                    unknown_setting_reference(ui, file, section, key);
+                                                }
                                             }
                                         })
                                         .clicked()
@@ -617,21 +708,102 @@ impl SettingsState {
                         }
                     });
                 }
+                let row_h = ui.spacing().interact_size.y.max(24.) + ui.text_style_height(&egui::TextStyle::Small) + 4.;
                 egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
                     .id_salt("issues")
-                    .show_rows(ui, 24., doc.problems.len(), |ui, range| {
+                    .show_rows(ui, row_h, doc.problems.len(), |ui, range| {
                         for &i in &doc.problems[range] {
-                            if ui
-                                .link(format!("{}     {}", i + 1, doc.lines[i].issue.unwrap_or_default()))
-                                .clicked()
-                            {
-                                jump = Some(i);
-                            }
+                            let row = &doc.lines[i];
+                            let raw_key = &text[row.key.clone()];
+                            let raw_value = &text[row.value.clone()];
+                            let secret = crate::settings_file::is_secret(raw_key, raw_value)
+                                || crate::backup::credential_line(&text[row.bytes.clone()]);
+                            let section_name = row.header.map_or("", |h| &text[doc.lines[h].key.clone()]);
+                            let issue_text = row.issue.unwrap_or_default();
+                            let undocumented = row
+                                .setting
+                                .and_then(|s| undocumented_value_label(s, true, raw_value))
+                                .filter(|_| !secret);
+                            let is_key_line = !secret && !raw_key.is_empty() && row.header != Some(i);
+                            let dino = is_key_line && catalog::DINO_STAT_KEYS.iter().any(|k| raw_key.starts_with(k));
+                            let title = if secret {
+                                format!("{}     Sensitive line hidden   {issue_text}", i + 1)
+                            } else if let Some(setting) = row.setting {
+                                if undocumented.is_some() {
+                                    format!("{}     {}   Undocumented value   {issue_text}", i + 1, setting.key)
+                                } else {
+                                    format!("{}     {}   {issue_text}", i + 1, setting.key)
+                                }
+                            } else if is_key_line {
+                                let short_key: String = raw_key.chars().take(48).collect();
+                                format!("{}     {short_key}   {issue_text}", i + 1)
+                            } else {
+                                format!("{}     {issue_text}", i + 1)
+                            };
+                            let meta = if let Some(setting) = row.setting {
+                                setting_provenance_line(setting)
+                            } else if dino {
+                                "Managed in Game data (Dino stats).".to_owned()
+                            } else if is_key_line {
+                                format!("Undocumented setting   {}", unknown_provenance_line())
+                            } else {
+                                format!("INI syntax check   {}", catalog::Provenance::UNDOCUMENTED.summary_line())
+                            };
+                            let hover = |ui: &mut Ui| {
+                                if let Some(setting) = row.setting {
+                                    setting_tip_with_status(ui, setting, undocumented);
+                                } else if dino {
+                                    ui.label("Managed in Game data (Dino stats).");
+                                } else if is_key_line {
+                                    unknown_setting_reference(ui, file, section_name, raw_key);
+                                } else {
+                                    ui.strong(issue_text);
+                                    ui.colored_label(MUTED, "INI syntax check   No setting provenance.");
+                                }
+                            };
+                            ui.push_id(("issue", i), |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), row_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_height(row_h);
+                                        ui.spacing_mut().item_spacing.y = 1.;
+                                        let issue = ui
+                                            .add(egui::Button::new(RichText::new(title).color(LINK)).truncate().frame(false))
+                                            .on_hover_ui(hover);
+                                        ui.ctx().accesskit_node_builder(issue.id, |node| {
+                                            node.set_description(meta.clone());
+                                        });
+                                        if issue.clicked() {
+                                            jump = Some(i);
+                                        }
+                                        ui.add(egui::Label::new(RichText::new(meta).size(scale::SMALL).color(MUTED)).truncate())
+                                            .on_hover_ui(hover);
+                                    },
+                                );
+                            });
                         }
                     });
             }
             Drawer::Changes => {
-                ui.strong("Unsaved changes");
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Unsaved changes");
+                    if !doc.hunks.is_empty() {
+                        if ui.button("Previous change").clicked() {
+                            if let Some(idx) = guides::prev_hunk(&doc.hunks, current) {
+                                tab.hunk_page = guides::hunk_page_for(idx, guides::HUNK_PAGE_SIZE);
+                                jump = Some(doc.hunks[idx].line);
+                            }
+                        }
+                        if ui.button("Next change").clicked() {
+                            if let Some(idx) = guides::next_hunk(&doc.hunks, current) {
+                                tab.hunk_page = guides::hunk_page_for(idx, guides::HUNK_PAGE_SIZE);
+                                jump = Some(doc.hunks[idx].line);
+                            }
+                        }
+                    }
+                });
                 if doc.hunks.is_empty() {
                     ui.colored_label(MUTED, "No differences from the base.");
                 }
@@ -640,34 +812,48 @@ impl SettingsState {
                 } else {
                     self.text.get(file).map_or("", String::as_str)
                 };
-                egui::ScrollArea::vertical().id_salt("diff").show(ui, |ui| {
-                    for h in doc.hunks.iter().take(128) {
-                        let (Some(before), Some(after)) = (base.get(h.old.clone()), text.get(h.new.clone())) else {
-                            ui.colored_label(WARN, "The file changed. Reload before reviewing changes.");
-                            break;
-                        };
-                        ui.horizontal(|ui| {
-                            if ui.link(format!("Line {}", h.line + 1)).clicked() {
-                                jump = Some(h.line);
-                            }
-                            if ui.add_enabled(!locked, egui::Button::new("Revert")).clicked() {
-                                let mut value = text.clone();
-                                value.replace_range(h.new.clone(), before);
-                                next = Some(value);
-                            }
-                        });
-                        if !h.old.is_empty() {
-                            ui.colored_label(BAD, format!("− {}", excerpt(before)));
+                let pages = guides::hunk_page_count(doc.hunks.len(), guides::HUNK_PAGE_SIZE);
+                tab.hunk_page = tab.hunk_page.min(pages.saturating_sub(1));
+                let range = guides::hunk_page_range(doc.hunks.len(), tab.hunk_page, guides::HUNK_PAGE_SIZE);
+                if pages > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(MUTED, format!("Changes {}–{} of {}", range.start + 1, range.end, doc.hunks.len()));
+                        if ui.add_enabled(tab.hunk_page > 0, egui::Button::new("Previous page")).clicked() {
+                            tab.hunk_page -= 1;
                         }
-                        if !h.new.is_empty() {
-                            ui.colored_label(GOOD, format!("+ {}", excerpt(after)));
+                        if ui.add_enabled(tab.hunk_page + 1 < pages, egui::Button::new("Next page")).clicked() {
+                            tab.hunk_page += 1;
                         }
-                        ui.separator();
-                    }
-                    if doc.hunks.len() > 128 {
-                        ui.label("Showing the first 128 changes.");
-                    }
-                });
+                    });
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .id_salt(("diff", tab.hunk_page))
+                    .show(ui, |ui| {
+                        for h in &doc.hunks[range] {
+                            let (Some(before), Some(after)) = (base.get(h.old.clone()), text.get(h.new.clone())) else {
+                                ui.colored_label(WARN, "The file changed. Reload before reviewing changes.");
+                                break;
+                            };
+                            ui.horizontal(|ui| {
+                                if ui.link(format!("Line {}", h.line + 1)).clicked() {
+                                    jump = Some(h.line);
+                                }
+                                if ui.add_enabled(!locked, egui::Button::new("Revert")).clicked() {
+                                    let mut value = text.clone();
+                                    value.replace_range(h.new.clone(), before);
+                                    next = Some(value);
+                                }
+                            });
+                            if !h.old.is_empty() {
+                                ui.colored_label(BAD, format!("− {}", excerpt(before)));
+                            }
+                            if !h.new.is_empty() {
+                                ui.colored_label(GOOD, format!("+ {}", excerpt(after)));
+                            }
+                            ui.separator();
+                        }
+                    });
             }
             Drawer::Inspect => {
                 let compact = ui.available_width() > 360. || ui.available_height() < 260.;
@@ -677,7 +863,10 @@ impl SettingsState {
                 if let Some(l) = doc.lines.get(current).filter(|l| !l.key.is_empty() && l.header != Some(current)) {
                     let key = &text[l.key.clone()];
                     let value = &text[l.value.clone()];
+                    let section_name = l.header.map_or("", |h| &text[doc.lines[h].key.clone()]);
                     let secret = crate::settings_file::is_secret(key, value) || crate::backup::credential_line(&text[l.bytes.clone()]);
+                    let dino_stat = l.setting.is_none() && catalog::DINO_STAT_KEYS.iter().any(|k| key.starts_with(k));
+                    let undocumented = l.setting.and_then(|s| undocumented_value_label(s, true, value)).filter(|_| !secret);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("Line {}", current + 1))
@@ -693,9 +882,19 @@ impl SettingsState {
                     });
                     if let Some(s) = l.setting {
                         setting_summary(ui, s);
+                    } else if dino_stat {
+                        ui.colored_label(MUTED, "Managed in Game data (Dino stats).");
+                    } else {
+                        ui.colored_label(WARN, "Undocumented setting");
                     }
                     if let Some(issue) = l.issue {
-                        ui.colored_label(WARN, issue);
+                        if undocumented.is_some() {
+                            ui.colored_label(WARN, format!("Undocumented value   {issue}"));
+                        } else {
+                            ui.colored_label(WARN, issue);
+                        }
+                    } else if let Some(message) = undocumented {
+                        ui.colored_label(WARN, message);
                     }
                     if secret {
                         ui.colored_label(WARN, "Sensitive value   Edit in source only");
@@ -823,12 +1022,12 @@ impl SettingsState {
                                 ui.strong("Related setting");
                                 ui.label("HarvestHealthMultiplier controls how many hits a resource survives.");
                             }
-                        } else if catalog::DINO_STAT_KEYS.iter().any(|k| key.starts_with(k)) {
+                        } else if dino_stat {
                             if ui.button("Open in Game data").clicked() {
                                 *open_data = true;
                             }
                         } else {
-                            ui.label("Custom setting   Behaviour not documented");
+                            unknown_setting_reference(ui, file, section_name, key);
                         }
                         if !locked && !secret {
                             ui.collapsing("Remove this setting", |ui| {
@@ -842,6 +1041,15 @@ impl SettingsState {
                         }
                     };
                     if compact {
+                        if let Some(setting) = l.setting {
+                            let provenance = setting.provenance();
+                            ui.colored_label(MUTED, setting_provenance_line(setting));
+                            if !provenance.documented_default {
+                                ui.colored_label(MUTED, provenance.default_policy());
+                            }
+                        } else if !dino_stat {
+                            ui.colored_label(MUTED, unknown_provenance_line());
+                        }
                         ui.collapsing("Details", details);
                     } else {
                         ui.separator();
@@ -881,6 +1089,8 @@ impl SettingsState {
                     if !value.is_empty() && !valid {
                         ui.colored_label(BAD, s.input_error());
                     }
+                    ui.separator();
+                    setting_reference(ui, s, true);
                     if cancel {
                         self.work.focus_insert = true;
                     } else if next.is_none() {
@@ -914,9 +1124,11 @@ impl SettingsState {
                         !s.section.eq_ignore_ascii_case(section),
                     )
                 });
+                let row_h = ui.spacing().interact_size.y.max(24.) + ui.text_style_height(&egui::TextStyle::Small) + 4.;
                 egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
                     .id_salt("insert")
-                    .show_rows(ui, 25., suggestions.len(), |ui, range| {
+                    .show_rows(ui, row_h, suggestions.len(), |ui, range| {
                         for &s in &suggestions[range] {
                             let found = doc.lines.iter().rposition(|l| l.setting.is_some_and(|v| std::ptr::eq(s, v)));
                             let verb = if found.is_some() {
@@ -928,31 +1140,46 @@ impl SettingsState {
                             } else {
                                 "Add to draft"
                             };
-                            let action = ui
-                                .add_enabled(
-                                    !locked || found.is_some(),
-                                    egui::Button::new(RichText::new(s.key).color(LINK)).truncate().frame(false),
-                                )
-                                .on_hover_ui(|ui| {
-                                    ui.strong(verb);
-                                    setting_tip(ui, s);
-                                });
-                            ui.ctx().accesskit_node_builder(action.id, |node| {
-                                node.set_role(egui::Role::Button);
-                                node.set_label(s.key);
+                            let meta = setting_provenance_line(s);
+                            let hover = |ui: &mut Ui| {
+                                ui.strong(verb);
+                                setting_tip(ui, s);
+                            };
+                            ui.push_id(("insert", s.key), |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), row_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_height(row_h);
+                                        ui.spacing_mut().item_spacing.y = 1.;
+                                        let action = ui
+                                            .add_enabled(
+                                                !locked || found.is_some(),
+                                                egui::Button::new(RichText::new(s.key).color(LINK)).truncate().frame(false),
+                                            )
+                                            .on_hover_ui(hover);
+                                        ui.ctx().accesskit_node_builder(action.id, |node| {
+                                            node.set_role(egui::Role::Button);
+                                            node.set_label(s.key);
+                                            node.set_description(format!("{verb}. {meta}"));
+                                        });
+                                        if action.clicked() {
+                                            if let Some(i) = found {
+                                                jump = Some(i);
+                                                self.work.drawer = Drawer::Inspect;
+                                            } else if !locked && s.implicit_default() {
+                                                self.work.insert_limit = Some((s, String::new()));
+                                                self.work.focus_insert = true;
+                                            } else if !locked {
+                                                next = Some(ini::set(text, s.section, s.key, s.default));
+                                                self.work.drawer = Drawer::Changes;
+                                            }
+                                        }
+                                        ui.add(egui::Label::new(RichText::new(meta).size(scale::SMALL).color(MUTED)).truncate())
+                                            .on_hover_ui(hover);
+                                    },
+                                );
                             });
-                            if action.clicked() {
-                                if let Some(i) = found {
-                                    jump = Some(i);
-                                    self.work.drawer = Drawer::Inspect;
-                                } else if !locked && s.implicit_default() {
-                                    self.work.insert_limit = Some((s, String::new()));
-                                    self.work.focus_insert = true;
-                                } else if !locked {
-                                    next = Some(ini::set(text, s.section, s.key, s.default));
-                                    self.work.drawer = Drawer::Changes;
-                                }
-                            }
                         }
                     });
             }
@@ -964,17 +1191,20 @@ impl SettingsState {
                         if changes.is_empty() {
                             ui.colored_label(GOOD, "No additional changes.");
                         }
-                        egui::ScrollArea::vertical().id_salt("launch").show(ui, |ui| {
-                            for (old, new) in changes {
-                                if !old.is_empty() {
-                                    ui.colored_label(BAD, format!("− {old}"));
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .id_salt("launch")
+                            .show(ui, |ui| {
+                                for (old, new) in changes {
+                                    if !old.is_empty() {
+                                        ui.colored_label(BAD, format!("− {old}"));
+                                    }
+                                    if !new.is_empty() {
+                                        ui.colored_label(GOOD, format!("+ {new}"));
+                                    }
+                                    ui.separator();
                                 }
-                                if !new.is_empty() {
-                                    ui.colored_label(GOOD, format!("+ {new}"));
-                                }
-                                ui.separator();
-                            }
-                        });
+                            });
                     }
                     Some(Err(why)) => {
                         ui.colored_label(BAD, why);
@@ -1005,45 +1235,49 @@ impl SettingsState {
                         if files.is_empty() {
                             ui.colored_label(MUTED, "No revisions kept for this file yet.");
                         }
-                        egui::ScrollArea::vertical().id_salt("revisions").show(ui, |ui| {
-                            for (which, (label, content)) in files.iter().enumerate() {
-                                ui.push_id(which, |ui| {
-                                    if ui
-                                        .add_enabled(history.comparing.is_none(), egui::Link::new(label.as_str()))
-                                        .clicked()
-                                    {
-                                        let slot: Shared<Vec<(String, String)>> = Arc::default();
-                                        history.preview = None;
-                                        history.comparing = Some((which, slot.clone()));
-                                        let (before, after, ctx) = (text.clone(), content.clone(), ui.ctx().clone());
-                                        self.work.comparisons.run(move |free| {
-                                            let changes = compare(&before, &after);
-                                            drop(free);
-                                            *crate::engine::lock(&slot) = Some(changes);
-                                            ctx.request_repaint();
-                                        });
-                                    }
-                                    if let Some((_, changes)) = history.preview.as_ref().filter(|(selected, _)| *selected == which) {
-                                        if changes.is_empty() {
-                                            ui.colored_label(MUTED, "Matches the open draft.");
-                                        } else {
-                                            if !locked && second_click(ui, ("restore", which), "Restore to draft", "Replace this draft") {
-                                                next = Some(content.clone());
-                                                self.work.drawer = Drawer::Changes;
-                                            }
-                                            for (old, new) in changes {
-                                                if !old.is_empty() {
-                                                    ui.colored_label(BAD, format!("− {old}"));
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .id_salt("revisions")
+                            .show(ui, |ui| {
+                                for (which, (label, content)) in files.iter().enumerate() {
+                                    ui.push_id(which, |ui| {
+                                        if ui
+                                            .add_enabled(history.comparing.is_none(), egui::Link::new(label.as_str()))
+                                            .clicked()
+                                        {
+                                            let slot: Shared<Vec<(String, String)>> = Arc::default();
+                                            history.preview = None;
+                                            history.comparing = Some((which, slot.clone()));
+                                            let (before, after, ctx) = (text.clone(), content.clone(), ui.ctx().clone());
+                                            self.work.comparisons.run(move |free| {
+                                                let changes = compare(&before, &after);
+                                                drop(free);
+                                                *crate::engine::lock(&slot) = Some(changes);
+                                                ctx.request_repaint();
+                                            });
+                                        }
+                                        if let Some((_, changes)) = history.preview.as_ref().filter(|(selected, _)| *selected == which) {
+                                            if changes.is_empty() {
+                                                ui.colored_label(MUTED, "Matches the open draft.");
+                                            } else {
+                                                if !locked && second_click(ui, ("restore", which), "Restore to draft", "Replace this draft")
+                                                {
+                                                    next = Some(content.clone());
+                                                    self.work.drawer = Drawer::Changes;
                                                 }
-                                                if !new.is_empty() {
-                                                    ui.colored_label(GOOD, format!("+ {new}"));
+                                                for (old, new) in changes {
+                                                    if !old.is_empty() {
+                                                        ui.colored_label(BAD, format!("− {old}"));
+                                                    }
+                                                    if !new.is_empty() {
+                                                        ui.colored_label(GOOD, format!("+ {new}"));
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                });
-                            }
-                        });
+                                    });
+                                }
+                            });
                     }
                     None => {
                         ui.label("Reading protected copies…");
@@ -1054,10 +1288,8 @@ impl SettingsState {
         }
         if let Some(i) = jump {
             self.work.focus_source = true;
-            tab.back.push(current);
-            if tab.back.len() > 32 {
-                tab.back.remove(0);
-            }
+            push_back(tab, current);
+            reveal_line(doc, tab, &mut self.work.outline, i);
             let start = doc.lines.get(i).map_or_else(|| text.chars().count(), |l| l.character);
             self.found = Some(
                 if let Some(l) = doc
@@ -1075,10 +1307,311 @@ impl SettingsState {
         next
     }
 
-    fn replace_drawer(&mut self, ui: &mut Ui, doc: &Document, locked: bool, remote: bool) -> Option<String> {
+    fn paged_search_bar(&mut self, ui: &mut Ui) {
+        if self.find.is_empty()
+            || self.matches.is_none()
+            || self
+                .work
+                .search
+                .as_ref()
+                .is_some_and(|s| !s.matches_query(self.work.revision, &self.find, self.match_case, self.whole_word))
+        {
+            self.work.search = None;
+        }
+        if self.work.search.is_none() && self.matches.as_ref().is_some_and(|m| m.len() > MATCH_LIMIT) {
+            let (paged, starts) = search::PagedSearch::start(
+                self.work.revision,
+                &self.raw_text,
+                &self.find,
+                self.match_case,
+                self.whole_word,
+                MATCH_LIMIT,
+            );
+            if !starts.is_empty() {
+                let clamped = self.match_index.clamp(1, starts.len());
+                self.match_index = clamped;
+                if let Some(&at) = starts.get(clamped - 1) {
+                    self.found = Some((at, at + self.find.chars().count()));
+                }
+                self.matches = Some(starts);
+                self.work.search = Some(paged);
+            }
+        }
+        let Some(paged) = self.work.search.as_mut().filter(|p| p.is_paged()) else {
+            return;
+        };
+        let mut loaded = None;
+        ui.horizontal_wrapped(|ui| {
+            let base = paged.global_offset();
+            let first = base + 1;
+            let last = base + paged.current_count;
+            let more = if paged.has_next() { "+" } else { "" };
+            let active = base + self.match_index.max(1);
+            ui.colored_label(
+                WARN,
+                format!(
+                    "Paged search, page {}, matches {first}–{last}{more} (match {active})",
+                    paged.page + 1
+                ),
+            );
+            if ui.add_enabled(paged.has_prev(), egui::Button::new("Previous match page")).clicked() {
+                loaded = paged.prev_page(&self.raw_text);
+            }
+            if ui.add_enabled(paged.has_next(), egui::Button::new("Next match page")).clicked() {
+                loaded = paged.next_page(&self.raw_text);
+            }
+        });
+        if let Some(starts) = loaded {
+            if let Some(&at) = starts.first() {
+                self.match_index = 1;
+                self.found = Some((at, at + self.find.chars().count()));
+                self.refocus_find = true;
+            }
+            self.matches = Some(starts);
+        }
+    }
+
+    fn undo_current(&mut self) -> bool {
+        let at = self.raw_file;
+        let Some(cursor) = self.work.tab[at].undo.undo(&mut self.raw_text) else {
+            return false;
+        };
+        self.work.tab[at].cursor = cursor;
+        self.work.tab[at].page_window = None;
+        self.work.tab[at].page_generation += 1;
+        self.found = Some((cursor, cursor));
+        true
+    }
+
+    fn redo_current(&mut self) -> bool {
+        let at = self.raw_file;
+        let Some(cursor) = self.work.tab[at].undo.redo(&mut self.raw_text) else {
+            return false;
+        };
+        self.work.tab[at].cursor = cursor;
+        self.work.tab[at].page_window = None;
+        self.work.tab[at].page_generation += 1;
+        self.found = Some((cursor, cursor));
+        true
+    }
+
+    fn apply_guarded_edit(&mut self, edit: PendingEdit) -> bool {
+        let at = self.raw_file;
+        let primary_changed = edit.next != self.raw_text;
+        let cursor = self.work.tab[at].cursor;
+        let primary_diff = if primary_changed {
+            undo::UndoPatch::try_diff(&self.raw_text, &edit.next, cursor, cursor, self.work.tab[at].undo.budget())
+        } else {
+            undo::EditDiff::Unchanged
+        };
+        // The other file is compared where it lies, and only when this edit reaches it.
+        let other_cursor = self.work.tab[1 - at].cursor;
+        let other_diff = if let Some(other_next) = &edit.other {
+            undo::UndoPatch::try_diff(
+                self.working(1 - at),
+                other_next,
+                other_cursor,
+                other_cursor,
+                self.work.tab[1 - at].undo.budget(),
+            )
+        } else {
+            undo::EditDiff::Unchanged
+        };
+        let other_changed = !matches!(other_diff, undo::EditDiff::Unchanged);
+        if !primary_changed && !other_changed {
+            return false;
+        }
+        let oversized = match (&primary_diff, &other_diff) {
+            (undo::EditDiff::Oversized { needed, budget }, _) => Some((*needed, *budget)),
+            (_, undo::EditDiff::Oversized { needed, budget }) => Some((*needed, *budget)),
+            _ => None,
+        };
+        if let Some((needed_bytes, budget_bytes)) = oversized {
+            self.work.oversized = Some(undo::OversizedEdit {
+                revision: self.work.revision,
+                file_slot: at,
+                label: edit.label.into(),
+                next_text: edit.next,
+                other_next: edit.other.filter(|_| other_changed),
+                needed_bytes,
+                budget_bytes,
+                checkpointing: None,
+                error: None,
+            });
+            return false;
+        }
+        if let undo::EditDiff::Fits(patch) = primary_diff {
+            self.work.tab[at].undo.record(patch);
+        }
+        if let undo::EditDiff::Fits(patch) = other_diff {
+            self.work.tab[1 - at].undo.record(patch);
+        }
+        if let Some(other_next) = edit.other.filter(|_| other_changed) {
+            self.put_draft(FILES[1 - at], other_next);
+        }
+        if primary_changed {
+            self.raw_text = edit.next;
+            self.work.tab[at].page_window = None;
+            self.work.tab[at].page_generation += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn oversized_banner(&mut self, ui: &mut Ui, server: Option<&Server>, locked: bool) -> bool {
+        let at = self.raw_file;
+        let invalid = self
+            .work
+            .oversized
+            .as_ref()
+            .is_some_and(|o| o.revision != self.work.revision || o.file_slot != at);
+        if invalid {
+            self.work.oversized = None;
+        }
+        if let Some(done) = self
+            .work
+            .oversized
+            .as_ref()
+            .and_then(|o| o.checkpointing.as_ref())
+            .and_then(|slot| crate::engine::lock(slot).take())
+        {
+            match done {
+                Ok(()) => {
+                    if let Some(pending) = self.work.oversized.take() {
+                        self.work.drop_undo(at);
+                        self.work.history = History::default();
+                        if let Some(other_next) = pending.other_next {
+                            self.change_manual(FILES[1 - at], other_next);
+                        }
+                        if pending.next_text != self.raw_text {
+                            self.raw_text = pending.next_text;
+                            self.work.tab[at].page_window = None;
+                            self.work.tab[at].page_generation += 1;
+                            self.work.drawer = Drawer::Changes;
+                            return true;
+                        }
+                    }
+                }
+                Err(why) => {
+                    if let Some(pending) = self.work.oversized.as_mut() {
+                        pending.checkpointing = None;
+                        pending.error = Some(format!("Could not save protected checkpoint: {why}. Edit was not applied."));
+                    }
+                }
+            }
+        }
+        let Some(pending) = self.work.oversized.as_ref() else {
+            return false;
+        };
+        let mut cancel = false;
+        let mut start_checkpoint = false;
+        let hard_refused = pending.next_text.is_empty() && pending.other_next.is_none() && pending.error.is_some();
+        let busy = pending.checkpointing.is_some();
+        // The copies are of the text as it is now, which is what Undo would have brought back.
+        let recoverable = undo::checkpoint_recoverable(
+            std::iter::once(self.raw_text.len()).chain(pending.other_next.as_ref().map(|_| self.working(1 - at).len())),
+        );
+        egui::Frame::new()
+            .fill(INPUT)
+            .stroke(egui::Stroke::new(1., WARN))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .corner_radius(PANEL_RADIUS)
+            .show(ui, |ui| {
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "{} needs {} of undo history (limit: {} per document).",
+                        pending.label,
+                        undo::format_bytes(pending.needed_bytes),
+                        undo::format_bytes(pending.budget_bytes),
+                    ),
+                );
+                if let Some(err) = &pending.error {
+                    ui.colored_label(BAD, err);
+                }
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Saving protected checkpoint…");
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        if !hard_refused {
+                            if server.is_some() && !recoverable {
+                                ui.colored_label(
+                                    MUTED,
+                                    format!(
+                                        "No checkpoint is offered: History opens copies up to {}, so one of this file could not be restored. Narrow this edit or cancel.",
+                                        undo::format_bytes(undo::MAX_CHECKPOINT_BYTES)
+                                    ),
+                                );
+                            } else if server.is_some() {
+                                if ui
+                                    .add_enabled(!locked, styled("Save checkpoint & apply", Look::Primary))
+                                    .on_hover_text(
+                                        "Save a protected revision copy in History, clear undo for this file, and apply the edit.",
+                                    )
+                                    .clicked()
+                                {
+                                    start_checkpoint = true;
+                                }
+                            } else {
+                                ui.colored_label(
+                                    MUTED,
+                                    "Protected local checkpoints are unavailable on a connected host. Narrow this edit or cancel.",
+                                );
+                            }
+                        }
+                        if ui.button("Cancel edit").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+            });
+        if cancel {
+            self.work.oversized = None;
+        } else if start_checkpoint && recoverable {
+            if let Some(server) = server.cloned() {
+                let slot: Shared<Result<(), String>> = Arc::default();
+                let file = FILES[at];
+                let primary_bytes = self.raw_text.as_bytes().to_vec();
+                let other_file = FILES[1 - at];
+                let other_bytes = self
+                    .work
+                    .oversized
+                    .as_ref()
+                    .and_then(|o| o.other_next.as_ref())
+                    .map(|_| self.working(1 - at).as_bytes().to_vec());
+                let ctx = ui.ctx().clone();
+                if let Some(pending) = self.work.oversized.as_mut() {
+                    pending.error = None;
+                    pending.checkpointing = Some(slot.clone());
+                }
+                self.looks.run(move |free| {
+                    let result = crate::ini_guard::keep_revision(&server, file, &primary_bytes)
+                        .and_then(|()| {
+                            if let Some(bytes) = &other_bytes {
+                                crate::ini_guard::keep_revision(&server, other_file, bytes)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map_err(|e| e.to_string());
+                    drop(free);
+                    *crate::engine::lock(&slot) = Some(result);
+                    ctx.request_repaint();
+                });
+            }
+        }
+        false
+    }
+
+    fn replace_drawer(&mut self, ui: &mut Ui, doc: &Document, locked: bool, remote: bool) -> Option<PendingEdit> {
         ui.strong("Replace matches");
         let at = self.raw_file;
-        let tab = &self.work.tab[at];
+        let selection = self.work.tab[at].selection.clone();
+        let cursor = self.work.tab[at].cursor;
         if ui
             .add(
                 egui::TextEdit::singleline(&mut self.work.replace)
@@ -1088,6 +1621,7 @@ impl SettingsState {
             .changed()
         {
             self.work.preview = None;
+            self.work.replace_all_error = None;
         }
         ui.horizontal_wrapped(|ui| {
             for (s, label) in [
@@ -1102,104 +1636,299 @@ impl SettingsState {
                 if chip(ui, self.work.scope == s, label) {
                     self.work.scope = s;
                     self.work.preview = None;
+                    self.work.replace_all_error = None;
                 }
             }
         });
         if self.work.scope == Scope::Both && (remote || self.editors.dirty()) {
             self.work.scope = Scope::File;
             self.work.preview = None;
+            self.work.replace_all_error = None;
         }
         let active = !locked && !self.find.is_empty();
         // Track the selection or section header without scanning the file on idle frames.
-        let header = doc.lines.get(doc.line_at(tab.cursor)).and_then(|line| line.header);
+        let header = doc.lines.get(doc.line_at(cursor)).and_then(|line| line.header);
         if ui.add_enabled(active, egui::Button::new("Preview replacements")).clicked() {
             let revision = self.work.revision;
-            let scope = match self.work.scope {
-                Scope::Selection => document::byte(&self.raw_text, tab.selection.start)..document::byte(&self.raw_text, tab.selection.end),
-                Scope::Section => doc.section(doc.line_at(tab.cursor), self.raw_text.len()),
+            let primary_scope = match self.work.scope {
+                Scope::Selection => document::byte(&self.raw_text, selection.start)..document::byte(&self.raw_text, selection.end),
+                Scope::Section => doc.section(doc.line_at(cursor), self.raw_text.len()),
                 _ => 0..self.raw_text.len(),
             };
-            let mut hits = replacements(&self.raw_text, &self.find, self.match_case, self.whole_word, at, scope);
+            let other = self.working(1 - at);
+            let mut targets = vec![search::ReplaceTarget {
+                at,
+                text: &self.raw_text,
+                scope: primary_scope.clone(),
+            }];
             if self.work.scope == Scope::Both {
-                let other = self.working(1 - at);
-                hits.extend(replacements(
-                    other,
-                    &self.find,
-                    self.match_case,
-                    self.whole_word,
-                    1 - at,
-                    0..other.len(),
-                ));
+                targets.push(search::ReplaceTarget {
+                    at: 1 - at,
+                    text: other,
+                    scope: 0..other.len(),
+                });
             }
+            let first_cursor = search::ReplaceCursor::default();
+            let page = search::scan_replacement_page(
+                &targets,
+                &self.find,
+                self.match_case,
+                self.whole_word,
+                first_cursor,
+                search::DEFAULT_REPLACE_PAGE,
+            );
+            self.work.replace_all_error = None;
             self.work.preview = Some(ReplacementPreview {
                 revision,
+                scope: self.work.scope,
+                primary_scope,
                 term: self.find.clone(),
                 replacement: self.work.replace.clone(),
                 case: self.match_case,
                 word: self.whole_word,
-                selection: tab.selection.clone(),
+                selection: selection.clone(),
                 header,
-                hits,
+                page: 0,
+                page_size: search::DEFAULT_REPLACE_PAGE,
+                page_starts: vec![first_cursor],
+                next: page.next,
+                hits: page.hits,
             });
         }
         let other_len = self.working(1 - at).len();
-        let preview = self.work.preview.as_mut()?;
-        if preview.revision != self.work.revision
-            || (self.work.scope == Scope::Selection && preview.selection != tab.selection)
-            || (self.work.scope == Scope::Section && preview.header != header)
-            || preview.term != self.find
-            || preview.case != self.match_case
-            || preview.word != self.whole_word
-            || preview.replacement != self.work.replace
-        {
+        let stale = {
+            let preview = self.work.preview.as_ref()?;
+            preview.revision != self.work.revision
+                || preview.scope != self.work.scope
+                || (self.work.scope == Scope::Selection && preview.selection != selection)
+                || (self.work.scope == Scope::Section && preview.header != header)
+                || preview.term != self.find
+                || preview.case != self.match_case
+                || preview.word != self.whole_word
+                || preview.replacement != self.work.replace
+        };
+        if stale {
             ui.colored_label(WARN, "Search changed. Preview again.");
             return None;
         }
-        let hits = &mut preview.hits;
-        let replacement = &preview.replacement;
-        if hits.len() > MATCH_LIMIT {
-            ui.colored_label(WARN, "Too many matches. Narrow the search.");
-            return None;
-        }
-        let count = hits.iter().filter(|r| r.checked).count();
-        let oversized = count.saturating_mul(replacement.len()) > 8 * 1024 * 1024
-            || !replacements_fit(self.raw_text.len(), hits, at, replacement)
-            || !replacements_fit(other_len, hits, 1 - at, replacement);
-        if oversized {
-            ui.colored_label(WARN, "Replacement too large. Narrow the search.");
-        }
-        let apply = ui
-            .add_enabled(
-                active && count > 0 && !oversized,
-                styled(&format!("Apply {count} to draft"), Look::Primary),
-            )
-            .clicked();
-        egui::ScrollArea::vertical()
-            .id_salt("matches")
-            .show_rows(ui, 25., hits.len(), |ui, range| {
-                for hit in &mut hits[range] {
-                    ui.push_id((hit.at, hit.range.start), |ui| {
-                        tick(ui, &mut hit.checked, format!("{}   Line {}", FILES[hit.at], hit.line))
-                    });
+        let mut prev_page = false;
+        let mut next_page = false;
+        let mut apply_page = false;
+        let mut apply_all = false;
+        let mut jump_line = None;
+        {
+            let preview = self.work.preview.as_mut().unwrap();
+            let paged = preview.page > 0 || preview.next.is_some();
+            if paged {
+                let more = if preview.next.is_some() { ", more available" } else { "" };
+                ui.colored_label(WARN, format!("Page {}, {} shown{more}", preview.page + 1, preview.hits.len()));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(preview.page > 0, egui::Button::new("Previous page")).clicked() {
+                        prev_page = true;
+                    }
+                    if ui.add_enabled(preview.next.is_some(), egui::Button::new("Next page")).clicked() {
+                        next_page = true;
+                    }
+                });
+            }
+            if !preview.hits.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("All on page").clicked() {
+                        for hit in &mut preview.hits {
+                            hit.checked = true;
+                        }
+                    }
+                    if ui.button("None").clicked() {
+                        for hit in &mut preview.hits {
+                            hit.checked = false;
+                        }
+                    }
+                });
+            }
+            let hits = &mut preview.hits;
+            let replacement = &preview.replacement;
+            let count = hits.iter().filter(|r| r.checked).count();
+            let oversized = count.saturating_mul(replacement.len()) > 8 * 1024 * 1024
+                || !replacements_fit(self.raw_text.len(), hits, at, replacement)
+                || !replacements_fit(other_len, hits, 1 - at, replacement);
+            if oversized {
+                ui.colored_label(WARN, "Replacement too large. Narrow the search.");
+            }
+            if let Some(why) = self.work.replace_all_error {
+                ui.colored_label(WARN, why);
+            }
+            let apply_label = if paged {
+                format!("Apply {count} on page")
+            } else {
+                format!("Apply {count} to draft")
+            };
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(active && count > 0 && !oversized, styled(&apply_label, Look::Primary))
+                    .clicked()
+                {
+                    apply_page = true;
+                }
+                if paged
+                    && ui
+                        .add_enabled(active, egui::Button::new("Replace all pages"))
+                        .on_hover_text("Replaces every match in this scope on every page, ticked or not.")
+                        .clicked()
+                {
+                    apply_all = true;
                 }
             });
-        if !apply {
+            if paged {
+                ui.colored_label(MUTED, "The ticks choose matches on this page only. Replace all pages ignores them.");
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(("matches", preview.page))
+                .show_rows(ui, 25., hits.len(), |ui, range| {
+                    for hit in &mut hits[range] {
+                        ui.push_id((hit.at, hit.range.start), |ui| {
+                            ui.horizontal(|ui| {
+                                tick(ui, &mut hit.checked, format!("{}   Line {}", FILES[hit.at], hit.line));
+                                if hit.at == at && ui.link("Go").clicked() {
+                                    jump_line = Some(hit.line.saturating_sub(1));
+                                }
+                            });
+                        });
+                    }
+                });
+        }
+        if let Some(line) = jump_line {
+            let tab = &mut self.work.tab[at];
+            let current = doc.line_at(tab.cursor);
+            push_back(tab, current);
+            reveal_line(doc, tab, &mut self.work.outline, line);
+            if let Some(target) = doc.lines.get(line) {
+                self.found = Some((target.character, target.character));
+                self.work.focus_source = true;
+            }
+        }
+        if prev_page || next_page {
+            let nav = self.work.preview.as_ref().and_then(|preview| {
+                let target_page = if prev_page {
+                    preview.page.checked_sub(1)?
+                } else {
+                    preview.page + 1
+                };
+                let cursor = if prev_page {
+                    *preview.page_starts.get(target_page)?
+                } else {
+                    preview.next?
+                };
+                Some((
+                    target_page,
+                    cursor,
+                    preview.scope,
+                    preview.primary_scope.clone(),
+                    preview.term.clone(),
+                    preview.case,
+                    preview.word,
+                    preview.page_size,
+                ))
+            });
+            if let Some((target_page, cursor, scope, primary_scope, term, case, word, page_size)) = nav {
+                let other = self.working(1 - at);
+                let mut targets = vec![search::ReplaceTarget {
+                    at,
+                    text: &self.raw_text,
+                    scope: primary_scope,
+                }];
+                if scope == Scope::Both {
+                    targets.push(search::ReplaceTarget {
+                        at: 1 - at,
+                        text: other,
+                        scope: 0..other.len(),
+                    });
+                }
+                let scanned = search::scan_replacement_page(&targets, &term, case, word, cursor, page_size);
+                if let Some(preview) = self.work.preview.as_mut() {
+                    preview.page = target_page;
+                    if preview.page_starts.len() == target_page {
+                        preview.page_starts.push(cursor);
+                    } else if let Some(slot) = preview.page_starts.get_mut(target_page) {
+                        *slot = cursor;
+                    }
+                    preview.next = scanned.next;
+                    preview.hits = scanned.hits;
+                }
+                self.work.replace_all_error = None;
+            }
             return None;
         }
-        let next = apply_replacements(&self.raw_text, hits, at, replacement);
-        let other = self
-            .work
-            .other
-            .as_ref()
-            .map(|d| d.text.as_str())
-            .or_else(|| self.text.get(FILES[1 - at]).map(String::as_str))
-            .unwrap_or_default();
-        if let Some(new) = apply_replacements(other, hits, 1 - at, replacement) {
-            self.change_manual(FILES[1 - at], new);
+        if apply_all {
+            let (scope, primary_scope, term, replacement, case, word) = {
+                let preview = self.work.preview.as_ref().unwrap();
+                (
+                    preview.scope,
+                    preview.primary_scope.clone(),
+                    preview.term.clone(),
+                    preview.replacement.clone(),
+                    preview.case,
+                    preview.word,
+                )
+            };
+            let other = self.working(1 - at);
+            let mut targets = vec![search::ReplaceTarget {
+                at,
+                text: &self.raw_text,
+                scope: primary_scope,
+            }];
+            if scope == Scope::Both {
+                targets.push(search::ReplaceTarget {
+                    at: 1 - at,
+                    text: other,
+                    scope: 0..other.len(),
+                });
+            }
+            match search::replace_all_scoped(&targets, &term, &replacement, case, word, MAX_REPLACED_BYTES) {
+                Ok(outcome) if outcome.count > 0 => {
+                    self.work.preview = None;
+                    self.work.replace_all_error = None;
+                    self.work.drawer = Drawer::Changes;
+                    return Some(PendingEdit {
+                        label: "Replace all pages",
+                        next: outcome.primary.unwrap_or_else(|| self.raw_text.clone()),
+                        other: outcome.secondary,
+                    });
+                }
+                Ok(_) => return None,
+                Err(why) => {
+                    self.work.replace_all_error = Some(why);
+                    return None;
+                }
+            }
+        }
+        if !apply_page {
+            return None;
+        }
+        let (next, other_next) = {
+            let preview = self.work.preview.as_ref().unwrap();
+            let other = self
+                .work
+                .other
+                .as_ref()
+                .map(|d| d.text.as_str())
+                .or_else(|| self.text.get(FILES[1 - at]).map(String::as_str))
+                .unwrap_or_default();
+            (
+                apply_replacements(&self.raw_text, &preview.hits, at, &preview.replacement),
+                apply_replacements(other, &preview.hits, 1 - at, &preview.replacement),
+            )
+        };
+        if next.is_none() && other_next.is_none() {
+            return None;
         }
         self.work.preview = None;
+        self.work.replace_all_error = None;
         self.work.drawer = Drawer::Changes;
-        next
+        Some(PendingEdit {
+            label: "Replace matches",
+            next: next.unwrap_or_else(|| self.raw_text.clone()),
+            other: other_next,
+        })
     }
 }
 
@@ -1435,7 +2164,27 @@ impl App {
                 state.work.focus_source = true;
             }
         }
-        let mut next = None;
+        let mut history_changed = false;
+        // Applied after the source is drawn, like the footer's buttons, so it is never laid out from an index
+        // of the text as it was.
+        let (mut do_undo, mut do_redo) = (false, false);
+        // Taken before the source editor sees them, so its own undo can never disagree with the journal.
+        // Any other focused widget keeps its keys.
+        let focus = ui.memory(|m| m.focused());
+        let in_source = focus.is_some() && focus == state.work.source_id;
+        if shortcuts && (in_source || (focus.is_none() && !locked && !refreshing)) {
+            if ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::SHIFT | egui::Modifiers::COMMAND, egui::Key::Z)
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+            }) {
+                do_redo = !locked;
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+                do_undo = !locked;
+            }
+        }
+        // The editor gets a new id with each step, so it is given the focus back.
+        let refocus = in_source && (do_undo || do_redo);
+        let mut next: Option<PendingEdit> = None;
         let compact = ui.available_width() < 910.;
         ui.horizontal_wrapped(|ui| {
             for (drawer, label) in [
@@ -1508,9 +2257,74 @@ impl App {
                 if tick(ui, &mut wrap, "Wrap lines").changed() {
                     state.work.no_wrap = !wrap;
                 }
+                let mut guides = !state.work.hide_indent_guides;
+                if tick(ui, &mut guides, "Indent guides").changed() {
+                    state.work.hide_indent_guides = !guides;
+                }
                 tick(ui, &mut state.work.plain, "Plain text");
                 tick(ui, &mut state.work.whitespace, "Show spaces and tabs");
                 tick(ui, &mut state.work.indent_tab, "Tab inserts indentation");
+                ui.separator();
+                let undo_used = state.work.tab[at].undo.total_bytes();
+                let undo_budget = state.work.tab[at].undo.budget();
+                let undo_tip = format!(
+                    "Document undo history: {} / {}",
+                    undo::format_bytes(undo_used),
+                    undo::format_bytes(undo_budget)
+                );
+                if ui
+                    .add_enabled(
+                        !locked && !refreshing && state.work.tab[at].undo.can_undo(),
+                        egui::Button::new("Undo"),
+                    )
+                    .on_hover_text(undo_tip.as_str())
+                    .clicked()
+                {
+                    do_undo = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !locked && !refreshing && state.work.tab[at].undo.can_redo(),
+                        egui::Button::new("Redo"),
+                    )
+                    .on_hover_text(undo_tip.as_str())
+                    .clicked()
+                {
+                    do_redo = true;
+                    ui.close();
+                }
+                if !doc.hunks.is_empty() {
+                    let cur = doc.line_at(state.work.tab[at].cursor);
+                    if ui.add_enabled(!refreshing, egui::Button::new("Previous change")).clicked() {
+                        if let Some(idx) = guides::prev_hunk(&doc.hunks, cur) {
+                            let target = doc.hunks[idx].line;
+                            let tab = &mut state.work.tab[at];
+                            push_back(tab, cur);
+                            reveal_line(&doc, tab, &mut state.work.outline, target);
+                            tab.hunk_page = guides::hunk_page_for(idx, guides::HUNK_PAGE_SIZE);
+                            if let Some(to) = doc.lines.get(target) {
+                                state.found = Some((to.character, to.character));
+                                state.work.focus_source = true;
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui.add_enabled(!refreshing, egui::Button::new("Next change")).clicked() {
+                        if let Some(idx) = guides::next_hunk(&doc.hunks, cur) {
+                            let target = doc.hunks[idx].line;
+                            let tab = &mut state.work.tab[at];
+                            push_back(tab, cur);
+                            reveal_line(&doc, tab, &mut state.work.outline, target);
+                            tab.hunk_page = guides::hunk_page_for(idx, guides::HUNK_PAGE_SIZE);
+                            if let Some(to) = doc.lines.get(target) {
+                                state.found = Some((to.character, to.character));
+                                state.work.focus_source = true;
+                            }
+                        }
+                        ui.close();
+                    }
+                }
                 ui.separator();
                 ui.label("Ctrl+F   Find     F3   Next match");
                 ui.label("Ctrl+H   Replace     Ctrl+G   Go to line");
@@ -1521,14 +2335,22 @@ impl App {
                 let i = doc.line_at(state.work.tab[at].cursor);
                 for op in ["Comment", "Duplicate", "Move up", "Move down"] {
                     if ui.add_enabled(!locked && !refreshing, egui::Button::new(op)).clicked() {
-                        next = document::line_edit(&state.raw_text, &doc, i, op);
+                        next = document::line_edit(&state.raw_text, &doc, i, op).map(|edited| PendingEdit {
+                            label: op,
+                            next: edited,
+                            other: None,
+                        });
                         ui.close();
                     }
                 }
             });
         });
         if state.raw_text.is_empty() && !locked && ui.button(format!("Start with [{}]", usual_section(file))).clicked() {
-            next = Some(format!("[{}]\r\n", usual_section(file)));
+            next = Some(PendingEdit {
+                label: "Start section",
+                next: format!("[{}]\r\n", usual_section(file)),
+                other: None,
+            });
         }
         if !refreshing && state.work.drawer == Drawer::Launch && state.work.launch.is_none() {
             if let Some(slot) = &state.work.launching {
@@ -1581,12 +2403,16 @@ impl App {
         }
         if state.work.find_visible || state.work.drawer == Drawer::Replace {
             self.raw_find(ui);
+            self.settings.paged_search_bar(ui);
         }
         let state = &mut self.settings;
+        if state.oversized_banner(ui, server, locked) {
+            history_changed = true;
+        }
         let mut open_data = false;
         let width = ui.available_width();
         let available = ui.available_height().min(ui.clip_rect().bottom() - ui.cursor().min.y);
-        let footer = if width < 760. || doc.large {
+        let footer = if width < 540. || doc.large {
             BUTTON_HEIGHT * 2.0 + 30.
         } else {
             BUTTON_HEIGHT + 22.
@@ -1602,7 +2428,7 @@ impl App {
         } else if state.work.drawer == Drawer::Inspect || (state.work.drawer == Drawer::Insert && state.work.insert_limit.is_some()) {
             (height * 0.48).min(195.)
         } else {
-            (height * 0.4).min(190.)
+            (height * 0.48).min(190.)
         };
         let right_panel = show_panel && !narrow && state.work.drawer != Drawer::Outline;
         let mut draw = |ui: &mut Ui| {
@@ -1625,7 +2451,7 @@ impl App {
                 );
                 ui.separator();
             }
-            let panel = |ui: &mut Ui, state: &mut SettingsState, next: &mut Option<String>, open_data: &mut bool, updating: bool| {
+            let panel = |ui: &mut Ui, state: &mut SettingsState, next: &mut Option<PendingEdit>, open_data: &mut bool, updating: bool| {
                 ui.allocate_ui_with_layout(
                     egui::vec2(panel_width, panel_height),
                     egui::Layout::top_down(egui::Align::Min),
@@ -1643,10 +2469,25 @@ impl App {
                                 .auto_shrink(false)
                                 .show(ui, |ui| state.drawer(ui, &doc, locked, server, open_data))
                                 .inner
+                                .map(|text| PendingEdit {
+                                    label: "Setting edit",
+                                    next: text,
+                                    other: None,
+                                })
                         } else if state.work.drawer == Drawer::Replace {
                             state.replace_drawer(ui, &doc, locked, remote)
                         } else {
-                            state.drawer(ui, &doc, locked, server, open_data)
+                            let label = match state.work.drawer {
+                                Drawer::History => "Restore revision",
+                                Drawer::Changes => "Revert change",
+                                Drawer::Problems => "Deduplicate settings",
+                                _ => "Draft edit",
+                            };
+                            state.drawer(ui, &doc, locked, server, open_data).map(|text| PendingEdit {
+                                label,
+                                next: text,
+                                other: None,
+                            })
                         };
                         if change.is_some() {
                             *next = change;
@@ -1716,9 +2557,10 @@ impl App {
                 go.request_focus();
             }
             if go.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                if let Ok(number) = state.work.goto.parse::<usize>() {
-                    if let Some(to) = doc.lines.get(number.saturating_sub(1)) {
-                        tab.back.push(line);
+                if let Some(target) = guides::clamp_goto_line(&state.work.goto, doc.lines.len()) {
+                    if let Some(to) = doc.lines.get(target) {
+                        push_back(tab, line);
+                        reveal_line(&doc, tab, &mut state.work.outline, target);
                         state.found = Some((to.character, to.character));
                         state.work.focus_source = true;
                         state.work.goto.clear();
@@ -1731,8 +2573,32 @@ impl App {
                 .on_disabled_hover_text("Jump to another line to enable Back.")
                 .clicked()
             {
-                if let Some(to) = tab.back.pop().and_then(|i| doc.lines.get(i)) {
-                    state.found = Some((to.character, to.character));
+                if let Some(target) = tab.back.pop() {
+                    if let Some(to) = doc.lines.get(target) {
+                        reveal_line(&doc, tab, &mut state.work.outline, target);
+                        state.found = Some((to.character, to.character));
+                    }
+                }
+            }
+            if !locked && (tab.undo.can_undo() || tab.undo.can_redo()) {
+                let tip = format!(
+                    "Undo history: {} / {}",
+                    undo::format_bytes(tab.undo.total_bytes()),
+                    undo::format_bytes(tab.undo.budget())
+                );
+                if ui
+                    .add_enabled(!source_changed && tab.undo.can_undo(), egui::Button::new("Undo"))
+                    .on_hover_text(tip.as_str())
+                    .clicked()
+                {
+                    do_undo = true;
+                }
+                if ui
+                    .add_enabled(!source_changed && tab.undo.can_redo(), egui::Button::new("Redo"))
+                    .on_hover_text(tip.as_str())
+                    .clicked()
+                {
+                    do_redo = true;
                 }
             }
             ui.colored_label(
@@ -1759,6 +2625,7 @@ impl App {
                     let end = doc.lines[tab.page].bytes.start;
                     tab.page = previous_page(&doc, tab.page);
                     tab.page_window = Some((tab.page, doc.lines[tab.page].bytes.start..end));
+                    tab.long_edit = None;
                     tab.page_generation += 1;
                 }
                 if ui
@@ -1766,22 +2633,38 @@ impl App {
                     .clicked()
                 {
                     tab.page = next_line;
+                    tab.long_edit = None;
                 }
             }
         });
         let typed = source_changed;
-        if let Some(text) = next.filter(|s| *s != state.raw_text && !locked && !source_changed) {
-            state.raw_text = text;
-            tab.page_window = None;
+        // A step taken in the frame the text changed would be against the wrong text.
+        if !typed && ((do_undo && state.undo_current()) || (do_redo && state.redo_current())) {
+            history_changed = true;
+            state.work.focus_source |= refocus;
+        }
+        if history_changed {
             source_changed = true;
+        }
+        if let Some(edit) = next.filter(|_| !locked && !source_changed) {
+            if state.apply_guarded_edit(edit) {
+                source_changed = true;
+            } else if state.work.oversized.is_some() {
+                ui.ctx().request_repaint();
+            }
         }
         if source_changed {
             let jump = if !typed { state.found.take() } else { None };
             state.reset_find();
             state.found = jump;
-            let window = state.work.tab[at].page_window.take();
+            // Only typing keeps its page. Any other change was drawn from an index of the text before it.
+            let window = state.work.tab[at].page_window.take().filter(|_| typed);
+            let long_offset = if typed { state.work.tab[at].long_offset } else { 0 };
+            let long_edit = if typed { state.work.tab[at].long_edit.take() } else { None };
             state.work.invalidate();
             state.work.tab[at].page_window = window;
+            state.work.tab[at].long_offset = long_offset;
+            state.work.tab[at].long_edit = long_edit;
             if typed && state.raw_text.len() >= ASYNC_BYTES {
                 // Only the current, fixed page window is editable during the debounce.
                 // No cached source span can be used for an edit until indexing finishes.
@@ -1835,6 +2718,79 @@ fn preview_range(line: &str, offset: usize) -> Range<usize> {
     start..line.floor_char_boundary(start.saturating_add(PREVIEW_BYTES).min(line.len()))
 }
 
+/// The most of a long line the plain editor holds. It lays out all of its text on every frame, and a paste
+/// can grow the part being edited as far as the undo budget.
+const MAX_PART_BYTES: usize = 8 * PREVIEW_BYTES;
+
+/// Where in its line the read-only preview takes over once an edited part of `len` bytes, starting `start`
+/// bytes into the line, has outgrown the editor: just before the caret, `caret` bytes into the part.
+fn outgrown_part(len: usize, start: usize, caret: usize) -> Option<usize> {
+    (len > MAX_PART_BYTES).then(|| start.saturating_add(caret.min(len)).saturating_sub(80))
+}
+
+struct PasteGuard<'a> {
+    full: &'a str,
+    revision: u64,
+    file_slot: usize,
+    budget: usize,
+    window_start: usize,
+    buffer: &'a str,
+    local_selection: Range<usize>,
+}
+
+fn intercept_oversized_paste(ui: &Ui, editor_id: egui::Id, guard: PasteGuard<'_>) -> Option<undo::OversizedEdit> {
+    if !ui.memory(|m| m.has_focus(editor_id)) {
+        return None;
+    }
+    let full = guard.full;
+    let sel_start = document::byte(guard.buffer, guard.local_selection.start);
+    let sel_end = document::byte(guard.buffer, guard.local_selection.end);
+    let abs_start = full.floor_char_boundary(guard.window_start.saturating_add(sel_start).min(full.len()));
+    let abs_end = full.floor_char_boundary(guard.window_start.saturating_add(sel_end).min(full.len()).max(abs_start));
+    let removed_len = abs_end - abs_start;
+    let pasted = ui.input(|i| {
+        i.events.iter().find_map(|event| match event {
+            egui::Event::Paste(text) => {
+                let needed = removed_len.saturating_add(text.len());
+                let next_total = full.len().saturating_sub(removed_len).saturating_add(text.len());
+                (needed > guard.budget || next_total as u64 > ini::MAX_LOCAL_BYTES).then(|| text.clone())
+            }
+            _ => None,
+        })
+    })?;
+    ui.input_mut(|i| i.events.retain(|event| !matches!(event, egui::Event::Paste(_))));
+    let needed_bytes = removed_len.saturating_add(pasted.len());
+    let next_total = full.len().saturating_sub(removed_len).saturating_add(pasted.len());
+    if next_total as u64 > ini::MAX_LOCAL_BYTES {
+        return Some(undo::OversizedEdit {
+            revision: guard.revision,
+            file_slot: guard.file_slot,
+            label: "Paste".into(),
+            next_text: String::new(),
+            other_next: None,
+            needed_bytes,
+            budget_bytes: guard.budget,
+            checkpointing: None,
+            error: Some("Paste exceeds the 64 MiB local file limit and was refused.".into()),
+        });
+    }
+    let mut next_text = String::with_capacity(next_total);
+    next_text.push_str(&full[..abs_start]);
+    next_text.push_str(&pasted);
+    next_text.push_str(&full[abs_end..]);
+    Some(undo::OversizedEdit {
+        revision: guard.revision,
+        file_slot: guard.file_slot,
+        label: "Paste".into(),
+        next_text,
+        other_next: None,
+        needed_bytes,
+        budget_bytes: guard.budget,
+        checkpointing: None,
+        error: None,
+    })
+}
+
 fn source(ui: &mut Ui, state: &mut SettingsState, doc: &Document, locked: bool, height: f32) -> (bool, bool) {
     let at = state.raw_file;
     let tab = &mut state.work.tab[at];
@@ -1870,9 +2826,11 @@ fn source(ui: &mut Ui, state: &mut SettingsState, doc: &Document, locked: bool, 
     {
         tab.page_window = Some((tab.page, start..end));
         tab.long_offset = 0;
+        tab.long_edit = None;
         tab.page_generation += 1;
     } else if !doc.large {
         tab.page_window = None;
+        tab.long_edit = None;
     }
     let range = tab.page_window.as_ref().map_or(start..end, |(_, r)| r.clone());
     let end = range.end;
@@ -1890,26 +2848,195 @@ fn source(ui: &mut Ui, state: &mut SettingsState, doc: &Document, locked: bool, 
     }
     if end - start > PAGE_BYTES {
         // Never pass a multi-megabyte line to egui's text layout or let a
-        // partial preview become the editable buffer.
-        let line = &state.raw_text[range];
+        // partial preview overwrite the complete file.
         if let Some((a, _)) = found {
+            let line = &state.raw_text[range.clone()];
             let byte = line.char_indices().nth(a.saturating_sub(first_char)).map_or(line.len(), |(i, _)| i);
             tab.long_offset = byte.saturating_sub(80);
+            tab.long_edit = None;
         }
+        if tab.long_edit.as_ref().is_some_and(|e| {
+            e.line_start != range.start
+                || e.abs_range.start < range.start
+                || e.abs_range.end > range.end
+                || state.raw_text.get(e.abs_range.clone()).is_none()
+        }) {
+            tab.long_edit = None;
+        }
+        let line = &state.raw_text[range.clone()];
         let shown = preview_range(line, tab.long_offset);
+        let editing = !locked && tab.long_edit.is_some();
         ui.colored_label(
             WARN,
-            "This long line is read-only. Use Find and Replace or open it in your editor to make changes.",
+            if editing {
+                "Windowed plain edit of one part of this long line. Only this slice can change; the rest of the file stays untouched."
+            } else {
+                "This long line is read-only. Edit this part in plain mode, use Find and Replace, or open it in your editor."
+            },
         );
+        let mut start_edit = false;
+        let mut stop_edit = false;
+        let mut nav_offset = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(shown.start > 0, egui::Button::new("Previous part")).clicked() {
-                tab.long_offset = line.ceil_char_boundary(shown.start.saturating_sub(PREVIEW_BYTES));
+            let view_start = tab.long_edit.as_ref().map_or(shown.start, |e| e.abs_range.start - range.start);
+            let view_end = tab.long_edit.as_ref().map_or(shown.end, |e| e.abs_range.end - range.start);
+            if ui.add_enabled(view_start > 0, egui::Button::new("Previous part")).clicked() {
+                nav_offset = Some(line.ceil_char_boundary(view_start.saturating_sub(PREVIEW_BYTES)));
             }
-            if ui.add_enabled(shown.end < line.len(), egui::Button::new("Next part")).clicked() {
-                tab.long_offset = shown.end;
+            if ui.add_enabled(view_end < line.len(), egui::Button::new("Next part")).clicked() {
+                nav_offset = Some(view_end);
             }
-            ui.colored_label(MUTED, format!("Bytes {}–{} of {}", shown.start + 1, shown.end, line.len()));
+            if !locked {
+                if editing {
+                    if ui.button("Done editing part").clicked() {
+                        stop_edit = true;
+                    }
+                } else if ui.add_enabled(!refreshing, egui::Button::new("Edit this part")).clicked() {
+                    start_edit = true;
+                }
+            }
+            ui.colored_label(MUTED, format!("Bytes {}–{} of {}", view_start + 1, view_end, line.len()));
         });
+        if let Some(next_offset) = nav_offset {
+            tab.long_offset = next_offset;
+            tab.long_edit = None;
+            return (false, false);
+        }
+        if stop_edit {
+            tab.long_edit = None;
+            return (false, false);
+        }
+        if start_edit {
+            let prefix_chars = line[..shown.start].chars().count();
+            tab.page_generation += 1;
+            tab.long_edit = Some(undo::LongLineEdit {
+                line_start: range.start,
+                abs_range: (range.start + shown.start)..(range.start + shown.end),
+                prefix_chars,
+                generation: tab.page_generation,
+            });
+            state.work.focus_source = true;
+        }
+        if !locked {
+            if let Some(mut edit) = tab.long_edit.take() {
+                let abs_range = edit.abs_range.clone();
+                let before_slice = state.raw_text[abs_range.clone()].to_owned();
+                let mut slice_buf = before_slice.clone();
+                let edit_identity = (
+                    "long-edit",
+                    &state.work.session,
+                    state.work.generation,
+                    at,
+                    tab.page,
+                    edit.generation,
+                    abs_range.start,
+                );
+                let editor_id = ui.make_persistent_id(edit_identity);
+                state.work.source_id = Some(editor_id);
+                let cursor_before = tab.cursor;
+                let base_char = first_char + edit.prefix_chars;
+                if let Some(oversized) = intercept_oversized_paste(
+                    ui,
+                    editor_id,
+                    PasteGuard {
+                        full: &state.raw_text,
+                        revision: state.work.revision,
+                        file_slot: at,
+                        budget: tab.undo.budget(),
+                        window_start: abs_range.start,
+                        buffer: &slice_buf,
+                        local_selection: tab.selection.start.saturating_sub(base_char)..tab.selection.end.saturating_sub(base_char),
+                    },
+                ) {
+                    state.work.oversized = Some(oversized);
+                    ui.ctx().request_repaint();
+                }
+                undo::bound_widget_undoer(
+                    ui.ctx(),
+                    editor_id,
+                    slice_buf.len(),
+                    tab.undo.remaining_budget(),
+                    &mut tab.undoer_cap,
+                );
+                let (slice_changed, focused) = egui::ScrollArea::vertical()
+                    .id_salt((edit_identity, "scroll"))
+                    .max_height((height - 96.).max(40.))
+                    .show(ui, |ui| {
+                        let output = egui::TextEdit::multiline(&mut slice_buf)
+                            .id(editor_id)
+                            .frame(egui::Frame::NONE)
+                            .code_editor()
+                            .lock_focus(state.work.indent_tab)
+                            .desired_width(ui.available_width())
+                            .show(ui);
+                        let label = format!(
+                            "Plain editor for bytes {} to {} of line {}",
+                            abs_range.start - range.start + 1,
+                            abs_range.end - range.start,
+                            first + 1
+                        );
+                        ui.ctx().accesskit_node_builder(output.response.id, |node| {
+                            node.set_label(label);
+                        });
+                        if std::mem::take(&mut state.work.focus_source) {
+                            output.response.request_focus();
+                        }
+                        if let Some(selection) = output.cursor_range {
+                            let a = base_char + selection.primary.index.0;
+                            let b = base_char + selection.secondary.index.0;
+                            tab.cursor = a;
+                            tab.selection = a.min(b)..a.max(b);
+                        }
+                        (output.response.changed(), output.response.has_focus())
+                    })
+                    .inner;
+                if slice_changed && slice_buf != before_slice {
+                    match undo::UndoPatch::try_window_diff(
+                        abs_range.start,
+                        &before_slice,
+                        &slice_buf,
+                        cursor_before,
+                        tab.cursor,
+                        tab.undo.budget(),
+                    ) {
+                        undo::EditDiff::Fits(patch) => {
+                            if undo::apply_long_line_slice(&mut state.raw_text, &mut edit, &mut tab.page_window, &slice_buf).is_ok() {
+                                tab.undo.record(patch);
+                                let caret = document::byte(&slice_buf, tab.cursor.saturating_sub(base_char));
+                                match outgrown_part(slice_buf.len(), abs_range.start - range.start, caret) {
+                                    // The edit is in the file and the journal. The part is read-only again from here.
+                                    Some(offset) => tab.long_offset = offset,
+                                    None => tab.long_edit = Some(edit),
+                                }
+                                return (true, focused);
+                            }
+                        }
+                        undo::EditDiff::Oversized { needed, budget } => {
+                            let mut next_text = state.raw_text.clone();
+                            next_text.replace_range(abs_range, &slice_buf);
+                            state.work.oversized = Some(undo::OversizedEdit {
+                                revision: state.work.revision,
+                                file_slot: at,
+                                label: "Giant-line edit".into(),
+                                next_text,
+                                other_next: None,
+                                needed_bytes: needed,
+                                budget_bytes: budget,
+                                checkpointing: None,
+                                error: None,
+                            });
+                            ui.ctx().request_repaint();
+                            tab.long_edit = Some(edit);
+                            return (false, focused);
+                        }
+                        undo::EditDiff::Unchanged => {}
+                    }
+                }
+                tab.long_edit = Some(edit);
+                return (false, focused);
+            }
+        }
+        let line = &state.raw_text[range];
         egui::ScrollArea::vertical()
             .id_salt((identity, shown.start))
             .max_height((height - 90.).max(40.))
@@ -1927,6 +3054,36 @@ fn source(ui: &mut Ui, state: &mut SettingsState, doc: &Document, locked: bool, 
     } else {
         None
     };
+    let editor_id = ui.make_persistent_id(identity);
+    state.work.source_id = Some(editor_id);
+    let cursor_before = tab.cursor;
+    if !locked {
+        let preview_buf = window.as_deref().unwrap_or(&state.raw_text);
+        if let Some(oversized) = intercept_oversized_paste(
+            ui,
+            editor_id,
+            PasteGuard {
+                full: &state.raw_text,
+                revision: state.work.revision,
+                file_slot: at,
+                budget: tab.undo.budget(),
+                window_start: range.start,
+                buffer: preview_buf,
+                local_selection: tab.selection.start.saturating_sub(first_char)..tab.selection.end.saturating_sub(first_char),
+            },
+        ) {
+            state.work.oversized = Some(oversized);
+            ui.ctx().request_repaint();
+        }
+        undo::bound_widget_undoer(
+            ui.ctx(),
+            editor_id,
+            preview_buf.len(),
+            tab.undo.remaining_budget(),
+            &mut tab.undoer_cap,
+        );
+    }
+    let before_small = (!locked && !doc.large && ui.input(|i| !i.events.is_empty())).then(|| state.raw_text.clone());
     let buffer = window.as_mut().unwrap_or(&mut state.raw_text);
     let wrap = !state.work.no_wrap;
     let width = ui.available_width();
@@ -1957,7 +3114,7 @@ fn source(ui: &mut Ui, state: &mut SettingsState, doc: &Document, locked: bool, 
                 .horizontal_top(|ui| {
                     ui.add_space(gutter);
                     editor
-                        .id(ui.make_persistent_id(identity))
+                        .id(editor_id)
                         .frame(egui::Frame::NONE)
                         .hint_text("Paste INI settings or start a section.")
                         .code_editor()
@@ -2001,6 +3158,29 @@ fn source(ui: &mut Ui, state: &mut SettingsState, doc: &Document, locked: bool, 
                         output.galley.pos_from_cursor(CCursor::new(l.character - first_char)).bottom() + output.galley_pos.y < visible.top()
                     })
                     .saturating_sub(1);
+                let (guide_base, guide_step, guide_indents, active_guide, space_width) = if !state.work.hide_indent_guides {
+                    let base = (first + offset).saturating_sub(16).max(first);
+                    let limit = (first + offset + 160).min(last);
+                    let mut slices = Vec::with_capacity(limit.saturating_sub(base));
+                    let mut indents = Vec::with_capacity(limit.saturating_sub(base));
+                    for l in &doc.lines[base..limit] {
+                        let raw = output
+                            .galley
+                            .text()
+                            .get((l.bytes.start - start)..(l.bytes.end - start))
+                            .unwrap_or_default();
+                        slices.push(raw);
+                        indents.push(guides::measure_indent(raw, guides::TAB_WIDTH));
+                    }
+                    let step = guides::detect_indent_step(slices);
+                    let active_col = active
+                        .checked_sub(base)
+                        .and_then(|rel| guides::active_guide_column(&indents, rel, step));
+                    let space = ui.painter().layout_no_wrap(" ".into(), font.clone(), TEXT).size().x.max(4.0);
+                    (base, step, indents, active_col, space)
+                } else {
+                    (first, 0, Vec::new(), None, 0.0)
+                };
                 for (i, l) in doc.lines.iter().enumerate().take(last).skip(first + offset) {
                     let p = output
                         .galley
@@ -2024,6 +3204,22 @@ fn source(ui: &mut Ui, state: &mut SettingsState, doc: &Document, locked: bool, 
                         .text()
                         .get((l.bytes.start - start)..(l.bytes.end - start))
                         .unwrap_or_default();
+                    if !state.work.hide_indent_guides && guide_step > 0 {
+                        if let Some(rel) = i.checked_sub(guide_base) {
+                            let cols = guides::effective_indent(&guide_indents, rel);
+                            for col in guides::guide_columns(cols, guide_step) {
+                                let x = p.left() + col as f32 * space_width + 0.5;
+                                if x < output.response.rect.right() {
+                                    let stroke = if active_guide == Some(col) && (i == active || cols >= col + guide_step) {
+                                        egui::Stroke::new(1., ACCENT.gamma_multiply(0.35))
+                                    } else {
+                                        egui::Stroke::new(1., LINE.gamma_multiply(0.75))
+                                    };
+                                    ui.painter().vline(x, p.y_range(), stroke);
+                                }
+                            }
+                        }
+                    }
                     if i == active {
                         ui.painter().hline(
                             output.response.rect.x_range(),
@@ -2085,8 +3281,24 @@ fn source(ui: &mut Ui, state: &mut SettingsState, doc: &Document, locked: bool, 
         .inner;
     if changed {
         if let Some(window) = window {
+            if let undo::EditDiff::Fits(patch) = undo::UndoPatch::try_window_diff(
+                range.start,
+                &state.raw_text[range.clone()],
+                &window,
+                cursor_before,
+                tab.cursor,
+                tab.undo.budget(),
+            ) {
+                tab.undo.record(patch);
+            }
             tab.page_window = Some((tab.page, range.start..range.start + window.len()));
             state.raw_text.replace_range(range, &window);
+        } else if let Some(before) = before_small {
+            if let undo::EditDiff::Fits(patch) =
+                undo::UndoPatch::try_diff(&before, &state.raw_text, cursor_before, tab.cursor, tab.undo.budget())
+            {
+                tab.undo.record(patch);
+            }
         }
     }
     (changed, focused)
@@ -2513,6 +3725,644 @@ mod tests {
             "URL=https://example.org/?token=abc",
         ] {
             assert!(!excerpt(line).contains("abc"));
+        }
+    }
+
+    #[test]
+    fn paged_search_scans_beyond_match_limit_and_navigates_both_directions() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let extra = 25;
+        let mut text = String::from("Δ=skip\n");
+        for i in 0..(MATCH_LIMIT + extra) {
+            text.push_str(&format!("Key{i}=Hit\n"));
+        }
+        let (mut paged, page1) = search::PagedSearch::start(1, &text, "hit", false, true, MATCH_LIMIT);
+        assert_eq!(page1.len(), MATCH_LIMIT);
+        assert!(paged.is_paged());
+        assert!(!paged.has_prev());
+        assert!(paged.has_next());
+
+        let page2 = paged.next_page(&text).unwrap();
+        assert_eq!(page2.len(), extra);
+        assert!(paged.has_prev());
+        assert!(!paged.has_next());
+        let first_on_page2 = page2[0];
+        assert_eq!(text.chars().skip(first_on_page2).take(3).collect::<String>(), "Hit");
+        assert!(first_on_page2 > *page1.last().unwrap());
+
+        let back = paged.prev_page(&text).unwrap();
+        assert_eq!(back, page1);
+        assert!(!paged.has_prev());
+        assert!(paged.has_next());
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut state = SettingsState {
+            raw_text: text,
+            find: "hit".into(),
+            whole_word: true,
+            ..Default::default()
+        };
+        state.find_match(false);
+        assert_eq!(state.matches.as_ref().unwrap().len(), MATCH_LIMIT + 1);
+        let size = egui::vec2(760., 120.);
+        let frame = draw_headless(&ctx, size, vec![], &mut |ui| {
+            state.paged_search_bar(ui);
+        });
+        assert!(frame.text.contains("Paged search"));
+        assert_eq!(state.matches.as_ref().unwrap().len(), MATCH_LIMIT);
+
+        click_named(&ctx, size, "Next match page", &mut |ui| {
+            state.paged_search_bar(ui);
+        });
+        assert_eq!(state.matches.as_ref().unwrap().len(), extra);
+        assert_eq!(state.found.unwrap().0, first_on_page2);
+
+        click_named(&ctx, size, "Previous match page", &mut |ui| {
+            state.paged_search_bar(ui);
+        });
+        assert_eq!(state.matches.as_ref().unwrap().len(), MATCH_LIMIT);
+        assert_eq!(state.found.unwrap().0, page1[0]);
+    }
+
+    #[test]
+    fn paged_replacement_handles_matches_beyond_cap_and_skips_secrets() {
+        let mut primary = String::new();
+        for i in 0..(MATCH_LIMIT + 12) {
+            if i == 10 {
+                primary.push_str("ServerAdminPassword=hit\n");
+            }
+            if i == MATCH_LIMIT + 2 {
+                primary.push_str("URL=https://example.org/?token=hit\n");
+            }
+            primary.push_str(&format!("Rate{i}=hit\n"));
+        }
+        let secondary = ";ServerPassword=hit\nOther=hit\n";
+        let targets = [
+            search::ReplaceTarget {
+                at: 0,
+                text: &primary,
+                scope: 0..primary.len(),
+            },
+            search::ReplaceTarget {
+                at: 1,
+                text: secondary,
+                scope: 0..secondary.len(),
+            },
+        ];
+
+        let p1 = search::scan_replacement_page(&targets, "hit", true, true, search::ReplaceCursor::default(), MATCH_LIMIT);
+        assert_eq!(p1.hits.len(), MATCH_LIMIT);
+        assert!(p1.next.is_some());
+        let p2 = search::scan_replacement_page(&targets, "hit", true, true, p1.next.unwrap(), MATCH_LIMIT);
+        assert_eq!(p2.hits.len(), 13);
+        assert!(p2.next.is_none());
+        assert_eq!(p2.hits.last().unwrap().at, 1);
+        assert_eq!(p2.hits.last().unwrap().line, 2);
+
+        let all = search::replace_all_scoped(&targets, "hit", "ok", true, true, MAX_REPLACED_BYTES).unwrap();
+        assert_eq!(all.count, MATCH_LIMIT + 13);
+        let updated_primary = all.primary.unwrap();
+        let updated_secondary = all.secondary.unwrap();
+        assert!(updated_primary.contains("ServerAdminPassword=hit\n"));
+        assert!(updated_primary.contains("URL=https://example.org/?token=hit\n"));
+        assert!(updated_primary.contains(&format!("Rate{}=ok\n", MATCH_LIMIT + 11)));
+        assert_eq!(updated_secondary, ";ServerPassword=hit\nOther=ok\n");
+
+        assert!(search::replace_all_scoped(&targets, "hit", "ok", true, true, 16).is_err());
+    }
+
+    #[test]
+    fn indentation_guides_handle_spaces_tabs_blank_bridging_and_active_level() {
+        let rows = ["[ServerSettings]\n", "  A=1\n", "    B=2\n", "\n", "    C=3\n", "\tD=4\n", "E=5\n"];
+        assert_eq!(guides::detect_indent_step(rows), 2);
+        assert_eq!(guides::detect_indent_step(["[A]\n", "    Key=1\n"]), 4);
+
+        let indents: Vec<_> = rows.iter().map(|r| guides::measure_indent(r, guides::TAB_WIDTH)).collect();
+        assert_eq!(indents[1], guides::LineIndent { columns: 2, blank: false });
+        assert_eq!(indents[2], guides::LineIndent { columns: 4, blank: false });
+        assert!(indents[3].blank);
+        assert_eq!(indents[5], guides::LineIndent { columns: 4, blank: false });
+
+        assert_eq!(guides::effective_indent(&indents, 3), 4);
+        let stops: Vec<_> = guides::guide_columns(4, 2).collect();
+        assert_eq!(stops, vec![0, 2]);
+        assert_eq!(guides::active_guide_column(&indents, 2, 2), Some(2));
+        assert_eq!(guides::active_guide_column(&indents, 0, 2), None);
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let text = rows.concat();
+        let doc = Document::build(FILES[0], &text, &text, &[]);
+        let mut state = SettingsState {
+            raw_text: text,
+            ..Default::default()
+        };
+        crate::ui::tests::draw_headless(&ctx, egui::vec2(700., 400.), vec![], &mut |ui| {
+            assert!(!source(ui, &mut state, &doc, false, 320.).0);
+        });
+    }
+
+    #[test]
+    fn bounded_diff_navigation_pages_past_128_hunks_and_reveals_folded_sections() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let mut base = String::from("[Sec]\n");
+        let mut draft = String::from("[Sec]\n");
+        for i in 0..150 {
+            base.push_str(&format!("Same{i}=0\nDiff{i}=old\n"));
+            draft.push_str(&format!("Same{i}=0\nDiff{i}=new\n"));
+        }
+        let doc = Document::build(FILES[0], &draft, &base, &[]);
+        assert_eq!(doc.hunks.len(), 150);
+        assert_eq!(guides::hunk_page_count(150, guides::HUNK_PAGE_SIZE), 3);
+        assert_eq!(guides::hunk_page_range(150, 2, guides::HUNK_PAGE_SIZE), 128..150);
+        assert_eq!(guides::next_hunk(&doc.hunks, 0), Some(0));
+        assert_eq!(guides::prev_hunk(&doc.hunks, 0), Some(149));
+        assert_eq!(guides::clamp_goto_line("999999", doc.lines.len()), Some(doc.lines.len() - 1));
+        assert_eq!(guides::clamp_goto_line("0", doc.lines.len()), None);
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut state = SettingsState {
+            raw_text: draft,
+            ..Default::default()
+        };
+        state.text.insert(FILES[0], base);
+        state.work.drawer = Drawer::Changes;
+        state.work.tab[0].folded.insert(0);
+        let size = egui::vec2(420., 520.);
+        let frame = draw_headless(&ctx, size, vec![], &mut |ui| {
+            assert!(state.drawer(ui, &doc, false, None, &mut false).is_none());
+        });
+        assert!(frame.text.contains("Changes 1–64 of 150"));
+
+        click_named(&ctx, size, "Next page", &mut |ui| {
+            assert!(state.drawer(ui, &doc, false, None, &mut false).is_none());
+        });
+        assert_eq!(state.work.tab[0].hunk_page, 1);
+
+        click_named(&ctx, size, "Previous change", &mut |ui| {
+            assert!(state.drawer(ui, &doc, false, None, &mut false).is_none());
+        });
+        assert_eq!(state.work.tab[0].hunk_page, 2);
+        assert!(!state.work.tab[0].folded.contains(&0));
+        assert_eq!(state.found.unwrap().0, doc.lines[doc.hunks[149].line].character);
+    }
+
+    #[test]
+    fn document_undo_enforces_byte_budget_evicts_oldest_and_guards_oversized_edits() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let mut journal = undo::DocumentUndo::with_budget(32);
+        let mut text = String::from("Key=α\n");
+        let p1 = match undo::UndoPatch::try_diff(&text, "Key=β\n", 4, 5, journal.budget()) {
+            undo::EditDiff::Fits(p) => p,
+            _ => panic!("small edit must fit"),
+        };
+        text = "Key=β\n".into();
+        assert!(journal.record(p1));
+        assert!(journal.total_bytes() <= 32);
+
+        let big = "x".repeat(40);
+        assert!(matches!(
+            undo::UndoPatch::try_diff(&text, &big, 0, 0, journal.budget()),
+            undo::EditDiff::Oversized { .. }
+        ));
+        assert_eq!(journal.undo(&mut text), Some(4));
+        assert_eq!(text, "Key=α\n");
+        assert_eq!(journal.redo(&mut text), Some(5));
+        assert_eq!(text, "Key=β\n");
+
+        // Evict oldest entries rather than exceeding the byte budget.
+        for n in 0..20 {
+            let next = format!("Key={n:04}\n");
+            if let undo::EditDiff::Fits(patch) = undo::UndoPatch::try_diff(&text, &next, 0, 0, journal.budget()) {
+                assert!(journal.record(patch));
+                text = next;
+                assert!(journal.total_bytes() <= journal.budget());
+            }
+        }
+        assert!(undo::widget_max_undos(PAGE_BYTES, undo::MAX_UNDO_BYTES) <= 64);
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut state = SettingsState {
+            raw_text: "A=1\n".into(),
+            ..Default::default()
+        };
+        state.work.tab[0].undo = undo::DocumentUndo::with_budget(16);
+        let applied = state.apply_guarded_edit(PendingEdit {
+            label: "Replace matches",
+            next: "B".repeat(64),
+            other: None,
+        });
+        assert!(!applied);
+        assert_eq!(state.raw_text, "A=1\n");
+        assert!(state.work.oversized.is_some());
+
+        let size = egui::vec2(640., 220.);
+        let frame = draw_headless(&ctx, size, vec![], &mut |ui| {
+            assert!(!state.oversized_banner(ui, None, false));
+        });
+        assert!(frame.text.contains("Cancel edit"));
+        assert!(!frame.text.contains("Save checkpoint & apply"));
+
+        click_named(&ctx, size, "Cancel edit", &mut |ui| {
+            assert!(!state.oversized_banner(ui, None, false));
+        });
+        assert!(state.work.oversized.is_none());
+        assert_eq!(state.raw_text, "A=1\n");
+    }
+
+    #[test]
+    fn giant_line_windowed_plain_edit_splices_only_slice_and_preserves_full_file() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let base = format!("Head={}Tail\r\n", "龍🦕".repeat(80_000));
+        let doc = Document::build(FILES[0], &base, &base, &[]);
+        let mut state = SettingsState {
+            raw_text: base.clone(),
+            ..Default::default()
+        };
+        let size = egui::vec2(900., 650.);
+        click_named(&ctx, size, "Edit this part", &mut |ui| {
+            assert!(!source(ui, &mut state, &doc, false, 580.).0);
+        });
+        assert!(state.work.tab[0].long_edit.is_some());
+
+        // Focus frame, then insert text into the windowed slice.
+        draw_headless(&ctx, size, vec![], &mut |ui| {
+            assert!(!source(ui, &mut state, &doc, false, 580.).0);
+        });
+        let mut changed = false;
+        draw_headless(&ctx, size, vec![egui::Event::Text("X".into())], &mut |ui| {
+            changed = source(ui, &mut state, &doc, false, 580.).0;
+        });
+        assert!(changed);
+        assert_eq!(state.raw_text.len(), base.len() + 1);
+        assert!(state.raw_text.ends_with("Tail\r\n"));
+        assert!(state.raw_text.starts_with("XHead=") || state.raw_text.contains('X'));
+        assert!(state.undo_current());
+        assert_eq!(state.raw_text, base);
+
+        let mut edit = undo::LongLineEdit {
+            line_start: 0,
+            abs_range: std::ops::Range { start: 10, end: 5 },
+            prefix_chars: 0,
+            generation: 1,
+        };
+        let mut full = String::from("abcdef");
+        assert!(undo::apply_long_line_slice(&mut full, &mut edit, &mut None, "Z").is_err());
+        assert_eq!(full, "abcdef");
+    }
+
+    /// Both files loaded and clean, with a step in each journal and an edit waiting on a checkpoint.
+    fn stepped() -> SettingsState {
+        let mut s = SettingsState::default();
+        s.text.insert(FILES[0], "[A]\na=1\n".into());
+        s.text.insert(FILES[1], "[B]\nb=1\n".into());
+        s.raw_text = s.text[FILES[0]].clone();
+        for tab in &mut s.work.tab {
+            assert!(tab.undo.record(undo::UndoPatch {
+                start: 0,
+                removed: "x".into(),
+                inserted: "[".into(),
+                cursor_before: 0,
+                cursor_after: 1,
+            }));
+        }
+        s.work.oversized = Some(undo::OversizedEdit {
+            revision: s.work.revision,
+            file_slot: 0,
+            label: "Paste".into(),
+            next_text: "big".into(),
+            other_next: None,
+            needed_bytes: 1,
+            budget_bytes: 0,
+            checkpointing: None,
+            error: None,
+        });
+        s
+    }
+
+    fn undoable(s: &SettingsState) -> [bool; 2] {
+        [0, 1].map(|at| s.work.tab[at].undo.can_undo())
+    }
+
+    #[test]
+    fn text_replaced_outside_the_journal_drops_undo_for_its_tab_and_the_waiting_edit() {
+        let mut s = stepped();
+        s.raw_text.push_str("typed");
+        s.raw_dirty = true;
+        let editor = s.work.tab[0].page_generation;
+        s.discard_current();
+        assert_eq!(undoable(&s), [false, true]);
+        assert!(s.work.tab[0].page_generation > editor, "the widget's own undo goes with its id");
+        assert!(s.work.tab[0].undoer_cap.is_none() && s.work.oversized.is_none());
+        assert_eq!(s.raw_text, "[A]\na=1\n");
+
+        // The draft of the tab not on screen goes too.
+        let mut s = stepped();
+        s.work.other = Some(Draft {
+            text: "[B]\nmine\n".into(),
+            outside: false,
+            revision: None,
+        });
+        s.discard_raw();
+        assert_eq!(undoable(&s), [false, false]);
+
+        // A whole new text for a file reaches the tab showing it, on screen or not.
+        let mut s = stepped();
+        s.replace_file(FILES[1], "[B]\nb=9\n".into());
+        assert_eq!(undoable(&s), [true, false]);
+        assert!(s.work.oversized.is_none());
+        s.replace_file(FILES[0], "[A]\na=9\n".into());
+        assert_eq!(undoable(&s), [false, false]);
+        assert_eq!(s.raw_text, "[A]\na=9\n");
+
+        // A save puts the draft in as the file's text. A draft is not replaced, so its steps still apply.
+        let mut s = stepped();
+        s.raw_text = "[A]\na=2\n".into();
+        s.raw_dirty = true;
+        s.work.other = Some(Draft {
+            text: "[B]\nmine\n".into(),
+            outside: false,
+            revision: None,
+        });
+        s.replace_file(FILES[0], "[A]\na=2\n".into());
+        s.replace_file(FILES[1], "[B]\nb=9\n".into());
+        assert_eq!(undoable(&s), [true, true]);
+
+        let mut s = stepped();
+        let setting = catalog::all().iter().find(|row| row.file == FILES[1]).unwrap();
+        s.set(setting, "1");
+        assert_eq!(undoable(&s), [true, false]);
+
+        let mut s = stepped();
+        s.change_manual(FILES[1], "[B]\nb=9\n".into());
+        assert_eq!(undoable(&s), [true, false]);
+        s.change_manual(FILES[0], "[A]\na=9\n".into());
+        assert_eq!(undoable(&s), [false, false]);
+    }
+
+    #[test]
+    fn an_edit_of_both_files_keeps_each_journal_and_leaves_an_untouched_file_alone() {
+        let mut s = stepped();
+        s.work.oversized = None;
+        assert!(s.apply_guarded_edit(PendingEdit {
+            label: "Replace matches",
+            next: "[A]\na=2\n".into(),
+            other: Some("[B]\nb=2\n".into()),
+        }));
+        assert_eq!(s.working(1), "[B]\nb=2\n");
+        s.select_file(1);
+        assert!(s.undo_current());
+        assert_eq!(s.raw_text, "[B]\nb=1\n");
+        assert!(s.work.tab[1].undo.can_undo(), "the steps before the edit are still there");
+
+        // Too large to undo: the file the edit does not change is neither copied nor checkpointed.
+        let mut s = stepped();
+        s.work.oversized = None;
+        s.work.tab[0].undo = undo::DocumentUndo::with_budget(4);
+        assert!(!s.apply_guarded_edit(PendingEdit {
+            label: "Replace all pages",
+            next: "B".repeat(64),
+            other: Some("[B]\nb=1\n".into()),
+        }));
+        assert!(s.work.oversized.as_ref().is_some_and(|waiting| waiting.other_next.is_none()));
+        assert!(s.work.other.is_none());
+    }
+
+    #[test]
+    fn a_checkpoint_is_only_offered_for_text_history_can_open() {
+        let limit = undo::MAX_CHECKPOINT_BYTES;
+        assert!(undo::checkpoint_recoverable([limit]));
+        assert!(undo::checkpoint_recoverable([limit, 1]));
+        assert!(!undo::checkpoint_recoverable([limit + 1]));
+        assert!(!undo::checkpoint_recoverable([1, limit + 1]), "the other file is copied too");
+    }
+
+    #[test]
+    fn a_part_grown_by_a_paste_goes_back_to_the_preview_with_the_edit_kept() {
+        use crate::ui::tests::{click_named, draw_headless};
+        assert_eq!(outgrown_part(MAX_PART_BYTES, 100, 50), None);
+        assert_eq!(outgrown_part(MAX_PART_BYTES + 1, 1000, 500), Some(1420));
+        assert_eq!(outgrown_part(MAX_PART_BYTES + 1, 0, 10), Some(0));
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let base = format!("Head={}Tail\r\n", "龍🦕".repeat(80_000));
+        let doc = Document::build(FILES[0], &base, &base, &[]);
+        let mut state = SettingsState {
+            raw_text: base.clone(),
+            ..Default::default()
+        };
+        let size = egui::vec2(900., 650.);
+        click_named(&ctx, size, "Edit this part", &mut |ui| {
+            assert!(!source(ui, &mut state, &doc, false, 580.).0);
+        });
+        draw_headless(&ctx, size, vec![], &mut |ui| {
+            assert!(!source(ui, &mut state, &doc, false, 580.).0);
+        });
+        let mut changed = false;
+        draw_headless(&ctx, size, vec![egui::Event::Paste("y".repeat(MAX_PART_BYTES))], &mut |ui| {
+            changed = source(ui, &mut state, &doc, false, 580.).0;
+        });
+        assert!(changed);
+        assert_eq!(state.raw_text.len(), base.len() + MAX_PART_BYTES);
+        assert!(state.work.tab[0].long_edit.is_none(), "the editor never holds the grown part");
+        assert!(state.undo_current());
+        assert_eq!(state.raw_text, base);
+    }
+
+    #[test]
+    fn undo_keys_in_the_source_step_the_journal_the_footer_shows() {
+        use crate::ui::tests::{draw_headless, test_app};
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut app = test_app(&ctx);
+        let server = app.engine.server(0).unwrap();
+        let file = FILES[0];
+        let base = "[S]\nA=1\n";
+        app.settings.raw_file = 0;
+        app.settings.text.insert(file, base.into());
+        app.settings.raw_text = base.into();
+        app.settings.work.invalidate();
+        app.settings.work.focus_source = true;
+        let size = egui::vec2(1144., 760.);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            draw_headless(&ctx, size, events, &mut |ui| {
+                app.raw_editor(ui, 0, file, false, Some(&server));
+            });
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("x".into())]);
+        assert_ne!(app.settings.raw_text, base);
+        frame(&mut app, vec![]);
+        assert!(app.settings.work.source_id.is_some());
+        assert_eq!(ctx.memory(|m| m.focused()), app.settings.work.source_id);
+
+        frame(&mut app, vec![key(egui::Key::Z)]);
+        assert_eq!(app.settings.raw_text, base);
+        let journal = &app.settings.work.tab[0].undo;
+        assert!(
+            journal.can_redo() && !journal.can_undo(),
+            "the editor's own undo would have added a step"
+        );
+
+        // The editor has a new id after a step, and the keys still reach it.
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), app.settings.work.source_id);
+        frame(&mut app, vec![key(egui::Key::Y)]);
+        assert_ne!(app.settings.raw_text, base);
+        assert!(app.settings.work.tab[0].undo.can_undo());
+    }
+
+    #[test]
+    fn workbench_provenance_is_consistent_across_insert_inspect_and_diagnostics() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let size = egui::vec2(960., 620.);
+
+        // Insertion list and explicit no-default insertion form.
+        let limit = catalog::all().iter().find(|s| s.key == "MaxActiveDTGoldIslands").unwrap();
+        let empty_doc = Document::build(limit.file, "", "", &[]);
+        let mut insert_state = SettingsState::default();
+        insert_state.locate_setting(limit, &[]);
+        let list_frame = draw_headless(&ctx, size, vec![], &mut |ui| {
+            assert!(insert_state.drawer(ui, &empty_doc, false, None, &mut false).is_none());
+        });
+        for expected in [
+            "Source: hypernatrema.com",
+            "Tested build: ASA 103.5 (build 27513674)",
+            "Evidence date: 19 Dec 2026",
+            "Default: Not documented",
+        ] {
+            assert!(
+                list_frame.text.contains(expected),
+                "insert list missing {expected}:\n{}",
+                list_frame.text
+            );
+        }
+
+        click_named(&ctx, size, limit.key, &mut |ui| {
+            assert!(insert_state.drawer(ui, &empty_doc, false, None, &mut false).is_none());
+        });
+        let form_frame = draw_headless(&ctx, size, vec![], &mut |ui| {
+            assert!(insert_state.drawer(ui, &empty_doc, false, None, &mut false).is_none());
+        });
+        assert!(form_frame.named("Add to draft").unwrap().2);
+        for expected in [
+            "Source   hypernatrema.com",
+            "Tested build   ASA 103.5 (build 27513674)",
+            "Evidence date   19 Dec 2026",
+            "Gameplay effect unverified",
+            "Default not documented",
+            "Open setting reference",
+        ] {
+            assert!(
+                form_frame.text.contains(expected),
+                "insert form missing {expected}:\n{}",
+                form_frame.text
+            );
+        }
+
+        // Inspection across compact and side-panel widths: known tested, DevKit, undocumented value and custom key.
+        let game_text = concat!(
+            "[/script/shootergame.shootergamemode]\n",
+            "MaxActiveDTGoldIslands=-5\n",
+            "bDisableGenesisMissions=True\n",
+            "CustomOption=\"unclosed\n",
+            "ServerAdminPassword=\"private-diagnostic-secret\n",
+        );
+        let mut game_state = SettingsState {
+            raw_file: slot("Game.ini"),
+            raw_text: game_text.into(),
+            ..Default::default()
+        };
+        game_state.work.drawer = Drawer::Inspect;
+        let game_doc = Document::build("Game.ini", &game_state.raw_text, &game_state.raw_text, &[]);
+
+        for width in [280., 610.] {
+            // Line 1: tested Dragontopia limit with undocumented value and no documented default.
+            game_state.work.tab[game_state.raw_file].cursor = game_doc.lines[1].character;
+            let frame = draw_headless(&ctx, egui::vec2(width, 1024.), vec![], &mut |ui| {
+                assert!(game_state.drawer(ui, &game_doc, false, None, &mut false).is_none());
+            });
+            assert!(frame.text.contains("Undocumented value"), "w={width}:\n{}", frame.text);
+            assert!(frame.text.contains("hypernatrema.com"), "w={width}:\n{}", frame.text);
+            assert!(frame.text.contains("ASA 103.5 (build 27513674)"), "w={width}:\n{}", frame.text);
+            assert!(frame.text.contains("19 Dec 2026"), "w={width}:\n{}", frame.text);
+            assert!(frame.text.contains("Default not documented"), "w={width}:\n{}", frame.text);
+            assert!(
+                frame.named("Use default").is_none(),
+                "no-default setting must not offer Use default"
+            );
+
+            // Line 2: Genesis DevKit setting with unknown build/date.
+            game_state.work.tab[game_state.raw_file].cursor = game_doc.lines[2].character;
+            let devkit_frame = draw_headless(&ctx, egui::vec2(width, 1024.), vec![], &mut |ui| {
+                assert!(game_state.drawer(ui, &game_doc, false, None, &mut false).is_none());
+            });
+            assert!(devkit_frame.text.contains("hypernatrema.com"), "w={width}:\n{}", devkit_frame.text);
+            assert!(devkit_frame.text.contains("Not documented"), "w={width}:\n{}", devkit_frame.text);
+            assert!(
+                devkit_frame.text.contains("DevKit reference only"),
+                "w={width}:\n{}",
+                devkit_frame.text
+            );
+
+            // Line 3: Custom undocumented key.
+            game_state.work.tab[game_state.raw_file].cursor = game_doc.lines[3].character;
+            let custom_frame = draw_headless(&ctx, egui::vec2(width, 1024.), vec![], &mut |ui| {
+                assert!(game_state.drawer(ui, &game_doc, false, None, &mut false).is_none());
+            });
+            assert!(
+                custom_frame.text.contains("Undocumented setting"),
+                "w={width}:\n{}",
+                custom_frame.text
+            );
+            assert!(custom_frame.text.contains("Not documented"), "w={width}:\n{}", custom_frame.text);
+            assert!(
+                custom_frame.text.contains("Behaviour not documented."),
+                "w={width}:\n{}",
+                custom_frame.text
+            );
+        }
+
+        // Diagnostics drawer shows consistent provenance for known and custom lines and hides secrets.
+        game_state.work.drawer = Drawer::Problems;
+        let problems_frame = draw_headless(&ctx, size, vec![], &mut |ui| {
+            assert!(game_state.drawer(ui, &game_doc, false, None, &mut false).is_none());
+        });
+        assert!(!problems_frame.text.contains("private-diagnostic-secret"));
+        assert!(!problems_frame.text.contains("ServerAdminPassword"));
+        for expected in [
+            "MaxActiveDTGoldIslands",
+            "Undocumented value",
+            "Source: hypernatrema.com",
+            "Tested build: ASA 103.5 (build 27513674)",
+            "Evidence date: 19 Dec 2026",
+            "Default: Not documented",
+            "CustomOption",
+            "Undocumented setting",
+            "Source: Not documented",
+        ] {
+            assert!(
+                problems_frame.text.contains(expected),
+                "problems drawer missing {expected}:\n{}",
+                problems_frame.text
+            );
         }
     }
 }

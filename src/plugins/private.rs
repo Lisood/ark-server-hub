@@ -2,14 +2,19 @@
 //! Refuse pre-existing stores whose access policy cannot be verified.
 use super::*;
 #[cfg(windows)]
-pub(super) use windows::{can_move, create, verify};
+pub(super) use windows::{can_move, create, create_new, verify};
 
 #[cfg(unix)]
 pub(super) fn create(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     if !path.try_exists()? {
-        fs::DirBuilder::new().mode(0o700).create(path)?;
+        return create_new(path);
     }
+    verify(path)
+}
+#[cfg(unix)]
+pub(super) fn create_new(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)?;
     verify(path)
 }
 #[cfg(unix)]
@@ -138,18 +143,22 @@ mod windows {
         Ok(())
     }
     pub(in crate::plugins) fn create(path: &Path) -> io::Result<()> {
-        if !path.try_exists()? {
-            let sd = policy()?;
-            let attributes = Attributes {
-                length: size_of::<Attributes>() as u32,
-                descriptor: sd.0,
-                inherit: 0,
-            };
-            let name = paths::wide_path(path)?;
-            // SAFETY: Security attributes and descriptor remain valid until creation completes.
-            if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
+        if path.try_exists()? {
+            return verify(path);
+        }
+        create_new(path)
+    }
+    pub(in crate::plugins) fn create_new(path: &Path) -> io::Result<()> {
+        let sd = policy()?;
+        let attributes = Attributes {
+            length: size_of::<Attributes>() as u32,
+            descriptor: sd.0,
+            inherit: 0,
+        };
+        let name = paths::wide_path(path)?;
+        // SAFETY: Security attributes and descriptor remain valid until creation completes.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+            return Err(io::Error::last_os_error());
         }
         verify(path)
     }

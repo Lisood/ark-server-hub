@@ -73,6 +73,7 @@ fn kind(dialog: &Dialog) -> &'static str {
         Dialog::CopyMods { .. } => "CopyMods",
         Dialog::FindPlayer { .. } => "FindPlayer",
         Dialog::SettingsHistory { .. } => "SettingsHistory",
+        Dialog::ModWarning { .. } => "ModWarning",
         Dialog::Recovery { .. } => "Recovery",
     }
 }
@@ -160,7 +161,7 @@ fn rows() -> Vec<Row> {
             &["Ban Rex?\nThey can't join The Island PvE again until you unban them on the Banned tab.\nBan\nBan on every server\nCancel\n"], "Ban", |app, _| banned(app)),
         row("ConfirmUnban", |app, _| { let list = app.engine.config().servers[0].ban_list(); std::fs::create_dir_all(list.parent().unwrap()).unwrap(); std::fs::write(&list, crate::banlist::added("", &player().0)).unwrap(); assert!(banned(app)); Dialog::ConfirmUnban { index: 0, id: player().0, name: player().1 } },
             &["Unban Rex?\nThey can join The Island PvE again.\nUnban\nUnban on every server\nCancel\n"], "Unban", |app, _| !banned(app)),
-        row("ConfirmPreset", |app, _| { app.settings.loaded_for = Some(0); app.settings.loaded_endpoint = Some(id_of(app, 0)); Dialog::ConfirmPreset { index: 0, which: 0 } },
+        row("ConfirmPreset", |app, _| { app.settings.loaded_for = Some(0); app.settings.loaded_endpoint = Some(id_of(app, 0)); app.preset_dialog(0, 0) },
             &["Use Official rates on The Island PvE?\nThe game's normal rates\n"], "Use these rates", |app, _| toasted(app, "Official rates applied")),
         row("ClearDownloads", |_, _| Dialog::ClearDownloads(0),
             &["Clear stuck downloads of The Island PvE?\nThis deletes Steam's own data"], "Clear them", |app, _| toasted(app, "Steam download files cleared")),
@@ -201,7 +202,7 @@ fn rows() -> Vec<Row> {
         Row { closes: false, ..row("CopyServer", |_, dir| Dialog::CopyServer { index: 0, name: "Twin".into(), folder: dir.join("twin").display().to_string(), with_files: false, asked: Default::default() },
             &["Copy The Island PvE\nMakes a new server with the same settings.", "The copy starts empty."], "Copy", |app, _| app.engine.config().servers.len() == 3 && matches!(&app.dialog, Some(Dialog::CopyServer { asked, .. }) if asked.problem.is_some())) },
         row("RemoveApi", |app, _| Dialog::RemoveApi(0, Box::new(app.engine.server(0).unwrap())),
-            &["Remove the server API?\nThis deletes all plugins and their settings from The Island PvE's install."], "Remove", |app, _| toasted(app, "no API files were removed")),
+            &["Remove ArkAPI?\nThis deletes all plugins and their settings from The Island PvE's install."], "Remove", |app, _| toasted(app, "no ArkAPI files were removed")),
         row("Restore", |app, dir| Dialog::Restore { index: 0, endpoint: id_of(app, 0), path: dir.join("none.zip"), preview: Ok(RestorePreview { files: vec!["TheIsland_WP.ark".into()], owner: Some(id_of(app, 0)), ..Default::default() }), pick: 0, one: String::new(), search: String::new(), allow_other: false, loading: None },
             &["Restore a backup on The Island PvE\nnone.zip\nOpen the backup\nNo settings, mod or cluster files in this backup.\nWhole server\n", "Cluster data\n", "\nCancel\nRestore everything\n"], "Restore everything",|app, _| toasted(app, "That archive is not in this server's current backup folder.")),
         row("ResetMods", |app, _| Dialog::ResetMods { index: 0, endpoint: id_of(app, 0) },
@@ -260,6 +261,15 @@ fn rows() -> Vec<Row> {
             &["Find a player in backups\nSearch by name, player ID or tribe ID", "Rex\nSearch\nClose\n"], "Search", |app, _| matches!(&app.dialog, Some(Dialog::FindPlayer { found: Some(_), .. }))) },
         Row { closes: false, ..row("SettingsHistory", |_, dir| Dialog::SettingsHistory { items: vec![saved_copy(dir)], picked: Some(0), pending: None },
             &["Go back to earlier settings\nThis restores Hub and server settings", "keeps current permissions for web access, the Discord bot, tools and managed server administrators", "Sun 1 Nov 2026, 00:00, 2 servers, 9 B\n"], "Restore and reopen", |app, _| toasted(app, "Couldn't bring those settings back: that copy can't be read")) },
+        row("ModWarning", |app, _| {
+            let server = app.engine.server(0).unwrap();
+            app.engine.seed_modded_ready_run(&server);
+            let findings = app.engine.mod_launch_warnings(&server);
+            let revision = app.engine.mod_review_revision(&server);
+            Dialog::mod_warning(0, &server, findings, revision)
+        },
+            &["Review mods before starting The Island PvE\n", "All active mods disappeared", "Review mods", "Back up first", "Continue once"],
+            "Continue once", |app, _| toasted(app, "isn't installed yet")),
         // It backs out to its own choices, and only those end it.
         Row { back: "Go back", closes: false, ..row("Recovery", |_, dir| Dialog::Recovery { problem: "It is damaged".into(), note: None, items: vec![saved_copy(dir)], picked: Some(0), pending: None, asking: Some(RecoveryChoice::Copy), cleaning: None },
             &["Your settings need attention\nIt is damaged\nNothing has been changed. Choose what to do next.\n", "This replaces your settings with the chosen copy", "resets permissions for web access, the Discord bot, tools and managed server administrators", "Yes, use this copy\nGo back\n"], "Yes, use this copy",
@@ -308,7 +318,7 @@ fn ui246_the_table_has_every_pop_up_once() {
         .filter_map(|line| line.trim().strip_prefix("Dialog::")?.split_once("=> \"")?.1.strip_suffix("\","))
         .collect();
     let mut rows: Vec<&str> = rows().iter().map(|row| row.kind).collect();
-    assert_eq!(rows.len(), 50);
+    assert_eq!(rows.len(), 51);
     rows.sort_unstable();
     names.sort_unstable();
     assert_eq!(rows, names);

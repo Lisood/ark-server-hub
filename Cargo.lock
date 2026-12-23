@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "ark-server-hub"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.5"
 dependencies = [
  "argon2",
  "constant_time_eq",

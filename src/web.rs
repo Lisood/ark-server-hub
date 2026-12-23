@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod breeding;
 pub(crate) mod calendar;
-mod recovery;
+pub(crate) mod recovery;
 mod server_tools;
 
 const MAX_HEADER_LINES: usize = 64;
@@ -1701,13 +1701,21 @@ fn exchange_kept(
             } else {
                 "200 OK"
             };
-            let kind = if path_parts(&request.path).0.as_slice() != ["api", "v1", "servers"] || request.method != "GET" {
+            let server_list = path_parts(&request.path).0.as_slice() == ["api", "v1", "servers"] && request.method == "GET";
+            let kind = if !server_list {
                 "application/json"
+            } else if watch_only && operator_v1 {
+                "application/json\r\nX-Hub-Access: watch\r\nX-Hub-Standard: read"
             } else if watch_only {
                 "application/json\r\nX-Hub-Access: watch"
             } else {
                 "application/json\r\nX-Hub-Access: control"
             };
+            #[cfg(target_os = "linux")]
+            let with_download = (server_list && operator.as_ref().is_some_and(|key| key.downloads_backups()))
+                .then(|| format!("{kind}\r\nX-Hub-Backup-Download: yes"));
+            #[cfg(target_os = "linux")]
+            let kind = with_download.as_deref().unwrap_or(kind);
             respond(stream, status, kind, &json.to_string())?;
         }
         Some(Err(refused)) => {
@@ -2294,6 +2302,22 @@ fn refused(status: &'static str, error: impl Into<String>) -> Refusal {
 }
 
 type Reply = Result<Value, Refusal>;
+
+#[cfg(test)]
+pub(crate) static BACKUP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Both transports use the same bounded worker, owner checks and job scope.
+pub(crate) fn host_backup_test(
+    engine: &Arc<Engine>,
+    index: usize,
+    server: &Server,
+    file: &str,
+    query: &str,
+) -> Result<Value, (String, String)> {
+    recovery::test(engine, index, server, file, query).map_err(|failure| (failure.error, failure.message))
+}
+
+pub(crate) use recovery::abandon as abandon_backup_test;
 
 /// The countdown a request asks for: none when absent, else a whole number 0 or more (a float or
 /// a string of one is accepted, as other servers' tools send those). None means it can't be read.
@@ -6142,7 +6166,13 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
         assert_eq!(body["latest"], json!({ "players": 3.0, "cpu": 12.5, "memory": 4096.0 }));
         assert_eq!(body_of(&get("/api/v1/servers/north/history"))["range"], "24h", "a day unless asked");
         let extended = body_of(&get("/api/v1/servers/north/history?range=1h&events=1"));
-        assert!(extended["events"].as_array().is_some_and(|events| events.len() <= 501));
+        let events = extended["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        let at = events[0]["at"].as_i64().unwrap();
+        let step = body["stepSeconds"].as_i64().unwrap();
+        assert_eq!(body["points"][0]["at"], at / step * step);
+        let marker = crate::history::Marker::new(at, crate::history::Kind::PlayerPeak);
+        assert_eq!(events[0]["label"], marker.description());
         for bad in ["2h", "1H", "", "24h%20", "-1h"] {
             let reply = get(&format!("/api/v1/servers/north/history?range={bad}"));
             assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad}: {reply}");
@@ -6362,6 +6392,7 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
 
     #[test]
     fn o1_to_o10_web_endpoints_enforce_http_auth_watch_only_and_host_boundaries() {
+        let _guard = lock(&BACKUP_TEST_LOCK);
         let root = crate::paths::TestDir::new("hub-web-o1-o10-http");
         let backups_dir = root.join("backups");
         std::fs::create_dir_all(&backups_dir).unwrap();

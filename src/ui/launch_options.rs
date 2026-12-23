@@ -3,7 +3,7 @@ use super::dialogs::Dialog;
 use super::theme::*;
 use super::{put_back, App};
 use crate::config::Server;
-use crate::engine::{lock, Engine, State};
+use crate::engine::{lock, ApiMode, Engine, State};
 use crate::launch;
 use crate::process::{PRIORITY_NAMES, PRIORITY_ORDER};
 use eframe::egui::{self, RichText, Ui};
@@ -89,17 +89,19 @@ fn new_cluster_id() -> String {
     uuid_v4(random)
 }
 
-pub(super) fn api_status(installed: bool, api_version: &str) -> String {
-    if !installed {
-        "Not installed".into()
-    } else if api_version.is_empty() {
-        "Installed".into()
-    } else {
-        format!("Installed: {api_version}")
+/// ArkAPI's state for its status label, None until known, and whether installing it is the next step.
+pub(super) fn api_pill(installed: Option<bool>, version: &str, latest: Option<&str>) -> (Option<(&'static str, egui::Color32)>, bool) {
+    let newer = latest.filter(|_| !version.is_empty()).map(|latest| latest != version);
+    match (installed, newer) {
+        (None, _) => (None, false),
+        (Some(false), _) => (Some(("Not installed", MUTED)), true),
+        (Some(true), Some(true)) => (Some(("Update available", ACCENT)), true),
+        (Some(true), Some(false)) => (Some(("Up to date", GOOD)), false),
+        (Some(true), None) => (Some(("Installed", GOOD)), false),
     }
 }
 
-/// The folder to open for Ark Server API: `Win64/ArkApi` when present, otherwise `Win64`.
+/// The folder to open for ArkAPI: `Win64/ArkApi` when present, otherwise `Win64`.
 fn api_folder_to_open(server: &Server) -> std::path::PathBuf {
     let win64 = server.win64();
     let ark_api = win64.join("ArkApi");
@@ -107,6 +109,80 @@ fn api_folder_to_open(server: &Server) -> std::path::PathBuf {
         ark_api
     } else {
         win64
+    }
+}
+
+pub(super) const LOAD_PLUGINS: &str = "Load plugins when this server starts";
+const CHECKING: &str = "Checking for ArkAPI…";
+const FILE_WORK: &str = "Wait for the current file task to finish.";
+const NO_FOLDER: &str = "Choose a server folder on Overview first.";
+
+/// Whether ArkAPI is in the server's folder, or None until the disk has first said so.
+fn api_installed(ui: &Ui, server: &Server) -> Option<bool> {
+    if server.folder.trim().is_empty() {
+        return Some(false);
+    }
+    known_on_disk(ui, server.win64().join("AsaApiLoader.exe"), Entry::File)
+}
+
+/// Whether a Version.dll is there, which loads ArkAPI whatever the switch says.
+fn api_side_loader(ui: &Ui, server: &Server) -> bool {
+    Engine::API_BYPASS_SUPPORTED
+        && !server.folder.trim().is_empty()
+        && known_on_disk(ui, server.win64().join("Version.dll"), Entry::File) == Some(true)
+}
+
+/// Why ArkAPI can't be installed, updated or removed right now.
+fn api_change_block(server: &Server, state: State) -> Option<&'static str> {
+    if server.folder.trim().is_empty() {
+        return Some(NO_FOLDER);
+    }
+    match state {
+        State::Stopped => None,
+        State::Stopping => Some("Wait for the server to stop."),
+        State::Starting | State::Running => Some("Stop the server first."),
+        _ => Some(FILE_WORK),
+    }
+}
+
+/// How this run was started, or None while a start is still being prepared and `api_mode` is the last run's.
+fn launched_mode(entry: &crate::engine::Live) -> Option<ApiMode> {
+    (!entry.launching).then_some(entry.api_mode)
+}
+
+/// One sentence on whether plugins load, for this run or else the next start.
+fn api_outlook(state: State, mode: Option<ApiMode>, on: bool, side_loader: bool) -> (egui::Color32, &'static str) {
+    let up = matches!(state, State::Starting | State::Running | State::Stopping);
+    match mode {
+        None if up => (MUTED, "The server is starting."),
+        Some(ApiMode::Bypassed) if up => (WARN, "This run started without plugins."),
+        Some(ApiMode::Loader) if up && !on && side_loader => (
+            WARN,
+            "Running with plugins. Version.dll is in the server's Win64 folder, so the next start can still load them.",
+        ),
+        Some(ApiMode::Loader) if up && !on => (GOOD, "Running with plugins. The next start won't load them."),
+        Some(ApiMode::Loader) if state == State::Starting => (MUTED, "Starting with plugins."),
+        Some(ApiMode::Loader) if up => (GOOD, "Running with plugins."),
+        Some(ApiMode::Unknown) if up => (MUTED, "The Hub can't tell whether this run loaded plugins."),
+        _ if side_loader && (up || !on) => (
+            WARN,
+            "Version.dll is in the server's Win64 folder, so plugins can still load with this switch off.",
+        ),
+        Some(ApiMode::Direct) if up && on => (WARN, "This run started without plugins."),
+        Some(ApiMode::Direct) if up => (MUTED, "Plugins are off. This run started without them."),
+        _ if on => (MUTED, "Plugins load the next time this server starts."),
+        _ => (MUTED, "Plugins are off. The server starts without them."),
+    }
+}
+
+/// Two words on this run, for the figures at the top of the ArkAPI page.
+fn api_run(state: State, mode: Option<ApiMode>) -> &'static str {
+    match (state, mode) {
+        (State::Starting, None) => "Starting",
+        (State::Starting | State::Running | State::Stopping, Some(ApiMode::Loader)) => "With plugins",
+        (State::Starting | State::Running | State::Stopping, Some(ApiMode::Bypassed | ApiMode::Direct)) => "Without plugins",
+        (State::Starting | State::Running | State::Stopping, _) => "Unknown",
+        _ => "Not running",
     }
 }
 
@@ -733,18 +809,114 @@ impl App {
         if Engine::API_BYPASS_SUPPORTED && self.plugin_manager(ui, index) {
             return;
         }
-        let mut changed = false;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
-            .show(ui, |ui| self.server_api(ui, index, &mut changed));
-        if changed {
-            self.touched();
-        }
+            .show(ui, |ui| self.server_api(ui, index));
     }
 
-    fn server_api(&mut self, ui: &mut Ui, index: usize, changed: &mut bool) {
+    /// Saves one ArkAPI switch, unless the profile or its folder changed while it was drawn.
+    fn set_api_option(&mut self, index: usize, server: &Server, set: impl FnOnce(&mut Server)) {
+        let mut config = self.engine.config();
+        let Some(s) = config
+            .servers
+            .get_mut(index)
+            .filter(|s| s.endpoint == server.endpoint && s.folder == server.folder)
+        else {
+            return;
+        };
+        set(s);
+        drop(config);
+        self.touched();
+    }
+
+    /// The ArkAPI card above the plugin list. True when the user asks for the ArkAPI tab.
+    /// `plugins_on` is whether any plugin is turned on.
+    pub(super) fn arkapi_strip(&mut self, ui: &mut Ui, index: usize, plugins_on: bool) -> bool {
+        let Some(server) = self.view_of(index) else { return false };
+        let Some((state, mode, problem)) = self
+            .engine
+            .live()
+            .get(index)
+            .map(|entry| (entry.state, launched_mode(entry), entry.api_problem.clone()))
+        else {
+            return false;
+        };
+        let installed = api_installed(ui, &server);
+        let proxy = api_side_loader(ui, &server);
+        let mut options = false;
+        card(ui, |ui| {
+            let text = if installed == Some(false) {
+                let reason = api_change_block(&server, state);
+                let mut notes = vec![(MUTED, "A free add-on that loads plugins when your server starts.")];
+                if server.use_server_api {
+                    notes[0] = (
+                        WARN,
+                        "This server is set to load plugins, so it can't start until ArkAPI is installed.",
+                    );
+                }
+                notes.extend(reason.map(|reason| (MUTED, reason)));
+                let badge = |painter: &egui::Painter, rect| paint_mark(painter, rect, icon::API, false);
+                item_head(ui, badge, "Plugins need ArkAPI", None, &notes, 124.0, |ui| {
+                    if ui
+                        .add_enabled(reason.is_none(), styled("Install ArkAPI", Look::Primary))
+                        .on_disabled_hover_text(reason.unwrap_or_default())
+                        .clicked()
+                    {
+                        self.engine.install_api(index);
+                    }
+                })
+            } else {
+                // Drawn while the disk is still being asked too, so nothing moves when it answers.
+                let on = server.use_server_api;
+                let up = matches!(state, State::Starting | State::Running | State::Stopping);
+                let outlook = if installed.is_none() {
+                    (MUTED, CHECKING)
+                } else if plugins_on && !on && !proxy && (!up || mode == Some(ApiMode::Direct)) {
+                    (WARN, "Load plugins is off, so your plugins won't load. Turn it on here.")
+                } else {
+                    api_outlook(state, mode, on, proxy)
+                };
+                let held = if installed.is_none() {
+                    Some(CHECKING)
+                } else {
+                    (state == State::Busy || state.is_steam_job()).then_some(FILE_WORK)
+                };
+                let title = format!("ArkAPI {}", server.api_version);
+                let badge = |painter: &egui::Painter, rect| paint_mark(painter, rect, icon::API, on);
+                let mut changed = false;
+                let mut set = on;
+                let text = item_head(ui, badge, title.trim_end(), None, &[outlook], 146.0, |ui| {
+                    changed = ui
+                        .add_enabled_ui(held.is_none(), |ui| switch(ui, &mut set, LOAD_PLUGINS))
+                        .inner
+                        .on_hover_text(LOAD_PLUGINS)
+                        .on_disabled_hover_text(held.unwrap_or_default())
+                        .changed();
+                    ui.add(egui::Label::new(RichText::new("Load plugins").color(MUTED)).selectable(false));
+                });
+                if changed {
+                    self.set_api_option(index, &server, |s| s.use_server_api = set);
+                }
+                text
+            };
+            let open = spoken(ui.interact(text, ui.scope_id().with("arkapi"), egui::Sense::click()), "Open ArkAPI")
+                .on_hover_text("Update, remove or repair ArkAPI")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if open.has_focus() {
+                ui.painter()
+                    .rect_stroke(text.expand(3.), 5., egui::Stroke::new(1., ACCENT), egui::StrokeKind::Inside);
+            }
+            options = open.clicked();
+        });
+        if let Some(problem) = &problem {
+            options |= banner(ui, WARN, problem, Some("See ArkAPI"));
+        }
+        options
+    }
+
+    fn server_api(&mut self, ui: &mut Ui, index: usize) {
         let Some(server) = self.engine.server(index) else { return };
-        let (latest, problem, state, generation, waiting, game_update) = {
+        let (latest, problem, state, mode, generation, waiting, game_update) = {
             let live = self.engine.live();
             let Some(entry) = live.get(index) else { return };
             let waiting = if entry.update_available && server.auto_update {
@@ -758,348 +930,330 @@ impl App {
                 entry.api_latest.clone(),
                 entry.api_problem.clone(),
                 entry.state,
+                launched_mode(entry),
                 entry.run_generation,
                 waiting,
                 entry.update_available,
             )
         };
-        let win64 = server.win64();
         let has_folder = !server.folder.trim().is_empty();
-        let installed = if has_folder {
-            known_on_disk(ui, win64.join("AsaApiLoader.exe"), Entry::File)
-        } else {
-            Some(false)
-        };
-        let folder_exists = has_folder && super::overview::on_disk_later(ui, &win64, Entry::Folder);
-        let proxy = Engine::API_BYPASS_SUPPORTED && has_folder && known_on_disk(ui, win64.join("Version.dll"), Entry::File) == Some(true);
+        let installed = api_installed(ui, &server);
+        let folder_exists = has_folder && super::overview::on_disk_later(ui, server.win64(), Entry::Folder);
+        let proxy = api_side_loader(ui, &server);
         let file_work = state == State::Busy || state.is_steam_job();
-        let wait = "Wait for the current file task to finish";
-        let stop_reason = match state {
-            State::Stopped => None,
-            State::Stopping => Some("Wait for the server to stop."),
-            State::Starting | State::Running => Some("Stop the server first."),
-            _ => Some(wait),
-        };
-        let folder_reason = (!has_folder).then_some("Choose a server folder on Overview first.");
+        let blocked = api_change_block(&server, state);
         let mut use_api = server.use_server_api;
         let mut update_api = server.auto_update_api;
         let mut fallback = server.api_cache_fallback;
 
-        if let Some(reason) = folder_reason {
-            if banner(ui, WARN, reason, Some("Open Overview")) {
-                self.open_page(super::Page::Overview);
-                return;
-            }
+        if !has_folder && banner(ui, WARN, NO_FOLDER, Some("Open Overview")) {
+            self.open_page(super::Page::Overview);
+            return;
         }
-        section(
-            ui,
-            "Ark Server API",
-            "Install ArkAPI to load plugins when the server starts.",
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    match installed {
-                        None => {
-                            busy(ui);
-                            ui.label("Checking installation…");
-                        }
-                        Some(found) => {
-                            let status = api_status(found, &server.api_version);
-                            pill(ui, &status, if found { GOOD } else { MUTED });
-                            if found {
-                                ui.label(if use_api {
-                                    "Enabled for normal starts"
-                                } else {
-                                    "Disabled for normal starts"
-                                });
-                            }
-                        }
-                    }
-                    if let Some(latest) = &latest {
-                        ui.colored_label(MUTED, format!("Latest: {latest}"));
-                    }
-                });
-                if has_folder {
-                    if let Some(why) = stop_reason {
-                        ui.colored_label(MUTED, format!("To change the installation, {}", why.to_lowercase()));
-                    }
-                }
-                if let Some(problem) = &problem {
-                    ui.colored_label(WARN, problem);
-                }
-                ui.horizontal_wrapped(|ui| {
-                    let label = if installed == Some(true) {
-                        "Update ArkAPI"
-                    } else {
-                        "Install ArkAPI"
-                    };
-                    let reason = folder_reason
-                        .or(stop_reason)
-                        .or_else(|| installed.is_none().then_some("Checking installation…"));
-                    // Leave room for Remove when the installation probe finishes.
-                    // A new row here would move the confirmation under the pointer.
-                    let roomy = ui.available_width() >= 400.0;
-                    let install = if roomy {
-                        icon_button_if(ui, reason.is_none(), icon::UPDATE, label, Look::Primary)
-                    } else {
-                        ui.add_enabled(reason.is_none(), styled(label, Look::Primary))
-                    };
-                    if install.on_disabled_hover_text(reason.unwrap_or_default()).clicked() {
-                        self.engine.install_api(index);
-                    }
-                    let open = if roomy {
-                        icon_button_if(ui, folder_exists, icon::FOLDER, "Open folder", Look::Plain)
-                    } else {
-                        ui.add_enabled(folder_exists, egui::Button::new("Open folder"))
-                    };
-                    if open
-                        .on_hover_text("Open the ArkAPI folder in Explorer")
-                        .on_disabled_hover_text("The folder doesn't exist yet")
-                        .clicked()
-                    {
+        if let Some(problem) = &problem {
+            banner(ui, WARN, problem, None);
+        }
+        let missing = installed == Some(false) && has_folder;
+        card(ui, |ui| {
+            // Newer releases are only looked for while plugins load, and a failed check leaves the old answer behind.
+            let known = latest.as_deref().filter(|_| server.use_server_api && problem.is_none());
+            let (status, install_next) = api_pill(installed, &server.api_version, known);
+            let badge = |painter: &egui::Painter, rect| paint_mark(painter, rect, icon::API, installed == Some(true));
+            let task = if installed == Some(false) { "install" } else { "update or remove" };
+            let wait = blocked
+                .filter(|_| has_folder)
+                .map(|why| format!("To {task} ArkAPI, {}", why.to_lowercase()));
+            let mut notes = vec![(MUTED, "A free add-on that loads plugins when your server starts.")];
+            if missing && use_api {
+                notes.push((
+                    WARN,
+                    "This server can't start until ArkAPI is installed. Install it, or turn off Load plugins below.",
+                ));
+            }
+            notes.extend(wait.as_deref().map(|wait| (MUTED, wait)));
+            let reason = blocked.or_else(|| installed.is_none().then_some(CHECKING));
+            item_head(ui, badge, "ArkAPI", status, &notes, 210.0, |ui| {
+                row_menu(ui, "arkapi-tools", "ArkAPI", |ui| {
+                    if menu_item_if(ui, folder_exists, "Open folder", "The folder doesn't exist yet") {
                         let folder = api_folder_to_open(&server);
                         self.open_folder(&folder.to_string_lossy());
                     }
-                    if installed == Some(true)
-                        && danger_if(ui, reason.is_none(), "Remove")
-                            .on_disabled_hover_text(reason.unwrap_or_default())
-                            .clicked()
-                    {
+                    if installed == Some(true) && menu_danger(ui, reason.is_none(), "Remove...", reason.unwrap_or_default()) {
                         self.dialog = Some(Dialog::RemoveApi(index, Box::new(server.clone())));
                     }
                 });
+                let label = if installed == Some(false) {
+                    "Install ArkAPI"
+                } else {
+                    "Update ArkAPI"
+                };
+                let look = if install_next { Look::Primary } else { Look::Plain };
+                if icon_button_if(ui, reason.is_none(), icon::UPDATE, label, look)
+                    .on_hover_text("Downloads the newest release and installs it over this one.")
+                    .on_disabled_hover_text(reason.unwrap_or_default())
+                    .clicked()
+                {
+                    self.engine.install_api(index);
+                }
+            });
+            // Drawn while the disk is still being asked too, so nothing below moves when it answers.
+            if installed != Some(false) && has_folder {
                 ui.separator();
-                ui.add_enabled_ui(!file_work, |ui| {
-                    tick(ui, &mut use_api, "Use ArkAPI on normal starts").on_disabled_hover_text(wait);
-                    tick(ui, &mut update_api, "Install ArkAPI updates automatically")
-                        .on_hover_text("Checks every 30 minutes. Requires automatic game updates.")
-                        .on_disabled_hover_text(wait);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 28.0;
+                    let version = if server.api_version.is_empty() {
+                        "Unknown"
+                    } else {
+                        &server.api_version
+                    };
+                    fact_tile(ui, "Installed", version);
+                    let newest = if server.use_server_api {
+                        latest.as_deref().unwrap_or("Not checked yet")
+                    } else {
+                        "Not checked"
+                    };
+                    fact_tile(ui, "Newest", newest);
+                    fact_tile(ui, "This run", api_run(state, mode));
                 });
-                if has_folder && use_api && installed == Some(false) {
-                    ui.colored_label(
-                        WARN,
-                        "Install ArkAPI before a normal start, or turn off “Use ArkAPI on normal starts”.",
-                    );
-                }
-                if update_api && (!server.auto_update || !use_api) {
-                    ui.colored_label(
-                        MUTED,
-                        "Automatic ArkAPI updates need both ArkAPI and automatic game updates turned on.",
-                    );
-                }
-                if proxy {
-                    ui.colored_label(WARN, "Version.dll can load ArkAPI even when the setting is off. The Hub cannot start without plugins while this file is present.");
-                } else if !use_api && installed == Some(true) {
-                    ui.colored_label(
-                        MUTED,
-                        "Normal starts will skip ArkAPI until you turn it back on. Your plugins stay installed.",
-                    );
-                }
-            },
-        );
+            }
+        });
+        section(ui, "When the server starts", "", |ui| {
+            let outlook = api_outlook(state, mode, use_api, proxy);
+            let outlook = if missing { &[][..] } else { &[outlook][..] };
+            if option_switch(ui, !file_work, &mut use_api, LOAD_PLUGINS, outlook)
+                .on_disabled_hover_text(FILE_WORK)
+                .changed()
+            {
+                self.set_api_option(index, &server, |s| s.use_server_api = use_api);
+            }
+            ui.separator();
+            let mut notes = vec![(
+                MUTED,
+                "Checks every 30 minutes. A running server restarts to install an update, after its usual warning.",
+            )];
+            if update_api && !use_api {
+                notes.push((WARN, "ArkAPI won't update itself while plugins are off."));
+            }
+            if update_api && !server.auto_update {
+                notes.push((
+                    WARN,
+                    "ArkAPI won't update itself until automatic game updates are on. Turn those on in Updates.",
+                ));
+            }
+            if option_switch(ui, !file_work, &mut update_api, "Update ArkAPI automatically", &notes)
+                .on_disabled_hover_text(FILE_WORK)
+                .changed()
+            {
+                self.set_api_option(index, &server, |s| s.auto_update_api = update_api);
+            }
+        });
 
-        if installed == Some(false) && ui.link("Looking for CurseForge mods? Open Mods").clicked() {
-            self.open_page(super::Page::Mods);
-            return;
-        }
         let id = ui.make_persistent_id(("skip-api", &server.endpoint, &server.folder, generation));
         let manual = Engine::API_BYPASS_SUPPORTED && use_api && !proxy;
         let game_missing = manual && has_folder && known_on_disk(ui, server.server_exe(), Entry::File) == Some(false);
-        let blocked = stop_reason
-            .or(folder_reason)
+        let blocked = blocked
             .or(waiting)
             .or(game_missing.then_some("Install the game server on Overview first."));
         if !manual || blocked.is_some() {
             ui.data_mut(|d| d.remove::<std::time::Instant>(id));
         }
-        if Engine::API_BYPASS_SUPPORTED && (manual || fallback) {
-            section(ui, "Startup recovery", "", |ui| {
+        let start = Engine::API_BYPASS_SUPPORTED && (proxy || manual || fallback);
+        let check = Engine::API_BYPASS_SUPPORTED && installed == Some(true);
+        if start || check {
+            section(ui, "If the server won't start", "", |ui| {
+                if proxy {
+                    banner(
+                    ui,
+                    WARN,
+                    "The Hub can't start this server without plugins while Version.dll is in its Win64 folder. That file can load them by itself.",
+                    None,
+                );
+                }
                 if manual {
-                    ui.colored_label(
-                        WARN,
-                        "Without ArkAPI, plugin permissions, protections and economy features are unavailable.",
-                    );
                     self.api_start_once(ui, index, &server, generation, id, blocked);
                     ui.separator();
                 }
-                tick_if(ui, !file_work, &mut fallback, "Automatically retry once without ArkAPI").on_disabled_hover_text(wait);
-                if !manual {
-                    ui.colored_label(
-                        MUTED,
-                        if proxy {
-                            "Automatic recovery is paused while Version.dll is present."
-                        } else {
-                            "Automatic recovery is paused while ArkAPI is off."
-                        },
-                    );
-                } else {
-                    ui.colored_label(MUTED, "If ArkAPI 2.11 can’t download the files it needs and has no verified local copy, the Hub stops the stalled server and retries without plugins. This requires at least 3 failed attempts over 5 minutes.");
-                    if fallback && !launch::armed_one_shots(&server).is_empty() {
-                        ui.colored_label(WARN, "Automatic recovery is paused while one-time launch options are selected.");
-                    } else if fallback && server.auto_start {
-                        ui.colored_label(
-                            MUTED,
-                            "If that start fails, Keep running pauses until you start the server manually.",
-                        );
+                if manual || fallback {
+                    let mut notes = Vec::new();
+                    if !manual {
+                        notes.push((
+                            WARN,
+                            if proxy {
+                                "This is paused while Version.dll is there."
+                            } else {
+                                "This is paused while plugins are off."
+                            },
+                        ));
+                    } else {
+                        notes.push((MUTED, "For ArkAPI 2.11. If it can't download the files it needs after at least 3 tries over 5 minutes, and has no working copy, the Hub stops the server and starts it once without plugins."));
+                        if fallback && !launch::armed_one_shots(&server).is_empty() {
+                            notes.push((WARN, "This is paused while one-time launch options are selected."));
+                        } else if fallback && server.auto_start {
+                            notes.push((
+                                MUTED,
+                                "If that start fails too, Keep running pauses until you start the server yourself.",
+                            ));
+                        }
                     }
+                    if option_switch(
+                        ui,
+                        !file_work,
+                        &mut fallback,
+                        "If ArkAPI gets stuck, try once without plugins",
+                        &notes,
+                    )
+                    .on_disabled_hover_text(FILE_WORK)
+                    .changed()
+                    {
+                        self.set_api_option(index, &server, |s| s.api_cache_fallback = fallback);
+                    }
+                }
+                if check {
+                    if manual || fallback {
+                        ui.separator();
+                    }
+                    self.api_health_panel(ui, &server, file_work, game_update);
                 }
             });
         }
-
-        if Engine::API_BYPASS_SUPPORTED && installed == Some(true) {
-            self.api_health_panel(ui, &server, file_work, game_update);
-        }
-
-        // Keep drawing and starting separate from the settings lock. Only write the switches the user changed.
-        if (use_api, update_api, fallback) != (server.use_server_api, server.auto_update_api, server.api_cache_fallback) {
-            let mut config = self.engine.config();
-            let Some(s) = config
-                .servers
-                .get_mut(index)
-                .filter(|s| s.endpoint == server.endpoint && s.folder == server.folder)
-            else {
-                return;
-            };
-            if use_api != server.use_server_api {
-                s.use_server_api = use_api;
-            }
-            if update_api != server.auto_update_api {
-                s.auto_update_api = update_api;
-            }
-            if fallback != server.api_cache_fallback {
-                s.api_cache_fallback = fallback;
-            }
-            *changed = true;
+        if installed == Some(false) && ui.link("Looking for CurseForge mods? Open Mods").clicked() {
+            self.open_page(super::Page::Mods);
         }
     }
 
     fn api_health_panel(&self, ui: &mut Ui, server: &Server, busy: bool, update: bool) {
         use crate::engine::api_health::Health;
         let (checking, last) = self.engine.api_health_status(server);
-        let supported = server.api_version == "2.11";
-        section(ui, "ArkAPI CDN health", "", |ui| {
-            if !supported {
-                ui.colored_label(MUTED, "Cache checks require a confirmed ArkAPI 2.11 installation.");
-                return;
-            }
-            if busy {
-                ui.colored_label(MUTED, "Waiting for the current file task to finish.");
-                return;
-            }
-            if checking {
-                ui.horizontal_wrapped(|ui| {
-                    super::theme::busy(ui);
-                    ui.label("Checking cache files and download mirrors…");
-                });
-                ui.ctx().request_repaint_after(no_faster(std::time::Duration::from_millis(300)));
-                return;
-            }
-            let current = last.as_ref().filter(|r| !r.expired());
-            let (color, label) = match current.map(|r| r.state).unwrap_or(Health::Unknown) {
-                Health::Healthy => (GOOD, "Healthy"),
-                Health::Degraded => (WARN, "Degraded"),
-                Health::CacheOnly => (WARN, "Local cache only"),
-                Health::Unavailable => (BAD, "Unavailable"),
-                Health::Unknown => (MUTED, "Unknown"),
-            };
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Check now")
-                    .on_hover_text("Verify a full archive without installing it. This can download up to 64 MB per mirror.")
-                    .clicked()
-                {
-                    self.engine.check_api_health(server, true);
-                }
-                ui.colored_label(color, RichText::new(label).strong());
-                if let Some(r) = &last {
-                    ui.colored_label(MUTED, format!("Last checked {}", r.checked.format("%H:%M:%S")));
-                }
+        const TITLE: &str = "Download check";
+        let help = "ArkAPI downloads files made for your exact game version. If it gets stuck, check whether those downloads work.";
+        let why_not = if server.api_version != "2.11" {
+            Some("This check only works with ArkAPI 2.11, and the Hub hasn't confirmed that this server has that version.")
+        } else if busy {
+            Some("Waiting for the current file task to finish.")
+        } else {
+            None
+        };
+        if let Some(why) = why_not {
+            option_row(ui, TITLE, &[(MUTED, help), (MUTED, why)], 0.0, |_| {});
+            return;
+        }
+        if checking {
+            option_row(ui, TITLE, &[(MUTED, help)], 150.0, |ui| {
+                ui.label("Checking…");
+                self::busy(ui);
             });
-            let Some(report) = current else {
-                ui.colored_label(MUTED, "Check whether ArkAPI can download the cache for the installed game build.");
-                return;
-            };
-            if let Some(problem) = report.problem {
-                ui.colored_label(WARN, problem);
-            }
-            if report.hash.is_empty() {
-                return;
-            }
-            let build = report.build.as_deref().unwrap_or("unknown");
-            let local = if report.local {
-                "Local cache verified"
+            ui.ctx().request_repaint_after(no_faster(std::time::Duration::from_millis(300)));
+            return;
+        }
+        let current = last.as_ref().filter(|r| !r.expired());
+        let (colour, label) = match current.map(|r| r.state) {
+            Some(Health::Healthy) => (GOOD, "Downloads work"),
+            Some(Health::Degraded) => (WARN, "Some downloads work"),
+            Some(Health::CacheOnly) => (WARN, "Downloads don't work, but this server has its own copy"),
+            Some(Health::Unavailable) => (BAD, "Downloads don't work"),
+            Some(Health::Unknown) => (MUTED, "Couldn't tell"),
+            None if last.is_some() => (MUTED, "The last result is out of date"),
+            None => (MUTED, "Not checked yet"),
+        };
+        let result = match &last {
+            Some(r) => format!("{label}. Checked at {}.", r.checked.format("%H:%M:%S")),
+            None => format!("{label}."),
+        };
+        let mut notes = vec![(MUTED, help), (colour, result.as_str())];
+        notes.extend(current.and_then(|report| report.problem).map(|problem| (WARN, problem)));
+        let pressed = option_row(ui, TITLE, &notes, 100.0, |ui| {
+            ui.button("Check now")
+                .on_hover_text("Tests a full download without installing it. This can use up to 64 MB for each download site.")
+                .clicked()
+        });
+        if pressed {
+            self.engine.check_api_health(server, true);
+        }
+        let Some(report) = current else { return };
+        if report.hash.is_empty() {
+            return;
+        }
+        if update {
+            ui.colored_label(WARN, "A game update is available. Check again after you install it.");
+        }
+        let good = report.mirrors.iter().filter(|m| m.result.is_ok()).count();
+        if !report.mirrors.is_empty() {
+            let summary = if report.mirrors.iter().any(|m| m.verified) {
+                "A full download was tested and is good."
+            } else if good > 0 {
+                "The files are there. Choose Check now to test a full download."
+            } else if report.local {
+                "ArkAPI may still start with the copy on this server."
             } else {
-                "No verified local cache"
+                "ArkAPI may get stuck when the server starts."
             };
-            ui.label(format!("Installed build {build}. {local}."));
-            if update {
-                ui.colored_label(
-                    WARN,
-                    "A game update is available. Check again after updating to test the new build.",
-                );
-            }
+            ui.colored_label(MUTED, summary);
+        }
+        if report.skipped {
+            ui.colored_label(WARN, "Custom download sites were not tested.");
+        }
+        ui.collapsing("Details", |ui| {
+            ui.label(format!("Game build: {}", report.build.as_deref().unwrap_or("unknown")));
+            ui.label(if report.local {
+                "Copy on this server: checked and good"
+            } else {
+                "Copy on this server: none that works"
+            });
             if !report.mirrors.is_empty() {
-                let good = report.mirrors.iter().filter(|m| m.result.is_ok()).count();
-                let summary = if report.mirrors.iter().any(|m| m.verified) {
-                    "Full archive verified."
-                } else if good > 0 {
-                    "ZIP headers checked. Select Check now to verify the full download."
-                } else if report.local {
-                    "ArkAPI may still start using the local cache."
-                } else {
-                    "ArkAPI may wait for a download during startup."
-                };
-                ui.colored_label(MUTED, format!("{good} of {} mirrors available. {summary}", report.mirrors.len()));
-                if report.skipped {
-                    ui.colored_label(WARN, "Custom mirrors were not tested.");
-                }
-                ui.collapsing("Mirror details", |ui| {
-                    for mirror in &report.mirrors {
-                        let detail = match &mirror.result {
-                            Ok(()) if mirror.verified => "Archive verified",
-                            Ok(()) => "ZIP header available",
-                            Err(why) => why.as_str(),
-                        };
-                        ui.label(format!("{}  {detail} ({} ms)", mirror.host, mirror.ms));
-                    }
-                    ui.colored_label(MUTED, format!("Game SHA-256: {}", report.hash));
-                });
+                ui.label(format!("Download sites working: {good} of {}", report.mirrors.len()));
             }
+            for mirror in &report.mirrors {
+                let detail = match &mirror.result {
+                    Ok(()) if mirror.verified => "Full download tested",
+                    Ok(()) => "File found",
+                    Err(why) => why.as_str(),
+                };
+                ui.label(format!("{}  {detail} ({} ms)", mirror.host, mirror.ms));
+            }
+            ui.colored_label(MUTED, format!("Game SHA-256: {}", report.hash));
         });
     }
 
     fn api_start_once(&self, ui: &mut Ui, index: usize, server: &Server, generation: u64, id: egui::Id, blocked: Option<&str>) {
+        const EFFECT: &str = "Plugins for permissions, protections and the economy will be off while it runs.";
         let confirmation = ui.data(|d| d.get_temp::<std::time::Instant>(id));
         let remaining = confirmation.and_then(|at| std::time::Duration::from_secs(30).checked_sub(at.elapsed()));
-        if let Some(remaining) = remaining {
+        if let Some((at, remaining)) = confirmation.zip(remaining) {
             ui.ctx().request_repaint_after(remaining);
-            ui.label(format!(
-                "Start {} without ArkAPI for this session? Your normal startup setting stays on.",
-                server.name
-            ));
-            ui.horizontal_wrapped(|ui| {
-                let cancel = ui.button("Cancel").clicked();
-                let start = danger_if(ui, true, "Confirm start without ArkAPI").clicked();
-                if cancel || start {
-                    ui.data_mut(|d| d.remove::<std::time::Instant>(id));
-                }
-                if start {
-                    self.engine.request_api_bypass(index, server.clone(), generation);
-                }
+            let title = format!("Start {} without plugins this one time?", server.name);
+            let notes = [(MUTED, "The next normal start loads them again."), (WARN, EFFECT)];
+            let (cancel, start) = option_row(ui, &title, &notes, 260.0, |ui| {
+                let start = danger(ui, "Start without plugins").clicked();
+                (ui.button("Cancel").clicked(), start)
             });
-        } else {
-            if confirmation.is_some() {
+            // The second half of a double click on the first button is not a decision.
+            let start = start && at.elapsed() >= std::time::Duration::from_millis(300);
+            if cancel || start {
                 ui.data_mut(|d| d.remove::<std::time::Instant>(id));
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(blocked.is_none(), egui::Button::new("Start once without ArkAPI"))
-                    .on_disabled_hover_text(blocked.unwrap_or_default())
-                    .clicked()
-                {
-                    ui.data_mut(|d| d.insert_temp(id, std::time::Instant::now()));
-                }
-                ui.colored_label(MUTED, blocked.unwrap_or("Your next normal start still uses ArkAPI."));
-            });
+            if start {
+                self.engine.request_api_bypass(index, server.clone(), generation);
+            }
+            return;
+        }
+        if confirmation.is_some() {
+            ui.data_mut(|d| d.remove::<std::time::Instant>(id));
+        }
+        let mut notes = vec![
+            (
+                MUTED,
+                "This shows whether ArkAPI or a plugin is the cause. The next normal start loads plugins again.",
+            ),
+            (MUTED, EFFECT),
+        ];
+        notes.extend(blocked.map(|why| (MUTED, why)));
+        let pressed = option_row(ui, "Try a start without plugins", &notes, 200.0, |ui| {
+            ui.add_enabled(blocked.is_none(), styled("Start once without plugins", Look::Plain))
+                .on_disabled_hover_text(blocked.unwrap_or_default())
+                .clicked()
+        });
+        if pressed {
+            ui.data_mut(|d| d.insert_temp(id, std::time::Instant::now()));
         }
     }
 }
@@ -1149,13 +1303,6 @@ mod tests {
             assert!(drawn.text.contains("Advanced"));
             assert_eq!(extra, line);
         }
-    }
-
-    #[test]
-    fn api_status_shows_the_version_only_when_installed_and_known() {
-        assert_eq!(api_status(false, "1.2.3"), "Not installed");
-        assert_eq!(api_status(true, "1.2.3"), "Installed: 1.2.3");
-        assert_eq!(api_status(true, ""), "Installed");
     }
 
     #[test]
@@ -1210,7 +1357,7 @@ mod tests {
         .unwrap();
         let mut draw = |ui: &mut Ui| app.api_health_panel(ui, &server, false, true);
         let before = draw_headless(&ctx, TALL, Vec::new(), &mut draw);
-        assert!(before.text.contains("Unknown"));
+        assert!(before.text.contains("Not checked yet"));
         crate::ui::tests::click_named(&ctx, TALL, "Check now", &mut draw);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while app.engine.api_health_status(&server).0 {
@@ -1219,7 +1366,7 @@ mod tests {
         }
         let after = draw_headless(&ctx, TALL, Vec::new(), &mut draw);
         assert!(
-            after.text.contains("downloads are disabled") && after.text.contains("game update is available"),
+            after.text.contains("downloads are turned off in its config.json") && after.text.contains("game update is available"),
             "{}",
             after.text
         );
@@ -1239,8 +1386,8 @@ mod tests {
         let mut app = test_app(&ctx);
         let _dir = api_profile(&mut app, "api-confirm");
         let page = |app: &mut App| draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.server_api_page(ui, 0));
-        let action = "Start once without ArkAPI";
-        let confirm = "Confirm start without ArkAPI";
+        let action = "Start once without plugins";
+        let confirm = "Start without plugins";
         let armed = crate::ui::tests::click_named(&ctx, TALL, action, &mut |ui| app.server_api_page(ui, 0));
         assert!(armed.named(confirm).is_some(), "{}", armed.text);
         assert!(armed.text.contains("protections"));
@@ -1274,6 +1421,36 @@ mod tests {
     }
 
     #[test]
+    fn a_row_switches_from_its_text_and_a_double_click_never_confirms() {
+        if !Engine::API_BYPASS_SUPPORTED {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let _dir = api_profile(&mut app, "api-rows");
+        let drawn = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.server_api_page(ui, 0));
+        let switch = drawn.centre("Update ArkAPI automatically");
+        let text = egui::pos2(60.0, switch.y);
+        crate::ui::tests::click_pos(&ctx, TALL, text, &mut |ui| app.server_api_page(ui, 0));
+        assert!(app.engine.server(0).unwrap().auto_update_api);
+        app.engine.live()[0].state = State::Busy;
+        crate::ui::tests::click_pos(&ctx, TALL, text, &mut |ui| app.server_api_page(ui, 0));
+        assert!(
+            app.engine.server(0).unwrap().auto_update_api,
+            "a switch that is off limits ignores its text too"
+        );
+
+        app.engine.live()[0].state = State::Stopped;
+        let confirm = "Start without plugins";
+        let page = &mut |ui: &mut Ui| app.server_api_page(ui, 0);
+        crate::ui::tests::click_named(&ctx, TALL, "Start once without plugins", page);
+        // Slower than the guard's 300 ms on a loaded PC proves nothing, so only a quick click counts.
+        let since = std::time::Instant::now();
+        let after = crate::ui::tests::click_named(&ctx, TALL, confirm, page);
+        assert!(after.named(confirm).is_some() || since.elapsed() > std::time::Duration::from_millis(200));
+    }
+
+    #[test]
     fn api_confirmation_fits_a_narrow_page_and_cancels_when_disabled() {
         if !Engine::API_BYPASS_SUPPORTED {
             return;
@@ -1282,11 +1459,11 @@ mod tests {
         let mut app = test_app(&ctx);
         let _dir = api_profile(&mut app, "api-narrow");
         let size = egui::vec2(380.0, 1000.0);
-        let confirm = "Confirm start without ArkAPI";
-        let armed = crate::ui::tests::click_named(&ctx, size, "Start once without ArkAPI", &mut |ui| app.server_api_page(ui, 0));
+        let confirm = "Start without plugins";
+        let armed = crate::ui::tests::click_named(&ctx, size, "Start once without plugins", &mut |ui| app.server_api_page(ui, 0));
         let button = armed.named(confirm).unwrap().3.unwrap();
         let cancel = armed.named("Cancel").unwrap().3.unwrap();
-        let option = armed.named("Automatically retry once without ArkAPI").unwrap().3.unwrap();
+        let option = armed.named("If ArkAPI gets stuck, try once without plugins").unwrap().3.unwrap();
         for rect in [button, cancel, option] {
             assert!(rect.left() >= 0.0 && rect.right() <= size.x, "{rect:?}");
         }
@@ -1306,23 +1483,23 @@ mod tests {
         }
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
-        let option = "Automatically retry once without ArkAPI";
-        let action = "Start once without ArkAPI";
+        let option = "If ArkAPI gets stuck, try once without plugins";
+        let action = "Start once without plugins";
         {
             let mut config = app.engine.config();
             config.servers[0].use_server_api = true;
             config.servers[0].folder.clear();
         }
-        let draw = |app: &mut App| draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.server_api(ui, 0, &mut false));
+        let draw = |app: &mut App| draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.server_api(ui, 0));
         let start = draw(&mut app);
         assert!(start.named(action).unwrap().2);
         assert!(start.text.contains("Choose a server folder"));
         assert!(start.text.contains("5 minutes") && start.text.contains("ArkAPI 2.11"));
-        let click = |app: &mut App, label| crate::ui::tests::click_named(&ctx, TALL, label, &mut |ui| app.server_api(ui, 0, &mut false));
+        let click = |app: &mut App, label| crate::ui::tests::click_named(&ctx, TALL, label, &mut |ui| app.server_api(ui, 0));
         click(&mut app, option);
         assert!(app.engine.server(0).unwrap().api_cache_fallback);
-        let paused = click(&mut app, "Use ArkAPI on normal starts");
-        assert!(paused.text.contains("paused while ArkAPI is off"));
+        let paused = click(&mut app, "Load plugins when this server starts");
+        assert!(paused.text.contains("paused while plugins are off"));
         assert!(paused.named(action).is_none());
         assert!(!paused.named(option).unwrap().2);
         click(&mut app, option);
@@ -1356,7 +1533,7 @@ mod tests {
             loop {
                 let page = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.server_api_page(ui, 0));
                 if page.text.contains(expected) {
-                    assert!(page.named("Start once without ArkAPI").is_none_or(|node| node.2));
+                    assert!(page.named("Start once without plugins").is_none_or(|node| node.2));
                     assert!(app.engine.server(0).unwrap().api_cache_fallback);
                     break;
                 }
@@ -1367,12 +1544,171 @@ mod tests {
     }
 
     #[test]
+    fn reg_1222_o3_an_old_answer_gives_no_verdict() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let _dir = api_profile(&mut app, "api-verdict");
+        app.engine.config().servers[0].api_version = "2.10".into();
+        let mut settled = |load: bool, latest: &str, problem: Option<&str>| {
+            app.engine.config().servers[0].use_server_api = load;
+            app.engine.live()[0].api_latest = Some(latest.into());
+            app.engine.live()[0].api_problem = problem.map(Into::into);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let drawn = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.server_api(ui, 0));
+                // Greyed until the disk has said whether ArkAPI is there.
+                if drawn.named("Update ArkAPI").is_some_and(|button| !button.2) {
+                    return drawn.text;
+                }
+                assert!(std::time::Instant::now() < deadline, "{}", drawn.text);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        assert!(settled(true, "2.10", None).contains("Up to date"));
+        assert!(settled(true, "2.12", None).contains("Update available"));
+        for latest in ["2.10", "2.12"] {
+            let off = settled(false, latest, None);
+            assert!(!off.contains("Up to date") && !off.contains("Update available"), "{off}");
+            assert!(off.contains("Not checked") && !off.contains("2.12"), "{off}");
+            let failed = settled(true, latest, Some("GitHub couldn't be reached"));
+            assert!(!failed.contains("Up to date") && !failed.contains("Update available"), "{failed}");
+        }
+    }
+
+    #[test]
+    fn the_strip_offers_one_next_step_and_writes_only_on_a_click() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let _dir = api_profile(&mut app, "api-strip");
+        app.engine.config().servers[0].use_server_api = false;
+        let server = app.engine.server(0).unwrap();
+        std::fs::remove_file(server.win64().join("AsaApiLoader.exe")).unwrap();
+        fn settle(ctx: &egui::Context, app: &mut App, expected: &str) -> crate::ui::tests::Drawn {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let drawn = draw_headless(ctx, TALL, Vec::new(), &mut |ui| assert!(!app.arkapi_strip(ui, 0, false)));
+                if drawn.text.contains(expected) {
+                    return drawn;
+                }
+                assert!(std::time::Instant::now() < deadline, "{}", drawn.text);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let missing = settle(&ctx, &mut app, "Plugins need ArkAPI");
+        assert!(!missing.named("Install ArkAPI").unwrap().2 && missing.named(LOAD_PLUGINS).is_none());
+        app.engine.live()[0].state = State::Running;
+        let running = settle(&ctx, &mut app, "Stop the server first.");
+        assert!(running.named("Install ArkAPI").unwrap().2);
+
+        app.engine.live()[0].state = State::Stopped;
+        std::fs::write(server.win64().join("AsaApiLoader.exe"), b"loader").unwrap();
+        settle(&ctx, &mut app, "Plugins are off. The server starts without them.");
+        assert!(!app.engine.server(0).unwrap().use_server_api, "looking changes nothing");
+        crate::ui::tests::click_named(&ctx, TALL, LOAD_PLUGINS, &mut |ui| {
+            app.arkapi_strip(ui, 0, false);
+        });
+        assert!(app.engine.server(0).unwrap().use_server_api);
+        settle(&ctx, &mut app, "Plugins load the next time this server starts.");
+        let mut asked = false;
+        crate::ui::tests::click_named(&ctx, TALL, "Open ArkAPI", &mut |ui| asked |= app.arkapi_strip(ui, 0, false));
+        assert!(asked);
+
+        app.engine.live()[0].state = State::Busy;
+        let busy = settle(&ctx, &mut app, "ArkAPI");
+        assert!(busy.named(LOAD_PLUGINS).unwrap().2, "file work holds the switch");
+    }
+
+    #[test]
+    fn the_strip_says_when_plugins_wait_for_a_switch_that_is_off() {
+        const OFF: &str = "Load plugins is off, so your plugins won't load.";
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let _dir = api_profile(&mut app, "api-strip-off");
+        app.engine.config().servers[0].use_server_api = false;
+        let draw = |app: &mut App, plugins_on| {
+            draw_headless(&ctx, TALL, Vec::new(), &mut |ui| {
+                app.arkapi_strip(ui, 0, plugins_on);
+            })
+        };
+        let first = draw(&mut app, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut off = draw(&mut app, true);
+        while off.text.contains(CHECKING) {
+            assert!(std::time::Instant::now() < deadline, "{}", off.text);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            off = draw(&mut app, true);
+        }
+        assert_eq!(first.centre(LOAD_PLUGINS), off.centre(LOAD_PLUGINS), "the answer moves nothing");
+        assert!(off.text.contains(OFF), "{}", off.text);
+        let calm = draw(&mut app, false).text;
+        assert!(calm.contains("Plugins are off.") && !calm.contains(OFF), "{calm}");
+
+        app.engine.live()[0].state = State::Running;
+        app.engine.live()[0].api_mode = ApiMode::Loader;
+        let loaded = draw(&mut app, true).text;
+        assert!(
+            loaded.contains("The next start won't load them.") && !loaded.contains(OFF),
+            "{loaded}"
+        );
+        app.engine.live()[0].api_mode = ApiMode::Direct;
+        assert!(draw(&mut app, true).text.contains(OFF));
+        app.engine.config().servers[0].use_server_api = true;
+        assert!(!draw(&mut app, true).text.contains(OFF));
+    }
+
+    #[test]
+    fn a_switch_is_not_saved_to_a_profile_that_changed_while_it_was_drawn() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let drawn = app.engine.server(0).unwrap();
+        app.engine.config().servers[0].folder = "elsewhere".into();
+        app.set_api_option(0, &drawn, |s| s.use_server_api = !s.use_server_api);
+        assert_eq!(app.engine.server(0).unwrap().use_server_api, drawn.use_server_api);
+    }
+
+    #[test]
+    fn the_plugin_sentence_follows_this_run_and_never_hides_a_side_loader() {
+        let says = |state, mode, on, side| api_outlook(state, mode, on, side).1;
+        use ApiMode::{Bypassed, Direct, Loader, Unknown};
+        for mode in [Bypassed, Direct] {
+            let (colour, text) = api_outlook(State::Running, Some(mode), true, false);
+            assert_eq!((colour, text), (WARN, "This run started without plugins."));
+        }
+        assert_eq!(says(State::Running, Some(Loader), true, true), "Running with plugins.");
+        assert!(says(State::Running, Some(Loader), false, false).contains("next start won't"));
+        assert!(says(State::Running, Some(Loader), false, true).contains("Version.dll"));
+        assert!(says(State::Running, Some(Unknown), true, false).contains("can't tell"));
+        // The last run's mode says nothing about a start that is still being prepared, or about the next one.
+        assert_eq!(says(State::Starting, None, true, false), "The server is starting.");
+        assert!(says(State::Stopped, Some(Bypassed), true, false).contains("next time"));
+        for (state, on) in [(State::Stopped, false), (State::Running, false), (State::Running, true)] {
+            assert!(says(state, Some(Direct), on, true).contains("Version.dll"));
+        }
+    }
+
+    #[test]
+    fn automatic_updates_name_only_what_is_missing() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        for (game, api) in [(false, false), (false, true), (true, false), (true, true)] {
+            {
+                let mut config = app.engine.config();
+                let s = &mut config.servers[0];
+                (s.auto_update, s.use_server_api, s.auto_update_api) = (game, api, true);
+            }
+            let said = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.server_api(ui, 0)).text;
+            assert_eq!(said.contains("automatic game updates are on"), !game, "{said}");
+            assert_eq!(said.contains("while plugins are off."), !api, "{said}");
+        }
+    }
+
+    #[test]
     fn the_greyed_api_ticks_say_why() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
         app.engine.live()[0].state = State::Busy;
         let page = |app: &mut App, events| draw_headless(&ctx, TALL, events, &mut |ui| app.server_api_page(ui, 0));
-        for name in ["Use ArkAPI on normal starts", "Install ArkAPI updates automatically"] {
+        for name in ["Load plugins when this server starts", "Update ArkAPI automatically"] {
             let at = page(&mut app, Vec::new()).centre(name);
             page(&mut app, vec![egui::Event::PointerMoved(at)]);
             let mut said = String::new();
@@ -1407,6 +1743,8 @@ mod tests {
             }
             drawn
         };
+        // The same click shuts it again.
+        let open_menu = |app: &mut App| crate::ui::tests::click_named(&ctx, TALL, "More for ArkAPI", &mut |ui| app.server_api_page(ui, 0));
 
         for state in [State::Running, State::Starting, State::Stopping, State::Busy] {
             app.engine.live()[0].state = state;
@@ -1416,23 +1754,26 @@ mod tests {
                 drawn.named("Update ArkAPI").is_some_and(|node| node.2),
                 "Update is disabled while {state:?}"
             );
+            let menu = open_menu(&mut app);
             assert!(
-                drawn.named("Remove").is_some_and(|node| node.2),
+                menu.named("Remove...").is_some_and(|node| node.2),
                 "Remove is disabled while {state:?}"
             );
             assert!(
-                drawn.named("Open folder").is_some_and(|node| !node.2),
+                menu.named("Open folder").is_some_and(|node| !node.2),
                 "Open folder stays enabled while {state:?}"
             );
+            open_menu(&mut app);
         }
 
         // With no folder on disk, Open folder disables once the background probe lands.
         app.engine.config().servers[0].folder = dir.0.join("missing").to_string_lossy().into_owned();
         app.engine.live()[0].state = State::Stopped;
         app.locked = false;
-        let drawn = settle(&mut app);
+        settle(&mut app);
+        let menu = open_menu(&mut app);
         assert!(
-            drawn.named("Open folder").is_some_and(|node| node.2),
+            menu.named("Open folder").is_some_and(|node| node.2),
             "Open folder disables when neither ArkApi nor Win64 exists"
         );
     }

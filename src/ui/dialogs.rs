@@ -156,6 +156,10 @@ pub struct StopPlan {
     skip_if_empty: bool,
     quiet_if_empty: bool,
     automatic_minutes: u32,
+    mod_findings: Vec<crate::engine::ModFinding>,
+    mod_hold: Option<String>,
+    mod_revision: Option<String>,
+    mod_notice: Option<String>,
 }
 
 impl StopPlan {
@@ -178,6 +182,10 @@ impl StopPlan {
             skip_if_empty: false,
             quiet_if_empty: false,
             automatic_minutes: 15,
+            mod_findings: Vec::new(),
+            mod_hold: None,
+            mod_revision: None,
+            mod_notice: None,
         }
     }
 }
@@ -299,6 +307,7 @@ pub(super) enum Dialog {
     ConfirmPreset {
         index: usize,
         which: usize,
+        review: super::game_settings::PresetReview,
     },
     ClearDownloads(usize),
     Rollback {
@@ -471,6 +480,18 @@ pub(super) enum Dialog {
         picked: Option<usize>,
         pending: Option<mpsc::Receiver<Vec<SavedSettings>>>,
     },
+    /// Local desktop mod warning review before one unchanged launch.
+    ModWarning {
+        index: usize,
+        endpoint: String,
+        findings: Vec<crate::engine::ModFinding>,
+        revision: Option<String>,
+        hold_empty_mods: bool,
+        backup_age: Option<String>,
+        backup_age_rx: Option<mpsc::Receiver<String>>,
+        backing_up: Option<mpsc::Receiver<bool>>,
+        problem: Option<String>,
+    },
     /// No settings could be loaded, so this stays up until one of its choices is made.
     Recovery {
         problem: String,
@@ -608,6 +629,20 @@ impl Dialog {
         }
     }
 
+    pub(super) fn mod_warning(index: usize, server: &Server, findings: Vec<crate::engine::ModFinding>, revision: Option<String>) -> Self {
+        Dialog::ModWarning {
+            index,
+            endpoint: server.endpoint.clone(),
+            findings,
+            revision,
+            hold_empty_mods: server.hold_empty_mods,
+            backup_age: None,
+            backup_age_rx: Some(read_backup_age(server)),
+            backing_up: None,
+            problem: None,
+        }
+    }
+
     pub fn recovery(problem: String) -> Self {
         Dialog::Recovery {
             problem,
@@ -619,6 +654,31 @@ impl Dialog {
             cleaning: None,
         }
     }
+}
+
+fn read_backup_age(server: &Server) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    let dir = server.backups_dir();
+    let base = backup::listing_base(server).to_path_buf();
+    std::thread::spawn(move || {
+        let mut failed = false;
+        let list = backup::list_sized_reporting(&dir, &base, |_| failed = true);
+        let text = match list.first() {
+            Some((_, at, _)) => {
+                let secs = (chrono::Local::now() - *at).num_seconds().max(0) as u64;
+                let age = if secs < 60 {
+                    "just now".to_string()
+                } else {
+                    format!("{} ago", duration_text(secs))
+                };
+                format!("Latest world backup: {age}.")
+            }
+            None if failed => "Latest world backup: backup folder could not be read.".into(),
+            None => "No world backup found yet.".into(),
+        };
+        let _ = tx.send(text);
+    });
+    rx
 }
 
 /// Read in the background, as each copy holds every server's settings.
@@ -1248,6 +1308,15 @@ impl App {
         plan.skip_if_empty = c.skip_countdown_if_empty;
         plan.quiet_if_empty = c.skip_messages_if_empty;
         plan.automatic_minutes = c.restart_countdown;
+        drop(c);
+        if !plan.edit_only && plan.restart {
+            if let Some(server) = plan.target.and_then(|index| self.engine.server(index)) {
+                plan.mod_findings = self.engine.mod_launch_warnings(&server);
+                plan.mod_hold = self.engine.mod_start_hold(&server);
+                plan.mod_revision = self.engine.mod_review_revision(&server);
+                plan.mod_notice = None;
+            }
+        }
         plan.loaded = true;
     }
 
@@ -1593,7 +1662,8 @@ impl App {
             | Dialog::Restore { index, endpoint, .. }
             | Dialog::UndoRestore { index, endpoint }
             | Dialog::ConfirmDinoWipe { index, endpoint }
-            | Dialog::FindPlayer { index, endpoint, .. } => Some((index, endpoint.as_str())),
+            | Dialog::FindPlayer { index, endpoint, .. }
+            | Dialog::ModWarning { index, endpoint, .. } => Some((index, endpoint.as_str())),
             Dialog::Remove { index, server, .. } | Dialog::RemoveApi(index, server) => Some((index, server.endpoint.as_str())),
             _ => None,
         };
@@ -1640,6 +1710,8 @@ impl App {
                 // The restore choices sit two to a row, which needs more room than a question does.
                 let width: f32 = if matches!(dialog, Dialog::Restore { .. } | Dialog::ImportIni { .. }) {
                     600.0
+                } else if matches!(dialog, Dialog::ModWarning { .. }) {
+                    520.0
                 } else if matches!(dialog, Dialog::CopyMods { .. }) {
                     480.0
                 } else {
@@ -1691,7 +1763,7 @@ impl App {
                         } => close = self.import_ini_dialog(ui, *index, file, text, review, approvals),
                         Dialog::StartWipes { index, first } => close = self.start_wipes_dialog(ui, index, first),
                         Dialog::ConfirmBan { index, id, name } => close = self.confirm_ban_dialog(ui, index, id, name),
-                        Dialog::ConfirmPreset { index, which } => close = self.confirm_preset_dialog(ui, index, which),
+                        Dialog::ConfirmPreset { index, which, review } => close = self.confirm_preset_dialog(ui, index, which, review),
                         Dialog::SwitchAll { switch, cluster } => close |= self.switch_all_dialog(ui, *switch, cluster.as_deref()),
                         Dialog::ResetEvents(index) => close = self.reset_events_dialog(ui, index),
                         Dialog::ClearDownloads(index) => close = self.clear_downloads_dialog(ui, index),
@@ -1750,6 +1822,7 @@ impl App {
                         Dialog::SettingsHistory { items, picked, pending } => {
                             close = self.settings_history_dialog(ui, ctx, room, items, picked, pending)
                         }
+                        Dialog::ModWarning { .. } => close = self.mod_warning_dialog(ui, ctx, &mut dialog),
                         Dialog::Recovery { .. } => self.recovery_dialog(ui, ctx, room, &mut dialog),
                     });
             })
@@ -1816,6 +1889,49 @@ impl App {
             );
             ui.label(RichText::new(text).color(if players > 0 && !plan.countdown { WARN } else { MUTED }));
         }
+        if !plan.edit_only && plan.restart {
+            if let Some(index) = plan.target {
+                if let Some(hold) = &plan.mod_hold {
+                    banner(ui, BAD, hold, None);
+                    ui.label(
+                        RichText::new(
+                            "This server will stay running until active mods are restored, or until you stop it first and review a single start.",
+                        )
+                        .color(MUTED),
+                    );
+                } else if !plan.mod_findings.is_empty() {
+                    banner(ui, WARN, "Mod warnings for the next launch:", None);
+                    for finding in plan.mod_findings.iter().take(4) {
+                        let (tag, colour) = if finding.severity == "problem" {
+                            ("Hold", BAD)
+                        } else {
+                            ("Warning", WARN)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, tag, colour);
+                            ui.label(&finding.message);
+                        });
+                    }
+                    if plan.mod_findings.len() > 4 {
+                        ui.label(
+                            RichText::new(format!("and {} more mod warnings", plan.mod_findings.len() - 4))
+                                .small()
+                                .color(MUTED),
+                        );
+                    }
+                }
+                if let Some(notice) = &plan.mod_notice {
+                    banner(ui, BAD, notice, None);
+                }
+                if plan.mod_hold.is_some() || !plan.mod_findings.is_empty() {
+                    if ui.button("Review mods").clicked() {
+                        self.open_server_at(index, Some((Page::Mods, 0)));
+                        return true;
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+        }
         // The choices scroll on their own, so the buttons stay in view in a small window.
         egui::ScrollArea::vertical()
             .id_salt("stop-body")
@@ -1823,6 +1939,7 @@ impl App {
             .auto_shrink([false, true])
             .show(ui, |ui| stop_body(ui, plan, keep_running));
         ui.add_space(6.0);
+        let held = !plan.edit_only && plan.restart && plan.mod_hold.is_some();
         actions(ui, |ui| {
             let action = if plan.edit_only {
                 "Save"
@@ -1831,11 +1948,42 @@ impl App {
             } else {
                 "Stop"
             };
-            if primary(ui, action).clicked() {
-                close = true;
-                self.save_stop_choices(plan);
-                if !plan.edit_only {
-                    self.run_stop(plan);
+            let go = ui
+                .add_enabled(!held, styled(action, Look::Primary))
+                .on_disabled_hover_text("Restore active mods or stop the server first to review a single start");
+            if go.clicked() {
+                let mut blocked = false;
+                if !plan.edit_only && plan.restart {
+                    if let Some(index) = plan.target {
+                        if let Some(server) = self.engine.server(index) {
+                            let current_hold = self.engine.mod_start_hold(&server);
+                            let current_findings = self.engine.mod_launch_warnings(&server);
+                            let current_revision = self.engine.mod_review_revision(&server);
+                            if current_hold.is_some() {
+                                plan.mod_hold = current_hold;
+                                plan.mod_findings = current_findings;
+                                plan.mod_revision = current_revision;
+                                plan.mod_notice =
+                                    Some("Restart held: restore active mods or stop the server first to review a single start.".into());
+                                blocked = true;
+                            } else if !current_findings.is_empty()
+                                && (current_findings != plan.mod_findings || current_revision != plan.mod_revision)
+                            {
+                                plan.mod_findings = current_findings;
+                                plan.mod_revision = current_revision;
+                                plan.mod_notice =
+                                    Some("Mod warnings changed while this window was open. Review them before restarting.".into());
+                                blocked = true;
+                            }
+                        }
+                    }
+                }
+                if !blocked {
+                    close = true;
+                    self.save_stop_choices(plan);
+                    if !plan.edit_only {
+                        self.run_stop(plan);
+                    }
                 }
             }
             close |= ui.button("Cancel").clicked();
@@ -2052,7 +2200,13 @@ impl App {
         close
     }
 
-    fn confirm_preset_dialog(&mut self, ui: &mut egui::Ui, index: &usize, which: &usize) -> bool {
+    fn confirm_preset_dialog(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: &usize,
+        which: &usize,
+        review: &mut super::game_settings::PresetReview,
+    ) -> bool {
         dialog_title(
             ui,
             format!(
@@ -2062,12 +2216,12 @@ impl App {
             ),
         );
         ui.label(RichText::new(super::game_settings::preset_help(*which)).color(MUTED));
-        ui.label("This replaces the rates it covers, whatever they are now, and can't be undone.");
+        review.show(ui);
         confirm(
             ui,
-            |ui| danger(ui, "Use these rates"),
+            |ui| ui.add_enabled(!review.empty(), styled("Use these rates", Look::Primary)),
             || {
-                self.apply_preset(*index, *which);
+                self.apply_reviewed_preset(*index, *which, review);
             },
         )
     }
@@ -2657,14 +2811,14 @@ impl App {
 
     fn remove_api_dialog(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
         let Dialog::RemoveApi(index, server) = dialog else { return false };
-        dialog_title(ui, "Remove the server API?");
+        dialog_title(ui, "Remove ArkAPI?");
         let others = install_sharers(&self.engine.config(), *index);
         let others = if others.is_empty() {
             String::new()
         } else {
             format!(": {}, too", others.join(", "))
         };
-        ui.label(format!("This deletes all plugins and their settings from {}'s install. It disables the Server API for every server that uses this install{others}. Plugin settings and data are backed up first.", server.name));
+        ui.label(format!("This deletes all plugins and their settings from {}'s install. It disables ArkAPI for every server that uses this install{others}. Plugin settings and data are backed up first.", server.name));
         ui.colored_label(WARN, crate::backup::PLUGIN_RECOVERY_WARNING);
         confirm(
             ui,
@@ -4334,6 +4488,233 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+
+    fn mod_warning_dialog(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, dialog: &mut Dialog) -> bool {
+        let Dialog::ModWarning {
+            index,
+            endpoint,
+            findings,
+            revision,
+            hold_empty_mods,
+            backup_age,
+            backup_age_rx,
+            backing_up,
+            problem,
+        } = dialog
+        else {
+            return false;
+        };
+        let index = *index;
+        let server_name = name(&self.engine, index);
+
+        match backup_age_rx.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(text)) => {
+                *backup_age = Some(text);
+                *backup_age_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                *backup_age_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(no_faster(std::time::Duration::from_millis(150)));
+            }
+            None => {}
+        }
+
+        match backing_up.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(true)) => {
+                *backing_up = None;
+                let Some(current) = self.engine.server(index).filter(|server| server.endpoint == *endpoint) else {
+                    self.engine
+                        .toast_only_with(crate::notices::Tone::Bad, "That server is gone. Nothing was started.");
+                    return true;
+                };
+                *backup_age_rx = Some(read_backup_age(&current));
+                if let Some(rev) = revision.clone() {
+                    match self.engine.validate_mod_review_start(index, endpoint, &rev) {
+                        Ok(()) => {
+                            self.engine.start_mod_reviewed_in_background(index, endpoint.clone(), rev);
+                            if self.engine.config().show_console_on_start {
+                                self.open_server_at(index, Some((Page::Console, 0)));
+                            }
+                            return true;
+                        }
+                        Err(why) => {
+                            *findings = self.engine.mod_launch_warnings(&current);
+                            *revision = self.engine.mod_review_revision(&current);
+                            *hold_empty_mods = current.hold_empty_mods;
+                            *problem = Some(format!("Backup finished, but the server was not started: {why}"));
+                        }
+                    }
+                } else {
+                    *findings = self.engine.mod_launch_warnings(&current);
+                    *revision = self.engine.mod_review_revision(&current);
+                    *hold_empty_mods = current.hold_empty_mods;
+                    *problem = Some("Backup finished, but single-start approval is unavailable for this server.".into());
+                }
+            }
+            Some(Ok(false) | Err(mpsc::TryRecvError::Disconnected)) => {
+                *backing_up = None;
+                if let Some(current) = self.engine.server(index).filter(|server| server.endpoint == *endpoint) {
+                    *backup_age_rx = Some(read_backup_age(&current));
+                }
+                *problem =
+                    Some("Backup failed or was incomplete, so the server was not started. Check the console and Backups first.".into());
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(no_faster(std::time::Duration::from_millis(100)));
+            }
+            None => {}
+        }
+
+        dialog_title(ui, format!("Review mods before starting {server_name}"));
+        let has_problem = findings.iter().any(|finding| finding.severity == "problem");
+        let mode_note = if *hold_empty_mods && has_problem {
+            "The opt-in empty-list hold is on for this server. Automatic and unreviewed starts stay blocked; approval covers only this one unchanged launch."
+        } else if *hold_empty_mods {
+            "Review these mod changes before launching. One approval covers only this one unchanged launch."
+        } else {
+            "Warning mode is active (default). Automatic starts warn and continue; turn on the empty-list hold in Mods to block empty-list starts. One approval covers only this one unchanged launch."
+        };
+        ui.label(RichText::new(mode_note).color(MUTED));
+        ui.add_space(4.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("mod-warning-findings")
+            .max_height(180.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if findings.is_empty() {
+                    ui.label(RichText::new("No mod warnings remain for the current settings.").color(MUTED));
+                } else {
+                    for finding in findings.iter().take(40) {
+                        let (tag, colour) = match finding.severity {
+                            "problem" => ("Hold", BAD),
+                            "warning" => ("Warning", WARN),
+                            _ => ("Note", MUTED),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, tag, colour);
+                            ui.label(&finding.message);
+                        });
+                    }
+                    if findings.len() > 40 {
+                        ui.label(
+                            RichText::new(format!("and {} more findings", findings.len() - 40))
+                                .small()
+                                .color(MUTED),
+                        );
+                    }
+                }
+            });
+
+        ui.add_space(4.0);
+        match backup_age.as_deref() {
+            Some(text) => {
+                ui.label(RichText::new(text).color(MUTED));
+            }
+            None if backup_age_rx.is_some() => {
+                busy_line(ui, RichText::new("Checking latest world backup...").color(MUTED));
+            }
+            None => {}
+        }
+
+        if backing_up.is_some() {
+            busy_line(ui, "Backing up before starting... Closing this window cancels the pending launch.");
+        }
+        if let Some(why) = problem.as_deref() {
+            banner(ui, BAD, why, None);
+        }
+
+        let server_stopped = self.engine.state_of(index) == Some(State::Stopped);
+        let busy_backup = backing_up.is_some();
+        let disabled_reason = if busy_backup {
+            Some("Waiting for the backup to finish")
+        } else if !server_stopped {
+            Some("Stop this server first before approving a single start")
+        } else if revision.is_none() {
+            Some("Single-start approval is unavailable until active mods or the server folder are restored")
+        } else {
+            None
+        };
+        let can_proceed = disabled_reason.is_none();
+
+        ui.add_space(6.0);
+        let mut close = false;
+        actions(ui, |ui| {
+            if danger_if(ui, can_proceed, "Continue once")
+                .on_disabled_hover_text(disabled_reason.unwrap_or_default())
+                .clicked()
+            {
+                if let Some(current) = self.engine.server(index).filter(|server| server.endpoint == *endpoint) {
+                    if let Some(rev) = revision.clone() {
+                        match self.engine.validate_mod_review_start(index, endpoint, &rev) {
+                            Ok(()) => {
+                                self.engine.start_mod_reviewed_in_background(index, endpoint.clone(), rev);
+                                if self.engine.config().show_console_on_start {
+                                    self.open_server_at(index, Some((Page::Console, 0)));
+                                }
+                                close = true;
+                            }
+                            Err(why) => {
+                                *findings = self.engine.mod_launch_warnings(&current);
+                                *revision = self.engine.mod_review_revision(&current);
+                                *hold_empty_mods = current.hold_empty_mods;
+                                *problem = Some(why);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ui
+                .add_enabled(can_proceed, styled("Back up first", Look::Primary))
+                .on_hover_text("Creates a full backup first, then revalidates and starts once if unchanged")
+                .on_disabled_hover_text(disabled_reason.unwrap_or_default())
+                .clicked()
+            {
+                if let Some(current) = self.engine.server(index).filter(|server| server.endpoint == *endpoint) {
+                    if let Some(rev) = revision.clone() {
+                        match self.engine.validate_mod_review_start(index, endpoint, &rev) {
+                            Ok(()) => {
+                                let (tx, rx) = mpsc::channel();
+                                match self.engine.backup_as_at(
+                                    index,
+                                    Some(endpoint),
+                                    crate::engine::BackupKind::Full,
+                                    chrono::Local::now(),
+                                    Some(tx),
+                                ) {
+                                    Ok(_) => {
+                                        *problem = None;
+                                        *backing_up = Some(rx);
+                                        ctx.request_repaint();
+                                    }
+                                    Err(why) => {
+                                        *problem = Some(format!("Backup could not start, so the server was not started: {why}"));
+                                    }
+                                }
+                            }
+                            Err(why) => {
+                                *findings = self.engine.mod_launch_warnings(&current);
+                                *revision = self.engine.mod_review_revision(&current);
+                                *hold_empty_mods = current.hold_empty_mods;
+                                *problem = Some(why);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ui.button("Review mods").clicked() {
+                self.open_server_at(index, Some((Page::Mods, 0)));
+                close = true;
+            }
+
+            close |= ui.button("Cancel").clicked();
+        });
+        close
+    }
 }
 
 /// Only the name is copied out, as pop-ups are drawn on every frame.
@@ -4388,7 +4769,11 @@ mod tests {
                 id: 1,
                 name: "Mod".into(),
             },
-            Dialog::ConfirmPreset { index: 1, which: 0 },
+            Dialog::ConfirmPreset {
+                index: 1,
+                which: 0,
+                review: Default::default(),
+            },
             Dialog::restore(1, &endpoint, Path::new("none.zip")),
             Dialog::Wipe(1),
         ];
@@ -6062,7 +6447,9 @@ mod tests {
 #[cfg(test)]
 mod pick_tests {
     use super::*;
+    use crate::paths::own_dir;
     use crate::ui::tests::{click_named, dialog_frames, test_app, TALL};
+    use std::fs;
 
     #[test]
     fn a_typed_path_is_read_as_people_write_it() {
@@ -6367,5 +6754,217 @@ mod pick_tests {
             "notice must persist on next frame: {}",
             frame2.text
         );
+    }
+
+    #[test]
+    fn mod_warning_review_mods_opens_mods_page_and_cancel_does_nothing() {
+        let ctx = egui::Context::default();
+        let dir = own_dir("mod-warning-review-mods");
+        let folder = dir.0.join("srv");
+        fs::create_dir_all(&folder).unwrap();
+        let mut app = test_app(&ctx);
+        app.screenshot = None;
+        app.engine.config().servers[0].folder = folder.display().to_string();
+        let server = app.engine.server(0).unwrap();
+        app.engine.seed_modded_ready_run(&server);
+        let findings = app.engine.mod_launch_warnings(&server);
+        let revision = app.engine.mod_review_revision(&server);
+        app.dialog = Some(Dialog::mod_warning(0, &server, findings, revision));
+
+        let shown = dialog_frames(&ctx, &mut app);
+        assert!(shown.text.contains("Review mods before starting The Island PvE"), "{}", shown.text);
+        for action in ["Review mods", "Back up first", "Continue once", "Cancel"] {
+            assert!(shown.named(action).is_some_and(|node| !node.2), "missing action {action}");
+        }
+
+        click_named(&ctx, TALL, "Review mods", &mut |ui| app.show_dialog(ui.ctx()));
+        assert!(app.dialog.is_none());
+        assert!(app.view == View::Server(0));
+        assert!(app.page == Page::Mods);
+        assert_eq!(app.engine.state_of(0), Some(State::Stopped));
+        assert!(crate::engine::lock(&app.engine.toasts).is_empty());
+    }
+
+    #[test]
+    fn mod_warning_back_up_first_requires_success_and_revalidates_before_launch() {
+        let ctx = egui::Context::default();
+        let dir = own_dir("mod-warning-backup-gate");
+        let folder = dir.0.join("srv");
+        fs::create_dir_all(&folder).unwrap();
+        let mut app = test_app(&ctx);
+        app.screenshot = None;
+        app.engine.config().servers[0].folder = folder.display().to_string();
+        let server = app.engine.server(0).unwrap();
+        app.engine.seed_modded_ready_run(&server);
+
+        // 1. Backup failure (no saves on disk): must stay open and never launch.
+        let findings = app.engine.mod_launch_warnings(&server);
+        let revision = app.engine.mod_review_revision(&server);
+        app.dialog = Some(Dialog::mod_warning(0, &server, findings.clone(), revision.clone()));
+        dialog_frames(&ctx, &mut app);
+        click_named(&ctx, TALL, "Back up first", &mut |ui| app.show_dialog(ui.ctx()));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut text = String::new();
+        while std::time::Instant::now() < end {
+            text = dialog_frames(&ctx, &mut app).text;
+            if text.contains("Backup failed or was incomplete") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(text.contains("Backup failed or was incomplete"), "{text}");
+        assert!(app.dialog.is_some());
+        assert!(crate::engine::lock(&app.engine.toasts).is_empty());
+
+        // 2. Backup succeeds, but mods changed mid-backup: revalidation refuses launch and refreshes warnings.
+        let (tx, rx) = mpsc::channel();
+        app.dialog = Some(Dialog::ModWarning {
+            index: 0,
+            endpoint: server.endpoint.clone(),
+            findings: findings.clone(),
+            revision: revision.clone(),
+            hold_empty_mods: false,
+            backup_age: Some("No world backup found yet.".into()),
+            backup_age_rx: None,
+            backing_up: Some(rx),
+            problem: None,
+        });
+        app.engine.config().servers[0].mods = vec![99];
+        tx.send(true).unwrap();
+        let after_drift = dialog_frames(&ctx, &mut app);
+        assert!(
+            after_drift.text.contains("Backup finished, but the server was not started"),
+            "{}",
+            after_drift.text
+        );
+        assert!(after_drift.text.contains("changed"), "{}", after_drift.text);
+        assert!(app.dialog.is_some());
+        assert!(crate::engine::lock(&app.engine.toasts).is_empty());
+
+        // 3. Real full backup succeeds on unchanged server: creates archive, revalidates and starts once.
+        app.engine.config().servers[0].mods.clear();
+        let server = app.engine.server(0).unwrap();
+        let saves = server.saves_dir();
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join(format!("{}.ark", server.map)), b"world-save").unwrap();
+        let fresh_findings = app.engine.mod_launch_warnings(&server);
+        let fresh_revision = app.engine.mod_review_revision(&server);
+        app.dialog = Some(Dialog::mod_warning(0, &server, fresh_findings, fresh_revision));
+        dialog_frames(&ctx, &mut app);
+        click_named(&ctx, TALL, "Back up first", &mut |ui| app.show_dialog(ui.ctx()));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < end {
+            dialog_frames(&ctx, &mut app);
+            let launched = app.dialog.is_none()
+                && crate::engine::lock(&app.engine.toasts)
+                    .iter()
+                    .any(|t| t.text.contains("isn't installed yet"));
+            if launched {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.dialog.is_none(),
+            "dialog should close after successful backup and launch handoff"
+        );
+        assert!(!backup::list(&server.backups_dir()).is_empty(), "backup archive should be created");
+        assert!(
+            crate::engine::lock(&app.engine.toasts)
+                .iter()
+                .any(|t| t.text.contains("isn't installed yet")),
+            "start should be attempted after backup success and revalidation"
+        );
+    }
+
+    #[test]
+    fn mod_warning_continue_once_rejects_stale_revision_and_disables_unavailable_hold() {
+        let ctx = egui::Context::default();
+        let dir = own_dir("mod-warning-stale-and-hold");
+        let folder = dir.0.join("srv");
+        fs::create_dir_all(&folder).unwrap();
+        let mut app = test_app(&ctx);
+        app.screenshot = None;
+        app.engine.config().servers[0].folder = folder.display().to_string();
+        let server = app.engine.server(0).unwrap();
+        app.engine.seed_modded_ready_run(&server);
+        let findings = app.engine.mod_launch_warnings(&server);
+        let revision = app.engine.mod_review_revision(&server);
+        app.dialog = Some(Dialog::mod_warning(0, &server, findings, revision));
+        dialog_frames(&ctx, &mut app);
+
+        // Mutate mods before pressing Continue once: rejected inline without closing or starting.
+        app.engine.config().servers[0].mods = vec![42];
+        click_named(&ctx, TALL, "Continue once", &mut |ui| app.show_dialog(ui.ctx()));
+        let stale = dialog_frames(&ctx, &mut app);
+        assert!(stale.text.contains("changed"), "{}", stale.text);
+        assert!(app.dialog.is_some());
+        assert!(crate::engine::lock(&app.engine.toasts).is_empty());
+
+        // Under opt-in hold with a replaced install folder, single-start approval is unavailable.
+        app.engine.config().servers[0].mods.clear();
+        app.engine.config().servers[0].hold_empty_mods = true;
+        fs::rename(&folder, dir.0.join("old")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let held_server = app.engine.server(0).unwrap();
+        let held_findings = app.engine.mod_launch_warnings(&held_server);
+        let held_revision = app.engine.mod_review_revision(&held_server);
+        assert!(held_revision.is_none());
+        app.dialog = Some(Dialog::mod_warning(0, &held_server, held_findings, held_revision));
+        let drawn = dialog_frames(&ctx, &mut app);
+        assert!(
+            drawn.named("Continue once").is_some_and(|node| node.2),
+            "Continue once must be disabled"
+        );
+        assert!(
+            drawn.named("Back up first").is_some_and(|node| node.2),
+            "Back up first must be disabled"
+        );
+        assert!(
+            drawn.named("Review mods").is_some_and(|node| !node.2),
+            "Review mods must stay enabled"
+        );
+        assert!(drawn.named("Cancel").is_some_and(|node| !node.2), "Cancel must stay enabled");
+    }
+
+    #[test]
+    fn stop_dialog_rechecks_mod_warnings_and_blocks_held_restart() {
+        let ctx = egui::Context::default();
+        let dir = own_dir("stop-dialog-mod-recheck");
+        let folder = dir.0.join("srv");
+        fs::create_dir_all(&folder).unwrap();
+        let mut app = test_app(&ctx);
+        app.screenshot = None;
+        app.engine.config().servers[0].folder = folder.display().to_string();
+        app.engine.config().servers[0].mods = vec![18];
+        app.engine.live()[0].state = State::Running;
+        let server = app.engine.server(0).unwrap();
+        app.engine.seed_modded_ready_run(&server);
+
+        // Open Restart dialog while mods still match (safe); then clear mods before clicking Restart.
+        app.dialog = Some(Dialog::stop(Some(0), true));
+        let clean = dialog_frames(&ctx, &mut app);
+        assert!(!clean.text.contains("Mod warnings for the next launch"), "{}", clean.text);
+        app.engine.config().servers[0].mods.clear();
+        click_named(&ctx, TALL, "Restart", &mut |ui| app.show_dialog(ui.ctx()));
+        let rechecked = dialog_frames(&ctx, &mut app);
+        assert!(
+            rechecked.text.contains("Mod warnings changed while this window was open"),
+            "{}",
+            rechecked.text
+        );
+        assert!(app.dialog.is_some());
+        assert_eq!(app.engine.state_of(0), Some(State::Running));
+
+        // With opt-in empty-list hold enabled, Restart is disabled and server stays running.
+        app.engine.config().servers[0].hold_empty_mods = true;
+        app.dialog = Some(Dialog::stop(Some(0), true));
+        let held = dialog_frames(&ctx, &mut app);
+        assert!(
+            held.named("Restart").is_some_and(|node| node.2),
+            "Restart must be disabled while held"
+        );
+        assert!(held.named("Review mods").is_some_and(|node| !node.2), "Review mods must be offered");
+        assert_eq!(app.engine.state_of(0), Some(State::Running));
     }
 }

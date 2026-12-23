@@ -88,7 +88,7 @@ impl App {
                             use super::Page;
                             for (label, page) in [
                                 ("Console", Page::Console), ("Launch options", Page::Launch), ("Mods", Page::Mods),
-                                ("Game settings", Page::GameSettings), ("Server API", Page::ServerApi),
+                                ("Game settings", Page::GameSettings), ("Server plugins", Page::ServerApi),
                                 ("Updates", Page::Updates), ("Backups", Page::Backups),
                             ] {
                                 if ui.link(label).clicked() {

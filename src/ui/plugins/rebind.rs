@@ -14,6 +14,7 @@ impl Manager {
             self.rebind = Recovery::default();
             return;
         }
+        const STOP: &str = "Stop every server in this folder first.";
         let recovery = &mut self.rebind;
         if let Some(result) = recovery.pending.as_ref().and_then(poll) {
             recovery.pending = None;
@@ -23,13 +24,13 @@ impl Manager {
             }
         }
         ui.separator();
-        ui.strong("Moved or restored this installation?");
-        ui.label("Stop all profiles. Use the original Windows account and a complete backup with its private permissions intact.");
+        ui.strong("Did you move or restore this server?");
+        ui.label("The Hub can reconnect to its plugin records. First stop every server in this folder. Use the same Windows account as before, and a complete backup with its file permissions intact.");
         let root = self.root.clone();
         let profile = self.profile.clone();
         ui.monospace(root.display().to_string());
         if recovery.pending.is_some() {
-            ui.label("Verifying the restored installation…");
+            ui.label("Checking this folder…");
             return;
         }
         if !recovery.error.is_empty() {
@@ -43,14 +44,14 @@ impl Manager {
             recovery.plan = None;
         }
         if let Some((_, plan)) = &recovery.plan {
-            ui.label("Only the folder identity and history in the manifest will change. Verify these profiles and DLL hashes against your trusted backup.");
+            ui.label("Your plugin files stay as they are. Check that these servers and plugin fingerprints match your backup.");
             for (_, name, _) in &plan.profiles {
                 ui.label(name);
             }
             for plugin in &plan.plugins {
                 ui.monospace(plugin);
             }
-            if ui.button("Cancel review").clicked() {
+            if ui.button("Cancel").clicked() {
                 recovery.plan = None;
                 return;
             }
@@ -58,20 +59,24 @@ impl Manager {
                 ui,
                 "reconnect-restored-store",
                 allowed,
-                "Reconnect plugin store",
-                "Confirm reconnect",
-                "",
+                "Reconnect plugins",
+                "Yes, reconnect them",
+                STOP,
             ) {
                 let (_, plan) = recovery.plan.take().unwrap();
                 self.writing = true;
-                self.start(ui.ctx(), "Reconnecting restored plugin store…", move || {
+                self.start(ui.ctx(), "Reconnecting plugins…", move || {
                     engine.rebind_plugin_store(index, &profile, &root, Some(&plan))?;
                     Ok(Outcome::Applied(
-                        "Reconnected the restored plugin store. Review the library before starting.".into(),
+                        "Plugins reconnected. Check the list before you start a server.".into(),
                     ))
                 });
             }
-        } else if ui.add_enabled(allowed, egui::Button::new("Review restored plugin store")).clicked() {
+        } else if ui
+            .add_enabled(allowed, egui::Button::new("Check this folder"))
+            .on_disabled_hover_text(STOP)
+            .clicked()
+        {
             recovery.error.clear();
             recovery.pending = Some(worker(ui.ctx(), move || engine.rebind_plugin_store(index, &profile, &root, None)));
         }

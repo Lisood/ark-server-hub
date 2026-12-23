@@ -455,22 +455,48 @@ impl HostApi<'_> {
                 files
             });
             let ready = engine.last_ready_mods(&server);
-            let mut notes = Vec::new();
-            if engine.empty_mod_risk(&server) {
-                notes.push(if server.hold_empty_mods {
-                    "The host will hold the start because all active mods disappeared.".to_owned()
+            use crate::engine::ModFinding;
+            let mut findings = engine.proposed_mod_findings(&server, &next, files.as_ref());
+            let empty = findings.first().is_some_and(|f| f.code == "empty");
+            if empty {
+                findings[0] = if server.hold_empty_mods {
+                    ModFinding::new(
+                        "empty",
+                        "problem",
+                        "The host will hold the start because all active mods disappeared.",
+                    )
                 } else {
-                    "All active mods disappeared. This server warns and continues.".to_owned()
-                });
+                    ModFinding::new("empty", "warning", "All active mods disappeared. This server warns and continues.")
+                };
             }
             match &ready {
-                None => notes.push("No successful start recorded for this map yet.".into()),
-                Some(previous) if previous != &next => notes.push("The proposed mod list differs from the last successful start.".into()),
-                Some(_) => notes.push("Mod order and flags match the last successful start.".into()),
+                None => findings.push(ModFinding::new(
+                    "noBaseline",
+                    "note",
+                    "No successful start recorded for this map yet.",
+                )),
+                Some(previous) if previous == &next => findings.push(ModFinding::new(
+                    "unchanged",
+                    "note",
+                    "Mod order and flags match the last successful start.",
+                )),
+                Some(_) => {}
             }
             if !next.is_empty() {
                 let known = files.as_ref().map_or(0, |f| f.len());
-                notes.push(format!("Installed file IDs available for {known} of {} mods.", next.len()));
+                findings.push(ModFinding::new(
+                    "installed",
+                    "note",
+                    format!("Installed file IDs available for {known} of {} mods.", next.len()),
+                ));
+            }
+            if findings.len() > 250 {
+                findings.truncate(250);
+                findings.push(ModFinding::new(
+                    "limited",
+                    "warning",
+                    "More findings omitted. Review these mods on the host.",
+                ));
             }
             if kind == "mod-requirements" {
                 let ids: Vec<_> = files.iter().flat_map(|f| f.values().copied()).collect();
@@ -491,29 +517,48 @@ impl HostApi<'_> {
                     };
                     checked += 1;
                     for edge in edges.iter().filter(|e| e.mod_id != m.id) {
-                        if notes.len() >= 250 {
-                            notes.push("More findings omitted. Review these mods on the host.".into());
+                        if findings.len() >= 250 {
+                            if findings.len() == 250 {
+                                findings.push(ModFinding::new(
+                                    "limited",
+                                    "warning",
+                                    "More findings omitted. Review these mods on the host.",
+                                ));
+                            }
                             break 'mods;
                         }
                         match (edge.kind, active.contains(&edge.mod_id)) {
-                            (3, false) => notes.push(format!("Mod {} requires missing mod {}.", m.id, edge.mod_id)),
-                            (5, true) => notes.push(format!("Mod {} conflicts with mod {}.", m.id, edge.mod_id)),
+                            (3, false) => findings.push(ModFinding::new(
+                                "missing",
+                                "problem",
+                                format!("Mod {} requires missing mod {}.", m.id, edge.mod_id),
+                            )),
+                            (5, true) => findings.push(ModFinding::new(
+                                "conflict",
+                                "problem",
+                                format!("Mod {} conflicts with mod {}.", m.id, edge.mod_id),
+                            )),
                             _ => {}
                         }
                     }
                 }
-                notes.push(format!(
-                    "CurseForge requirements checked for {checked} mods. Unknown for {}.",
-                    next.len() - checked
+                findings.push(ModFinding::new(
+                    "coverage",
+                    "note",
+                    format!(
+                        "CurseForge requirements checked for {checked} mods. Unknown for {}.",
+                        next.len() - checked
+                    ),
                 ));
             }
+            let notes = findings.iter().map(|f| &f.message).collect::<Vec<_>>();
             recheck()?;
             return Ok((
                 OK,
                 json!({
-                    "profileId": id, "notes": notes, "nextMods": next,
+                    "profileId": id, "notes": notes, "findings": findings, "nextMods": next,
                     "readyMods": ready, "installedFiles": files,
-                    "emptyModRisk": engine.empty_mod_risk(&server), "holdEmptyMods": server.hold_empty_mods,
+                    "emptyModRisk": empty, "holdEmptyMods": server.hold_empty_mods,
                 }),
             ));
         }
@@ -551,18 +596,24 @@ impl HostApi<'_> {
     }
 
     /// Contract: `GET /api/host/1/profiles/{id}/players/history`, operation `playerHistory`, read set. The
-    /// players this server has seen, newest first, as the Players page's history: `{players: [{id, name, profile,
-    /// firstSeen, lastSeen, sessions}]}`, times in UTC (`YYYY-MM-DDTHH:MM:SSZ`) or null when unreadable.
+    /// players this server has seen, newest first, as the Players page's history: `{profileId, map,
+    /// runningMap, clusterId, players: [{id, name, profile, firstSeen, lastSeen, sessions}]}`, times in
+    /// UTC (`YYYY-MM-DDTHH:MM:SSZ`) or null when unreadable.
     pub(super) fn player_history(&self, engine: &Engine, id: &str, caller: &Caller) -> Result<(u16, Value)> {
         let id = crate::web::decoded(id);
-        let history = {
+        let (history, map, running_map, cluster_id) = {
             let config = engine.config();
-            config
+            let live = engine.live();
+            let (index, server) = config
                 .servers
                 .iter()
-                .find(|s| !id.is_empty() && s.endpoint == id && (!caller.tool_controls || crate::ipc::visible(s)))
-                .map(|s| s.history.clone())
-                .ok_or_else(profiles::no_server)?
+                .enumerate()
+                .find(|(_, s)| !id.is_empty() && s.endpoint == id && (!caller.tool_controls || crate::ipc::visible(s)))
+                .ok_or_else(profiles::no_server)?;
+            let clean = crate::ipc::Redactor::with_live_secrets(config.secret_values(), &live);
+            let (running_map, cluster_id) = super::active_search_membership(server, live.get(index), &clean);
+            let map = running_map.clone().unwrap_or_else(|| clean.text(server.map.trim(), 256));
+            (server.history.clone(), map, running_map, cluster_id)
         };
         let players: Vec<Value> = history
             .iter()
@@ -577,7 +628,16 @@ impl HostApi<'_> {
                 })
             })
             .collect();
-        Ok((OK, json!({"profileId": id, "players": players})))
+        Ok((
+            OK,
+            json!({
+                "profileId": id,
+                "map": map,
+                "runningMap": running_map,
+                "clusterId": cluster_id,
+                "players": players,
+            }),
+        ))
     }
 
     /// Contract: `GET /api/host/1/profiles/{id}/server-api`, operation `serverApi`, read set. `{profileId, name,
@@ -636,7 +696,7 @@ impl HostApi<'_> {
         let (server, state, players) = profiles::snapshot(engine, id)?;
         let installed = server.win64().join("AsaApiLoader.exe").is_file();
         if !installed {
-            return Err(error(ErrorCode::OperationRefused, "The Server API is not installed on this server"));
+            return Err(error(ErrorCode::OperationRefused, "ArkAPI is not installed on this server"));
         }
         if state != State::Stopped {
             return Err(error(ErrorCode::OperationRefused, "Stop the server first"));
@@ -671,7 +731,7 @@ impl HostApi<'_> {
             canonical_digest(&json!([server.folder, server.api_version, installed, sharing])),
         );
         let mut warnings = vec![format!(
-            "The Server API is removed from {}, and launching with it is switched off for every profile on this install",
+            "ArkAPI is removed from {}, and launching with it is switched off for every profile on this install",
             server.folder
         )];
         warnings.push("Plugin settings and data are backed up first. If the backup fails, nothing is removed.".into());
@@ -712,11 +772,7 @@ impl HostApi<'_> {
                 .server_api_remove_snapshot(engine, &id)
                 .map_err(|why| error(ErrorCode::PlanStale, why.message))?;
             if targets != preview.targets || revisions != preview.revisions {
-                return Err(error(
-                    ErrorCode::PlanStale,
-                    "The server, its install or its Server API changed since preview",
-                )
-                .into());
+                return Err(error(ErrorCode::PlanStale, "The server, its install or its ArkAPI changed since preview").into());
             }
             let (_, name) = profiles::find(engine, &id)?;
             event.operation = "server_api_remove".into();
@@ -737,3 +793,141 @@ impl HostApi<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod player_history_tests {
+    use super::super::{Authentication, HostApi};
+    use crate::{
+        config::{Config, HistoryEntry, Server},
+        engine::{Engine, RunFiles, State},
+        host::{TestClock, TestRandom},
+        launch::Effective,
+        paths::own_dir,
+    };
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    const AUTH: &str = "Bearer synthetic-history-membership";
+
+    fn with_api(servers: Vec<Server>, test: impl FnOnce(&HostApi<'_>, &Arc<Engine>)) {
+        let dir = own_dir("host-admin-player-history");
+        let clock = Arc::new(TestClock::new(15_000));
+        let random = TestRandom::new(73);
+        let api = HostApi::open_with_key(&dir, "history-host".into(), b"history-key", &clock, &random, 4).unwrap();
+        let engine = Engine::new(
+            Config {
+                servers,
+                no_save: true,
+                ..Config::default()
+            },
+            false,
+        );
+        test(&api, &engine);
+    }
+
+    #[test]
+    fn player_history_includes_active_map_and_cluster_obeys_visibility_and_redacts_secrets() {
+        let running = Server {
+            name: "Island".into(),
+            endpoint: "island".into(),
+            map: "TheIsland_WP".into(),
+            cluster_id: "next-beta".into(),
+            rcon_password: "VerySecretPassword99".into(),
+            extra_args: "-ClusterID=extra-fallback ?ServerAdminPassword=VerySecretPassword99".into(),
+            tool_access: crate::config::WATCH_ONLY,
+            history: Arc::new(vec![HistoryEntry {
+                name: "Rex".into(),
+                profile: "Bob".into(),
+                id: "000e11a3b2c4d5e6f708192a3b4c5d6e".into(),
+                first_seen: "2026-11-20 10:00".into(),
+                last_seen: "2026-11-24 12:00".into(),
+                sessions: 2,
+            }]),
+            ..Server::default()
+        };
+        let hidden = Server {
+            name: "Hidden".into(),
+            endpoint: "hidden".into(),
+            map: "Aberration_WP".into(),
+            cluster_id: "private-cluster".into(),
+            tool_access: 0,
+            ..Server::default()
+        };
+        with_api(vec![running.clone(), hidden], |api, engine| {
+            // Running with verified recovery_run reports active map & cluster rather than next-start config.
+            {
+                let mut live = engine.live();
+                live[0].state = State::Running;
+                live[0].recovery_run = RunFiles::capture(&running, "Ragnarok_WP?listen -clusterID=live-alpha");
+            }
+            let (status, body) = api.dispatch_authenticated(
+                engine,
+                "GET",
+                "/api/host/1/profiles/island/players/history",
+                "",
+                Authentication::Legacy(AUTH),
+                None,
+            );
+            assert_eq!(status, "200 OK");
+            assert_eq!(body["map"], "Ragnarok_WP");
+            assert_eq!(body["runningMap"], "Ragnarok_WP");
+            assert_eq!(body["clusterId"], "live-alpha");
+            assert!(!body.to_string().contains("VerySecretPassword99"));
+
+            // Running with guessed/unverified binds returns null clusterId and null runningMap.
+            {
+                let mut live = engine.live();
+                live[0].recovery_run = None;
+                live[0].run_binds = Some(Effective {
+                    guessed: true,
+                    cluster_id: "guessed-cluster".into(),
+                    ..Effective::default()
+                });
+            }
+            let (status, guessed) = api.dispatch_authenticated(
+                engine,
+                "GET",
+                "/api/host/1/profiles/island/players/history",
+                "",
+                Authentication::Legacy(AUTH),
+                None,
+            );
+            assert_eq!(status, "200 OK");
+            assert_eq!(guessed["map"], "TheIsland_WP");
+            assert_eq!(guessed["runningMap"], Value::Null);
+            assert_eq!(guessed["clusterId"], Value::Null);
+
+            // Stopped falls back to effective configured launch cluster (respecting extra_args).
+            {
+                let mut live = engine.live();
+                live[0].state = State::Stopped;
+                live[0].run_binds = None;
+            }
+            let (status, stopped) = api.dispatch_authenticated(
+                engine,
+                "GET",
+                "/api/host/1/profiles/island/players/history",
+                "",
+                Authentication::Legacy(AUTH),
+                None,
+            );
+            assert_eq!(status, "200 OK");
+            assert_eq!(stopped["map"], "TheIsland_WP");
+            assert_eq!(stopped["runningMap"], Value::Null);
+            assert_eq!(stopped["clusterId"], "extra-fallback");
+
+            // Hidden profile returns 404 without disclosing clusterId or map.
+            let (status, hidden_body) = api.dispatch_authenticated(
+                engine,
+                "GET",
+                "/api/host/1/profiles/hidden/players/history",
+                "",
+                Authentication::Legacy(AUTH),
+                None,
+            );
+            assert_eq!(status, "404 Not Found");
+            assert!(hidden_body.get("clusterId").is_none());
+            assert!(!hidden_body.to_string().contains("private-cluster"));
+        });
+    }
+}

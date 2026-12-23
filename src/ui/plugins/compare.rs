@@ -1,6 +1,7 @@
 //! Private defaults comparison. Never align list elements by position or match a
 //! shortened display label. A missing baseline must not be interpreted as an empty document.
 use super::document::{Index, Kind};
+use super::editor::private;
 use super::*;
 use std::path::Path;
 
@@ -10,6 +11,7 @@ pub(super) struct Compare {
     report: Option<Result<Report, String>>,
     file: String,
     selected: usize,
+    shown: Option<usize>,
 }
 
 struct Report {
@@ -29,6 +31,7 @@ struct MergePreview {
 struct Row {
     path: String,
     values: [Option<String>; 3],
+    private: bool,
     advice: &'static str,
 }
 
@@ -95,36 +98,36 @@ fn collect<'a>(text: &'a str, json: bool, map: &mut Entries<'a>, column: usize) 
 
 fn advice([old, local, new]: [Value<'_>; 3], baseline: bool, updating: bool) -> &'static str {
     if [old, local, new].into_iter().flatten().any(|(k, _)| k == Kind::Array) {
-        return "Review whole list";
+        return "Check this list";
     }
     if !updating {
         return match (old, local) {
-            (None, _) => "Local only",
-            (_, None) => "Missing locally",
-            (Some((a, _)), Some((b, _))) if a != b => "Type differs",
-            _ => "Local override",
+            (None, _) => "Only in your file",
+            (_, None) => "Missing from your file",
+            (Some((a, _)), Some((b, _))) if a != b => "Different kind of value",
+            _ => "You changed this",
         };
     }
     if !baseline {
-        return "Unknown baseline";
+        return "Check this yourself";
     }
     if new.is_none() {
-        return if old.is_some() { "Removed or renamed" } else { "Local only" };
+        return if old.is_some() { "Removed or renamed" } else { "Only in your file" };
     }
     if old.is_none() && local.is_none() {
-        return "Consider new key";
+        return "New setting";
     }
     if old.zip(new).is_some_and(|(a, b)| a.0 != b.0) || local.zip(new).is_some_and(|(a, b)| a.0 != b.0) {
-        return "Review type change";
+        return "Different kind of value";
     }
     if local == new {
-        "Already matches"
+        "Same as the new default"
     } else if local == old {
-        "Consider new default"
+        "New default"
     } else if old == new {
-        "Keep local change"
+        "You changed this"
     } else {
-        "Changes overlap"
+        "You and the update both changed this"
     }
 }
 
@@ -149,6 +152,11 @@ fn compare(old: Option<&str>, local: &str, new: Option<&str>, json: bool) -> Res
         .into_iter()
         .filter(|(_, [o, l, n])| (baseline && o != l) || (updating && n != l))
         .map(|(path, values)| Row {
+            // A list is one value here, so the names in it aren't checked one by one. An INI line can hold a password too.
+            private: values
+                .iter()
+                .flatten()
+                .any(|(kind, raw)| *kind == Kind::Array || private(&path, raw) || private(raw, "")),
             path,
             advice: advice(values, baseline, updating),
             values: values.map(|v| v.map(|(kind, raw)| if kind == Kind::Object { "Object".into() } else { snippet(raw) })),
@@ -169,6 +177,7 @@ impl Compare {
         let file = file.to_owned();
         let source = package.map(|p| (p.path.clone(), p.package.sha256.clone(), p.download.clone()));
         self.selected = 0;
+        self.shown = None;
         self.file.clone_from(&file);
         self.report = None;
         self.job = Some(worker(ctx, move || {
@@ -212,11 +221,11 @@ impl Compare {
         let preview = match merge {
             Ok(p) => p,
             Err(_) => {
-                ui.colored_label(WARN, "Cannot safely combine these files. Local settings will be kept.");
+                ui.colored_label(WARN, "The Hub can't safely combine these files, so your settings stay as they are.");
                 return;
             }
         };
-        for (title, paths) in [("Safe changes", &preview.applied), ("Kept for manual review", &preview.conflicts)] {
+        for (title, paths) in [("Safe to add", &preview.applied), ("Left for you to check", &preview.conflicts)] {
             if !paths.is_empty() {
                 ui.collapsing(format!("{title} ({})", paths.len()), |ui| {
                     egui::ScrollArea::vertical()
@@ -232,7 +241,13 @@ impl Compare {
         }
         if !preview.applied.is_empty() {
             let mut apply = selected.contains_key(&self.file);
-            if tick(ui, &mut apply, "Apply safe defaults and keep local values for conflicts").changed() {
+            if tick(
+                ui,
+                &mut apply,
+                "Add the new defaults that are safe, and keep my value where both changed",
+            )
+            .changed()
+            {
                 if apply {
                     selected.insert(self.file.clone(), preview.choice.clone());
                 } else {
@@ -249,7 +264,7 @@ impl Compare {
                 self.report = Some(result);
             } else {
                 busy(ui);
-                ui.label("Comparing settings on disk…");
+                ui.label("Comparing settings…");
                 return;
             }
         }
@@ -260,10 +275,10 @@ impl Compare {
             *self = Self::default();
             return;
         }
-        ui.strong(format!("{}   /   Settings on disk", self.file));
+        ui.strong(format!("What differs in {}", self.file));
         ui.colored_label(
             MUTED,
-            "Only differing fields are shown. Drafts are excluded. Lists stay whole and repeated INI keys match by occurrence.",
+            "This compares the saved file, not unsaved edits. Each list is compared as a whole.",
         );
         let Some(result) = &self.report else { return };
         let report = match result {
@@ -274,15 +289,18 @@ impl Compare {
             }
         };
         if !report.baseline {
-            ui.colored_label(WARN, "Original defaults unavailable. Check all differences with the publisher.");
+            ui.colored_label(
+                WARN,
+                "The original defaults are not available, so the Hub can't tell which values you changed. Check them with the publisher.",
+            );
         }
         if report.rows.is_empty() {
-            ui.label("No field differences found.");
+            ui.label("There are no differences.");
             return;
         }
         ui.label(format!(
-            "{} differences. Keep local settings and review suggestions before starting.",
-            report.rows.len()
+            "{}. Your values are kept unless you choose otherwise.",
+            plural(report.rows.len(), "difference")
         ));
         egui::ScrollArea::vertical()
             .id_salt(("settings-compare", &self.file))
@@ -301,12 +319,19 @@ impl Compare {
             });
         let row = &report.rows[self.selected];
         ui.strong(row.path.escape_debug().to_string());
-        for (i, label) in ["Original default", "On disk", "New default"].into_iter().enumerate() {
+        if row.private && self.shown != Some(self.selected) {
+            ui.label("These values may be private.");
+            if ui.button("Show these values").clicked() {
+                self.shown = Some(self.selected);
+            }
+            return;
+        }
+        for (i, label) in ["Original default", "Your file", "New default"].into_iter().enumerate() {
             if (i == 0 && !report.baseline) || (i == 2 && !report.updating) {
                 continue;
             }
             ui.colored_label(MUTED, label);
-            ui.monospace(row.values[i].as_deref().unwrap_or("Absent"));
+            ui.monospace(row.values[i].as_deref().unwrap_or("Not set"));
         }
     }
 }
@@ -324,19 +349,64 @@ mod tests {
         let rows = &report.rows;
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].path, "Root/a/b");
-        assert_eq!(rows[0].advice, "Changes overlap");
+        assert_eq!(rows[0].advice, "You and the update both changed this");
         assert_eq!(rows[0].values[1].as_deref(), Some("11111111111111111111"));
-        assert_eq!(rows[1].advice, "Consider new default");
-        assert_eq!(rows[2].advice, "Review whole list");
+        assert_eq!(rows[1].advice, "New default");
+        assert_eq!(rows[2].advice, "Check this list");
         assert_eq!(rows[3].advice, "Removed or renamed");
-        assert_eq!(rows[4].advice, "Consider new key");
+        assert_eq!(rows[4].advice, "New setting");
+    }
+
+    #[test]
+    fn passwords_stay_hidden_in_a_comparison_until_they_are_shown() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let old = r#"{"Mysql":{"MysqlPass":""},"Users":[]}"#;
+        let live = r#"{"Mysql":{"MysqlPass":"hunter2"},"Users":[{"Password":"swordfish"}]}"#;
+        let mut view = Compare {
+            report: Some(compare(Some(old), live, None, true)),
+            ..Default::default()
+        };
+        let size = egui::vec2(900., 700.);
+        for (row, secret) in ["hunter2", "swordfish"].into_iter().enumerate() {
+            view.selected = row;
+            assert!(!crate::ui::tests::draw_headless(&ctx, size, vec![], &mut |ui| view.draw(ui))
+                .text
+                .contains(secret));
+            crate::ui::tests::click_named(&ctx, size, "Show these values", &mut |ui| view.draw(ui));
+            assert!(crate::ui::tests::draw_headless(&ctx, size, vec![], &mut |ui| view.draw(ui))
+                .text
+                .contains(secret));
+        }
+    }
+
+    #[test]
+    fn reg_1222_a7_a_list_stays_hidden_until_it_is_shown() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let live = r#"{"Users":[{"DbPass":"swordfish"}],"Other":1}"#;
+        let mut view = Compare {
+            report: Some(compare(Some(r#"{"Users":[],"Other":2}"#), live, None, true)),
+            ..Default::default()
+        };
+        let Some(Ok(report)) = &view.report else {
+            panic!("the files compare")
+        };
+        let hidden: Vec<_> = report.rows.iter().map(|r| (r.path.as_str(), r.private)).collect();
+        assert_eq!(hidden, [("Root/Other", false), ("Root/Users", true)]);
+        view.selected = 1;
+        let size = egui::vec2(900., 700.);
+        let said = |view: &mut Compare| crate::ui::tests::draw_headless(&ctx, size, vec![], &mut |ui| view.draw(ui)).text;
+        assert!(!said(&mut view).contains("swordfish"));
+        crate::ui::tests::click_named(&ctx, size, "Show these values", &mut |ui| view.draw(ui));
+        assert!(said(&mut view).contains("swordfish"));
     }
 
     #[test]
     fn repeated_ini_keys_and_unknown_originals_need_review() {
         let report = compare(None, "[A]\nx=1\nx=2", Some("[A]\nx=9\nx=3"), false).unwrap();
         assert_eq!(report.rows.len(), 2);
-        assert!(report.rows.iter().all(|r| r.advice == "Unknown baseline"));
+        assert!(report.rows.iter().all(|r| r.advice == "Check this yourself"));
         assert_eq!(report.rows[1].values[1].as_deref(), Some("2"));
     }
 }

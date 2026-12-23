@@ -3428,12 +3428,18 @@ fn reg_f5_overview_charts_each_servers_own_history_with_ranges_and_words() {
     );
     assert_eq!(w.named("24 hours").toggled, Some(Toggled::False));
     assert!(w.named("30 days").focusable, "ranges are reached by keyboard");
-    assert_eq!(named(&w, "Players over the last 1 hour: Latest 3, peak 3, average 2.5"), 1);
-    assert_eq!(named(&w, "CPU over the last 1 hour: Latest 20.0%, peak 20.0%, average 15.0%"), 1);
+    assert_eq!(named(&w, "Players over the last 1 hour: Latest 3, sampled peak 3, average 2.5"), 1);
+    assert_eq!(
+        named(&w, "CPU over the last 1 hour: Latest 20.0%, sampled peak 20.0%, average 15.0%"),
+        1
+    );
     assert_eq!(named(&w, "Memory over the last 1 hour: Latest 6"), 1);
-    assert!(w.find("Latest 3, peak 3, average 2.5").is_some(), "the same in words on screen");
+    assert!(
+        w.find("Latest 3, sampled peak 3, average 2.5").is_some(),
+        "the same in words on screen"
+    );
 
-    let chart = w.named("Players over the last 1 hour: Latest 3, peak 3, average 2.5");
+    let chart = w.named("Players over the last 1 hour: Latest 3, sampled peak 3, average 2.5");
     assert_eq!(chart.role, Role::Image, "each chart is a picture with its place on screen");
     // Near its left edge.
     let at = chart.rect.left_center() + Vec2::new(80.0, 0.0);

@@ -1,5 +1,7 @@
 //! Every game setting, grouped and searchable, plus the raw files for experts.
 mod document;
+mod legacy;
+mod merge;
 mod workbench;
 use super::dialogs::{finished_pick, start_pick, Dialog};
 use super::theme::*;
@@ -392,6 +394,30 @@ fn match_starts(text: &str, term: &str, match_case: bool, whole_word: bool) -> V
         .collect()
 }
 
+#[derive(Default)]
+pub(super) struct PresetReview {
+    revision: u64,
+    endpoint: Option<String>,
+    rows: Vec<(&'static Setting, String, &'static str, bool)>,
+}
+
+impl PresetReview {
+    pub(super) fn empty(&self) -> bool {
+        !self.rows.iter().any(|row| row.3)
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        ui.label("Choose the rates to replace. Other settings stay as they are.");
+        for (setting, before, after, selected) in &mut self.rows {
+            let label = format!("{} from {} to {}", catalog::pretty(setting.key), before, after);
+            switch(ui, selected, &label).on_hover_ui(|ui| setting_tip(ui, setting));
+        }
+        if self.empty() {
+            ui.colored_label(WARN, "Select at least one rate.");
+        }
+    }
+}
+
 pub(super) fn preset_name(which: usize) -> &'static str {
     PRESETS.get(which).map_or("", |preset| preset.0)
 }
@@ -482,6 +508,31 @@ impl SettingsState {
         self.checking = None;
     }
 
+    pub(super) fn focus_compared_setting(&mut self, key: &str) {
+        self.play = None;
+        self.only_changed = false;
+        self.filter = key.to_owned();
+    }
+
+    pub(super) fn comparison_draft(&self, endpoint: &str, file: &str) -> Option<&str> {
+        if self.loaded_endpoint.as_deref() != Some(endpoint) {
+            return None;
+        }
+        let at = slot(file);
+        if at == self.raw_file && self.raw_dirty {
+            return Some(&self.raw_text);
+        }
+        if at != self.raw_file {
+            if let Some(other) = &self.work.other {
+                return Some(&other.text);
+            }
+        }
+        if self.changed[at] {
+            return self.text.get(file).map(String::as_str);
+        }
+        None
+    }
+
     pub fn raw_unsaved(&self) -> bool {
         self.raw_dirty || self.work.other.is_some()
     }
@@ -498,6 +549,7 @@ impl SettingsState {
 
     pub fn discard_raw(&mut self) {
         self.work.other = None;
+        self.work.drop_undo(1 - self.raw_file);
         self.work.joined = [false; 2];
         self.discard_current();
     }
@@ -507,6 +559,7 @@ impl SettingsState {
         self.work.status[self.raw_file] = None;
         self.text_changed();
         self.work.invalidate();
+        self.work.drop_undo(self.raw_file);
         self.raw_dirty = false;
         self.reset_find();
         if let Some(text) = self.text.get(FILES[self.raw_file]) {
@@ -667,6 +720,7 @@ impl SettingsState {
         self.removing = None;
         self.read_error = None;
         self.drafts.clear();
+        self.text.clear();
         self.text.extend(texts);
         self.text_changed();
         self.stored_cache.1.clear();
@@ -689,6 +743,10 @@ impl SettingsState {
     /// Puts a whole new text in for a file, keeping the Raw files tab in step so saving there can't undo it.
     fn replace_file(&mut self, file: &'static str, text: String) {
         self.work.invalidate();
+        // A tab with no draft of its own shows this text. A save comes here with a draft, and keeps its undo.
+        if !self.dirty_file(slot(file)) {
+            self.work.drop_undo(slot(file));
+        }
         if !self.raw_dirty && FILES[self.raw_file] == file {
             self.reset_find();
             self.raw_text.clone_from(&text);
@@ -771,6 +829,9 @@ impl SettingsState {
 
     fn set(&mut self, setting: &'static Setting, value: &str) {
         self.work.invalidate();
+        if !self.dirty_file(slot(setting.file)) {
+            self.work.drop_undo(slot(setting.file));
+        }
         remember_typed(&mut self.typed[slot(setting.file)], setting, value.to_string());
         if let Some(text) = self.text.get_mut(setting.file) {
             *text = document::set_scalar(text, setting, value);
@@ -891,26 +952,76 @@ fn setting_summary(ui: &mut Ui, setting: &Setting) {
     }
 }
 
-fn setting_reference(ui: &mut Ui, setting: &Setting, interactive: bool) {
-    ui.monospace(setting.key);
-    ui.colored_label(MUTED, format!("{}   [{}]", setting.file, setting.section));
-    if setting.implicit_default() {
-        ui.label("Remove the override to let ARK use its own default.");
-    } else {
-        ui.label("The Hub default is an explicit value. Omit the line to use ARK’s own default.");
+fn provenance_fields(ui: &mut Ui, provenance: &catalog::Provenance, interactive: bool) {
+    ui.colored_label(MUTED, format!("Source   {}", provenance.source_label()));
+    ui.colored_label(MUTED, format!("Tested build   {}", provenance.build_label()));
+    ui.colored_label(MUTED, format!("Evidence date   {}", provenance.evidence_date_label()));
+    ui.label(provenance.default_policy());
+    if let Some(note) = provenance.note {
+        ui.colored_label(MUTED, note);
     }
     if interactive {
-        if let Some(url) = setting.help.reference {
+        if let Some(url) = provenance.reference {
             ui.hyperlink_to("Open setting reference", url);
         }
     }
 }
 
-fn setting_tip(ui: &mut Ui, setting: &Setting) {
+fn setting_reference(ui: &mut Ui, setting: &Setting, interactive: bool) {
+    ui.monospace(setting.key);
+    ui.colored_label(MUTED, format!("{}   [{}]", setting.file, setting.section));
+    provenance_fields(ui, &setting.provenance(), interactive);
+}
+
+fn unknown_setting_reference(ui: &mut Ui, file: &str, section: &str, key: &str) {
+    if !key.is_empty() {
+        ui.monospace(key);
+    }
+    if !section.is_empty() {
+        ui.colored_label(MUTED, format!("{file}   [{section}]"));
+    } else {
+        ui.colored_label(MUTED, file);
+    }
+    provenance_fields(ui, &catalog::Provenance::UNDOCUMENTED, false);
+}
+
+fn undocumented_value_label(setting: &Setting, in_file: bool, value: &str) -> Option<&'static str> {
+    if !in_file || document::valid(setting, value) {
+        return None;
+    }
+    if setting.implicit_default() && value.trim().is_empty() {
+        Some("Undocumented empty value. Choose Remove to let ARK use its own default.")
+    } else {
+        Some("Undocumented value in file. Kept as-is until you edit or remove it.")
+    }
+}
+
+fn setting_provenance_line(setting: &Setting) -> String {
+    let provenance = setting.provenance();
+    let default = if setting.implicit_default() {
+        "Default: Not documented"
+    } else {
+        setting.default_label()
+    };
+    format!("{}   {default}", provenance.summary_line())
+}
+
+fn unknown_provenance_line() -> String {
+    format!("{}   Default: Not documented", catalog::Provenance::UNDOCUMENTED.summary_line())
+}
+
+fn setting_tip_with_status(ui: &mut Ui, setting: &Setting, undocumented: Option<&str>) {
     ui.set_max_width(350.);
+    if let Some(message) = undocumented {
+        ui.colored_label(WARN, message);
+    }
     setting_summary(ui, setting);
     ui.separator();
     setting_reference(ui, setting, false);
+}
+
+fn setting_tip(ui: &mut Ui, setting: &Setting) {
+    setting_tip_with_status(ui, setting, None);
 }
 
 /// Game and plugin settings use the same label, focus and value geometry.
@@ -1557,7 +1668,8 @@ impl App {
         let locked = self.locked || (self.settings.dirty_file(at) && !self.settings.work.joined[at]);
         let on = is_true(&value);
         let flipped = if on { "False" } else { "True" };
-        let show_help = |ui: &mut Ui| setting_tip(ui, setting);
+        let undocumented = undocumented_value_label(setting, in_file, &value);
+        let show_help = |ui: &mut Ui| setting_tip_with_status(ui, setting, undocumented);
         let why_greyed = if self.settings.dirty_file(at) && !self.settings.work.joined[at] {
             "Join, save or discard the Raw files draft first"
         } else {
@@ -1566,14 +1678,31 @@ impl App {
         setting_controls(ui, |ui| {
             if is_switch {
                 let mut shown = on;
-                if ui
-                    .add_enabled_ui(!locked, |ui| switch(ui, &mut shown, label))
-                    .inner
-                    .on_hover_ui(show_help)
-                    .on_disabled_hover_text(why_greyed)
-                    .changed()
-                {
+                let response = ui.add_enabled_ui(!locked, |ui| switch(ui, &mut shown, label)).inner;
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_description(if let Some(message) = undocumented {
+                        format!(
+                            "{message} {} Source: {}. {}",
+                            setting.input_error(),
+                            setting.reference_name(),
+                            setting.evidence()
+                        )
+                    } else {
+                        format!(
+                            "{}. {}. Source: {}. {} {}",
+                            setting.input_label(),
+                            setting.default_label(),
+                            setting.reference_name(),
+                            setting.evidence(),
+                            setting.help.description
+                        )
+                    });
+                });
+                if response.on_hover_ui(show_help).on_disabled_hover_text(why_greyed).changed() {
                     self.change(index, setting, flipped);
+                }
+                if undocumented.is_some() {
+                    ui.colored_label(WARN, "Undocumented value").on_hover_ui(show_help);
                 }
             } else {
                 let mut text = self.settings.drafts.get(setting.key).cloned().unwrap_or_else(|| value.clone());
@@ -1599,12 +1728,14 @@ impl App {
                 };
                 ui.ctx().accesskit_node_builder(response.id, |node| {
                     node.set_description(if invalid {
-                        error.to_owned()
+                        format!("{error} Source: {}. {}", setting.reference_name(), setting.evidence())
                     } else {
                         format!(
-                            "{}. {}. {}",
+                            "{}. {}. Source: {}. {} {}",
                             setting.input_label(),
                             setting.default_label(),
+                            setting.reference_name(),
+                            setting.evidence(),
                             setting.help.description
                         )
                     });
@@ -1620,6 +1751,11 @@ impl App {
                         self.engine.toast(format!("{label} kept its last valid value. {error}"));
                     } else if response.has_focus() {
                         ui.colored_label(BAD, "Invalid").on_hover_text(error);
+                    } else if !self.settings.drafts.contains_key(setting.key) && undocumented.is_some() {
+                        ui.colored_label(WARN, "Undocumented value").on_hover_ui(|ui| {
+                            ui.colored_label(BAD, error);
+                            show_help(ui);
+                        });
                     }
                 }
                 if response.changed() {
@@ -1694,9 +1830,16 @@ impl App {
                     ui.label("The game writes its old value back into the file as it stops.");
                 });
             }
-            if ui.available_width() >= 530. && waiting.is_none() && !self.settings.drafts.contains_key(setting.key) {
+            if ui.available_width() >= 530.
+                && waiting.is_none()
+                && undocumented.is_none()
+                && !self.settings.drafts.contains_key(setting.key)
+            {
                 if !setting.implicit_default() {
                     ui.label(RichText::new(setting.default_label()).size(scale::SMALL).color(MUTED))
+                        .on_hover_ui(show_help);
+                } else if in_file {
+                    ui.label(RichText::new("No documented default").size(scale::SMALL).color(MUTED))
                         .on_hover_ui(show_help);
                 }
                 let input = match setting.domain {
@@ -1717,6 +1860,9 @@ impl App {
                     .show(|ui| {
                         ui.set_width(320.);
                         card_title(ui, label);
+                        if let Some(message) = undocumented {
+                            ui.colored_label(WARN, message);
+                        }
                         setting_summary(ui, setting);
                         ui.separator();
                         setting_reference(ui, setting, true);
@@ -1763,6 +1909,14 @@ impl App {
                 self.settings.drafts.remove(setting.key);
                 self.settings.forget_offers(&endpoint, |row| std::ptr::eq(row, setting));
                 self.settings.set(setting, value);
+            }
+            // Confirmation dialogs run after the settings page's usual draft flush.
+            for file in Arc::clone(&self.settings.host_files).iter() {
+                if edits.iter().any(|(row, _)| row.file == file.name) {
+                    if let Some(now) = self.settings.text.get(file.name).cloned() {
+                        self.client_ini_edited(&endpoint, file, &now);
+                    }
+                }
             }
             return true;
         }
@@ -1893,7 +2047,7 @@ impl App {
         MenuButton::new("Quick start").config(menu_config()).ui(ui, |ui| {
             for (which, (name, _, _)) in PRESETS.iter().enumerate() {
                 if menu_item(ui, name) {
-                    self.dialog = Some(super::dialogs::Dialog::ConfirmPreset { index, which });
+                    self.dialog = Some(self.preset_dialog(index, which));
                 }
             }
             menu_line(ui);
@@ -1901,17 +2055,80 @@ impl App {
         });
     }
 
+    fn preset_review(&self, which: usize) -> PresetReview {
+        let waiting = self.settings.loaded_for.filter(|_| !self.on_client()).and_then(|index| {
+            let server = self.view_of(index)?;
+            if server.pending_files.is_empty() && server.pending_ini.is_empty() {
+                return None;
+            }
+            let port = self.engine.config().dynamic_port;
+            Some(FILES.map(|file| {
+                launch::waiting_over(&server, index, port, file, self.settings.source(file)).map(|text| waiting_values(file, &text))
+            }))
+        });
+        let rows = PRESETS
+            .get(which)
+            .into_iter()
+            .flat_map(|preset| preset.2)
+            .filter_map(|(key, value)| {
+                let setting = catalog::all().iter().find(|s| s.key == *key)?;
+                let before = waiting
+                    .as_ref()
+                    .and_then(|values| values[slot(setting.file)].as_ref())
+                    .map(|values| {
+                        values
+                            .get(&(setting.section, setting.key))
+                            .map_or(setting.default, String::as_str)
+                            .to_owned()
+                    })
+                    .unwrap_or_else(|| self.settings.value(setting));
+                let before = if before.is_empty() && setting.implicit_default() {
+                    setting.default_label().to_owned()
+                } else {
+                    before
+                };
+                Some((setting, before, *value, true))
+            })
+            .collect();
+        PresetReview {
+            revision: self.settings.text_stamp(),
+            endpoint: self.settings.loaded_endpoint.clone(),
+            rows,
+        }
+    }
+
+    pub(super) fn preset_dialog(&self, index: usize, which: usize) -> Dialog {
+        Dialog::ConfirmPreset {
+            index,
+            which,
+            review: self.preset_review(which),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn apply_preset(&mut self, index: usize, which: usize) {
-        if !self.editable() {
+        self.apply_reviewed_preset(index, which, &self.preset_review(which));
+    }
+
+    pub(super) fn apply_reviewed_preset(&mut self, index: usize, which: usize, review: &PresetReview) {
+        if review.empty() || !self.editable() {
             return;
         }
-        let Some((name, _, values)) = PRESETS.get(which) else { return };
-        let edits: Vec<(&'static Setting, &str)> = values
-            .iter()
-            .filter_map(|(key, value)| catalog::all().iter().find(|s| s.key == *key).map(|s| (s, *value)))
-            .collect();
+        if review.revision != self.settings.text_stamp()
+            || review.endpoint != self.settings.loaded_endpoint
+            || self
+                .preset_review(which)
+                .rows
+                .iter()
+                .map(|r| (&r.1, r.2))
+                .ne(review.rows.iter().map(|r| (&r.1, r.2)))
+        {
+            self.engine.toast("Settings changed. Open Quick start to review the rates again.");
+            return;
+        }
+        let edits: Vec<_> = review.rows.iter().filter(|row| row.3).map(|row| (row.0, row.2)).collect();
         if self.apply_batch(index, &edits) {
-            self.engine.toast(format!("{name} rates applied"));
+            self.engine.toast(format!("{} rates applied", preset_name(which)));
         }
     }
 
@@ -2319,7 +2536,7 @@ impl App {
                 }
                 let locked = locked || (file == "Game.ini" && self.settings.editors.dirty());
                 let shortcut = self.raw_shortcuts_allowed() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
-                let can_save = self.settings.raw_dirty && !locked;
+                let can_save = self.settings.raw_dirty && !locked && self.settings.work.review.is_none();
                 let overwrite = can_save && self.settings.raw_outside;
                 let empty = self.settings.raw_text.is_empty();
                 let save_label = if running { "Save for next start" } else { "Save" };
@@ -2335,6 +2552,9 @@ impl App {
                 };
                 if pressed {
                     self.save_raw(index, server, running);
+                }
+                if overwrite && self.settings.work.review.is_none() && ui.button("Review changes").clicked() {
+                    self.start_review(ui.ctx(), server);
                 }
                 if self.settings.work.other.is_some()
                     && can_save
@@ -2385,6 +2605,9 @@ impl App {
             .inner;
         if !has_folder && self.settings.raw_text.is_empty() {
             ui.colored_label(MUTED, "Set up the server folder to read this file.");
+        } else if self.settings.work.review.is_some() {
+            // The draft can't change under an open review.
+            self.review_panel(ui, index, server, running, locked);
         } else if self.raw_editor(ui, index, file, locked, Some(server)) {
             self.settings.raw_dirty = self.settings.text.get(file) != Some(&self.settings.raw_text)
                 || self.settings.raw_outside
@@ -2408,6 +2631,42 @@ impl App {
                 return false;
             }
         }
+        if self.on_client() || self.locked {
+            return false;
+        }
+        self.finish_name_edits(None, true);
+        let engine = self.engine.clone();
+        let turn = engine.files_turn();
+        let outside = self.settings.raw_outside;
+        self.finish_write();
+        if self.settings.loaded_endpoint.as_deref() != Some(server.endpoint.as_str())
+            || engine
+                .server(index)
+                .is_none_or(|s| s.endpoint != server.endpoint || s.folder != server.folder)
+            || (!outside && self.settings.raw_outside)
+        {
+            self.engine.toast_error("The file or server changed. Reopen the review.");
+            return false;
+        }
+        if outside {
+            let current = match crate::ini_guard::read(server, file) {
+                Ok(bytes) => bytes.as_deref().map(crate::host::sha256_hex),
+                Err(why) => {
+                    engine.toast_error(format!("Could not check {file} before saving. {why}"));
+                    return false;
+                }
+            };
+            if current != self.settings.revisions[at] {
+                if current.is_none() {
+                    // No disk text to merge. Allow an explicit recreation only while it stays absent.
+                    self.settings.revisions[at] = None;
+                    engine.toast_error(format!("{file} was deleted. Save again to recreate it from your draft."));
+                } else {
+                    engine.toast_error(format!("{file} changed again. Review the new changes before saving."));
+                }
+                return false;
+            }
+        }
         let kept = if self.settings.raw_outside {
             Some(keep_outside_copy(&server.ini_dir().join(file)))
         } else {
@@ -2419,7 +2678,8 @@ impl App {
             return false;
         }
         let previous = self.settings.text.get(file).cloned();
-        if !self.save_file(index, file, self.settings.raw_text.clone()) {
+        self.settings.replace_file(file, self.settings.raw_text.clone());
+        if !self.write_settings_now(Some((file, true)), &turn) {
             if let Some(base) = previous {
                 self.settings.text.insert(file, base);
                 self.settings.text_changed();
@@ -2769,6 +3029,20 @@ impl App {
             if let (Err(why), true) = (&check, typed) {
                 ui.label(RichText::new(*why).color(WARN));
             }
+            if !key.is_empty() {
+                if let Some(setting) = catalog::find(file, &section_name, key) {
+                    ui.colored_label(MUTED, setting_provenance_line(setting))
+                        .on_hover_ui(|ui| setting_tip(ui, setting));
+                    if !value.is_empty() && !document::valid(setting, value) {
+                        ui.colored_label(WARN, format!("Undocumented value for {}. {}", setting.key, setting.input_error()));
+                    }
+                } else if catalog::DINO_STAT_KEYS.iter().any(|k| key.starts_with(k)) {
+                    ui.colored_label(MUTED, "Managed in Game data (Dino stats).");
+                } else {
+                    ui.colored_label(MUTED, format!("Undocumented setting   {}", unknown_provenance_line()))
+                        .on_hover_ui(|ui| unknown_setting_reference(ui, file, &section_name, key));
+                }
+            }
             ui.horizontal_wrapped(|ui| {
                 let why_not = match (&check, usable) {
                     _ if !has_folder => "Choose an install folder on Overview first",
@@ -3075,6 +3349,7 @@ impl App {
                 self.settings.reload();
             }
         }
+        self.legacy_conversion(ui, index, &server);
         ui.horizontal_wrapped(|ui| {
             self.operations_compare(ui, index);
             self.breeding_calculator(ui, index);
@@ -3202,12 +3477,31 @@ impl App {
                 }
             }
         }
+        let partial = files.len() != FILES.len();
+        let coverage_changed = files.len() != self.settings.host_files.len()
+            || files
+                .iter()
+                .any(|file| !self.settings.host_files.iter().any(|previous| previous.name == file.name));
+        if partial {
+            for file in FILES.iter().filter(|name| !files.iter().any(|f| f.name == **name)) {
+                banner(
+                    ui,
+                    WARN,
+                    &format!("Review the protected waiting changes for {file} on {host} to unlock this file."),
+                    None,
+                );
+            }
+            if let Some(available) = files.first() {
+                self.settings.raw_file = slot(available.name);
+            }
+        }
         let active = FILES[self.settings.raw_file];
         let old = self.settings.host_files.iter().find(|f| f.name == active);
         let current = files.iter().find(|f| f.name == active);
         let changed_base = old.map(|f| (&f.revision, &f.content)) != current.map(|f| (&f.revision, &f.content));
         self.settings.host_files = Arc::clone(&files);
         if fresh
+            || coverage_changed
             || current.is_none_or(|file| {
                 self.settings
                     .text
@@ -3231,11 +3525,16 @@ impl App {
                     let text = self.client_ini_text(&id, file);
                     self.settings.text.insert(file.name, text);
                     self.settings.text_changed();
+                    // The tab not on screen shows this text, and its journal is of the text before.
+                    self.settings.work.drop_undo(slot(file.name));
                     self.settings
                         .drafts
                         .retain(|key, _| !catalog::all().iter().any(|row| row.file == file.name && row.key == *key));
                 }
             }
+        }
+        if files.is_empty() {
+            return;
         }
         let running = self.engine.state_of(index) == Some(State::Running);
         if running {
@@ -3248,28 +3547,32 @@ impl App {
         } else if files.iter().any(|file| file.waiting) {
             banner(ui, WARN, &format!("Changes wait on {host} for the server's next start."), None);
         }
-        ui.horizontal_wrapped(|ui| {
-            self.operations_connected(ui, index);
-            self.host_breeding_calculator(ui, index, &server, &files);
-        });
-        self.left_out_banner(ui, index, &id);
-        if self.tab > 2 {
-            self.tab = 0;
-        }
-        let tab_before = self.tab;
-        marked_tabs(
-            ui,
-            &mut self.tab,
-            &["Settings", "Raw files", "Game data"],
-            &[icon::SLIDERS, icon::DOCUMENT, icon::LIST],
-        );
-        if self.tab != tab_before {
-            self.settings.drafts.clear();
-        }
-        match self.tab {
-            0 => self.settings_tab(ui, index),
-            1 => self.host_raw_tab(ui, index, &files),
-            _ => self.game_data_tab(ui, index, &id),
+        if partial {
+            self.host_raw_tab(ui, index, &files);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                self.operations_connected(ui, index);
+                self.host_breeding_calculator(ui, index, &server, &files);
+            });
+            self.left_out_banner(ui, index, &id);
+            if self.tab > 2 {
+                self.tab = 0;
+            }
+            let tab_before = self.tab;
+            marked_tabs(
+                ui,
+                &mut self.tab,
+                &["Settings", "Raw files", "Game data"],
+                &[icon::SLIDERS, icon::DOCUMENT, icon::LIST],
+            );
+            if self.tab != tab_before {
+                self.settings.drafts.clear();
+            }
+            match self.tab {
+                0 => self.settings_tab(ui, index),
+                1 => self.host_raw_tab(ui, index, &files),
+                _ => self.game_data_tab(ui, index, &id),
+            }
         }
         // Persist only edited files. A host reply received during this frame must never be reflected back as a local edit.
         for file in files
@@ -3318,6 +3621,9 @@ impl App {
         let before = self.settings.raw_file;
         ui.horizontal_wrapped(|ui| {
             for (i, file) in FILES.iter().enumerate() {
+                if !files.iter().any(|f| f.name == *file) {
+                    continue;
+                }
                 if chip(ui, self.settings.raw_file == i, file) {
                     self.settings.raw_file = i;
                 }
@@ -3355,6 +3661,7 @@ impl App {
                 ui.label(RichText::new(format!("Not saved to {host} yet")).color(WARN));
             }
         });
+        self.host_ini_context(ui, &id, host_file);
         if self.raw_editor(ui, index, file, locked, None) {
             self.settings.record_file_edit(file, self.settings.raw_text.clone());
         }
@@ -4413,6 +4720,87 @@ mod tests {
             "the line is the stand-in password and stays"
         );
         assert!(std::fs::read_to_string(&user).unwrap().contains("ServerAdminPassword=from-file"));
+    }
+
+    #[test]
+    fn an_outside_edit_is_reviewed_and_merged_and_a_second_one_returns_to_review() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, dir) = app_with_files(&ctx, "raw-review");
+        let game = dir.join("Game.ini");
+        let server = app.engine.server(0).unwrap();
+        // An encoding mark, Windows line ends, a comment and a repeated key, as another editor saved them.
+        let saved =
+            |a: &str, c: &str| format!("\u{feff}[/script/shootergame.shootergamemode]\r\n; note\r\nA={a}\r\nB=1\r\nB=2\r\nC={c}\r\n");
+        std::fs::write(&game, saved("1", "1")).unwrap();
+        app.settings.apply(read_files(&server), 0, &server.endpoint);
+        let typed = app.settings.text["Game.ini"].replace("A=1", "A=typed").replace("C=1", "C=typed");
+        (app.settings.raw_file, app.settings.raw_text, app.settings.raw_dirty) = (0, typed, true);
+        write_outside(&game, &saved("1", "outside\r\nD=new"));
+        assert!(!app.save_raw(0, &server, false) && app.settings.raw_outside, "the save is refused");
+        write_outside(&game, &saved("1", "outside again\r\nD=new"));
+        for _ in 0..2 {
+            assert!(
+                !app.save_raw(0, &server, false),
+                "repeating Save must not approve a fresh disk revision"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&game).unwrap(), saved("1", "outside again\r\nD=new"));
+        write_outside(&game, &saved("1", "outside\r\nD=new"));
+        app.settings.begin_review(&server).load(read_editor_files(&server));
+        let drawn = crate::ui::tests::draw_headless(&ctx, egui::vec2(1000.0, 900.0), Vec::new(), &mut |ui| {
+            app.review_panel(ui, 0, &server, false, false)
+        })
+        .text;
+        assert!(
+            ["Keep disk", "C=typed", "C=outside", "A=typed"]
+                .iter()
+                .all(|shown| drawn.contains(shown)),
+            "{drawn}"
+        );
+        assert!(!app.apply_review(&ctx, 0, &server, false), "an open conflict saves nothing");
+        assert_eq!(std::fs::read_to_string(&game).unwrap(), saved("1", "outside\r\nD=new"));
+        let keep_disk = |app: &mut App| {
+            let review = app.settings.work.review.as_mut().expect("the review stays open");
+            assert!(review.error.is_none());
+            let mut asked = 0;
+            for part in &mut review.parts {
+                if let merge::Change::Conflict(keep) = &mut part.change {
+                    *keep = Some(merge::Version::Disk);
+                    asked += 1;
+                }
+            }
+            asked
+        };
+        assert_eq!(keep_disk(&mut app), 1, "only the line both changed is asked about");
+        // The file changes again before the merge is saved.
+        write_outside(&game, &saved("1", "outside\r\nD=newer"));
+        assert!(
+            !app.apply_review(&ctx, 0, &server, false),
+            "the second outside edit is not written over"
+        );
+        assert_eq!(std::fs::read_to_string(&game).unwrap(), saved("1", "outside\r\nD=newer"));
+        assert!(
+            app.settings.raw_dirty && app.settings.raw_text.contains("A=typed") && app.settings.raw_text.contains("D=new\r\n"),
+            "the merged draft is intact"
+        );
+        assert!(app.settings.work.review.is_some(), "it returns to review");
+        app.settings.begin_review(&server).load(read_editor_files(&server));
+        assert_eq!(keep_disk(&mut app), 0, "the edits no longer overlap");
+        assert!(app.apply_review(&ctx, 0, &server, false));
+        assert_eq!(
+            std::fs::read_to_string(&game).unwrap(),
+            saved("typed", "outside\r\nD=newer"),
+            "both edits, the mark, the line ends and every other line are on disk"
+        );
+        assert!(!app.settings.raw_dirty && !app.settings.raw_outside && app.settings.work.review.is_none());
+        assert!(
+            !std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains("changed-outside")),
+            "nothing on disk was left out, so no copy is needed"
+        );
     }
 
     #[test]
@@ -5564,6 +5952,25 @@ mod tests {
     }
 
     #[test]
+    fn preset_exclusions_keep_other_rates_and_stale_reviews_change_nothing() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, _) = app_with_files(&ctx, "preset-review");
+        let mut review = app.preset_review(1);
+        let xp = review.rows[0].0;
+        let taming = review.rows[1].0;
+        let old_xp = app.settings.value(xp);
+        review.rows[0].3 = false;
+        app.apply_reviewed_preset(0, 1, &review);
+        assert_eq!(app.settings.value(xp), old_xp);
+        assert_eq!(app.settings.value(taming), "3");
+        let prior = app.preset_review(2);
+        app.settings.set(taming, "7");
+        app.apply_reviewed_preset(0, 2, &prior);
+        assert_eq!(app.settings.value(taming), "7");
+        assert_eq!(app.settings.value(xp), old_xp);
+    }
+
+    #[test]
     fn reset_page_refuses_running_server_and_endpoint_mismatch_never_toasts() {
         let ctx = egui::Context::default();
         let (mut app, _root, _) = app_with_files(&ctx, "reset-guards");
@@ -5590,6 +5997,101 @@ mod tests {
             !toasts.iter().any(|t| t.contains("applied") || t.contains("Settings reset")),
             "mismatched endpoint must not toast success: {toasts:?}"
         );
+    }
+
+    #[test]
+    fn guided_about_and_rows_show_provenance_no_default_and_undocumented_values() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, dir) = app_with_files(&ctx, "guided-provenance");
+        let size = egui::vec2(760., 620.);
+
+        let dragontopia = catalog::all().iter().find(|s| s.key == "MaxActiveDTGoldIslands").unwrap();
+        let mut draw_dt = |ui: &mut Ui| app.setting_row(ui, 0, dragontopia);
+        click_named(&ctx, size, &format!("About {}", dragontopia.label), &mut draw_dt);
+        let dt_frame = draw_headless(&ctx, size, Vec::new(), &mut draw_dt);
+        for expected in [
+            "Source   hypernatrema.com",
+            "Tested build   ASA 103.5 (build 27513674)",
+            "Evidence date   19 Dec 2026",
+            "Gameplay effect unverified",
+            "Default not documented",
+            "Open setting reference",
+        ] {
+            assert!(dt_frame.text.contains(expected), "missing {expected} in:\n{}", dt_frame.text);
+        }
+        assert!(line(&dir.join(dragontopia.file), dragontopia).is_none());
+        assert!(!app.settings.unsaved());
+
+        let no_source = catalog::all().iter().find(|s| s.key == "bChatShowSteamName").unwrap();
+        let ctx_ns = egui::Context::default();
+        super::super::theme::apply(&ctx_ns);
+        let mut draw_ns = |ui: &mut Ui| app.setting_row(ui, 0, no_source);
+        click_named(&ctx_ns, size, &format!("About {}", no_source.label), &mut draw_ns);
+        let ns_frame = draw_headless(&ctx_ns, size, Vec::new(), &mut draw_ns);
+        for expected in [
+            "Source   Not documented",
+            "Tested build   Not documented",
+            "Evidence date   Not documented",
+        ] {
+            assert!(ns_frame.text.contains(expected), "missing {expected} in:\n{}", ns_frame.text);
+        }
+        assert!(!ns_frame.text.contains("Open setting reference"));
+
+        let devkit = catalog::all().iter().find(|s| s.key == "bDisableGenesisMissions").unwrap();
+        let ctx_dk = egui::Context::default();
+        super::super::theme::apply(&ctx_dk);
+        let mut draw_dk = |ui: &mut Ui| app.setting_row(ui, 0, devkit);
+        click_named(&ctx_dk, size, &format!("About {}", devkit.label), &mut draw_dk);
+        let dk_frame = draw_headless(&ctx_dk, size, Vec::new(), &mut draw_dk);
+        for expected in [
+            "Source   hypernatrema.com",
+            "Tested build   Not documented",
+            "Evidence date   Not documented",
+            "DevKit reference only",
+        ] {
+            assert!(dk_frame.text.contains(expected), "missing {expected} in:\n{}", dk_frame.text);
+        }
+
+        // Stored undocumented switch and numeric values are flagged visibly without overwriting them.
+        let switch_row = catalog::all().iter().find(|s| s.key == "EnablePvPGamma").unwrap();
+        let user_text = "[ServerSettings]\nEnablePvPGamma=On\n".to_owned();
+        let game_text = "[/script/shootergame.shootergamemode]\nMaxActiveDTGoldIslands=-5\n".to_owned();
+        app.settings.text.insert("GameUserSettings.ini", user_text.clone());
+        app.settings.text.insert("Game.ini", game_text.clone());
+        app.settings.text_changed();
+        app.settings.stored_cache.1.clear();
+
+        let ctx_vals = egui::Context::default();
+        super::super::theme::apply(&ctx_vals);
+        let switch_frame = draw_headless(&ctx_vals, size, Vec::new(), &mut |ui| app.setting_row(ui, 0, switch_row));
+        assert!(switch_frame.text.contains("Undocumented value"), "{}", switch_frame.text);
+        assert_eq!(app.settings.text["GameUserSettings.ini"], user_text);
+
+        let num_frame = draw_headless(&ctx_vals, size, Vec::new(), &mut |ui| app.setting_row(ui, 0, dragontopia));
+        assert!(num_frame.text.contains("Undocumented value"), "{}", num_frame.text);
+        assert_eq!(app.settings.text["Game.ini"], game_text);
+    }
+
+    #[test]
+    fn preset_and_group_edits_preserve_unrelated_settings_and_unknown_defaults() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, dir) = app_with_files(&ctx, "preset-group-preserve");
+        let unknown_default = catalog::all().iter().find(|s| s.key == "MaxActiveDTGoldIslands").unwrap();
+        let unrelated = catalog::all().iter().find(|s| s.key == "HarvestHealthMultiplier").unwrap();
+        app.change(0, unrelated, "4.5");
+        assert!(app.flush_settings());
+
+        let mut review = app.preset_review(1);
+        review.rows[0].3 = false;
+        app.apply_reviewed_preset(0, 1, &review);
+        assert!(app.flush_settings());
+
+        assert_eq!(line(&dir.join(unrelated.file), unrelated).as_deref(), Some("4.5"));
+        assert!(line(&dir.join(unknown_default.file), unknown_default).is_none());
+        assert!(std::fs::read_to_string(dir.join("Game.ini")).unwrap().contains("A=1"));
+        assert!(std::fs::read_to_string(dir.join("GameUserSettings.ini")).unwrap().contains("B=1"));
     }
 
     #[test]

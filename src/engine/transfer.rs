@@ -920,6 +920,34 @@ impl Engine {
             self.release_all(&[index]);
             return Err(why.into());
         }
+        let release_held = |others: &[usize]| {
+            let mut all = others.to_vec();
+            all.push(index);
+            self.release_all(&all);
+        };
+        if self
+            .server(index)
+            .is_none_or(|current| recovery::input_key(&current) != recovery::input_key(&source))
+        {
+            release_held(&others);
+            return Err("The server's folder changed meanwhile. Try again".into());
+        }
+        let (now, tools) = self.move_affected_list(index, &source);
+        if tools || now.iter().any(|profile| profile.0 != index && !listed.contains(profile)) {
+            release_held(&others);
+            return Err("Another server or SteamCMD started using the old folder. The install was not moved.".into());
+        }
+        // Desktop moves can bypass the preview. Check after every affected sibling is held so no
+        // plugin change on a sibling can race the copy, which omits private plugin files.
+        let profiles = self.config().servers.clone();
+        if let Some(why) = removal::copying_move_store_blocker(&source, &profiles) {
+            release_held(&others);
+            return Err(why);
+        }
+        if off.load(Ordering::Relaxed) {
+            release_held(&others);
+            return Err(TRANSFER_OFF.into());
+        }
         let old = source.folder.clone();
         let held_ids: Vec<_> = listed.into_iter().map(|(_, id)| id).chain([source.endpoint]).collect();
         Ok(PreparedMove {
@@ -941,6 +969,17 @@ impl Engine {
         self: &Arc<Self>,
         prepared: PreparedMove,
         off: &Arc<AtomicBool>,
+        remove_old: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
+        finished: Option<mpsc::Sender<bool>>,
+    ) {
+        self.run_move_server_with(prepared, off, || {}, remove_old, finished);
+    }
+
+    fn run_move_server_with(
+        self: &Arc<Self>,
+        prepared: PreparedMove,
+        off: &Arc<AtomicBool>,
+        before_remove: impl FnOnce() + Send + 'static,
         remove_old: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
         finished: Option<mpsc::Sender<bool>>,
     ) {
@@ -989,6 +1028,12 @@ impl Engine {
                 if let Err(why) = engine.check_move_roots(index, &current, Path::new(&target)) {
                     return (format!("Move stopped: {why}. The copy at {target} was kept"), false);
                 }
+                // Snapshot profiles before their folder paths move to `target`, so both the pre-save
+                // and pre-delete checks inspect the original tree and every profile that lived in it.
+                let pre_move_profiles = engine.config().servers.clone();
+                if let Some(why) = removal::copying_move_store_blocker(&current, &pre_move_profiles) {
+                    return (format!("Move stopped: {why}. The copy at {target} was kept"), false);
+                }
                 let (before, after) = {
                     let mut config = engine.config();
                     let before = folders_of(&config.servers);
@@ -1018,6 +1063,7 @@ impl Engine {
                     return (format!("Move failed: the settings couldn't be saved ({error}). The server still uses {old}, and the copy at {target} was kept"), false);
                 }
                 drop(turn);
+                before_remove();
                 if let Some(why) = engine.install_deletion_blocker(&old) {
                     return (format!("Moved. The old folder was kept: {why}"), true);
                 }
@@ -1033,6 +1079,13 @@ impl Engine {
                 #[cfg(target_os = "linux")]
                 if let Some(why) = linux_install_in_use(&current) {
                     return (format!("Moved. The old folder was kept because {why}"), true);
+                }
+                // Config paths already moved to `target`, so recheck the original tree using
+                // `current` (`old`) and the pre-move profile snapshot alongside current profiles.
+                let mut check_profiles = pre_move_profiles;
+                check_profiles.extend(engine.config().servers.iter().cloned());
+                if let Some(why) = removal::copying_move_store_blocker(&current, &check_profiles) {
+                    return (format!("Moved. The old folder was kept: {why}"), true);
                 }
                 (
                     match remove_old(Path::new(&old)) {
@@ -1940,6 +1993,173 @@ mod tests {
             .unwrap();
         wait_until_free(&engine, 0);
         assert_eq!(fs::read_to_string(Path::new(&dest.folder).join(relative)).unwrap(), "destination");
+    }
+
+    #[test]
+    fn a_copying_move_without_preview_preserves_the_plugin_store_and_releases_the_server() {
+        let root = TestDir::new("hub-plugin-copy-refusal");
+        let source = installed(&root, "one");
+        let store = source.win64().join(".hub-plugins");
+        fs::create_dir_all(&store).unwrap();
+        let journal = store.join("intent.json");
+        fs::write(&journal, b"interrupted").unwrap();
+        let engine = Engine::new(
+            Config {
+                servers: vec![source.clone()],
+                ..Config::default()
+            },
+            false,
+        );
+        let target = root.join("moved");
+        let error = engine.move_server(0, &target.to_string_lossy()).unwrap_err();
+        assert!(error.to_ascii_lowercase().contains("plugin"), "{error}");
+        assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+        assert!(!target.exists());
+        assert_eq!(engine.server(0).unwrap().folder, source.folder);
+        wait_until_free(&engine, 0);
+    }
+
+    #[test]
+    fn a_copying_move_refuses_store_after_holding_siblings_and_releases_all() {
+        let root = TestDir::new("hub-plugin-copy-siblings");
+        let source = Server {
+            endpoint: "one".into(),
+            ..installed(&root, "one")
+        };
+        let sibling = Server {
+            endpoint: "two".into(),
+            cluster_dir: Path::new(&source.folder).join("cluster").to_string_lossy().into_owned(),
+            ..installed(&root, "two")
+        };
+        let journal = source.win64().join(".hub-plugins").join("intent.json");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, b"interrupted").unwrap();
+        let engine = Engine::new(
+            Config {
+                servers: vec![source.clone(), sibling],
+                ..Config::default()
+            },
+            false,
+        );
+        engine.use_test_settings_target(&root.join("app").join("config.json"));
+        let target = root.join("moved");
+        // While a sibling is busy, sibling holding refuses first and releases the source.
+        engine.live()[1].backing_up = true;
+        let busy_err = engine.move_server(0, &target.to_string_lossy()).unwrap_err();
+        assert!(busy_err.contains("backups finish"), "{busy_err}");
+        assert_eq!(engine.state_of(0), Some(State::Stopped));
+        engine.live()[1].backing_up = false;
+        // Once siblings can be held, the post-hold store check refuses and releases every held server.
+        let store_err = engine.move_server(0, &target.to_string_lossy()).unwrap_err();
+        assert!(store_err.contains("unfinished plugin change"), "{store_err}");
+        assert_eq!(engine.state_of(0), Some(State::Stopped));
+        assert_eq!(engine.state_of(1), Some(State::Stopped));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+    }
+
+    #[test]
+    fn a_copying_move_stops_before_saving_if_a_plugin_store_appears_before_commit() {
+        let root = TestDir::new("hub-plugin-copy-pre-commit");
+        let source = Server {
+            endpoint: "one".into(),
+            ..installed(&root, "one")
+        };
+        fs::write(Path::new(&source.folder).join("ShooterGame").join("world.ark"), "world").unwrap();
+        let engine = Engine::new(
+            Config {
+                servers: vec![source.clone()],
+                ..Config::default()
+            },
+            false,
+        );
+        engine.use_test_settings_target(&root.join("app").join("config.json"));
+        let target = root.join("moved");
+        let (done_tx, done_rx) = mpsc::channel();
+        let held = lock(&engine.save_lock);
+        engine
+            .move_server_by_endpoint("one", &target.to_string_lossy(), &Arc::default(), Some(done_tx))
+            .unwrap();
+        assert!(
+            within(Duration::from_secs(30), || target.join("ShooterGame").join("world.ark").is_file()),
+            "copy never published"
+        );
+        let journal = source.win64().join(".hub-plugins").join("intent.json");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(&journal, b"late").unwrap();
+        drop(held);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(30)), Ok(false));
+        wait_until_free(&engine, 0);
+        assert_eq!(engine.server(0).unwrap().folder, source.folder);
+        assert!(Path::new(&source.folder).join("ShooterGame").join("world.ark").is_file());
+        assert_eq!(fs::read(&journal).unwrap(), b"late");
+        let toasts: Vec<String> = lock(&engine.toasts).iter().map(|t| t.text.clone()).collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|t| t.contains("Move stopped") && t.contains("unfinished plugin change")),
+            "{toasts:?}"
+        );
+    }
+
+    #[test]
+    fn a_copying_move_keeps_the_old_tree_if_a_plugin_store_appears_before_source_deletion() {
+        let root = TestDir::new("hub-plugin-copy-late-store");
+        let source = Server {
+            endpoint: "one".into(),
+            ..installed(&root, "one")
+        };
+        fs::write(Path::new(&source.folder).join("ShooterGame").join("world.ark"), "world").unwrap();
+        let engine = Engine::new(
+            Config {
+                servers: vec![source.clone()],
+                ..Config::default()
+            },
+            false,
+        );
+        engine.use_test_settings_target(&root.join("app").join("config.json"));
+        let target = root.join("moved");
+        let target_str = target.to_string_lossy().into_owned();
+        let prepared = engine.prepare_move_server(0, None, &target_str, &Arc::default()).unwrap();
+        let removed_called = Arc::new(AtomicBool::new(false));
+        let removed_flag = removed_called.clone();
+        let before_engine = engine.clone();
+        let before_source = source.clone();
+        let before_target = target_str.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        engine.run_move_server_with(
+            prepared,
+            &Arc::default(),
+            move || {
+                assert_eq!(
+                    before_engine.server(0).unwrap().folder,
+                    before_target,
+                    "config paths already moved before the pre-delete recheck"
+                );
+                let journal = before_source.win64().join(".hub-plugins").join("intent.json");
+                fs::create_dir_all(journal.parent().unwrap()).unwrap();
+                fs::write(&journal, b"late").unwrap();
+            },
+            move |_| {
+                removed_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            Some(done_tx),
+        );
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(30)), Ok(true));
+        wait_until_free(&engine, 0);
+        assert!(!removed_called.load(Ordering::SeqCst), "old tree must not be deleted");
+        assert!(Path::new(&source.folder).join("ShooterGame").join("world.ark").is_file());
+        assert_eq!(fs::read(source.win64().join(".hub-plugins").join("intent.json")).unwrap(), b"late");
+        assert_eq!(engine.server(0).unwrap().folder, target_str);
+        assert!(target.join("ShooterGame").join("world.ark").is_file());
+        let toasts: Vec<String> = lock(&engine.toasts).iter().map(|t| t.text.clone()).collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|t| t.contains("old folder was kept") && t.contains("unfinished plugin change")),
+            "{toasts:?}"
+        );
     }
 
     #[cfg(windows)]

@@ -119,16 +119,20 @@ fn read_ini_raw(server: &Server, file: &'static str) -> Result<(Vec<u8>, bool)> 
     }
 }
 
+const WAITING_CONFLICT: &str = "Review the protected waiting changes on the host before editing this file.";
+
 /// What an INI read serves, and so what its revision hashes: when edits wait for `file`, the text the next
 /// start will write, so a whole file saved from it keeps them; otherwise the bytes on disk as they are. Also
 /// whether the file is on disk, and whether edits wait for it.
-fn served_ini(server: &Server, file: &'static str) -> Result<(Vec<u8>, bool, Option<Vec<u8>>)> {
+pub(super) fn served_ini(server: &Server, file: &'static str) -> Result<(Vec<u8>, bool, Option<Vec<u8>>)> {
     let (bytes, exists) = read_ini_raw(server, file)?;
     let disk = ini::decode_checked(&bytes).map_err(|why| error(ErrorCode::OperationRefused, why.to_string()))?;
     if disk.contains('\0') || disk.len() as u64 > settings_file::MAX_INI_BYTES {
         return Err(error(ErrorCode::OperationRefused, "Invalid or oversized settings text"));
     }
-    if let Some(waiting) = crate::launch::queued_over(server, file, &disk) {
+    let prepared = crate::ini_guard::guarded_text(server, file, exists.then_some(bytes.as_slice()))
+        .map_err(|_| error(ErrorCode::OperationRefused, WAITING_CONFLICT))?;
+    if let Some(waiting) = prepared.or_else(|| crate::launch::queued_over(server, file, &disk)) {
         if waiting.contains('\0') || waiting.len() as u64 > settings_file::MAX_INI_BYTES {
             return Err(error(ErrorCode::OperationRefused, settings_file::TOO_LARGE));
         }
@@ -156,6 +160,48 @@ fn parse_ini_keys(redacted: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+// A history preview must not disclose comments, private directives, arbitrary
+// section names or text values. Return recognised scalar settings in source
+// order, including repeated keys. The preview can never be submitted as a file.
+fn history_scalars(file: &str, text: &str) -> (String, bool) {
+    let known: std::collections::HashMap<_, _> = crate::catalog::all()
+        .iter()
+        .filter(|s| s.file == file)
+        .map(|s| ((Some(s.section.to_lowercase()), s.key.to_lowercase()), s))
+        .collect();
+    let mut result = String::new();
+    let mut section = "";
+    for (_, key, raw) in settings_file::ini_values(text) {
+        let Some(setting) = known.get(&key) else { continue };
+        let value = raw.trim();
+        if value.len() > 64
+            || settings_file::is_secret(setting.key, value)
+            || !(value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("false")
+                || value.parse::<f64>().is_ok_and(f64::is_finite))
+        {
+            continue;
+        }
+        if result.len() >= 16 * 1024 {
+            return (result, true);
+        }
+        if section != setting.section {
+            section = setting.section;
+            result.push_str(&format!("[{section}]\n"));
+        }
+        result.push_str(&format!("{}={value}\n", setting.key));
+    }
+    (result, false)
+}
+
+// Let authorised clients group linked installs without exposing host paths or volume IDs.
+fn installation_token(key: &ring::hmac::Key, server: &Server) -> Option<String> {
+    let id = crate::paths::FileId::directory(std::path::Path::new(&server.folder)).ok()?;
+    Some(super::super::hex(
+        ring::hmac::sign(key, format!("ini-install\0{id:?}").as_bytes()).as_ref(),
+    ))
 }
 
 // A plain digest of a redacted file's original bytes would let a reader guess the missing values offline.
@@ -404,10 +450,11 @@ impl HostApi<'_> {
     }
 
     pub(super) fn ini_read(&self, engine: &Engine, id: &str, query: &str, caller: &Caller) -> Result<(u16, Value)> {
+        let history = query.starts_with("history=");
         let selected = if query.is_empty() {
             None
         } else if let Some((key, value)) = query.split_once('=') {
-            if key != "file" || value.contains('&') {
+            if !matches!(key, "file" | "history") || value.contains('&') {
                 return Err(error(ErrorCode::InvalidRequest, "Only ?file=game|gus is supported on INI reads"));
             }
             let decoded = crate::web::decoded(value);
@@ -418,21 +465,59 @@ impl HostApi<'_> {
 
         let id = crate::web::decoded(id);
         let (server, _, _) = profiles::snapshot(engine, &id)?;
+        let check_profile = |current: &Server| {
+            if (caller.tool_controls && !crate::ipc::visible(current)) || current.folder != server.folder || current.map != server.map {
+                return Err(profiles::no_server());
+            }
+            Ok(())
+        };
+        check_profile(&server)?;
+        let installation = installation_token(&self.revision_key, &server);
+        if history {
+            let name = selected.ok_or_else(|| error(ErrorCode::InvalidRequest, "Choose one INI file"))?;
+            let rows = crate::ini_guard::history(&server, name).map_err(|why| {
+                let safe = match why.as_str() {
+                    "The latest file exceeds the 24 MiB history preview limit" | "No saved revisions could be unlocked for this file." => {
+                        why
+                    }
+                    _ => "The host could not read the saved INI revisions.".into(),
+                };
+                error(ErrorCode::OperationRefused, safe)
+            })?;
+            let mut revisions = Vec::new();
+            let mut limited = false;
+            for (label, text) in rows {
+                if text.len() as u64 > settings_file::MAX_INI_BYTES {
+                    limited = true;
+                    continue;
+                }
+                let (content, clipped) = history_scalars(name, &text);
+                // Local labels include the private file length. Do not disclose it to a remote reader.
+                let label = label.split(" · ").next().unwrap_or("Earlier file");
+                revisions.push(json!({"label":label, "content":content, "truncated":clipped}));
+            }
+            check_profile(&profiles::snapshot(engine, &id)?.0)?;
+            return Ok((OK, json!({"profileId": id, "name": name, "revisions":revisions, "limited":limited})));
+        }
         let targets: &[&'static str] = match &selected {
             Some(name) => std::slice::from_ref(name),
             None => &settings_file::FILES,
         };
 
-        let raw_files = {
+        let mut files_map = Map::new();
+        let mut raw_files = Vec::new();
+        {
             let _turn = engine.files_turn();
-            targets
-                .iter()
-                .map(|&name| {
-                    let (bytes, exists, waiting) = served_ini(&server, name)?;
-                    Ok((name, bytes, exists, waiting))
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
+            for &name in targets {
+                match served_ini(&server, name) {
+                    Ok((bytes, exists, waiting)) => raw_files.push((name, bytes, exists, waiting)),
+                    Err(why) if selected.is_none() && why.message == WAITING_CONFLICT => {
+                        files_map.insert(name.to_owned(), json!({"unavailable":"waitingConflict"}));
+                    }
+                    Err(why) => return Err(why),
+                }
+            }
+        }
 
         let changes = {
             let state = lock(&self.state);
@@ -442,12 +527,19 @@ impl HostApi<'_> {
                 .collect::<Vec<_>>()
         };
 
-        let mut files_map = Map::new();
         let mut single_view = None;
         for ((name, bytes, exists, waiting), change) in raw_files.into_iter().zip(changes) {
             let mut view = ini_view(&self.revision_key, name, &bytes, exists, waiting.is_some(), change.as_ref());
             if let Some(raw) = waiting {
                 view["revision"] = json!(overlay_revision(&self.revision_key, caller, &server, name, exists, &raw, &bytes));
+                // Only project known numeric and boolean values. A queued edit may
+                // have removed sensitive lines that no client should recover.
+                if let Ok(text) = ini::decode_checked(&raw) {
+                    let (values, clipped) = history_scalars(name, &text);
+                    if !clipped {
+                        view["diskScalars"] = json!(values);
+                    }
+                }
             }
             if selected == Some(name) {
                 single_view = Some(view.clone());
@@ -455,8 +547,16 @@ impl HostApi<'_> {
             files_map.insert(name.to_owned(), view);
         }
 
+        check_profile(&profiles::snapshot(engine, &id)?.0)?;
+        if installation_token(&self.revision_key, &server) != installation {
+            return Err(error(
+                ErrorCode::OperationRefused,
+                "The installation changed while reading settings. Refresh and try again.",
+            ));
+        }
         let mut reply = json!({
             "profileId": id,
+            "installationRevision": installation,
             "files": Value::Object(files_map),
         });
         if let Some(view) = single_view {
@@ -469,7 +569,7 @@ impl HostApi<'_> {
         let input = Input::read(
             body,
             &["hostId", "requestId", "file", "baseRevision"],
-            &["content", "edits", "force"],
+            &["content", "edits", "force", "installationRevision"],
         )?;
         let file = canonical_ini_name("file", input.text("file")?)?;
         let base_revision = input.text("baseRevision")?;
@@ -480,6 +580,17 @@ impl HostApi<'_> {
             ));
         }
         let force = optional_bool(&input, "force")?;
+        let installation = input
+            .0
+            .contains_key("installationRevision")
+            .then(|| input.text("installationRevision"))
+            .transpose()?;
+        if installation.is_some_and(|s| !is_sha256_hex(s)) {
+            return Err(invalid_field(
+                "installationRevision",
+                "Expected the installation revision from the reviewed settings",
+            ));
+        }
         let change = parse_ini_body(file, &input)?;
         let id = crate::web::decoded(id);
         let policy = MutationPolicy::Privileged;
@@ -492,7 +603,7 @@ impl HostApi<'_> {
             event.target = Some(file.into());
             event.changed_fields = vec![file.into()];
             self.run_job_with_failure(event, policy, precreated_job, request_recorded, |event| {
-                self.write_ini(engine, &id, file, base_revision, change, force, caller, event)
+                self.write_ini(engine, &id, file, base_revision, installation, change, force, caller, event)
             })
         })
     }
@@ -508,6 +619,7 @@ impl HostApi<'_> {
         id: &str,
         file: &'static str,
         base_revision: &str,
+        installation: Option<&str>,
         change: ParsedIniBody,
         force: bool,
         caller: &Caller,
@@ -522,6 +634,12 @@ impl HostApi<'_> {
                 .ok_or_else(profiles::no_server)?;
             (index, config.servers[index].clone())
         };
+        if caller.tool_controls && !crate::ipc::visible(&server) {
+            return Err(profiles::no_server().into());
+        }
+        if caller.tool_controls && !crate::ipc::controls(&server) {
+            return Err(error(ErrorCode::PermissionRequired, "Control access is required to edit INI files").into());
+        }
         if server.folder.trim().is_empty() || !Path::new(&server.folder).is_absolute() {
             return Err(error(ErrorCode::OperationRefused, "This server has no install folder set yet").into());
         }
@@ -530,111 +648,134 @@ impl HostApi<'_> {
         let conflict = RefCell::new(None);
         #[cfg(target_os = "linux")]
         let mut denied = false;
-        let stored = settings_file::edit_file_with(engine, index, &server, file, force, false, &|| {}, &|| {}, |old, written| {
-            // Hashed as `served_ini` does, so a whole file read with edits waiting replaces the text that
-            // holds them, and one read before they were queued is refused rather than dropping them.
-            let current = engine
-                .server(index)
-                .filter(|s| s.endpoint == server.endpoint && s.folder == server.folder)
-                .ok_or_else(|| "The selected server changed. Reopen the file.".to_owned())?;
-            let waiting = settings_file::waiting_for(&current, file);
-            let old = old.map_err(|why| why.to_string())?;
-            let redacted = settings_file::without_passwords(&old);
-            let current_revision = if waiting {
-                overlay_revision(
-                    &self.revision_key,
-                    caller,
-                    &current,
-                    file,
-                    !written.is_empty() || server.ini_dir().join(file).is_file(),
-                    written,
-                    old.as_bytes(),
-                )
-            } else {
-                ini_revision(&self.revision_key, written, redacted != old)
-            };
-            let unchanged = current_revision == base_revision;
-            let refuse = |conflicts: Option<Vec<Value>>| {
-                let mut entry = json!({
-                    "file": IniFile { profile_id: id.to_owned(), name: file.to_owned() },
-                    "baseRevision": base_revision,
-                    "currentRevision": current_revision,
-                    "exists": !written.is_empty() || server.ini_dir().join(file).is_file(),
-                    "content": redacted,
-                    "lastChange": last_change,
-                });
-                if let Some(conflicts) = conflicts {
-                    entry["conflicts"] = json!(conflicts);
+        let stored = settings_file::edit_file_with(
+            engine,
+            index,
+            &server,
+            file,
+            force,
+            settings_file::EditSource::Host,
+            &|| {},
+            &|| {},
+            |old, written| {
+                // Hashed as `served_ini` does, so a whole file read with edits waiting replaces the text that
+                // holds them, and one read before they were queued is refused rather than dropping them.
+                let current = engine
+                    .server(index)
+                    .filter(|s| s.endpoint == server.endpoint && s.folder == server.folder)
+                    .ok_or_else(|| "The selected server changed. Reopen the file.".to_owned())?;
+                if caller.tool_controls && !crate::ipc::controls(&current) {
+                    return Err("Control access changed. Reopen the file.".into());
                 }
-                *conflict.borrow_mut() = Some(json!({
-                    "error": ErrorCode::RevisionConflict,
-                    "message": format!("{file} changed since editing began"),
-                    "fields": ["baseRevision"],
-                    "groups": [],
-                    "iniFiles": [entry],
-                }));
-                Err(format!("{file} changed since editing began"))
-            };
-            if waiting && !unchanged {
-                return refuse(None);
-            }
-            let next = match change {
-                ParsedIniBody::WholeFile(content) => {
-                    if !unchanged {
-                        return refuse(None);
+                let waiting = settings_file::waiting_for(&current, file);
+                let old = old.map_err(|why| why.to_string())?;
+                let redacted = settings_file::without_passwords(&old);
+                let current_revision = if waiting {
+                    overlay_revision(
+                        &self.revision_key,
+                        caller,
+                        &current,
+                        file,
+                        !written.is_empty() || server.ini_dir().join(file).is_file(),
+                        written,
+                        old.as_bytes(),
+                    )
+                } else {
+                    ini_revision(&self.revision_key, written, redacted != old)
+                };
+                let unchanged = current_revision == base_revision;
+                let moved = installation.is_some_and(|token| installation_token(&self.revision_key, &current).as_deref() != Some(token));
+                let refuse = |conflicts: Option<Vec<Value>>| {
+                    let mut entry = json!({
+                        "file": IniFile { profile_id: id.to_owned(), name: file.to_owned() },
+                        "baseRevision": base_revision,
+                        "currentRevision": current_revision,
+                        "exists": !written.is_empty() || server.ini_dir().join(file).is_file(),
+                        "content": redacted,
+                        "lastChange": last_change,
+                    });
+                    if let Some(conflicts) = conflicts {
+                        entry["conflicts"] = json!(conflicts);
                     }
-                    let next = settings_file::keep_passwords(&content, &old).map_err(|why| format!("{file} was not replaced: {why}"))?;
-                    let changed_secrets = protected_values(&old).ne(protected_values(&next));
-                    // Accept blank placeholders. Reject explicit secret values even if guessed correctly,
-                    // and reject removing or moving a protected setting by omission.
-                    #[cfg(target_os = "linux")]
-                    if !caller.allows(operators::Set::Credentials)
-                        && (settings_file::without_passwords(&content) != content || changed_secrets)
-                    {
-                        denied = true;
-                        return Err("Editing private settings requires the credentials permission".into());
-                    }
-                    if changed_secrets {
-                        return Err(
-                            "Keep hidden settings in their original section and order. Use the credential controls to change them.".into(),
-                        );
-                    }
-                    next
+                    let message = if moved {
+                        "The installation changed. Read the files again before reviewing changes.".to_owned()
+                    } else if installation.is_some() {
+                        format!("{file} changed. Review the whole file again before applying these changes.")
+                    } else {
+                        format!("{file} changed since editing began")
+                    };
+                    *conflict.borrow_mut() = Some(json!({
+                        "error": ErrorCode::RevisionConflict,
+                        "message": message,
+                        "fields": [if moved { "installationRevision" } else { "baseRevision" }],
+                        "groups": [],
+                        "iniFiles": [entry],
+                    }));
+                    Err(message)
+                };
+                if moved || ((waiting || installation.is_some()) && !unchanged) {
+                    return refuse(None);
                 }
-                ParsedIniBody::KeyEdits(edits) => {
-                    let conflicts: Vec<Value> = edits
-                        .iter()
-                        .filter_map(|edit| {
-                            let current = ini::get(&old, &edit.section, &edit.key);
-                            let hidden = current.as_deref().is_some_and(|value| settings_file::is_secret(&edit.key, value));
-                            let agrees = unchanged || (!hidden && edit.base.as_ref().is_some_and(|base| *base == current));
-                            (!agrees).then(|| {
-                                json!({
-                                    "section": edit.section,
-                                    "key": edit.key,
-                                    "current": if hidden { Value::Null } else { json!(current) },
-                                    "hidden": hidden,
-                                    "lastChange": last_change,
+                let next = match change {
+                    ParsedIniBody::WholeFile(content) => {
+                        if !unchanged {
+                            return refuse(None);
+                        }
+                        let next =
+                            settings_file::keep_passwords(&content, &old).map_err(|why| format!("{file} was not replaced: {why}"))?;
+                        let changed_secrets = protected_values(&old).ne(protected_values(&next));
+                        // Accept blank placeholders. Reject explicit secret values even if guessed correctly,
+                        // and reject removing or moving a protected setting by omission.
+                        #[cfg(target_os = "linux")]
+                        if !caller.allows(operators::Set::Credentials)
+                            && (settings_file::without_passwords(&content) != content || changed_secrets)
+                        {
+                            denied = true;
+                            return Err("Editing private settings requires the credentials permission".into());
+                        }
+                        if changed_secrets || settings_file::without_passwords(&content) != content {
+                            return Err(
+                                "Keep hidden settings in their original section and order. Use the credential controls to change them."
+                                    .into(),
+                            );
+                        }
+                        next
+                    }
+                    ParsedIniBody::KeyEdits(edits) => {
+                        let conflicts: Vec<Value> = edits
+                            .iter()
+                            .filter_map(|edit| {
+                                let current = ini::get(&old, &edit.section, &edit.key);
+                                let hidden = current.as_deref().is_some_and(|value| settings_file::is_secret(&edit.key, value));
+                                let agrees = unchanged || (!hidden && edit.base.as_ref().is_some_and(|base| *base == current));
+                                (!agrees).then(|| {
+                                    json!({
+                                        "section": edit.section,
+                                        "key": edit.key,
+                                        "current": if hidden { Value::Null } else { json!(current) },
+                                        "hidden": hidden,
+                                        "lastChange": last_change,
+                                    })
                                 })
                             })
-                        })
-                        .collect();
-                    if !conflicts.is_empty() {
-                        return refuse(Some(conflicts));
+                            .collect();
+                        if !conflicts.is_empty() {
+                            return refuse(Some(conflicts));
+                        }
+                        let mut next = old;
+                        for edit in &edits {
+                            next = settings_file::apply_key(next, file, &edit.section, &edit.key, edit.value.as_deref())?;
+                        }
+                        next
                     }
-                    let mut next = old;
-                    for edit in &edits {
-                        next = settings_file::apply_key(next, file, &edit.section, &edit.key, edit.value.as_deref())?;
-                    }
-                    next
+                };
+                settings_file::check_ini(file, &next)?;
+                if ini::encode_like(written, &next).len() as u64 > settings_file::MAX_INI_BYTES {
+                    return Err(settings_file::TOO_LARGE.into());
                 }
-            };
-            settings_file::check_ini(file, &next)?;
-            if ini::encode_like(written, &next).len() as u64 > settings_file::MAX_INI_BYTES {
-                return Err(settings_file::TOO_LARGE.into());
-            }
-            Ok(next)
-        });
+                Ok(next)
+            },
+        );
         if let Err(why) = stored {
             #[cfg(target_os = "linux")]
             if denied {
@@ -1124,6 +1265,7 @@ impl HostApi<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::{history_scalars, served_ini};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -1214,6 +1356,86 @@ mod tests {
 
     fn ini_path(engine: &Engine, index: usize, file: &str) -> PathBuf {
         engine.config().servers[index].ini_dir().join(file)
+    }
+
+    #[test]
+    fn shared_standard_requires_current_scope_and_reproduces_values_on_host() {
+        with_fixture("shared-standard", |api, engine, _, _| {
+            let base = engine.config().servers[0].folder.clone();
+            for (index, s) in engine.config().servers.iter_mut().enumerate() {
+                s.cluster_id = if index == 0 { "alpha" } else { "Alpha" }.into();
+                s.cluster_dir = base.clone();
+            }
+            for (index, rate) in [3, 2].into_iter().enumerate() {
+                fs::write(
+                    ini_path(engine, index, "GameUserSettings.ini"),
+                    format!("[ServerSettings]\nXPMultiplier={rate}\nServerPassword=pw\n"),
+                )
+                .unwrap();
+            }
+            let path = "/profiles/alpha/standard";
+            let read = || expect(call(api, engine, path, Value::Null), "200 OK");
+            let publish = |revision: &Value, key: &str, value: &str| {
+                call(
+                    api,
+                    engine,
+                    path,
+                    json!({
+                        "hostId":HOST_ID,"requestId":crate::config::new_id(),"action":"publish","baseRevision":revision,
+                        "standard":{"fields":[[{"file":1,"section":"serversettings","name":key},value]],"mods":null}
+                    }),
+                )
+            };
+            let first = read();
+            assert!(first["standard"].is_null());
+            assert_eq!(first["version"], 0);
+            expect(publish(&first["revision"], "serverpassword", "pw"), "409 Conflict");
+            expect(publish(&first["revision"], "xpmultiplier", "3"), "202 Accepted");
+            expect(publish(&first["revision"], "xpmultiplier", "3"), "409 Conflict");
+            let next = read();
+            assert_eq!(next["standard"]["fields"][0][1], "3");
+            let accept = |revision: &Value| {
+                call(
+                    api,
+                    engine,
+                    path,
+                    json!({
+                        "hostId":HOST_ID,"requestId":crate::config::new_id(),"action":"acceptSetting","baseRevision":revision,
+                        "exception":{"reference":"alpha","target":"beta","key":{"file":1,"section":"serversettings","name":"xpmultiplier"},"values":[["3"],["2"]]}
+                    }),
+                )
+            };
+            expect(accept(&next["revision"]), "202 Accepted");
+            let accepted = read();
+            assert_eq!(accepted["settingExceptions"].as_array().unwrap().len(), 1);
+            fs::write(ini_path(engine, 1, "GameUserSettings.ini"), "[ServerSettings]\nXPMultiplier=4\n").unwrap();
+            expect(accept(&accepted["revision"]), "409 Conflict");
+            assert_eq!(accepted["members"], json!(["alpha", "beta"]));
+            let forget = |revision: &Value| {
+                call(
+                    api,
+                    engine,
+                    "/profiles/beta/standard",
+                    json!({
+                        "hostId":HOST_ID,"requestId":crate::config::new_id(),"action":"forgetSetting","baseRevision":revision,
+                        "exception":accepted["settingExceptions"][0]
+                    }),
+                )
+            };
+            expect(forget(&accepted["revision"]), "202 Accepted");
+            let cleared = read();
+            assert_eq!(cleared["settingExceptions"], json!([]));
+            expect(forget(&cleared["revision"]), "409 Conflict");
+            let other_folder = engine.config().servers[1].folder.clone();
+            engine.config().servers[1].cluster_dir = other_folder;
+            let changed = read();
+            assert_eq!(changed["members"], json!(["alpha"]));
+            assert_ne!(changed["revision"], cleared["revision"]);
+            assert_ne!(changed["revision"], accepted["revision"]);
+            assert!(changed["standard"].is_null());
+            assert_eq!(changed["settingExceptions"], json!([]));
+            expect(publish(&accepted["revision"], "xpmultiplier", "3"), "409 Conflict");
+        });
     }
 
     fn revision(api: &HostApi<'_>, engine: &Arc<Engine>, id: &str, file: &str) -> String {
@@ -1327,6 +1549,44 @@ mod tests {
         ] {
             assert!(protected_values(old).ne(protected_values(altered)));
         }
+    }
+
+    #[test]
+    fn ini_history_returns_only_known_numeric_or_boolean_settings() {
+        let text = "[ServerSettings]\n; secret\nServerAdminPassword=123456\nXPMultiplier=2\nXPMultiplier=3\nXPMultiplier=4 ; private\nXPMultiplier=NaN\nUnknown=7\n[Private]\nXPMultiplier=23\n";
+        let (preview, clipped) = history_scalars("GameUserSettings.ini", text);
+        assert_eq!(preview, "[ServerSettings]\nXPMultiplier=2\nXPMultiplier=3\n");
+        assert!(!clipped);
+        assert!(history_scalars("Game.ini", text).0.is_empty());
+        with_fixture("files-ini-history", |api, engine, _, _| {
+            let body = expect(call(api, engine, "/profiles/alpha/ini?history=gus", Value::Null), "200 OK");
+            assert!(body["revisions"].is_array());
+            assert_eq!(body["name"], "GameUserSettings.ini");
+            assert!(body.get("file").is_none());
+        });
+    }
+
+    #[test]
+    fn comparison_pin_rejects_the_same_file_on_a_different_installation() {
+        with_fixture("ini-install-pin", |api, engine, _, _| {
+            let body = expect(call(api, engine, "/profiles/alpha/ini?file=game", Value::Null), "200 OK");
+            let pin = body["installationRevision"].as_str().unwrap();
+            assert!(super::is_sha256_hex(pin));
+            let edit = |id: &str, token: &str| {
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/ini",
+                    json!({
+                        "hostId":HOST_ID,"requestId":id,"file":"game","baseRevision":body["file"]["revision"],
+                        "installationRevision":token,"content":"[Foo]\n"
+                    }),
+                )
+            };
+            assert_eq!(edit("stale-install", &"0".repeat(64)).0, "409 Conflict");
+            let fresh = edit("same-install", pin);
+            assert!(fresh.0.starts_with('2'), "{fresh:?}");
+        });
     }
 
     #[test]
@@ -1773,6 +2033,77 @@ mod tests {
             assert!(folder.is_dir(), "files are kept");
             assert_eq!(expect(beta(api, "execute", execute), "202 Accepted"), removed);
             assert_eq!(engine.config().servers.len(), 1, "the replay removed nothing more");
+        });
+    }
+
+    #[test]
+    fn host_ini_refuses_explicit_private_values_even_when_unchanged() {
+        with_fixture("files-private-placeholder", |api, engine, _, _| {
+            let path = ini_path(engine, 0, "GameUserSettings.ini");
+            let original = "[ServerSettings]\nServerPassword=fixture\nAdminListURL=https://example.invalid/key\nRate=1\n";
+            fs::write(&path, original).unwrap();
+            let base = revision(api, engine, "alpha", "gus");
+            for (id, content) in [
+                ("repeat", original.to_owned()),
+                ("different", original.replace("fixture", "another")),
+            ] {
+                let reply = call(
+                    api,
+                    engine,
+                    "/profiles/alpha/ini",
+                    json!({
+                        "hostId": HOST_ID, "requestId": id, "file": "gus", "baseRevision": base, "content": content
+                    }),
+                );
+                assert_eq!(reply.1["error"], "operation_refused");
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            }
+        });
+    }
+
+    #[test]
+    fn host_edits_on_a_running_server_survive_the_games_shutdown_rewrite() {
+        for saves in [1, 2] {
+            with_fixture("files-running-rewrite", |api, engine, _, _| {
+                let path = ini_path(engine, 0, "GameUserSettings.ini");
+                engine.live()[0].state = crate::engine::State::Running;
+                for (id, from, to) in [("one", "Rate=1", "Rate=3"), ("two", "Speed=2", "Speed=4")].into_iter().take(saves) {
+                    let read = expect(call(api, engine, "/profiles/alpha/ini?file=gus", Value::Null), "200 OK")["file"].clone();
+                    let content = read["content"].as_str().unwrap().replace(from, to);
+                    let body = json!({"hostId": HOST_ID, "requestId": id, "file": "gus", "baseRevision": read["revision"],
+                        "content": content, "force": true});
+                    expect(call(api, engine, "/profiles/alpha/ini", body), "202 Accepted");
+                }
+                engine.live()[0].state = crate::engine::State::Stopped;
+                // The game writes back the settings it started with.
+                fs::write(&path, GAME).unwrap();
+                crate::launch::apply_waiting(&engine.server(0).unwrap()).unwrap();
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(text.contains("Rate=3"), "{saves} saves: {text}");
+                assert!(saves == 1 || text.contains("Speed=4"), "{saves} saves: {text}");
+            });
+        }
+    }
+
+    #[test]
+    fn guarded_host_view_refuses_a_conflict_and_reads_queued_bom_once() {
+        with_fixture("files-guarded-view", |api, engine, _, _| {
+            let file = "GameUserSettings.ini";
+            let path = ini_path(engine, 0, file);
+            let mut server = engine.server(0).unwrap();
+            let mine = GAME.replace("Rate=1", "Rate=3");
+            server.pending_files.push([file.into(), format!("\u{feff}{mine}")]);
+            assert_eq!(served_ini(&server, file).unwrap().0, mine.as_bytes());
+            server.pending_files[0][1] = mine.clone();
+            let guard = crate::ini_guard::capture(&server, file, &mine, Some(GAME.as_bytes())).unwrap();
+            server.ini_guards.insert(file.into(), guard);
+            assert_eq!(served_ini(&server, file).unwrap().0, mine.as_bytes());
+            fs::write(path, GAME.replace("Rate=1", "Rate=4")).unwrap();
+            assert!(served_ini(&server, file).is_err());
+            engine.config().servers[0] = server;
+            let body = expect(call(api, engine, "/profiles/alpha/ini", Value::Null), "200 OK");
+            assert_eq!(body["files"][file], json!({"unavailable":"waitingConflict"}));
+            assert!(body["files"]["Game.ini"]["revision"].is_string());
         });
     }
 

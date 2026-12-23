@@ -114,6 +114,11 @@ impl Engine {
         queue.writing.as_deref() == Some(endpoint) || queue.pending.iter().any(|((id, _), edit)| id == endpoint && edit.due.is_some())
     }
 
+    pub(crate) fn has_staged_ini(&self, endpoint: &str, file: &str) -> bool {
+        let queue = lock(&self.edits.state);
+        queue.writing.as_deref() == Some(endpoint) || queue.pending.keys().any(|(id, name)| id == endpoint && *name == file)
+    }
+
     pub(crate) fn ini_write_in_progress(&self) -> bool {
         lock(&self.edits.state).writing.is_some()
     }

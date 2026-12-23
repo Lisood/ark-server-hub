@@ -14,9 +14,25 @@ const CARE_SECONDS: f64 = 8.0 * 3600.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Seconds(pub(crate) f64);
 
+pub(crate) const REFERENCE_VERSION: u32 = 2;
+pub(crate) const REFERENCE_CHECKED: &str = "2026-12-19";
+pub(crate) const REFERENCE_SOURCE: &str =
+    "ark.wiki.gg Reproduction tables (checked 2026-12-19), cross-checked with Beacon ArkSA creature classes";
+pub(crate) const REFERENCE_LIMITATIONS: [&str; 4] = [
+    "Standard variants only; Aberrant, X, R and modded variants may differ.",
+    "No ASA build has live-observed breeding timings recorded yet; outcomes remain estimates.",
+    "Assumes constant rates and immediate care; mid-cycle event changes are shown as separate schedules.",
+    "Single-player tuning, GameUserSettings.ini rate overrides and sub-0.0001 clamped rates are unsupported.",
+];
+
 pub(crate) struct Species {
     pub(crate) name: &'static str,
     pub(crate) class: &'static str,
+    pub(crate) variant: &'static str,
+    pub(crate) source: &'static str,
+    pub(crate) verified_build: Option<&'static str>,
+    pub(crate) observed_birth: Option<Seconds>,
+    pub(crate) observed_mature: Option<Seconds>,
     pub(crate) gestates: bool,
     pub(crate) birth: Seconds,
     pub(crate) mature: Seconds,
@@ -35,6 +51,11 @@ pub(crate) const SPECIES: [Species; 8] = [
     Species {
         name: "Rex",
         class: "Rex_Character_BP_C",
+        variant: "Standard",
+        source: REFERENCE_SOURCE,
+        verified_build: None,
+        observed_birth: None,
+        observed_mature: None,
         gestates: false,
         birth: Seconds(17_998.561),
         mature: Seconds(333_333.313),
@@ -42,6 +63,11 @@ pub(crate) const SPECIES: [Species; 8] = [
     Species {
         name: "Giganotosaurus",
         class: "Gigant_Character_BP_C",
+        variant: "Standard",
+        source: REFERENCE_SOURCE,
+        verified_build: None,
+        observed_birth: None,
+        observed_mature: None,
         gestates: false,
         birth: Seconds(179_985.609),
         mature: Seconds(878_348.704),
@@ -49,6 +75,11 @@ pub(crate) const SPECIES: [Species; 8] = [
     Species {
         name: "Argentavis",
         class: "Argent_Character_BP_C",
+        variant: "Standard",
+        source: REFERENCE_SOURCE,
+        verified_build: None,
+        observed_birth: None,
+        observed_mature: None,
         gestates: false,
         birth: Seconds(10_587.389),
         mature: Seconds(196_078.422),
@@ -56,6 +87,11 @@ pub(crate) const SPECIES: [Species; 8] = [
     Species {
         name: "Direwolf",
         class: "Direwolf_Character_BP_C",
+        variant: "Standard",
+        source: REFERENCE_SOURCE,
+        verified_build: None,
+        observed_birth: None,
+        observed_mature: None,
         gestates: true,
         birth: Seconds(15_037.593),
         mature: Seconds(175_438.594),
@@ -63,6 +99,11 @@ pub(crate) const SPECIES: [Species; 8] = [
     Species {
         name: "Dodo",
         class: "Dodo_Character_BP_C",
+        variant: "Standard",
+        source: REFERENCE_SOURCE,
+        verified_build: None,
+        observed_birth: None,
+        observed_mature: None,
         gestates: false,
         birth: Seconds(2_999.760),
         mature: Seconds(55_555.555),
@@ -70,6 +111,11 @@ pub(crate) const SPECIES: [Species; 8] = [
     Species {
         name: "Raptor",
         class: "Raptor_Character_BP_C",
+        variant: "Standard",
+        source: REFERENCE_SOURCE,
+        verified_build: None,
+        observed_birth: None,
+        observed_mature: None,
         gestates: false,
         birth: Seconds(7_199.424),
         mature: Seconds(133_333.328),
@@ -77,6 +123,11 @@ pub(crate) const SPECIES: [Species; 8] = [
     Species {
         name: "Spino",
         class: "Spino_Character_BP_C",
+        variant: "Standard",
+        source: REFERENCE_SOURCE,
+        verified_build: None,
+        observed_birth: None,
+        observed_mature: None,
         gestates: false,
         birth: Seconds(13_845.047),
         mature: Seconds(256_410.250),
@@ -84,6 +135,11 @@ pub(crate) const SPECIES: [Species; 8] = [
     Species {
         name: "Thylacoleo",
         class: "Thylacoleo_Character_BP_C",
+        variant: "Standard",
+        source: REFERENCE_SOURCE,
+        verified_build: None,
+        observed_birth: None,
+        observed_mature: None,
         gestates: true,
         birth: Seconds(15_037.593),
         mature: Seconds(175_438.594),
@@ -134,7 +190,7 @@ impl Rates {
         // Scheduled instants are n * care, n >= 1. Count them analytically so very
         // small intervals cannot lock the window. Exclude a tie with adulthood.
         let slots = (mature / care).floor();
-        let available = if slots * care >= mature { slots - 1.0 } else { slots };
+        let available = if slots * care >= mature { (slots - 1.0).max(0.0) } else { slots };
         let nearest = (mature / care).round().max(1.0) * care;
         Forecast {
             birth: Seconds(species.birth.0 / hatch),
@@ -147,11 +203,19 @@ impl Rates {
         }
     }
 
+    pub(crate) fn imprint_label(self, forecast: &Forecast) -> String {
+        if self.review_warning().is_some() {
+            "Unverified estimate".into()
+        } else {
+            forecast.imprint_label()
+        }
+    }
+
     pub(crate) fn suggested(mut self, shortest: &Species) -> Self {
         // Allow at least 5% of the shortest growth period to deliver first care.
         // Never lengthen an already shorter interval. Leave imprint amount alone.
         let target = shortest.mature.0 / self.0[1] * 0.95 / CARE_SECONDS;
-        self.0[2] = self.0[2].min((target * 1e6).floor() / 1e6);
+        self.0[2] = self.0[2].min(((target * 1e6).floor() / 1e6).max(0.000001));
         self
     }
 }
@@ -168,6 +232,9 @@ pub(crate) struct Forecast {
 
 impl Forecast {
     pub(crate) fn imprint_label(&self) -> String {
+        if self.near_boundary {
+            return "Uncertain (boundary)".into();
+        }
         match self.percent {
             p if (99.95..100.0).contains(&p) => "<100%".into(),
             p if p > 0.0 && p < 0.05 => "<0.1%".into(),
@@ -176,10 +243,22 @@ impl Forecast {
     }
 }
 
+pub(crate) fn has_queued_ini(server: &Server) -> bool {
+    !server.pending_files.is_empty()
+        || !server.pending_ini.is_empty()
+        || !server.ini_guards.is_empty()
+        || !server.foreign_pending.is_empty()
+}
+
 pub(crate) fn from_ini(game: &str, user: &str) -> Result<Rates, String> {
     const SECTION: &str = "/script/shootergame.shootergamemode";
-    if ini::get(game, SECTION, "bUseSingleplayerSettings").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1") {
-        return Err("Single-player tuning changes breeding rates and is unsupported.".into());
+    for (text, section, file) in [(game, SECTION, "Game.ini"), (user, "ServerSettings", "GameUserSettings.ini")] {
+        if ini::count_key(text, section, "bUseSingleplayerSettings") > 1 {
+            return Err(format!("Check repeated bUseSingleplayerSettings entries in {file}."));
+        }
+        if ini::get(text, section, "bUseSingleplayerSettings").is_some_and(|v| !(v.eq_ignore_ascii_case("false") || v == "0")) {
+            return Err("Single-player tuning changes breeding rates and is unsupported.".into());
+        }
     }
     let mut values = KEYS.map(|_| String::new());
     for (i, key) in KEYS.iter().enumerate() {
@@ -189,6 +268,9 @@ pub(crate) fn from_ini(game: &str, user: &str) -> Result<Rates, String> {
             return Err(format!(
                 "Check {key} in GameUserSettings.ini. This calculator expects breeding rates in Game.ini."
             ));
+        }
+        if ini::count_key(game, SECTION, key) > 1 {
+            return Err(format!("Check repeated {key} entries in Game.ini before using breeding estimates."));
         }
         let default = dynamic::rates()
             .find(|(name, _)| name == key)
@@ -243,19 +325,22 @@ fn scenario(kind: &str, rates: Result<Rates, String>, selected: &[&Species]) -> 
     let Ok(rates) = rates else {
         return json!({"kind":kind, "unavailable":true});
     };
+    let warning = rates.review_warning();
     let rows: Vec<_> = selected
         .iter()
         .map(|species| {
             let f = rates.forecast(species);
             json!({
-                "name":species.name, "gestates":species.gestates,
+                "name":species.name, "variant":species.variant, "gestates":species.gestates,
                 "birthSeconds":f.birth.0, "growthSeconds":f.mature.0, "firstCareSeconds":f.first.0,
-                "interactions":f.available, "imprintPercent":f.percent, "imprintLabel":f.imprint_label(),
+                "interactions":f.available,
+                "imprintPercent":(!f.near_boundary && warning.is_none()).then_some(f.percent),
+                "imprintLabel":rates.imprint_label(&f),
                 "nearBoundary":f.near_boundary, "lastCareMarginSeconds":(f.available > 0).then_some(f.margin.0)
             })
         })
         .collect();
-    json!({"kind":kind, "rates":rates.0, "rows":rows, "warning":rates.review_warning()})
+    json!({"kind":kind, "rates":rates.0, "rows":rows, "warning":warning})
 }
 
 fn response(
@@ -284,7 +369,7 @@ fn response(
     }
     let rates = Rates::parse(&values)?;
     let baseline = next.as_ref().ok().copied();
-    let queued = !server.pending_files.is_empty() || !server.pending_ini.is_empty();
+    let queued = has_queued_ini(server);
     let mut scenarios = vec![scenario("saved", Ok(normal), &selected), scenario("next", next, &selected)];
     let transition = server.dynamic_enabled.then(|| dynamic::next_change(server, at)).flatten();
     if server.dynamic_enabled {
@@ -304,9 +389,16 @@ fn response(
     // Do not serialize the server, INI text, event names or raw read errors.
     Ok(json!({
         "id":server.endpoint, "snapshot":at.to_rfc3339(), "transition":transition.map(|t| t.to_rfc3339()),
-        "species":SPECIES.iter().map(|s| json!({"name":s.name,"class":s.class})).collect::<Vec<_>>(),
+        "species":SPECIES.iter().map(|s| json!({
+            "name":s.name, "class":s.class, "variant":s.variant, "source":s.source,
+            "verifiedBuild":s.verified_build,
+            "observedBirthSeconds":s.observed_birth.map(|v| v.0),
+            "observedMatureSeconds":s.observed_mature.map(|v| v.0),
+        })).collect::<Vec<_>>(),
         "selection":selection,"limiting":shortest.name, "keys":KEYS,"scenarios":scenarios, "queued":queued,
-        "referenceVersion":2, "referenceChecked":"2026-12-19", "verifiedGameBuild":null
+        "referenceVersion":REFERENCE_VERSION, "referenceChecked":REFERENCE_CHECKED,
+        "referenceSource":REFERENCE_SOURCE, "verifiedGameBuild":null,
+        "estimateOnly":true, "limitations":REFERENCE_LIMITATIONS
     }))
 }
 
@@ -323,8 +415,10 @@ pub(super) fn preview(server: &Server, query: &str) -> Result<Value, String> {
         return Err("Could not read the server's breeding settings.".into());
     }
     let normal = from_ini(game, user)?;
-    let next = if server.pending_files.is_empty() && server.pending_ini.is_empty() {
+    let next = if !has_queued_ini(server) {
         Ok(normal)
+    } else if server.pending_files.is_empty() && server.pending_ini.is_empty() {
+        Err("Queued settings are unavailable.".into())
     } else {
         // Only the two relevant sections matter. Do not materialize startup
         // credentials, addresses or generated server ports for a web preview.
@@ -446,6 +540,11 @@ mod tests {
         let mut species = Species {
             name: "Fixture",
             class: "Fixture",
+            variant: "Standard",
+            source: REFERENCE_SOURCE,
+            verified_build: None,
+            observed_birth: None,
+            observed_mature: None,
             gestates: false,
             birth: Seconds(1.0),
             mature: Seconds(2.0 * CARE_SECONDS),
@@ -453,11 +552,13 @@ mod tests {
         let normal = Rates([1.0; 4]);
         let tied = normal.forecast(&species);
         assert!(tied.near_boundary);
+        assert_eq!(tied.imprint_label(), "Uncertain (boundary)");
         assert_eq!(tied.margin, Seconds(CARE_SECONDS));
         assert_eq!((tied.available, tied.percent), (1, 50.0));
         species.mature.0 += 0.001;
         let later = normal.forecast(&species);
         assert!(later.near_boundary && later.margin.0 < 0.002);
+        assert_eq!(later.imprint_label(), "Uncertain (boundary)");
         assert_eq!(later.mature.0.round(), tied.mature.0.round());
         assert_eq!((later.available, later.percent), (2, 100.0));
         let partial = Rates([1.0, 1.0, 1.0, 0.25]).forecast(&species);
@@ -509,7 +610,165 @@ mod tests {
             assert!(Rates::parse(&trial).is_err());
         }
         assert!(from_ini("[/Script/ShooterGame.ShooterGameMode]\nbUseSingleplayerSettings=True", "").is_err());
+        assert!(from_ini("", "[ServerSettings]\nbUseSingleplayerSettings=True").is_err());
+        assert!(from_ini("", "[ServerSettings]\nbUseSingleplayerSettings=1").is_err());
+        assert!(from_ini(
+            "[/Script/ShooterGame.ShooterGameMode]\nbUseSingleplayerSettings=False\nbUseSingleplayerSettings=False",
+            ""
+        )
+        .is_err());
+        assert!(from_ini(
+            "[/Script/ShooterGame.ShooterGameMode]\nBabyMatureSpeedMultiplier=2\nBabyMatureSpeedMultiplier=4",
+            ""
+        )
+        .is_err());
         assert!(from_ini("", "[ServerSettings]\nBabyCuddleIntervalMultiplier=1").is_err());
+        assert_eq!(
+            from_ini("", "[ServerSettings]\nbUseSingleplayerSettings=False").unwrap(),
+            Rates([1.0; 4])
+        );
         assert_eq!(Rates([1.0, 1.0, 1.0, 0.0]).forecast(&SPECIES[0]).percent, 0.0);
+    }
+
+    #[test]
+    fn dataset_provenance_and_limitations_stay_honest_without_invented_timings() {
+        let names: Vec<&str> = SPECIES.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            [
+                "Rex",
+                "Giganotosaurus",
+                "Argentavis",
+                "Direwolf",
+                "Dodo",
+                "Raptor",
+                "Spino",
+                "Thylacoleo",
+            ]
+        );
+        for species in &SPECIES {
+            assert_eq!(species.variant, "Standard");
+            assert!(!species.source.is_empty());
+            assert_eq!(species.verified_build, None);
+            assert_eq!(species.observed_birth, None);
+            assert_eq!(species.observed_mature, None);
+        }
+        let data = response(
+            &Server::default(),
+            Rates([1.0; 4]),
+            Ok(Rates([1.0; 4])),
+            255,
+            Default::default(),
+            Local::now(),
+        )
+        .unwrap();
+        assert_eq!(data["referenceVersion"], REFERENCE_VERSION);
+        assert_eq!(data["referenceChecked"], REFERENCE_CHECKED);
+        assert_eq!(data["referenceSource"], REFERENCE_SOURCE);
+        assert!(data["verifiedGameBuild"].is_null());
+        assert_eq!(data["estimateOnly"], true);
+        assert_eq!(data["limitations"].as_array().unwrap().len(), REFERENCE_LIMITATIONS.len());
+        for row in data["species"].as_array().unwrap() {
+            assert_eq!(row["variant"], "Standard");
+            assert!(row["verifiedBuild"].is_null());
+            assert!(row["observedBirthSeconds"].is_null());
+            assert!(row["observedMatureSeconds"].is_null());
+        }
+    }
+
+    #[test]
+    fn boundary_windows_clamped_rates_mid_cycle_events_and_guarded_queues_withhold_unsafe_claims() {
+        // First care boundary: just below, exact tie, and just above 1 * CARE_SECONDS.
+        let make = |mature| Species {
+            name: "Boundary",
+            class: "Boundary_BP_C",
+            variant: "Standard",
+            source: REFERENCE_SOURCE,
+            verified_build: None,
+            observed_birth: None,
+            observed_mature: None,
+            gestates: false,
+            birth: Seconds(60.0),
+            mature: Seconds(mature),
+        };
+        let unit = Rates([1.0; 4]);
+        let before_first = unit.forecast(&make(CARE_SECONDS - 0.5));
+        let exact_first = unit.forecast(&make(CARE_SECONDS));
+        let after_first = unit.forecast(&make(CARE_SECONDS + 0.5));
+        assert_eq!((before_first.available, before_first.near_boundary), (0, true));
+        assert_eq!((exact_first.available, exact_first.near_boundary), (0, true));
+        assert_eq!((after_first.available, after_first.near_boundary), (1, true));
+        for forecast in [&before_first, &exact_first, &after_first] {
+            assert_eq!(forecast.imprint_label(), "Uncertain (boundary)");
+        }
+
+        // Final care boundary just below 3 * CARE_SECONDS still flags near_boundary.
+        let before_third = unit.forecast(&make(3.0 * CARE_SECONDS - 0.001));
+        assert_eq!((before_third.available, before_third.near_boundary), (2, true));
+        assert_eq!(before_third.imprint_label(), "Uncertain (boundary)");
+        let tiny_imprint = Rates([1.0, 1.0, 1.0, 0.0002]).forecast(&make(2.5 * CARE_SECONDS));
+        assert_eq!(tiny_imprint.imprint_label(), "<0.1%");
+
+        // Clamped/extreme suggestion never drops to zero or produces NaN and withholds percentage.
+        let tiny_species = make(10.0);
+        let extreme = Rates([1.0, 1_000_000.0, 1.0, 1.0]).suggested(&tiny_species);
+        assert!(extreme.0[2] >= 0.000001 && extreme.0[2].is_finite());
+        assert!(extreme.review_warning().is_some());
+        let extreme_forecast = extreme.forecast(&tiny_species);
+        assert!(extreme_forecast.mature.0.is_finite() && extreme_forecast.margin.0.is_finite());
+        assert_eq!(extreme.imprint_label(&extreme_forecast), "Unverified estimate");
+        let api_clamped = scenario("suggested", Ok(extreme), &[&SPECIES[4]]);
+        assert!(api_clamped["rows"][0]["imprintPercent"].is_null());
+        assert_eq!(api_clamped["rows"][0]["imprintLabel"], "Unverified estimate");
+
+        // Mid-cycle event transition produces separate live and after schedules.
+        let now = chrono::TimeZone::with_ymd_and_hms(&Local, 2027, 1, 9, 12, 0, 0).earliest().unwrap();
+        let mut server = Server {
+            endpoint: "mid-cycle".into(),
+            dynamic_enabled: true,
+            dynamic_profiles: vec![crate::config::DynamicProfile {
+                name: "Weekend".into(),
+                days: crate::schedule::ALL_DAYS,
+                from: "11:00".into(),
+                to: "13:59".into(),
+                ini: "BabyMatureSpeedMultiplier=x2\nBabyCuddleIntervalMultiplier=x2".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mid = response(
+            &server,
+            Rates([1.0, 2.0, 0.5, 1.0]),
+            Ok(Rates([1.0, 2.0, 0.5, 1.0])),
+            15,
+            Default::default(),
+            now,
+        )
+        .unwrap();
+        assert!(mid["transition"].is_string());
+        let live = mid["scenarios"].as_array().unwrap().iter().find(|s| s["kind"] == "live").unwrap();
+        let after = mid["scenarios"].as_array().unwrap().iter().find(|s| s["kind"] == "after").unwrap();
+        assert_eq!(live["rates"], json!([1.0, 4.0, 0.25, 1.0]));
+        assert_eq!(after["rates"], json!([1.0, 2.0, 0.5, 1.0]));
+
+        // Guarded queue (ini_guards) marks queued=true and withholds changedRates.
+        server.ini_guards.insert("Game.ini".into(), "guard-token".into());
+        let guarded = response(
+            &server,
+            Rates([1.0; 4]),
+            Ok(Rates([1.0; 4])),
+            1,
+            [Some("4".into()), None, None, None],
+            now,
+        )
+        .unwrap();
+        assert_eq!(guarded["queued"], true);
+        let trial = guarded["scenarios"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["kind"] == "trial")
+            .unwrap();
+        assert!(trial["changedRates"].is_null());
     }
 }
