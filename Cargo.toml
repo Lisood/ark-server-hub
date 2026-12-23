@@ -54,7 +54,7 @@ zeroize = { version = "1.9", optional = true }
 # Already pulled in by egui; a direct dependency only so its warnings can be sent to hub.log.
 log = "0.4"
 # Unpacks Mesa, which is only published as 7z, on a PC with no graphics card (see mesa.rs).
-sevenz-rust2 = { version = "0.25", default-features = false }
+sevenz-rust2 = { version = "0.28", default-features = false }
 # Computes the SHA-256 of that download.
 ring = "0.17"
 # Serves the web page over HTTPS. rcgen makes the page's own self-signed certificate.
