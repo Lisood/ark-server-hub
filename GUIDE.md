@@ -182,7 +182,7 @@ If another program edited the file, choose **Review changes** after the save is 
 
 The local editor accepts up to 64 MiB per file. Across all servers, queued file text must total less than 150 MiB before compression. The complete saved Hub settings must also fit under 150 MiB after compression and protection. If a save is too large, keep a separate copy of your edits and apply waiting changes on a stopped server before trying again. Resolve queued edits before reverting to an older Hub that cannot read compressed drafts.
 
-On a connected desktop, check the draft status before closing the app. A draft kept on this PC has not been applied on the host. Hosts that support **History** show a limited view of earlier numeric and toggle settings. Recheck any waiting changes after an outside edit.
+On a connected desktop, check the draft status before closing the app. A draft kept on this PC has not been applied on the host. Hosts that support **History** show a limited view of earlier numeric and toggle settings. Recheck any waiting changes after an outside edit. An INI file saved from a connected desktop or browser while the server runs is written again at the next start, and replaces anything the game changed in it while closing.
 
 Search by what you want to change, such as **wood** or **hatching**. Select the information icon beside a setting for its effect, accepted input, default and reference where available. In **Raw files**, place the cursor on a setting and press **Ctrl+I**. The editor identifies settings by file, section and key.
 

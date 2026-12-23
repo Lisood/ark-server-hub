@@ -2062,6 +2062,30 @@ mod tests {
     }
 
     #[test]
+    fn host_edits_on_a_running_server_survive_the_games_shutdown_rewrite() {
+        for saves in [1, 2] {
+            with_fixture("files-running-rewrite", |api, engine, _, _| {
+                let path = ini_path(engine, 0, "GameUserSettings.ini");
+                engine.live()[0].state = crate::engine::State::Running;
+                for (id, from, to) in [("one", "Rate=1", "Rate=3"), ("two", "Speed=2", "Speed=4")].into_iter().take(saves) {
+                    let read = expect(call(api, engine, "/profiles/alpha/ini?file=gus", Value::Null), "200 OK")["file"].clone();
+                    let content = read["content"].as_str().unwrap().replace(from, to);
+                    let body = json!({"hostId": HOST_ID, "requestId": id, "file": "gus", "baseRevision": read["revision"],
+                        "content": content, "force": true});
+                    expect(call(api, engine, "/profiles/alpha/ini", body), "202 Accepted");
+                }
+                engine.live()[0].state = crate::engine::State::Stopped;
+                // The game writes back the settings it started with.
+                fs::write(&path, GAME).unwrap();
+                crate::launch::apply_waiting(&engine.server(0).unwrap()).unwrap();
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(text.contains("Rate=3"), "{saves} saves: {text}");
+                assert!(saves == 1 || text.contains("Speed=4"), "{saves} saves: {text}");
+            });
+        }
+    }
+
+    #[test]
     fn guarded_host_view_refuses_a_conflict_and_reads_queued_bom_once() {
         with_fixture("files-guarded-view", |api, engine, _, _| {
             let file = "GameUserSettings.ini";

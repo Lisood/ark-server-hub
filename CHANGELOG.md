@@ -26,6 +26,7 @@ Beta 5 simplifies Server plugins into one list and makes routine plugin changes 
 - After a plugin change on running maps, the Hub brings the maps back if **Start them again afterwards** is on, even if the change is refused, unless a change is half finished. A change the Hub can already tell will be refused no longer stops a server first, and your unsaved settings edits stay open if a save is refused.
 - **Use these files**, called **Review local files** in Beta 4, now also accepts extra files that came with a plugin and that you edited or deleted, and names each one before you confirm. In Beta 4, a changed README could stop you from updating, switching or removing the plugin.
 - Plugin ZIPs that hold an extra `.dll.ArkApi` copy now install, and turning off or removing the last active plugin on running maps restarts cleanly.
+- INI edits saved from a connected desktop or browser while the server runs now survive its shutdown. In Beta 4, the game could write its old settings back and the edit was lost. Your saved file replaces anything the game changed in it while closing.
 
 ### Known limits
 

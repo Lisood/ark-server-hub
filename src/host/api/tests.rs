@@ -631,7 +631,8 @@ fn restart_reports_a_start_hold_and_a_scheduled_retry_as_failed() {
                 }
             });
             if !held {
-                assert!(engine.live()[0].start_retry.is_some_and(|(_, waiting)| waiting));
+                // The next try may be under way or over by now, so its note shows it was planned.
+                wait_until(|| engine.live()[0].log.iter().any(|line| line.contains("tries again")));
             }
         });
     }

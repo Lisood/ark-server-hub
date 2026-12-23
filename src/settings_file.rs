@@ -435,12 +435,8 @@ fn write_held_ini(
     // A running game rewrites the file on exit, so the upload takes the place of whatever waited for it.
     let mut queue = crate::config::QueuedEdits::default();
     if running {
+        // No guard: the edit is on disk already, so the game's rewrite would look like the newer change and win.
         queue.files.push([file.to_string(), text.clone()]);
-        if guarded_host {
-            let bytes = ini::encode_like(&written, &text);
-            let guard = crate::ini_guard::capture(&current, file, &text, Some(&bytes)).map_err(|e| e.to_string())?;
-            queue.ini_guards.insert(file.to_owned(), guard);
-        }
     }
     wrote.set(true);
     crate::ini::rollback_on_error(&dir, &[file], || {
