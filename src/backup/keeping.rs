@@ -772,7 +772,15 @@ fn free_up(plan: &Plan, items: &[Item], need: u64, mut now: u64, free: &dyn Fn()
     let apart = apart(items, known);
     let whole = || items.iter().filter(|item| item.whole && !item.manual);
     let newest = whole().next().map(|item| item.at);
-    let kept: HashSet<&Path> = whole().take(ROOM_KEEPS).map(|item| item.path.as_path()).collect();
+    let mut kept: HashSet<&Path> = whole().take(ROOM_KEEPS).map(|item| item.path.as_path()).collect();
+    // As with the limits, the most recent copy of mod saves, cluster data or a settings file stays.
+    let mut covered = BTreeSet::new();
+    for item in whole() {
+        if !item.facts.parts.is_subset(&covered) {
+            kept.insert(&item.path);
+        }
+        covered.extend(&item.facts.parts);
+    }
     let spare: Vec<&Item> = items
         .iter()
         .rev()

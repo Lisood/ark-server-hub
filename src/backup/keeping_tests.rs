@@ -572,6 +572,32 @@ fn the_newest_three_stay_and_a_drive_that_gives_nothing_back_is_left_alone() {
     assert!(all[..3].iter().all(|path| path.exists()));
 }
 
+#[test]
+fn making_room_leaves_the_last_copy_of_what_newer_backups_no_longer_hold() {
+    let dir = TestDir::new("room-only-copy");
+    let (saves, out, what) = (saves(&dir, BIG), dir.join("out"), only_world("Map"));
+    fs::create_dir_all(&out).unwrap();
+    let all: Vec<PathBuf> = (1..=6).map(|hours| heavy(&out, hours, None)).collect();
+    for path in &all[4..] {
+        let file = File::options().read(true).write(true).open(path).unwrap();
+        let mut zip = ZipWriter::new_append(file).unwrap();
+        zip.start_file("clusters/a/player", zip_options()).unwrap();
+        zip.write_all(b"uploaded").unwrap();
+        zip.finish().unwrap();
+    }
+    let plan = room(&saves, &out, &what);
+    let error = make_room(&plan, false, || Some(1)).unwrap_err();
+    let need = error.get_ref().unwrap().downcast_ref::<NoRoom>().unwrap().need;
+    let full = stored(&out);
+    let short = |archives: u64| need - archives * (full / 6) + (full - stored(&out));
+    // Three are older than the newest three, but one of them has the only copy of the cluster data.
+    assert!(make_room(&plan, true, || Some(short(3))).is_err());
+    assert_eq!(stored(&out), full);
+    assert_eq!(make_room(&plan, true, || Some(short(2))).unwrap(), 2);
+    let left: Vec<bool> = all.iter().map(|path| path.exists()).collect();
+    assert_eq!(left, [true, true, true, false, true, false]);
+}
+
 /// The same numbers for the same seed.
 struct Dice(u64);
 
