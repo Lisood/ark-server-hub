@@ -287,7 +287,7 @@ impl App {
         menu_more(ui, "Copy", |ui| {
             let mut copied = None;
             let why = if hide {
-                "Your public address is hidden in App settings under Tools"
+                "Your public address is hidden. Change this in App settings."
             } else {
                 "Your public address isn't known yet"
             };

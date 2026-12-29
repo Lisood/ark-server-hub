@@ -2043,6 +2043,28 @@ fn sibling_launch_waits_for_a_short_installation_claim() {
         other.join().unwrap().unwrap();
     });
 }
+/// Windows refuses the name for a moment after the last claim closes, as "access denied" and not as "in use".
+#[cfg(windows)]
+#[test]
+fn a_launch_waits_while_windows_removes_the_last_claim() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let root = fixture();
+    let open = |flags: u32| {
+        let mut options = File::options();
+        options.create(true).read(true).write(true).share_mode(7).custom_flags(flags);
+        options.open(root.join(".hub-plugins.lock")).unwrap()
+    };
+    let still_open = open(0);
+    drop(open(DELETE_ON_CLOSE));
+    assert!(lock(&root).is_err(), "a change by hand fails at once");
+    std::thread::scope(|s| {
+        let launch = s.spawn(|| start_lock(&root));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(still_open);
+        launch.join().unwrap().unwrap();
+    });
+}
 #[test]
 fn adoption_recovery_never_replaces_the_original_folder() {
     // Older versions recorded a plugin in a change of its own. Each step is a point where one could have stopped.

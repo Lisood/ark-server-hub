@@ -42,6 +42,7 @@ fn locked_settings_and_mod_saves_all_reach_the_backup() {
         ("GameUserSettings.ini", ini.join("GameUserSettings.ini")),
     ];
     let what = Contents {
+        before_update: None,
         map: "Map".into(),
         advanced: false,
         profiles: false,
@@ -99,6 +100,7 @@ fn a_failed_backup_leaves_nothing_behind() {
     fs::create_dir_all(&saves).unwrap();
     fs::write(saves.join("Map.ark"), "world").unwrap();
     let what = Contents {
+        before_update: None,
         map: "Map".into(),
         advanced: false,
         profiles: false,

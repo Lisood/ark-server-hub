@@ -285,7 +285,7 @@ impl Engine {
         (self.config().stop_countdown || after.planned()).then_some(minutes)
     }
 
-    pub(super) fn counting_down(&self, index: usize) -> bool {
+    pub(crate) fn counting_down(&self, index: usize) -> bool {
         self.live().get(index).is_some_and(countdown_cancellable)
     }
 
@@ -313,7 +313,9 @@ impl Engine {
                 .ok_or(LIST_MOVED)?;
             let entry = live.get(index).ok_or(LIST_MOVED)?;
             if !matches!(entry.state, State::Running | State::Starting) {
-                return Err("The server isn't running".into());
+                drop(live);
+                drop(config);
+                return Err(self.stop_refusal(index, after));
             }
             (ActiveRun::capture(index, server, entry), entry.state == State::Running)
         };
@@ -503,6 +505,7 @@ impl Engine {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let mut plan = self.stop_plan((countdown, due), after);
+        let overtakes;
         let reserved = {
             // Removing a server takes these in this order, so the list can't shift in between.
             let config = self.config();
@@ -511,8 +514,27 @@ impl Engine {
             };
             let mut live = self.live();
             let Some(entry) = live.get_mut(index) else { return false };
+            // Asked to stop now while it counts down: that countdown is called off and the stop goes ahead, in one
+            // hold, so the server is never back up in between.
+            overtakes = after == After::Nothing && !plan.counts && can_overtake(entry);
+            if overtakes {
+                entry.state = State::Running;
+            }
             if !matches!(entry.state, State::Running | State::Starting) || !allowed(entry, expected.map(|_| current), &cancel, &config) {
+                if overtakes {
+                    entry.state = State::Stopping;
+                }
                 return false;
+            }
+            if overtakes {
+                // Its worker finds a stop that isn't its own and ends without a word or a restart.
+                entry.cancel.store(true, Ordering::Relaxed);
+                entry.in_countdown = false;
+                entry.countdown = None;
+                entry.respawn_next_start = false;
+                self.drop_planned_return(index, &server.endpoint, entry);
+                self.clear_restart_auth(&server.endpoint);
+                entry.note_logged(&current.name, "The countdown was called off, as the server is to stop now.");
             }
             // It couldn't be started again, so it's left running. After `allowed`, which uses up the plan for this stop.
             let restarting = !matches!(after, After::Nothing | After::Update);
@@ -545,8 +567,36 @@ impl Engine {
             }
             reserve_stop(index, current, entry, &plan, after, &cancel, None)
         };
+        if overtakes {
+            self.drop_orphan_waiters();
+        }
         self.launch_stop(index, server, reserved, &plan, reason, after, Vec::new());
         true
+    }
+
+    /// Why a stop or restart was refused, by what the server is doing.
+    pub(crate) fn stop_refusal(&self, index: usize, after: After) -> String {
+        let config = self.config();
+        let live = self.live();
+        let Some((server, entry)) = config.servers.get(index).zip(live.get(index)) else {
+            return LIST_MOVED.into();
+        };
+        match entry.state {
+            _ if after == After::Nothing && can_overtake(entry) => {
+                "A countdown is already running for this server. Stop it with 0 minutes to stop it now, or cancel the countdown first."
+                    .into()
+            }
+            _ if countdown_cancellable(entry) => {
+                "A countdown is already running for this server. Cancel the countdown first, then try again.".into()
+            }
+            State::Stopping => "The server is already stopping.".into(),
+            State::Running if after != After::Nothing => match self.launch_hold(server) {
+                Some(hold) => format!("It was left running, as it couldn't be started again: {hold}"),
+                None => "The server changed while this was asked. Try again.".into(),
+            },
+            State::Running | State::Starting => "The server changed while this was asked. Try again.".into(),
+            _ => "The server isn't running".into(),
+        }
     }
 
     /// What a stop settles before it takes the locks.
@@ -815,7 +865,7 @@ impl Engine {
                         (true, _) => Some(if after == After::QueueRestart {
                             Queued::Restart(index)
                         } else {
-                            Queued::UpdateStart(index, 0)
+                            Queued::UpdateStart(index, ASKED)
                         }),
                         (false, true) => Some(Queued::StartOnly(index)),
                         (false, false) => None,
@@ -914,7 +964,11 @@ impl Engine {
                     self.register_restart_auth(id, auth);
                 }
                 // Bound to the update as it leaves the queue, as a queued update's waiters are.
-                queue.push_back(Queued::UpdateStart(index, self.hand_off_restart_waiters(done)));
+                let ticket = match self.hand_off_restart_waiters(done) {
+                    0 if after != After::Scheduled => ASKED,
+                    ticket => ticket,
+                };
+                queue.push_back(Queued::UpdateStart(index, ticket));
             }) && !called_off()
             {
                 self.start_refused(index, id, run, LIST_MOVED);
@@ -1081,7 +1135,7 @@ impl Engine {
         // A panic counts as a refusal, so the server never shows as waiting for good.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if plan.update {
-                updated = self.update_before_start(index, &plan.id, token, &mut plan.done, plan.auth.as_ref())?;
+                updated = self.update_before_start(index, &plan.id, token, &mut plan.done, plan.auth.as_ref(), plan.unasked)?;
                 if !updated {
                     return Ok(());
                 }
@@ -1197,6 +1251,7 @@ impl Engine {
         token: u64,
         done: &mut Vec<mpsc::Sender<bool>>,
         auth: Option<&RestartAuth>,
+        unasked: bool,
     ) -> Result<bool, String> {
         let mut tell = |finished: bool| {
             for waiter in done.drain(..) {
@@ -1204,6 +1259,14 @@ impl Engine {
             }
         };
         let server = self.server(index).filter(|s| s.endpoint == id).ok_or(LIST_CHANGED)?;
+        if self
+            .live()
+            .get_mut(index)
+            .is_some_and(|entry| entry.update_off.take() == Some(entry.run_generation))
+        {
+            tell(false);
+            return Ok(true);
+        }
         let branch = steam::installed_branch(server.folder.as_ref());
         let latest = self.cached_build_for(&branch);
         if self.steam_update_stalled(&server, &branch, latest.as_deref()) {
@@ -1213,6 +1276,20 @@ impl Engine {
         let install = crate::paths::Real::of(Path::new(&server.folder))
             .map_err(|error| format!("its install folder couldn't be looked up: {error}"))?;
         self.wait_for_steamcmd();
+        if unasked && self.uses_api(&server) {
+            while self.cache_busy.load(Ordering::Acquire) {
+                if self.live().get(index).is_none_or(|entry| super::called_off(entry, Some(token))) {
+                    return Ok(false);
+                }
+                thread::sleep(waits().update_turn_poll);
+            }
+            let steamcmd = PathBuf::from(self.config().steamcmd_path.clone());
+            let latest = self.latest_build_for(&steamcmd, &branch);
+            if !self.stage_unasked(index, &server, &branch, latest.as_deref()) {
+                tell(false);
+                return Ok(true);
+            }
+        }
         let (go_on, finished) = self.update_blocking_on(index, &server, &install, false, Some(token), auth)?;
         tell(finished);
         if !go_on {
@@ -1428,6 +1505,7 @@ impl Engine {
                                     && in_time()
                             },
                             || Ok(()),
+                            || (),
                         )
                     } else {
                         Err(WIPE_CALLED_OFF.into())
@@ -1627,8 +1705,14 @@ impl Engine {
             note("Skipping the countdown".into(), true);
             return true;
         };
+        // The reason the app comes with names an update, so players are told it only when there is one.
+        let updates = matches!(after, After::Update | After::UpdateRestart | After::QueueUpdateRestart);
         // An empty saved reason means the user wants none, so the message simply leaves it out.
-        let reason = if reason.is_empty() { saved_reason.as_str() } else { reason };
+        let reason = match reason {
+            "" if !updates && saved_reason.trim() == DEFAULT_REASON => "",
+            "" => saved_reason.as_str(),
+            given => given,
+        };
         let minutes = schedule::round_countdown(minutes);
         // Custom warning minutes only apply to scheduled restarts. Empty means the standard steps.
         let marks = match after {
@@ -2020,6 +2104,12 @@ pub(super) fn call_off_countdown(live: &[Live], entry: &Live) {
     call_off_group(live, entry.stop_group);
 }
 
+/// Whether a stop asked for now may take the place of `entry`'s countdown. Not one of a group an update
+/// stops together: calling that off reaches servers the caller may not be allowed to touch.
+fn can_overtake(entry: &Live) -> bool {
+    countdown_cancellable(entry) && entry.stop_group.is_none() && !entry.plugin_maintenance
+}
+
 /// What a stop settles before it takes the locks (`Engine::stop_plan`).
 pub(super) struct StopPlan {
     pub(super) update_auth: Option<RestartAuth>,
@@ -2171,17 +2261,19 @@ impl StopRun {
                         "The server stopped during the countdown, so what was planned goes ahead",
                     )
                 });
+                self.engine.mark_restart(&self.run.key, self.after);
             } else if self.after == After::ApiUpdateRestart
                 && !self.engine.api_stop_ready(self.index, &self.server, &self.run.key, &self.cancel)
             {
                 self.leave_running("the prepared ArkAPI update is no longer ready");
                 self.drop_pending();
                 return;
-            } else if let Err(why) = self
-                .engine
-                .save_and_ask(&self.run, &self.server, |entry| self.active_stop(entry))
-                .map(|sent| exit_sent = sent)
-            {
+            } else if let Err(why) = {
+                self.engine.mark_restart(&self.run.key, self.after);
+                self.engine
+                    .save_and_ask(&self.run, &self.server, |entry| self.active_stop(entry))
+                    .map(|sent| exit_sent = sent)
+            } {
                 self.leave_running(&why);
                 self.drop_pending();
                 return;
@@ -2193,6 +2285,7 @@ impl StopRun {
             if !self.still_authorized() {
                 return;
             }
+            self.engine.mark_restart(&self.run.key, self.after);
             let recovery = self.after == After::CacheRestart;
             let safe = !recovery || self.engine.recovery_safe(&self.server, &self.run.key);
             let ended = safe
@@ -2364,7 +2457,9 @@ impl StopRun {
             let told = self
                 .engine
                 .with_session(&self.run.key, |entry| {
-                    let told = entry.left_told.is_some_and(|at| now - at < chrono::TimeDelta::hours(LEFT_AGAIN));
+                    let told = entry
+                        .left_told
+                        .is_some_and(|at| (now - at).abs() < chrono::TimeDelta::hours(LEFT_AGAIN));
                     if !told {
                         entry.left_told = Some(now);
                     }
@@ -2470,7 +2565,7 @@ mod rolling_tests {
                 assert!(RestartAuth::same_request(Some(&auth), held.as_ref()));
                 assert!(matches!(
                     (manual, queued),
-                    (true, Some(Queued::StartOnly(0))) | (false, Some(Queued::UpdateStart(0, 0)))
+                    (true, Some(Queued::StartOnly(0))) | (false, Some(Queued::UpdateStart(0, ASKED)))
                 ));
             }
         }

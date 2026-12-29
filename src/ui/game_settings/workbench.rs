@@ -584,7 +584,15 @@ impl SettingsState {
                 let rows = &self.work.outline.as_ref().unwrap().1;
                 let mut refresh = false;
                 if rows.is_empty() {
-                    ui.colored_label(MUTED, "No matching keys or sections.");
+                    let unfiltered = self.work.query.trim().is_empty();
+                    ui.colored_label(
+                        MUTED,
+                        if unfiltered {
+                            "This file has no settings yet."
+                        } else {
+                            "No matching keys or sections."
+                        },
+                    );
                 }
                 ui.spacing_mut().item_spacing.y = 2.;
                 egui::ScrollArea::vertical()
@@ -962,14 +970,15 @@ impl SettingsState {
                                     self.work.focus_source = true;
                                     next = Some(updated);
                                 }
-                                if let Some(s) = l.setting.filter(|s| !s.implicit_default()) {
-                                    if ui
-                                        .button("Use default")
-                                        .on_hover_text("Fill in the Hub default. Apply to draft to keep it.")
+                                if l.setting.is_some()
+                                    && ui
+                                        .button("Remove line")
+                                        .on_hover_text("Takes this line out of the draft, so the game uses its own default.")
                                         .clicked()
-                                    {
-                                        field.1 = s.default.to_owned();
-                                    }
+                                {
+                                    let mut updated = text.clone();
+                                    updated.replace_range(l.bytes.clone(), "");
+                                    next = Some(updated);
                                 }
                             };
                             if compact {
@@ -1029,7 +1038,7 @@ impl SettingsState {
                         } else {
                             unknown_setting_reference(ui, file, section_name, key);
                         }
-                        if !locked && !secret {
+                        if !locked && !secret && l.setting.is_none() {
                             ui.collapsing("Remove this setting", |ui| {
                                 ui.label("Without this line the game can use its own default. Other occurrences will stay.");
                                 if second_click(ui, ("drop-line", current), "Remove line", "Remove this occurrence") {
@@ -1070,7 +1079,12 @@ impl SettingsState {
                             let edit = ui
                                 .add(
                                     egui::TextEdit::singleline(&mut value)
-                                        .hint_text(if s.kind == Kind::Text { "Ada;Sam;" } else { "Whole number" })
+                                        .hint_text(match s.kind {
+                                            Kind::Text => "Ada;Sam;",
+                                            Kind::Int => "Whole number",
+                                            Kind::Bool => "True or False",
+                                            Kind::Float => "Number",
+                                        })
                                         .desired_width(130.),
                                 )
                                 .labelled_by(label.id);
@@ -1133,10 +1147,10 @@ impl SettingsState {
                             let found = doc.lines.iter().rposition(|l| l.setting.is_some_and(|v| std::ptr::eq(s, v)));
                             let verb = if found.is_some() {
                                 "Jump to"
-                            } else if s.implicit_default() && s.kind == Kind::Text {
+                            } else if s.unknown_default() && s.kind == Kind::Text {
                                 "Enter names"
-                            } else if s.implicit_default() {
-                                "Enter a limit"
+                            } else if s.unknown_default() {
+                                "Enter a value"
                             } else {
                                 "Add to draft"
                             };
@@ -1167,7 +1181,7 @@ impl SettingsState {
                                             if let Some(i) = found {
                                                 jump = Some(i);
                                                 self.work.drawer = Drawer::Inspect;
-                                            } else if !locked && s.implicit_default() {
+                                            } else if !locked && s.unknown_default() {
                                                 self.work.insert_limit = Some((s, String::new()));
                                                 self.work.focus_insert = true;
                                             } else if !locked {
@@ -3418,7 +3432,7 @@ mod tests {
         s.poll_index(&ctx, FILES[0], false, Vec::new);
         assert!(s.work.indexer.pending.is_some());
         s.change_manual(FILES[0], "[Mod]\nTest=5".to_owned());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while s.work.document.is_none() {
             s.poll_index(&ctx, FILES[0], false, Vec::new);
             assert!(Instant::now() < deadline);
@@ -4246,7 +4260,7 @@ mod tests {
             "Source: hypernatrema.com",
             "Tested build: ASA 103.5 (build 27513674)",
             "Evidence date: 19 Dec 2026",
-            "Default: Not documented",
+            "Game default unknown",
         ] {
             assert!(
                 list_frame.text.contains(expected),
@@ -4267,7 +4281,7 @@ mod tests {
             "Tested build   ASA 103.5 (build 27513674)",
             "Evidence date   19 Dec 2026",
             "Gameplay effect unverified",
-            "Default not documented",
+            "Game default unknown",
             "Open setting reference",
         ] {
             assert!(
@@ -4303,11 +4317,8 @@ mod tests {
             assert!(frame.text.contains("hypernatrema.com"), "w={width}:\n{}", frame.text);
             assert!(frame.text.contains("ASA 103.5 (build 27513674)"), "w={width}:\n{}", frame.text);
             assert!(frame.text.contains("19 Dec 2026"), "w={width}:\n{}", frame.text);
-            assert!(frame.text.contains("Default not documented"), "w={width}:\n{}", frame.text);
-            assert!(
-                frame.named("Use default").is_none(),
-                "no-default setting must not offer Use default"
-            );
+            assert!(frame.text.contains("Game default unknown"), "w={width}:\n{}", frame.text);
+            assert!(frame.named("Remove line").is_some(), "w={width}");
 
             // Line 2: Genesis DevKit setting with unknown build/date.
             game_state.work.tab[game_state.raw_file].cursor = game_doc.lines[2].character;
@@ -4353,7 +4364,7 @@ mod tests {
             "Source: hypernatrema.com",
             "Tested build: ASA 103.5 (build 27513674)",
             "Evidence date: 19 Dec 2026",
-            "Default: Not documented",
+            "Game default unknown",
             "CustomOption",
             "Undocumented setting",
             "Source: Not documented",

@@ -61,22 +61,42 @@ fn parse_stamp(text: &str) -> Option<NaiveDateTime> {
 
 /// Remove a dated world copy from the save root only if the finished archive
 /// contains that world in full and the copy predates the start of the backup.
-pub fn remove_rolling_copies(saves: &Path, backup: &Path, since: std::time::SystemTime) -> usize {
+///
+/// A copy much larger than the world in the archive stays, as it may be the last of a world since lost: over twice the
+/// size, or over four thirds of it while the backups say the world `shrank`. One from before `mark`, when the owner last
+/// chose the world, doesn't.
+pub fn remove_rolling_copies(
+    saves: &Path,
+    backup: &Path,
+    since: std::time::SystemTime,
+    mark: Option<crate::config::WorldMark>,
+    shrank: Option<&Shrank>,
+) -> usize {
     let worlds = backed_up_worlds(backup);
     if worlds.is_empty() {
         return 0;
     }
-    let copy_of_world = |path: &Path| {
+    let world_of = |path: &Path| {
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-        worlds
+        let of = worlds
             .iter()
-            .any(|world| stem.strip_prefix(world.as_str()).is_some_and(|rest| rest.starts_with('_')))
+            .filter(|(world, _)| stem.strip_prefix(world.as_str()).is_some_and(|rest| rest.starts_with('_')));
+        of.map(|(_, size)| *size).max()
     };
-    let older = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|at| at <= since);
+    let covered = |path: &Path| {
+        let Some(size) = world_of(path) else { return false };
+        let Ok(meta) = fs::metadata(path) else { return false };
+        let Ok(at) = meta.modified() else { return false };
+        let chosen = mark.is_some_and(|mark| DateTime::<Utc>::from(at).timestamp() <= mark.at);
+        // The world was lost before this backup, so what it holds is another one, however big.
+        let older = shrank.is_some_and(|shrank| shrank.at_start && !shrank.trimmed && at <= SystemTime::from(shrank.since));
+        let most = if shrank.is_some() { size / 3 * 4 } else { size.saturating_mul(2) };
+        at <= since && (chosen || !older && meta.len() <= most.max(keeping::WORLD_FLOOR))
+    };
     let copies = fs::read_dir(saves).into_iter().flatten().flatten().map(|e| e.path());
     copies
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ark")) && has_stamp(p))
-        .filter(|p| copy_of_world(p) && older(p))
+        .filter(|p| covered(p))
         .filter(|p| fs::remove_file(p).is_ok())
         .count()
 }
@@ -101,9 +121,9 @@ fn zip_names(zip: &zip::ZipArchive<File>) -> io::Result<Vec<std::borrow::Cow<'_,
     Ok(zip.file_names().collect::<zip::result::ZipResult<_>>()?)
 }
 
-/// Lower case names, without `.ark`, of the worlds stored with some content at the top of a backup.
+/// Lower case names, without `.ark`, and sizes of the worlds stored with some content at the top of a backup.
 /// Empty when the zip can't be read, as a cut-short zip has no directory at its end.
-fn backed_up_worlds(backup: &Path) -> Vec<String> {
+fn backed_up_worlds(backup: &Path) -> Vec<(String, u64)> {
     let Ok(mut zip) = open_zip(backup) else { return Vec::new() };
     let Ok(names) = zip_names(&zip) else { return Vec::new() };
     let names: Vec<String> = names
@@ -113,12 +133,16 @@ fn backed_up_worlds(backup: &Path) -> Vec<String> {
         .collect();
     names
         .into_iter()
-        .filter(|n| zip.by_name(n).is_ok_and(|entry| entry.size() > 0))
-        .map(|n| n[..n.len() - ".ark".len()].to_lowercase())
+        .filter_map(|n| {
+            let size = zip.by_name(&n).ok()?.size();
+            (size > 0).then(|| (n[..n.len() - ".ark".len()].to_lowercase(), size))
+        })
         .collect()
 }
 
 pub(crate) mod investigation;
+mod keeping;
+pub use keeping::*;
 
 /// Backups in `dir`, newest first.
 pub fn list(dir: &Path) -> Vec<(PathBuf, DateTime<Local>)> {
@@ -188,6 +212,8 @@ pub struct Contents {
     pub save_games: Option<PathBuf>,
     /// This app's settings for the server.
     pub server: Option<String>,
+    /// The installed build, for a backup made ahead of a game update. Empty when it isn't known.
+    pub before_update: Option<String>,
 }
 
 /// A save still being written leaves a journal file; wait for it rather than copy a torn save.
@@ -648,7 +674,7 @@ fn portable_ini(bytes: &[u8], destination: Option<&Path>) -> io::Result<Vec<u8>>
 }
 
 /// Stage the file before compression so the live save is only open during the read.
-fn add_file(zip: &mut ZipWriter<File>, source: &Path, name: &str, temp: &mut File) -> io::Result<()> {
+fn add_file(zip: &mut ZipWriter<File>, source: &Path, name: &str, note: Option<&str>, temp: &mut File) -> io::Result<()> {
     if name.split('/').any(|part| sidecar_world(part).is_some()) {
         return Err(io::Error::other("SQLite world sidecars cannot be backed up separately"));
     }
@@ -684,7 +710,11 @@ fn add_file(zip: &mut ZipWriter<File>, source: &Path, name: &str, temp: &mut Fil
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the save is empty"));
     }
     temp.rewind()?;
-    zip.start_file(name, timed_zip_options(modified)?)?;
+    let mut options = timed_zip_options(modified)?;
+    if let Some(note) = note {
+        options = options.with_file_comment(note);
+    }
+    zip.start_file(name, options)?;
     if let Err(error) = io::copy(temp, zip) {
         // Left open, the entry would be finished with what got in, as a shorter file that passes its checksum.
         zip.abort_file()?;
@@ -859,6 +889,7 @@ fn only_world(map: &str) -> Contents {
         mods: Vec::new(),
         save_games: None,
         server: None,
+        before_update: None,
     }
 }
 
@@ -1004,8 +1035,18 @@ pub fn create_made_owned(saves: &Path, folder: &Path, manual: bool, what: &Conte
     crate::paths::host::within_backup_root(folder, true, || create_made_in(saves, folder, manual, what, everything, owner))
 }
 
+/// What to look at when a backup finds no world.
+const CHECK_WORLD: &str = "Check the server's map and save folder. A server that has never run has no world yet";
+
 fn create_made_in(saves: &Path, folder: &Path, manual: bool, what: &Contents, everything: bool, owner: &str) -> io::Result<Made> {
     let _low = crate::process::background();
+    // Before the backup folder is made: it can be the save folder, or inside it.
+    if matches!(fs::metadata(saves), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("the save folder {} isn't there. {CHECK_WORLD}", saves.display()),
+        ));
+    }
     fs::create_dir_all(folder)?;
     let out = fs::canonicalize(folder)?;
     remove_stale_parts(folder, &what.map, std::time::SystemTime::now());
@@ -1152,10 +1193,11 @@ fn write_backup(
     // Only the server's own world at the top of the saves counts: not a stray `.ark` in a folder
     // below, nor another map's world beside it, which a backup without this one's mustn't pass for whole.
     let own_world = format!("{}.ark", what.map);
+    let note = what.before_update.as_deref().map(keeping::before_update_note);
     for path in pick_files(saves, what, everything, Some(out), &mut links)? {
         let name = entry_name(saves, &path);
         let world = name.eq_ignore_ascii_case(&own_world);
-        match add_file(&mut zip, &path, &name, copy) {
+        match add_file(&mut zip, &path, &name, note.as_deref().filter(|_| world), copy) {
             // An empty file is not a world worth pushing older backups out for.
             Ok(()) => {
                 has_world |= world && copy.metadata().is_ok_and(|m| m.len() > 0);
@@ -1171,7 +1213,12 @@ fn write_backup(
     }
     // A backup without a world must never push out older ones that have it.
     if !has_world {
-        return Err(world_error.unwrap_or_else(|| io::Error::other(format!("the world, {own_world}, was not found or is empty"))));
+        return Err(world_error.unwrap_or_else(|| {
+            io::Error::other(format!(
+                "the world, {own_world}, was not found or is empty in {}. {CHECK_WORLD}",
+                saves.display()
+            ))
+        }));
     }
     if !what.mods.is_empty() {
         let ids: Vec<String> = what.mods.iter().map(u64::to_string).collect();
@@ -1197,7 +1244,7 @@ fn write_backup(
             }
             Ok(_) => {}
         }
-        if let Err(error) = add_file(&mut zip, path, name, copy) {
+        if let Err(error) = add_file(&mut zip, path, name, None, copy) {
             failed.push(format!("{name}: {error}"));
         }
     }
@@ -1251,7 +1298,7 @@ fn add_folders(
                 for path in files {
                     let relative = path.strip_prefix(folder).unwrap_or(&path).to_string_lossy().replace('\\', "/");
                     let name = format!("{prefix}/{relative}");
-                    if let Err(error) = add_file(zip, &path, &name, copy) {
+                    if let Err(error) = add_file(zip, &path, &name, None, copy) {
                         failed.push(format!("{name}: {error}"));
                     }
                 }
@@ -1875,32 +1922,6 @@ fn write_import(root: &Path, files: &[PathBuf], output: File, redact_ini: bool) 
     }
 }
 
-/// The automatic backups of `map` in `dir` that retention may delete, newest first: whole ones named
-/// exactly as `create` names them for this map. Any other dated zip, another map's or one some files
-/// are missing from, is never deleted, nor takes the place of a whole backup. Nor is one that doesn't
-/// open as a zip, as a damaged file can't stand in for a backup that can be restored.
-/// Each comes with the server that made it, as `made_by` reads it.
-fn prunable(
-    dir: &Path,
-    map: &str,
-    mut made_by: impl FnMut(&Path) -> io::Result<Option<String>>,
-) -> Vec<(PathBuf, DateTime<Local>, Option<String>)> {
-    let own = |path: &Path| {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| own_file(n, map))
-            .is_some_and(|(_, zip)| zip)
-    };
-    list(dir)
-        .into_iter()
-        .filter(|(p, _)| !is_manual(p) && own(p))
-        .filter_map(|(path, at)| {
-            let by = made_by(&path).ok()?;
-            Some((path, at, by))
-        })
-        .collect()
-}
-
 /// Removes the oldest automatic backups of `map` beyond `max`. Manual backups and the newest automatic
 /// one, even with a hand-edited limit of 0, are never removed. `made`, the backup just made, always
 /// stays and counts toward `max`, even when the clock going back an hour gave it an older looking name.
@@ -1911,7 +1932,7 @@ pub fn prune_simple(dir: &Path, map: &str, max: usize, made: &Path) -> io::Resul
 
 #[cfg(test)]
 pub fn prune_simple_owned(dir: &Path, map: &str, max: usize, made: &Path, owner: Option<&str>) -> io::Result<usize> {
-    prune_complete(dir, map, &Limit::Newest(max), made, owner, |_| {})
+    prune_complete(dir, map, &Limit::Newest(max), made, owner, None, |_| {})
 }
 
 /// Inventory optional components separately. A mod list alone does not contain
@@ -1936,165 +1957,11 @@ pub(crate) fn components<'a>(files: impl Iterator<Item = &'a str>) -> std::colle
         .collect()
 }
 
-/// Preserve the most recent complete copy of an optional component that vanished,
-/// even with a keep-one policy. Once it returns the normal limits apply again.
-pub(crate) fn prune_complete(
-    dir: &Path,
-    map: &str,
-    limit: &Limit,
-    made: &Path,
-    owner: Option<&str>,
-    mut warn: impl FnMut(String),
-) -> io::Result<usize> {
-    crate::paths::host::within_backup_root(dir, false, || {
-        let mut inventory = HashMap::new();
-        let all = retained(dir, map, owner, |path| {
-            inspect_owner(path, |zip| {
-                if owner.is_some() {
-                    inventory.insert(path.to_owned(), components(zip_names(zip)?.iter().map(AsRef::as_ref)));
-                }
-                Ok(())
-            })
-        });
-        let mut delete = match limit {
-            Limit::Newest(max) => {
-                let others = (*max).max(1) - usize::from(!is_manual(made));
-                all.iter()
-                    .map(|(p, _)| p)
-                    .filter(|p| *p != made)
-                    .skip(others)
-                    .cloned()
-                    .collect::<HashSet<_>>()
-            }
-            Limit::Tiers(policy, period) => delete_set(&all, Local::now(), policy, *period),
-        };
-        delete.remove(made);
-        if !delete.is_empty() && owner.is_some() {
-            let mut covered = match inventory.remove(made) {
-                Some(parts) => parts,
-                None => components(zip_names(&open_zip(made)?)?.iter().map(AsRef::as_ref)),
-            };
-            for (path, _) in &all {
-                if path == made {
-                    continue;
-                }
-                let Some(found) = inventory.remove(path) else { continue };
-                let missing = found.difference(&covered).copied().collect::<Vec<_>>();
-                if !missing.is_empty() && delete.remove(path) {
-                    warn(format!(
-                        "Kept {} beyond the backup limit because the new backup has no {}.",
-                        path.display(),
-                        missing.join(", ")
-                    ));
-                }
-                covered.extend(found);
-            }
-        }
-        remove_all(all.into_iter().map(|(path, _)| path).filter(|path| delete.contains(path)))
-    })
-}
-
-/// What retention counts and may delete: `prunable` backups `owner` made. One dated later than now
-/// was made while the clock ran ahead, and waits for its time rather than push out newer ones.
-fn retained(
-    dir: &Path,
-    map: &str,
-    owner: Option<&str>,
-    made_by: impl FnMut(&Path) -> io::Result<Option<String>>,
-) -> Vec<(PathBuf, DateTime<Local>)> {
-    // Backups made in one second are named a second apart (`rename_to_free`), so a little ahead is fine.
-    let latest = Local::now() + Duration::minutes(1);
-    let mine = |by: Option<&str>| owner.is_none_or(|owner| !owner.is_empty() && by == Some(owner));
-    prunable(dir, map, made_by)
-        .into_iter()
-        .filter(|(_, at, by)| *at <= latest && mine(by.as_deref()))
-        .map(|(path, at, _)| (path, at))
-        .collect()
-}
-
-/// Deletes what it can. An archive that won't go doesn't keep the others; the error names the first.
-fn remove_all(paths: impl Iterator<Item = PathBuf>) -> io::Result<usize> {
-    let (mut removed, mut first) = (0, None);
-    for path in paths {
-        match fs::remove_file(&path) {
-            Ok(()) => removed += 1,
-            Err(error) => first = first.or(Some(io::Error::new(error.kind(), format!("{}: {error}", path.display())))),
-        }
-    }
-    first.map_or(Ok(removed), Err)
-}
-
-/// How many of its automatic backups a server keeps: a number, or by age, with the minutes between them.
-pub enum Limit {
-    Newest(usize),
-    Tiers(Retention, u32),
-}
-
-/// Deletes `owner`'s automatic incomplete backups of `map` that `limit` has no place for among all its
-/// automatic ones, but only those older than `made`, a whole backup just made: until then each may hold
-/// the only copy of the world as it was. Whole ones are counted, never touched.
-pub fn prune_incomplete(dir: &Path, map: &str, limit: &Limit, made: &Path, owner: &str) -> io::Result<usize> {
-    crate::paths::host::within_backup_root(dir, false, || {
-        let whole = made
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| own_file(n, map))
-            .filter(|(_, zip)| *zip);
-        let Some((protected, _)) = whole else { return Ok(0) };
-        let incomplete = retained(dir, &incomplete_of(map), Some(owner), made_by);
-        let mut all = retained(dir, map, Some(owner), made_by);
-        all.extend(incomplete.iter().cloned());
-        all.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
-        let over: HashSet<PathBuf> = match limit {
-            Limit::Newest(most) => all.into_iter().skip((*most).max(1)).map(|(path, _)| path).collect(),
-            Limit::Tiers(policy, period) => delete_set(&all, Local::now(), policy, *period),
-        };
-        remove_all(
-            incomplete
-                .into_iter()
-                .filter(|(path, at)| *at < protected && over.contains(path))
-                .map(|(path, _)| path),
-        )
-    })
-}
-
-/// The fewest incomplete backups a server keeps while nothing whole is newer.
-const INCOMPLETE_FEWEST: usize = 10;
-
-/// After an automatic incomplete backup, `made`: keeps the newest `most` of `owner`'s of `map`, and never fewer than
-/// INCOMPLETE_FEWEST, or all of them without one. Nothing whole may be newer, but one file that can never be read
-/// mustn't fill the drive. Gives how many were deleted, and how many are left and their size.
-pub fn limit_incomplete(dir: &Path, map: &str, most: Option<usize>, made: &Path, owner: &str) -> io::Result<(usize, usize, u64)> {
-    crate::paths::host::within_backup_root(dir, false, || {
-        let all: Vec<PathBuf> = retained(dir, &incomplete_of(map), Some(owner), made_by)
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect();
-        let most = most.map_or(usize::MAX, |most| most.max(INCOMPLETE_FEWEST));
-        let over: Vec<PathBuf> = all.iter().filter(|path| *path != made).skip(most - 1).cloned().collect();
-        // Oldest first.
-        let gone = remove_all(over.iter().rev().cloned())?;
-        let left: Vec<&PathBuf> = all.iter().filter(|path| !over.contains(path)).collect();
-        Ok((
-            gone,
-            left.len(),
-            left.iter().filter_map(|path| fs::metadata(path).ok()).map(|meta| meta.len()).sum(),
-        ))
-    })
-}
-
-/// How many automatic backups in `dir` the limits count, and how many are never deleted, as nothing
-/// shows that `owner` made them of `map`, or they are damaged or dated in the future.
+/// What the limits count, and what they never delete, as `counts` gives them.
+#[cfg(test)]
 pub fn automatic_counts(dir: &Path, map: &str, owner: &str) -> (usize, usize) {
-    let counted = retained(dir, map, Some(owner), made_by_remembered).len();
-    let incomplete = retained(dir, &incomplete_of(map), Some(owner), made_by_remembered).len();
-    let found = list(dir);
-    let all = found.iter().filter(|(path, _)| !is_manual(path)).count();
-    // Archives gone from this folder needn't be remembered.
-    let present: HashSet<&Path> = found.iter().map(|(there, _)| there.as_path()).collect();
-    let mut known = crate::engine::lock(&MADE_BY);
-    known.retain(|path, _| path.parent() != Some(dir) || present.contains(path.as_path()));
-    (counted, all.saturating_sub(counted + incomplete))
+    let counts = counts(dir, map, owner, None);
+    (counts.counted, counts.unmanaged)
 }
 
 #[cfg(test)]
@@ -2102,31 +1969,9 @@ thread_local! {
     static ARCHIVES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What `made_by` read of an archive while it had this size and time.
-type Remembered = HashMap<PathBuf, (u64, std::time::SystemTime, Option<String>)>;
-static MADE_BY: std::sync::LazyLock<std::sync::Mutex<Remembered>> = std::sync::LazyLock::new(Default::default);
-
-/// As `made_by`, but an archive whose size and time haven't changed isn't opened again. Only for
-/// showing: a deletion reads the archive itself. One that can't be read isn't remembered.
-fn made_by_remembered(path: &Path) -> io::Result<Option<String>> {
-    let meta = fs::metadata(path)?;
-    let (size, modified) = (meta.len(), meta.modified()?);
-    let known = || crate::engine::lock(&MADE_BY);
-    if let Some((_, _, by)) = known().get(path).filter(|(s, at, _)| *s == size && *at == modified) {
-        return Ok(by.clone());
-    }
-    let by = made_by(path)?;
-    known().insert(path.to_path_buf(), (size, modified, by.clone()));
-    Ok(by)
-}
-
 /// The server that made a backup, for deleting it. Unmarked backups still store the
 /// server's settings, which hold its id. Anything else tells nothing about who made it. An error
 /// means it doesn't open as a zip. Little more than the directory at its end is read.
-fn made_by(path: &Path) -> io::Result<Option<String>> {
-    inspect_owner(path, |_| Ok(()))
-}
-
 fn inspect_owner(path: &Path, inspect: impl FnOnce(&zip::ZipArchive<File>) -> io::Result<()>) -> io::Result<Option<String>> {
     #[cfg(test)]
     ARCHIVES_READ.with(|n| n.set(n.get() + 1));
@@ -2506,7 +2351,7 @@ pub fn prune_tiered_owned(
     made: &Path,
     owner: Option<&str>,
 ) -> io::Result<usize> {
-    prune_complete(dir, map, &Limit::Tiers(r.clone(), period_minutes), made, owner, |_| {})
+    prune_complete(dir, map, &Limit::Tiers(r.clone(), period_minutes), made, owner, None, |_| {})
 }
 
 /// Check the original name before enclosed_name can strip a drive prefix or normalize a path.
@@ -3234,11 +3079,11 @@ impl ArchiveStamp {
         }
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.is_file() || crate::paths::is_reparse(&metadata) {
-            return Err(io::Error::other("The backup path changed. Scan and verify it again."));
+            return Err(io::Error::other("The backup path changed. Check and test it again."));
         }
         let file = options.open(path)?;
         if Self::read(&file)? != *self {
-            return Err(io::Error::other("The backup changed. Scan and verify it again."));
+            return Err(io::Error::other("The backup changed. Check and test it again."));
         }
         Ok(file)
     }
@@ -3273,7 +3118,7 @@ pub(crate) fn restore_survivor(file: File, targets: &Targets, entry: &str, size:
             || profile.crc32() != crc
             || io::copy(&mut profile.take(size + 1), &mut io::sink())? != size
         {
-            return Err(io::Error::other("The reviewed survivor entry changed. Scan again."));
+            return Err(io::Error::other("This player's file in the backup changed. Check again."));
         }
     }
     let guided = GuidedUndo {
@@ -3284,7 +3129,7 @@ pub(crate) fn restore_survivor(file: File, targets: &Targets, entry: &str, size:
     };
     let count = restore_open_archive(archive, targets, &Pick::One(entry.into()), Some(&guided), false, |_, _| Ok(()))?;
     if count != 1 {
-        return Err(io::Error::other("The selected survivor was not restored."));
+        return Err(io::Error::other("The selected player was not restored."));
     }
     Ok(())
 }
@@ -3762,12 +3607,12 @@ fn undo_in_turn(targets: &Targets, with_cluster: bool) -> io::Result<Option<Vec<
         let guided: GuidedUndo = serde_json::from_value(value.clone())?;
         let current = targets.saves.join(&guided.entry);
         if places.len() != 1 || places[0] != current || !crate::paths::valid_transfer_component(&guided.entry) {
-            return Err(io::Error::other("The survivor Undo no longer matches this map."));
+            return Err(io::Error::other("This undo no longer matches the server's map."));
         }
         let mut profile = File::open(current)?;
         if profile.metadata()?.len() != guided.size || checksum(&mut profile)? != guided.crc {
             return Err(io::Error::other(
-                "The recovered survivor has changed. Investigate again before replacing it.",
+                "This player's file has changed since the restore, so it can't be undone. Check the player again first.",
             ));
         }
     }
@@ -4191,3 +4036,6 @@ mod player_and_log_tests;
 
 #[cfg(test)]
 mod review_tests;
+
+#[cfg(test)]
+mod keeping_tests;

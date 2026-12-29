@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
 mod api;
-#[cfg(feature = "desktop")]
+// Without a window only the wait for ArkAPI's support of a build is used.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) mod api_health;
 mod api_recovery;
 #[cfg(feature = "desktop")]
@@ -36,9 +37,12 @@ pub(crate) mod maintenance;
 #[cfg(feature = "desktop")]
 pub(crate) use api_recovery::plugin_reports;
 mod applog;
-mod backups;
+pub(crate) mod backup_line;
+pub(crate) mod backups;
 mod bulk;
 pub(crate) use bulk::RestartAuth;
+mod down;
+pub(crate) use down::DownRun;
 mod edits;
 #[cfg(feature = "desktop")]
 pub(crate) use edits::{IniOutcome, IniStatus};
@@ -47,6 +51,7 @@ mod folders;
 mod holds;
 mod imports;
 pub use imports::ManagerImport;
+pub(crate) use imports::{Inspected, InstallReview};
 mod modlists;
 pub(crate) use modlists::ModCopyCheckedError;
 mod official;
@@ -100,6 +105,12 @@ const LOG_FILE_LIMIT: u64 = 5 * 1024 * 1024;
 const SPEED_SAMPLE: f64 = 2.0;
 const GRACEFUL_TIMEOUT: Duration = Duration::from_millis(300_000);
 const FAILED_UPDATE_WAIT: Duration = Duration::from_secs(3 * 60 * 60);
+/// How often an update that waits for ArkAPI looks whether it has the game build yet.
+const API_RECHECK: Duration = Duration::from_secs(15 * 60);
+/// The longest automatic updates stay off a build the first installation of Update all didn't come up on.
+const FIRST_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often that installation may start afresh before it counts as not coming up.
+const FIRST_RUNS: u64 = 3;
 /// Longer than this and a background download has stalled, as nothing else would ever end it.
 const FETCH_LIMIT: Duration = Duration::from_secs(6 * 60 * 60);
 /// Failed downloads in a row before the update cache is thrown away, in case it is damaged.
@@ -145,6 +156,9 @@ const START: &str = "start";
 /// And a server that has to be ended by force at its stops.
 const FORCED_END: &str = "forced end";
 pub(crate) const BACKUP_PLACE: &str = "backup place";
+/// And a world that came back much smaller, and a drive too full for a backup.
+pub(crate) const WORLD_SHRANK: &str = "world shrank";
+pub(crate) const BACKUP_ROOM: &str = "backup room";
 /// The start of a `fail_once` streak's notice key.
 const FAILURE_PREFIX: &str = "failure:";
 const NO_BACKUP_PLACE: &str = "No backup was made, as the server's map name or install folder can't be used. See its Overview page.";
@@ -394,6 +408,7 @@ pub(crate) enum BackupFault {
     Incomplete,
     /// Incomplete, with older ones deleted for it or many of them kept.
     Piling,
+    NoRoom,
     Failed(io::ErrorKind),
 }
 
@@ -406,11 +421,15 @@ pub(crate) enum Queued {
     /// Part of a group restart.
     Restart(usize),
     /// A group restart that updates first whatever the settings say, and the ticket of those waiting on its
-    /// update (`Engine::restart_waiters`), 0 when nobody is. Taking it out of line leaves them no job to bind to.
+    /// update (`Engine::restart_waiters`), or `ASKED`. Taking it out of line leaves them no job to bind to. 0 when
+    /// only the settings ask for the update, so it goes ahead only where it may by itself.
     UpdateStart(usize, u64),
     /// Start without another update check (already checked, or the download failed).
     StartOnly(usize),
 }
+
+/// The ticket of an update before a start that somebody asked for, with nobody waiting to hear how it went.
+pub(crate) const ASKED: u64 = u64::MAX;
 
 impl Queued {
     pub(crate) fn action(&self) -> &'static str {
@@ -552,6 +571,14 @@ pub struct Live {
     pub(crate) restart_handled: Option<DateTime<Local>>,
     pub(crate) message_basis: Option<(bool, Vec<u64>)>,
     pub backing_up: bool,
+    /// A backup asked for that waits for others to finish. It holds nothing, so the server can start, stop or update.
+    pub(crate) backup_waiting: Option<WaitingBackup>,
+    /// The world's last backup is much smaller than the one before, so older ones are kept until the owner has looked.
+    pub(crate) shrank: Option<backup::Shrank>,
+    /// Why the last backup nobody asked for by hand wasn't made, until one is.
+    pub(crate) no_room: Option<backup::NoRoom>,
+    /// When the wild dinos were last cleared, as the save shrinks until they are back.
+    pub(crate) dinos_cleared: Option<Instant>,
     /// A whole settings file is being written for a server that's running, so no backup, restore or move may
     /// begin on it meanwhile. A stopped one is held Busy instead.
     pub(crate) writing_settings: bool,
@@ -561,16 +588,22 @@ pub struct Live {
     /// How timed backups are failing or being lost, as reported in the last day. Until one works again.
     /// Each kind is in it once, so it stays short.
     pub(crate) backups_failing: Vec<(BackupFault, DateTime<Local>)>,
-    /// What `BackupFault::Piling` was, for the alert.
+    /// What `BackupFault::Piling` or `NoRoom` was, for the alert.
     pub(crate) incomplete_note: String,
     /// How the last backup that failed did.
     pub(crate) backup_problem: BackupFault,
     pub(crate) last_full_backup: Option<TrackedWrite>,
+    /// Why that one failed, for the tool that asked for it.
+    pub(crate) full_backup_why: String,
     /// The updates tools asked for, newest last, each by its own id and how it ended, so a wait hears about its own job only.
     pub(crate) updates: VecDeque<(String, TrackedWrite)>,
     /// The servers one update request stopped together share this, so a cancel of one calls them all off.
     pub(crate) stop_group: Option<u64>,
     pub(crate) last_failure: Option<(DateTime<Local>, String)>,
+    /// The settings file whose waiting edit kept the last start from being made. Until a start puts the edits in.
+    pub(crate) waiting_conflict: Option<&'static str>,
+    /// The most serious check about this server that the web card has words for: its id and those words.
+    pub(crate) attention: Option<(String, &'static str)>,
     /// The backup begun while its update waited in line.
     pub(crate) update_backup: Option<UpdateBackup>,
     /// What follows the stop under way, until that is queued or the stop is called off.
@@ -641,6 +674,8 @@ pub struct Live {
     pub(crate) last_poll: Option<Instant>,
     pub(crate) last_sample: Option<Instant>,
     pub(crate) next_messages: Vec<Option<DateTime<Local>>>,
+    /// The time each fixed-time message was last sent for, by its place in `message_basis`' keys.
+    pub(crate) messages_sent: HashMap<u64, DateTime<Local>>,
     pub(crate) next_dino_wipe: Option<Instant>,
     /// The next start adds -ForceRespawnDinos, because a scheduled restart brought it.
     pub(crate) respawn_next_start: bool,
@@ -675,6 +710,8 @@ pub struct Live {
     pub(crate) update_noted: Option<String>,
     /// The old log's first line, while a start waits for its new log.
     pub(crate) awaited_log: Option<String>,
+    /// The last run that ended by itself closed over a damaged world save.
+    pub(crate) world_damaged: bool,
     pub(crate) log_wait_warned: bool,
     pub(crate) next_api_check: Option<Instant>,
     pub(crate) prepared_api: Option<(Arc<AtomicBool>, Arc<steam::PreparedApi>)>,
@@ -693,6 +730,10 @@ pub struct Live {
     pub(crate) auto_start_paused_until: Option<Instant>,
     /// Times in a row a kept running server died straight after starting.
     pub(crate) quick_deaths: u32,
+    /// How long Keep running holds off after the last of them.
+    pub(crate) quick_death_wait: Duration,
+    /// The run the settings' `down_marks` tell of.
+    pub(crate) down: Option<DownRun>,
     /// It ended by itself while Windows was ending the session, which isn't told unless the session goes on.
     pub(crate) ended_with_session: bool,
     /// The run whose one-time switches (`launch::clear_one_shots`) were already switched off.
@@ -703,6 +744,17 @@ pub struct Live {
     pub event_counts: [u64; 7],
     pub(crate) last_answer: Option<Instant>,
     pub(crate) update_failed: bool,
+    /// When the safety backup before an update failed, and why. Until an update works.
+    pub(crate) update_backup_failed: Option<(DateTime<Local>, String)>,
+    pub(crate) api_wait: Option<ApiWait>,
+    pub(crate) first_wait: Option<FirstWait>,
+    /// The run after which its update belongs to Update all or a restart of all, so one that fails ends that.
+    pub(crate) in_line: Option<u64>,
+    /// The run after which it starts without the update planned for it, as that failed on another server of its install.
+    pub(crate) update_off: Option<u64>,
+    /// When Update all stopped at it, as it didn't come up on the new build or its backup failed, and how many others
+    /// kept their build. Until it comes up or updates, or Update all begins again.
+    pub(crate) line_stopped: Option<(DateTime<Local>, usize)>,
     /// New files went into the install but the update didn't finish, so it may hold two versions.
     /// Every start waits for an update or file check that works. Kept only while the app is open.
     pub(crate) partly_updated: bool,
@@ -725,6 +777,11 @@ pub struct Live {
     pub(crate) next_listing: Option<Instant>,
     pub listing_checked: Option<Instant>,
     pub listing_checking: bool,
+    /// The map the public list has for this run in place of the one it was launched with, and whether that is sure:
+    /// two checks in a row said so, or the save folder did.
+    pub(crate) wrong_map: Option<(String, bool)>,
+    /// The run whose save folder was looked at for another map's world, which is done once.
+    pub(crate) world_looked: Option<u64>,
     /// Why the latest lobby check couldn't tell, while `listing` still holds the last result that could.
     pub listing_unknown: Option<String>,
     /// A ListPlayers answer not confirmed whole, and how many polls in a row gave exactly it.
@@ -749,7 +806,51 @@ pub struct Live {
     pub(crate) backup_scanned: Option<(BackupTarget, Option<DateTime<Local>>)>,
 }
 
+/// An automatic update that isn't installed, as ArkAPI may not support its game build yet.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ApiWait {
+    pub(crate) build: Option<String>,
+    /// None when ArkAPI has nothing for the build. When nobody can say, it is installed anyway from then on.
+    pub(crate) until: Option<Instant>,
+    /// When a mirror last said that ArkAPI has nothing for the build.
+    pub(crate) missing: Option<Instant>,
+    /// When ArkAPI was last asked. An old answer holds nothing back: what wants to update asks again.
+    pub(crate) checked: Instant,
+    /// Another profile on the install loads plugins too, so this one switching them off doesn't end the wait.
+    pub(crate) peers: bool,
+    /// The alert for the build went out.
+    pub(crate) told: bool,
+}
+
+impl ApiWait {
+    pub(crate) fn holds(&self, server: &Server, now: Instant) -> bool {
+        (server.use_server_api || self.peers) && now < self.checked + 2 * API_RECHECK && self.until.is_none_or(|until| now < until)
+    }
+}
+
+/// An automatic update that isn't installed, as the first installation of Update all didn't come up on its build.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FirstWait {
+    pub(crate) endpoint: String,
+    pub(crate) build: Option<String>,
+    pub(crate) until: Instant,
+}
+
 impl Live {
+    /// The waiting update waits for something. Until that is over the server starts on the build it has, and only
+    /// an update somebody asks for goes in.
+    pub(crate) fn update_waits(&self, server: &Server) -> bool {
+        let now = Instant::now();
+        (self.update_failed && self.next_update_check.is_some_and(|at| now < at))
+            || self.api_wait.as_ref().is_some_and(|wait| wait.holds(server, now))
+            || self.first_wait.as_ref().is_some_and(|wait| now < wait.until)
+    }
+
+    /// An update is known and goes in by itself before the next start.
+    pub(crate) fn update_due(&self, server: &Server) -> bool {
+        self.update_available && server.auto_update && !self.update_waits(server)
+    }
+
     /// No backup, settings write or settings zip is using the server's files.
     fn free_of_file_work(&self) -> bool {
         !self.plugin_maintenance && !self.backing_up && !self.writing_settings && !self.settings_zip
@@ -851,6 +952,16 @@ impl Live {
         self.note(line);
     }
 
+    /// Tells this run from every other, also once this app was reopened.
+    pub(crate) fn run_event(&self) -> u64 {
+        self.process.as_ref().and_then(Process::created).unwrap_or(self.run_generation)
+    }
+
+    /// Every how many minutes Keep running tries it, once it has gone down too often in a row.
+    pub(crate) fn keeps_crashing(&self) -> Option<u64> {
+        (self.quick_deaths >= crate::supervise::QUICK_DEATHS_MOST).then(|| self.quick_death_wait.as_secs().div_ceil(60))
+    }
+
     /// A planned start is still to come: between its tries, or in one that waits for a task to end.
     fn start_waits(&self) -> bool {
         self.start_retry.is_some() && matches!(self.state, State::Stopped | State::Busy)
@@ -875,7 +986,7 @@ fn next_lines_at() -> u64 {
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-fn limit_display_line(line: &mut String) {
+pub(crate) fn limit_display_line(line: &mut String) {
     const OMITTED: &str = "… [truncated]";
     if line.len() > DISPLAY_LINE_BYTES {
         line.truncate(line.floor_char_boundary(DISPLAY_LINE_BYTES - OMITTED.len()));
@@ -984,6 +1095,8 @@ pub(crate) struct PlannedStart {
     pub(crate) auth: Option<RestartAuth>,
     /// Updates it before the start, until that is done.
     update: bool,
+    /// Only the settings ask for that update.
+    pub(crate) unasked: bool,
     /// Queues a waiting update instead of starting, as `start_outcome_of` does.
     pub(crate) update_first: bool,
     /// Reported once until a start works, as it is tried over and over.
@@ -1003,6 +1116,7 @@ impl PlannedStart {
             waiting_for_turn: false,
             auth: None,
             update: false,
+            unasked: false,
             update_first: false,
             once: false,
             done: Vec::new(),
@@ -1025,6 +1139,14 @@ pub(crate) enum BackupKind {
     Manual,
     /// A full backup an operator asked for remotely: every save file, kept until deleted by hand.
     Full,
+}
+
+/// A backup in line behind others.
+#[derive(Clone)]
+pub(crate) struct WaitingBackup {
+    pub(crate) kind: BackupKind,
+    /// Set to take it out of the line.
+    pub(crate) off: Arc<AtomicBool>,
 }
 
 /// The executable chosen for this run survives handoff to the game and later profile edits.
@@ -1318,6 +1440,13 @@ pub(crate) struct PreparedDeletion {
     identity: crate::paths::FileId,
 }
 
+impl PreparedDeletion {
+    /// Whether this would delete the folder a preview named: the same path, and the same directory at it.
+    pub(crate) fn is_for(&self, folder: &str, identity: &str) -> bool {
+        self.server.folder == folder && format!("{:?}", self.identity) == identity
+    }
+}
+
 /// Counts one download result. True when the cache should be thrown away.
 fn cache_needs_reset(failures: &AtomicU32, downloaded: bool) -> bool {
     if downloaded {
@@ -1376,10 +1505,12 @@ type RconLinks = HashMap<(SocketAddr, String), Arc<Mutex<Rcon>>>;
 pub struct Engine {
     #[cfg(feature = "desktop")]
     pub(crate) offsite: crate::offsite::Service,
+    pub(crate) backup_line: Arc<backup_line::BackupLine>,
     pub config: Mutex<Config>,
     pub live: Mutex<Vec<Live>>,
-    #[cfg(feature = "desktop")]
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     api_health: Mutex<api_health::Monitor>,
+    api_ahead: Mutex<api_health::Ahead>,
     pub toasts: Mutex<VecDeque<crate::notices::Toast>>,
     /// What the bell in the title bar lists, kept even while the window is minimised.
     pub notices: Mutex<crate::notices::Notices>,
@@ -1419,7 +1550,7 @@ pub struct Engine {
     pub(crate) web_builds: Mutex<crate::web::BuildCache>,
     /// What the official network status page says, and when it was read.
     pub(crate) official_status: Mutex<Option<(String, Instant)>>,
-    steamcmd_setup: AtomicBool,
+    pub(crate) steamcmd_setup: AtomicBool,
     /// Auto update fetches a missing SteamCMD once per run, so a failing download can't repeat all day.
     steamcmd_tried: AtomicBool,
     /// Keeps settings saves in order, so an older copy can't land after a newer one.
@@ -1641,6 +1772,27 @@ enum DownloadStage {
 struct UpdateLine {
     waiting: VecDeque<TurnMember>,
     working: bool,
+    /// Set while one installation is updated before the others.
+    first: Option<FirstInstall>,
+}
+
+/// One installation of Update all goes first, and the others follow once it is ready for players.
+#[derive(Default)]
+struct FirstInstall {
+    /// Stopped servers whose queued updates wait for it too, by endpoint.
+    stopped: Vec<String>,
+    /// The server the others wait for, once its update went in.
+    trying: Option<String>,
+}
+
+/// Why the updates still waiting in Update all's line are called off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEnd {
+    Cancelled,
+    Download,
+    Backup,
+    /// The first installation didn't come up on the new build.
+    First,
 }
 
 /// Lets the next Update all start a worker again if this one panics. A worker that ends normally has
@@ -1660,6 +1812,7 @@ impl Drop for LineWorker<'_> {
                 self.0.clear_restart_auth(&id);
             }
             line.working = false;
+            line.first = None;
         }
     }
 }
@@ -1671,6 +1824,12 @@ fn folder_key(folder: &str) -> String {
         |_| tidy_path(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())),
         |real| tidy_path(&real),
     )
+}
+
+/// Whether these folders are more than one install.
+pub(crate) fn several_installs(folders: &[String]) -> bool {
+    let first = folders.first().map(|folder| folder_key(folder));
+    folders.iter().skip(1).any(|folder| Some(folder_key(folder)) != first)
 }
 
 /// Clears a server's flag when dropped, even by a panic, wherever the server now is in the list.
@@ -1802,6 +1961,7 @@ impl Engine {
         let engine = Arc::new(Self {
             #[cfg(feature = "desktop")]
             offsite: Default::default(),
+            backup_line: Default::default(),
             startup_history,
             startup_review: startup_review::History::open_for_servers(
                 (supervise && !config.no_save && !cfg!(test)).then(|| data_dir().join("startup-review.json")),
@@ -1809,8 +1969,8 @@ impl Engine {
             ),
             config: Mutex::new(config),
             live: Mutex::new(live),
-            #[cfg(feature = "desktop")]
             api_health: Mutex::default(),
+            api_ahead: Mutex::default(),
             toasts: Mutex::new(VecDeque::new()),
             notices: Mutex::new(crate::notices::Notices::default()),
             check_issues: Mutex::default(),
@@ -1936,6 +2096,7 @@ impl Engine {
         }
         if supervise {
             engine.adopt_running_with(adoption);
+            engine.know_down_marks();
             if adoption.cancelled() {
                 return engine;
             }
@@ -2159,6 +2320,7 @@ impl Engine {
             entry.note(text);
             entry.last_failure = Some((Local::now(), text.to_owned()));
         }
+        self.cover_conflict(&server.endpoint, text);
         if fresh {
             self.alert(&server, Alert::Failed, Some(text), Tone::Leave);
         }
@@ -2193,7 +2355,21 @@ impl Engine {
         };
         write_app_log_as(LogLevel::Error, if server.name.is_empty() { "app" } else { &server.name }, text);
         self.toast_only_with(NoticeTone::Bad, format!("{}: {text}", server.name));
+        self.cover_conflict(endpoint, text);
         self.alert(&server, Alert::Failed, Some(text), Tone::Leave);
+    }
+
+    /// A start kept back by a waiting edit has a row of its own with a button, so this telling isn't counted again.
+    fn cover_conflict(&self, endpoint: &str, text: &str) {
+        if text.ends_with(crate::ini_guard::CONFLICT) {
+            self.link_notice(endpoint, text, None, true);
+        }
+    }
+
+    /// Adds to the notice just posted with `text`: the run whose log a click opens, and that a smart check shows the
+    /// same cause (`covered`), so the bell counts it once.
+    pub(crate) fn link_notice(&self, endpoint: &str, text: &str, log: Option<crate::checks::RunLog>, covered: bool) {
+        lock(&self.notices).link(endpoint, text, log, covered);
     }
 
     pub(crate) fn worked(&self, endpoint: &str, what: &'static str) {
@@ -2623,7 +2799,8 @@ fn remove_archived(path: &Path, archived: &HashMap<PathBuf, (u64, u32)>) -> io::
         }
         fs::remove_dir(path)
     } else if let Some((size, crc)) = archived.get(path) {
-        return Ok(usize::from(!backup::remove_if_unchanged(path, *size, *crc).unwrap_or(false)));
+        let gone = crate::paths::while_held(|| backup::remove_if_unchanged(path, *size, *crc)).unwrap_or(false);
+        return Ok(usize::from(!gone));
     } else {
         return Ok(usize::from(!backup::is_archive(path)));
     };

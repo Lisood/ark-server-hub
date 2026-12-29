@@ -43,6 +43,8 @@ pub struct Listing {
     pub presence: Presence,
     /// Where else the list has this session name.
     pub others: Vec<(String, u16)>,
+    /// The internal name of the map it is running, when every session at this server's address and port agrees.
+    pub map: Option<String>,
 }
 
 static TOKEN: Mutex<Option<(Keys, String, Instant)>> = Mutex::new(None);
@@ -167,18 +169,23 @@ fn session_port(attributes: &Value) -> Option<u16> {
 /// and an unreadable row might be the server this lookup was looking for.
 fn session_list(reply: &Value, keep: impl Fn(&Value) -> bool) -> Option<(Vec<(String, u16)>, usize)> {
     let list: Vec<&Value> = reply["sessions"].as_array()?.iter().filter(|session| keep(session)).collect();
-    let comparable = list
-        .iter()
-        .filter_map(|session| {
-            let attrs = &session["attributes"];
-            let addr: IpAddr = attrs["ADDRESS_s"].as_str()?.trim().parse().ok()?;
-            if addr.is_unspecified() {
-                return None;
-            }
-            Some((addr.to_string(), session_port(attrs)?))
-        })
-        .collect();
+    let comparable = list.iter().filter_map(|session| place(session)).collect();
     Some((comparable, list.len()))
+}
+
+/// The address and game port of a listed session.
+fn place(session: &Value) -> Option<(String, u16)> {
+    let attrs = &session["attributes"];
+    let addr: IpAddr = attrs["ADDRESS_s"].as_str()?.trim().parse().ok()?;
+    if addr.is_unspecified() {
+        return None;
+    }
+    Some((addr.to_string(), session_port(attrs)?))
+}
+
+fn is_at((ip, at): &(String, u16), addresses: &[String], port: u16) -> bool {
+    let ip = ip.parse::<IpAddr>();
+    *at == port && ip.is_ok_and(|ip| addresses.iter().any(|a| a.trim().parse() == Ok(ip)))
 }
 
 fn sessions(reply: &Value) -> Vec<(String, u16)> {
@@ -220,9 +227,20 @@ fn read_listing(reply: &Value, target: &Target, only_name: bool, page: u32) -> L
         return Listing {
             presence: Presence::Unknown("Epic's reply had no list of servers".to_string()),
             others: Vec::new(),
+            map: None,
         };
     };
     let mut listing = classify(&found, &target.addresses, target.port);
+    let rows = reply["sessions"].as_array().into_iter().flatten();
+    let mut maps = rows
+        .filter(|row| named(row) && place(row).is_some_and(|at| is_at(&at, &target.addresses, target.port)))
+        // An earlier run's session can linger, so two that differ say nothing.
+        .map(|row| row["attributes"]["MAPNAME_s"].as_str().map(str::trim));
+    listing.map = maps
+        .next()
+        .flatten()
+        .filter(|map| maps.all(|other| other == Some(map)))
+        .map(str::to_owned);
     if listing.presence == Presence::Missing {
         let nameless = !only_name
             && reply["sessions"]
@@ -240,12 +258,12 @@ fn read_listing(reply: &Value, target: &Target, only_name: bool, page: u32) -> L
 
 /// A session at one of this server's addresses and its port is this server. Any other is a clash.
 fn classify(found: &[(String, u16)], addresses: &[String], port: u16) -> Listing {
-    let addresses: Vec<IpAddr> = addresses.iter().filter_map(|s| s.trim().parse().ok()).collect();
-    let ours = |(ip, at): &(String, u16)| *at == port && ip.parse::<IpAddr>().is_ok_and(|ip| addresses.contains(&ip));
+    let ours = |session: &(String, u16)| is_at(session, addresses, port);
     let listed = found.iter().any(ours);
     Listing {
         presence: if listed { Presence::Listed } else { Presence::Missing },
         others: found.iter().filter(|session| !ours(session)).cloned().collect(),
+        map: None,
     }
 }
 
@@ -271,6 +289,7 @@ fn listings_by(targets: &[Target], send: &dyn Fn(&Value) -> Result<Value, String
     let unknown = |why: &str| Listing {
         presence: Presence::Unknown(why.to_string()),
         others: Vec::new(),
+        map: None,
     };
     let has_ip = |t: &Target| t.addresses.iter().any(|s| s.trim().parse::<IpAddr>().is_ok());
     let mut names: Vec<&str> = targets.iter().filter(|t| has_ip(t)).map(|t| t.name.as_str()).collect();
@@ -425,7 +444,8 @@ mod tests {
             read_listing(&reply, &target("Ark A", 7777), false, 150),
             Listing {
                 presence: Presence::Listed,
-                others: vec![]
+                others: vec![],
+                map: None,
             }
         );
         // Ark B's name is used elsewhere, and its own session isn't there.
@@ -433,7 +453,8 @@ mod tests {
             read_listing(&reply, &target("Ark B", 7779), false, 150),
             Listing {
                 presence: Presence::Missing,
-                others: vec![("198.51.100.1".into(), 7779)]
+                others: vec![("198.51.100.1".into(), 7779)],
+                map: None,
             }
         );
         // Another of this PC's servers at the same port under another name isn't this one.
@@ -533,7 +554,8 @@ mod tests {
             found,
             [Listing {
                 presence: Presence::Unknown("this PC's public address isn't known yet".into()),
-                others: vec![]
+                others: vec![],
+                map: None,
             }]
         );
     }
@@ -609,6 +631,38 @@ mod tests {
     }
 
     #[test]
+    fn the_running_map_is_only_read_from_this_servers_own_session() {
+        // As Epic sends them: no EOSSERVERPORT_l, and a bound address that is a local one.
+        let session = |name: &str, ip: &str, bound: &str, map: Value| json!({ "attributes": { "CUSTOMSERVERNAME_s": name, "ADDRESS_s": ip, "ADDRESSBOUND_s": bound, "MAPNAME_s": map, "FRIENDLYMAPNAME_s": "Lost Colony" } });
+        let read = |rows: Vec<Value>| {
+            let target = Target {
+                name: "Mine".into(),
+                addresses: vec!["203.0.113.9".into()],
+                port: 7777,
+            };
+            let found = read_listing(&json!({ "sessions": rows }), &target, false, 150);
+            (found.presence, found.map)
+        };
+        let mine = |map: Value| session("Mine", "203.0.113.9", "127.0.0.1:7777", map);
+        assert_eq!(
+            read(vec![
+                session("Mine", "198.51.100.1", "10.0.0.2:7777", json!("Ragnarok_WP")),
+                session("Mine", "203.0.113.9", "127.0.0.1:7787", json!("Ragnarok_WP")),
+                session("Other", "203.0.113.9", "127.0.0.1:7777", json!("Ragnarok_WP")),
+                mine(json!("TheIsland_WP")),
+            ]),
+            (Presence::Listed, Some("TheIsland_WP".into()))
+        );
+        assert_eq!(read(vec![mine(Value::Null)]), (Presence::Listed, None));
+        let twice = vec![mine(json!("TheIsland_WP")), mine(json!("Ragnarok_WP"))];
+        assert_eq!(read(twice), (Presence::Listed, None), "an earlier run's session is still there");
+        assert_eq!(
+            read(vec![session("Mine", "198.51.100.1", "10.0.0.2:7777", json!("Ragnarok_WP"))]),
+            (Presence::Missing, None)
+        );
+    }
+
+    #[test]
     fn sessions_give_their_address_and_port() {
         let reply = json!({ "sessions": [
             { "attributes": { "ADDRESS_s": " 203.0.113.9 ", "EOSSERVERPORT_l": 7777 } },
@@ -662,21 +716,24 @@ mod tests {
             classify(&found("203.0.113.9", 7777), &ours, 7777),
             Listing {
                 presence: Presence::Listed,
-                others: vec![]
+                others: vec![],
+                map: None,
             }
         );
         assert_eq!(
             classify(&[], &ours, 7777),
             Listing {
                 presence: Presence::Missing,
-                others: vec![]
+                others: vec![],
+                map: None,
             }
         );
         assert_eq!(
             classify(&found("203.0.113.9", 7779), &ours, 7777),
             Listing {
                 presence: Presence::Missing,
-                others: found("203.0.113.9", 7779)
+                others: found("203.0.113.9", 7779),
+                map: None,
             },
             "another port is another server"
         );
@@ -685,7 +742,8 @@ mod tests {
             classify(&both, &ours, 7777),
             Listing {
                 presence: Presence::Listed,
-                others: found("198.51.100.1", 7777)
+                others: found("198.51.100.1", 7777),
+                map: None,
             }
         );
     }

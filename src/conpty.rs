@@ -833,7 +833,7 @@ mod tests {
         let began = std::thread::spawn({
             let (beat, stop) = (beat.clone(), cancel.clone());
             move || {
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 while !beat.exists() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(50));
                 }

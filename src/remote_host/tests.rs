@@ -250,12 +250,12 @@ fn a_failing_live_host_goes_stale_then_reconnects_with_backoff_and_recovers() {
     machine.failed(Failure::NoAnswer("timed out".into()), start);
     assert_eq!(machine.conn, Conn::Stale { since: start });
     let later = start + Duration::from_secs(75);
-    assert_eq!(machine.conn.words(later, machine.last_ok), "Stale, values from 75 s ago");
+    assert_eq!(machine.conn.words(later), "No answer, values from 75 s ago");
     assert!(machine
         .conn
         .reason(later, machine.last_ok)
         .unwrap()
-        .contains("Stale, values from 75 s ago"));
+        .contains("The host stopped answering 75 s ago"));
     machine.failed(Failure::NoAnswer("timed out".into()), start);
     machine.failed(Failure::NoAnswer("timed out".into()), start);
     let Conn::Reconnecting { next_try, .. } = machine.conn.clone() else {
@@ -263,10 +263,13 @@ fn a_failing_live_host_goes_stale_then_reconnects_with_backoff_and_recovers() {
     };
     assert_eq!(next_try, start + backoff(3));
     assert_eq!(machine.next_poll(start), Some(next_try));
+    assert_eq!(machine.conn.words(start), "Not reached, next try in 8 s");
     assert!(machine
         .conn
-        .words(start, machine.last_ok)
-        .starts_with("Reconnecting, next try in 8 s, values from 0 s ago"));
+        .reason(start, machine.last_ok)
+        .unwrap()
+        .contains("Not reached, next try in 8 s, values from 0 s ago"));
+    assert_eq!(machine.conn.words(start + backoff(3)), "Not reached, trying again now");
     for _ in 0..20 {
         machine.failed(Failure::NoAnswer("timed out".into()), start);
     }
@@ -278,7 +281,7 @@ fn a_failing_live_host_goes_stale_then_reconnects_with_backoff_and_recovers() {
     assert_eq!(machine.next_poll(start), Some(start + Duration::from_secs(30)));
     machine.failed(Failure::Refused, start);
     assert!(matches!(machine.conn, Conn::NotRunning { .. }));
-    assert!(machine.conn.words(start, None).starts_with("Service not running"));
+    assert!(machine.conn.words(start).starts_with("Not answering, next try in "));
 
     // These wait for the person: no retry is planned.
     for conn in [
@@ -286,12 +289,149 @@ fn a_failing_live_host_goes_stale_then_reconnects_with_backoff_and_recovers() {
         Conn::CertificateChanged("new key".into()),
         Conn::HostChanged("other".into()),
         Conn::Incompatible("old".into()),
+        Conn::HostNewer,
+        Conn::KeyUnreadable,
+        Conn::WatchOnly,
+        Conn::Refused("no".into()),
         Conn::NeedsTrust { fingerprint: "ab".into() },
     ] {
         machine.failed(Failure::Final(conn), start);
         assert_eq!(machine.next_poll(start), None, "{:?}", machine.conn);
         assert!(machine.conn.reason(start, None).is_some());
+        assert!(machine.conn.ended(), "{:?}", machine.conn);
     }
+}
+
+#[test]
+fn each_refusal_becomes_the_state_that_says_what_to_do() {
+    let error = |exit, code: &str| host_client::Error::new(exit, code, "why");
+    for (error, short) in [
+        (error(4, "unauthorized"), "Key not accepted"),
+        (error(4, "watch_only"), "Key can only watch"),
+        (error(4, "forbidden"), "Refused"),
+        (error(5, "pin_mismatch"), "Fingerprint changed"),
+        (error(5, "host_changed"), "Different Hub"),
+        (error(7, "too many wrong passwords, try again later"), "Too many wrong keys"),
+    ] {
+        match classify(&error) {
+            Failure::Final(conn) => assert_eq!(conn.short(), short, "{error:?}"),
+            other => panic!("{error:?}: {other:?}"),
+        }
+    }
+    // A host that is merely busy is no wrong key, and a lockout runs out by itself.
+    assert_eq!(
+        classify(&error(7, "too_many_connections")),
+        Failure::RateLimited(Duration::from_secs(60))
+    );
+    let start = Instant::now();
+    let mut machine = Machine::default();
+    let next_try = start + Duration::from_secs(60);
+    machine.failed(Failure::Final(Conn::LockedOut { next_try }), start);
+    assert_eq!(machine.next_poll(start), Some(next_try));
+    assert!(!machine.conn.ended());
+    // One refused request on a working connection is that request's answer.
+    assert_eq!(classify_request(&error(4, "forbidden")), Failure::Answered("why".into()));
+}
+
+/// What a Windows host keeps from its web page password, as its capabilities say it.
+fn guarded() -> Value {
+    json!({"operations": ["modProfiles"], "profileFields": ["extra_args", "backup_dir"]})
+}
+
+#[test]
+fn what_the_host_keeps_to_itself_is_never_sent_and_holds_nothing_else_back() {
+    let dir = Dir::new();
+    let stub = stub(move |line, body| match line {
+        "GET /api/host/capabilities" => {
+            let mut caps = caps();
+            caps["operations"]["modProfiles"] = json!(1);
+            caps["refused"] = guarded();
+            Some((200, caps))
+        }
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        "GET /api/host/1/profiles/one?include=settings" => Some((
+            200,
+            json!({"profile": {"id": "one",
+                "settings": {"launch_and_map": {"extra_args": "-old"}, "identity_and_network": {"session_name": "Base"}},
+                "revisions": {"launch_and_map": "r1", "identity_and_network": "r1"}}}),
+        )),
+        "POST /api/host/1/profiles/one/edit" => {
+            assert!(!body.to_string().contains("extra_args"), "{body}");
+            Some((200, json!({"hostId": "stub-host", "jobId": "job-1"})))
+        }
+        _ => None,
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "settings", |view| view.settings.contains_key("one"));
+    {
+        let mut view = lock(&session.view);
+        assert!(view.refuses("modProfiles") && !view.has_operation("modProfiles"));
+        assert_eq!(
+            view.operation_refusal("modProfiles", "Box").as_deref(),
+            Some("Do this on Box itself.")
+        );
+        assert_eq!(
+            view.operation_refusal("updateServer", "Box").as_deref(),
+            Some("Box needs a newer Ark Server Hub for this.")
+        );
+        assert_eq!(view.field_refusal("extra_args", "Box").as_deref(), Some("Do this on Box itself."));
+        assert_eq!(view.field_refusal("session_name", "Box"), None);
+        // One edit from before the host said so, and one it takes.
+        assert!(view.set_draft("one", "launch_and_map", "extra_args", json!("-new")));
+        assert!(view.set_draft("one", "identity_and_network", "session_name", json!("Mine")));
+        assert_eq!(view.refused_drafts("one").count(), 1);
+    }
+    let save = lock(&session.view).save_command("one", None);
+    session.send(save);
+    wait_for(&session, "the other edit saved", |view| {
+        view.draft("one", "identity_and_network", "session_name").is_none()
+    });
+    // The refused edit is still the person's to read, copy or discard.
+    assert!(lock(&session.view).draft("one", "launch_and_map", "extra_args").is_some());
+    let posts = stub
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST"))
+        .count();
+    assert_eq!(posts, 1);
+    session.stop(Duration::from_secs(5));
+}
+
+#[test]
+fn a_change_to_what_the_key_may_do_is_noticed_after_a_refusal() {
+    let dir = Dir::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let stub = stub(move |line, _| match line {
+        "GET /api/host/capabilities" => {
+            let mut caps = caps();
+            if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+                caps["refused"] = json!({"operations": ["start"], "profileFields": []});
+            }
+            Some((200, caps))
+        }
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        "POST /api/host/1/profiles/one/start" => Some((403, json!({"error": "forbidden", "message": "No"}))),
+        _ => Some((404, json!({"error": "not_found", "message": "No"}))),
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "live", |view| view.machine.conn.is_live());
+    assert!(lock(&session.view).has_operation("start"));
+    session.send(Command::Call(Call {
+        profile: Some("one".into()),
+        label: "Start The Island on Box".into(),
+        operation: "start",
+        path: "/api/host/1/profiles/one/start".into(),
+        body: json!({}),
+    }));
+    wait_for(&session, "the refusal learned", |view| view.refuses("start"));
+    assert!(
+        lock(&session.view).machine.conn.is_live(),
+        "one refusal is not the end of the connection"
+    );
+    session.stop(Duration::from_secs(5));
 }
 
 #[test]
@@ -337,13 +477,11 @@ fn a_read_that_finds_the_same_asks_for_no_frame_and_reads_slow_down() {
     wait_for(&session, "settings loaded", |view| view.settings.contains_key("one"));
     std::thread::sleep(Duration::from_millis(500));
     let (drawn, reads) = (frames.load(Ordering::SeqCst), stub.seen("GET /api/host/1/profiles").len());
-    std::thread::sleep(POLL * 2 + Duration::from_millis(500));
-    assert!(
-        stub.seen("GET /api/host/1/profiles").len() >= reads + 2,
-        "the host was read meanwhile"
-    );
+    // However long two more reads take on a busy PC.
+    wait_for(&session, "two reads that found the same", |view| {
+        view.machine.quiet >= 2 && stub.seen("GET /api/host/1/profiles").len() >= reads + 2
+    });
     assert_eq!(frames.load(Ordering::SeqCst), drawn, "reads that found the same asked for no frame");
-    assert!(lock(&session.view).machine.quiet >= 2, "and count towards reading less often");
     assert!(session.stop(Duration::from_secs(5)));
 }
 
@@ -506,14 +644,14 @@ fn private_ini_drafts_never_persist_either_copy() {
     let private = "[Settings]\r;ServerAdminPassword=private-value";
     for (base, value) in [(private, "Port=1"), ("Port=1", private)] {
         assert!(view.set_ini_draft("one", "Game.ini", "r1", base, value));
-        assert!(view.ini_storage("one", "Game.ini").unwrap().contains("Memory only"));
+        assert!(view.ini_storage("one", "Game.ini").unwrap().contains("Closing the Hub loses it"));
         assert!(!view.drafts.is_empty());
         store_drafts(&dir.0, "stub-host", &view.drafts).unwrap();
         assert!(!std::fs::read_to_string(dir.0.join(DRAFTS_FILE)).unwrap().contains("private-value"));
         view.drafts.clear();
     }
     assert!(view.set_ini_draft("one", "Game.ini", "r1", "Port=1", "Port=2"));
-    assert_eq!(view.ini_storage("one", "Game.ini"), Some("Saving draft on this PC"));
+    assert_eq!(view.ini_storage("one", "Game.ini"), Some("Saving your unsaved changes on this PC"));
     store_drafts(&dir.0, "stub-host", &view.drafts).unwrap();
     assert_eq!(load_drafts(&dir.0, "stub-host"), view.drafts);
 }
@@ -600,6 +738,7 @@ fn closing_names_unsaved_edits_and_unanswered_commands() {
         request_id: "r".into(),
         label: "Stop The Island".into(),
         outcome: Outcome::Unknown,
+        ended: None,
         profile: "one".into(),
         operation: "stop",
         restore_plan: None,
@@ -609,8 +748,8 @@ fn closing_names_unsaved_edits_and_unanswered_commands() {
     assert_eq!(
         view.close_blockers(),
         vec![
-            "Unsaved edits to The Island: session_name".to_string(),
-            "Stop The Island: outcome unknown".into()
+            "Unsaved edits to The Island: session name".to_string(),
+            "Stop The Island: not known whether it was done".into()
         ]
     );
 }
@@ -711,6 +850,225 @@ fn an_unanswered_stop_reads_outcome_unknown_and_is_only_looked_up_on_request() {
         (sent[0]["hostId"].clone(), sent[0]["minutes"].clone()),
         (json!("stub-host"), json!(5))
     );
+    session.stop(Duration::from_secs(5));
+}
+
+#[test]
+fn a_check_refused_for_access_says_nothing_about_the_first_try() {
+    let dir = Dir::new();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = tries.clone();
+    // The first answer is lost after the host did it, and access is lowered before anyone asks again.
+    let stub = host(move |line, _| {
+        (line == "POST /api/host/1/profiles/one/stop" && counted.fetch_add(1, Ordering::SeqCst) > 0).then(|| {
+            let message = "This needs Control of this server.";
+            (403, json!({"error": "permission_required", "message": message}))
+        })
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "live", |view| view.machine.conn.is_live());
+    let stop = || Call {
+        profile: Some("one".into()),
+        label: "Stop The Island".into(),
+        operation: "stop",
+        path: "/api/host/1/profiles/one/stop".into(),
+        body: json!({"minutes": 5}),
+    };
+    session.send(Command::Call(stop()));
+    wait_for(&session, "outcome unknown", |view| {
+        view.commands.first().is_some_and(|c| c.outcome == Outcome::Unknown) && view.machine.conn.is_live()
+    });
+    let request = lock(&session.view).commands[0].request_id.clone();
+    session.send(Command::CheckOutcome(request));
+    // A new command after it is refused the ordinary way, and shows the check has been answered.
+    session.send(Command::Call(stop()));
+    wait_for(
+        &session,
+        "the refusal",
+        |view| matches!(view.commands.get(1), Some(CommandRecord { outcome: Outcome::Failed(why), .. }) if why.contains("needs Control")),
+    );
+    assert_eq!(tries.load(Ordering::SeqCst), 3);
+    assert_eq!(lock(&session.view).commands[0].outcome, Outcome::Unknown);
+    session.stop(Duration::from_secs(5));
+}
+
+#[test]
+fn a_console_commands_answer_is_kept_for_that_servers_console() {
+    let dir = Dir::new();
+    let stub = stub(|line, body| match line {
+        "GET /api/host/capabilities" => {
+            let mut caps = caps();
+            caps["operations"]["rcon"] = json!(1);
+            Some((200, caps))
+        }
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        "POST /api/host/1/profiles/one/rcon" => Some((
+            200,
+            match body["command"].as_str().unwrap() {
+                "ListPlayers" => json!({"jobId": "j", "response": "No Players Connected", "responseComplete": true}),
+                "GetGameLog" => json!({"jobId": "k", "response": "a long", "responseComplete": false}),
+                _ => json!({"jobId": "l", "response": null, "warning": "The command was sent, but nothing came back"}),
+            },
+        )),
+        _ => None,
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "live", |view| view.machine.conn.is_live());
+    for command in ["ListPlayers", "GetGameLog", "SaveWorld"] {
+        session.send(Command::Call(Call {
+            profile: Some("one".into()),
+            label: format!("Send \"{command}\""),
+            operation: "rcon",
+            path: "/api/host/1/profiles/one/rcon".into(),
+            body: json!({"command": command}),
+        }));
+    }
+    wait_for(&session, "every answer", |view| view.answers.len() == 3);
+    let answers = std::mem::take(&mut lock(&session.view).answers);
+    let expected = [
+        ["> ListPlayers", "No Players Connected"],
+        ["> GetGameLog", "a long [incomplete reply]"],
+        ["> SaveWorld", "The command was sent, but nothing came back"],
+    ];
+    for ((profile, _, lines), expected) in answers.iter().zip(expected) {
+        assert_eq!((profile.as_str(), [lines[0].as_str(), lines[1].as_str()]), ("one", expected));
+    }
+    session.stop(Duration::from_secs(5));
+}
+
+#[test]
+fn a_removal_is_followed_until_the_host_says_how_it_ended() {
+    let dir = Dir::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let stub = stub(move |line, body| match line {
+        "GET /api/host/capabilities" => {
+            let mut caps = caps();
+            caps["operations"]["profileRemove"] = json!(1);
+            caps["operations"]["wipe"] = json!(1);
+            caps["operations"]["jobs"] = json!(1);
+            Some((200, caps))
+        }
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        "POST /api/host/1/profiles/one/wipe/execute" => Some((202, json!({"hostId": "stub-host", "jobId": body["planId"]}))),
+        "POST /api/host/1/profiles/one/remove/execute" => Some((202, json!({"hostId": "stub-host", "jobId": body["planId"]}))),
+        "GET /api/host/1/jobs/held" => {
+            let job = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                json!({"id": "held", "state": "running"})
+            } else {
+                json!({"id": "held", "state": "failed", "message": "Close the programs using D:/ark"})
+            };
+            Some((200, json!({"job": job})))
+        }
+        "GET /api/host/1/jobs/gone" => Some((200, json!({"job": {"id": "gone", "state": "succeeded"}}))),
+        "GET /api/host/1/jobs/older" => Some((200, json!({"job": {"id": "older", "state": "failed"}}))),
+        "GET /api/host/1/jobs/lost" => Some((404, json!({"error": "job_not_found", "message": "No job has that id"}))),
+        "GET /api/host/1/jobs/restarted" => Some((200, json!({"job": {"id": "restarted", "state": "unknown"}}))),
+        _ => None,
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "live", |view| view.machine.conn.is_live());
+    for plan in ["held", "gone", "older", "lost", "restarted"] {
+        session.send(Command::Call(Call {
+            profile: Some("one".into()),
+            label: "Remove The Island and delete its files".into(),
+            operation: "profileRemove",
+            path: "/api/host/1/profiles/one/remove/execute".into(),
+            body: json!({"planId": plan}),
+        }));
+    }
+    wait_for(&session, "every end", |view| {
+        view.commands.len() == 5 && view.commands.iter().all(|c| c.ended.is_some())
+    });
+    let ended: Vec<_> = lock(&session.view).commands.iter().map(|c| c.ended.clone().unwrap()).collect();
+    assert_eq!(ended[0], Err("Close the programs using D:/ark".into()));
+    assert_eq!(ended[1], Ok(()));
+    assert!(ended[2].as_ref().is_err_and(|why| why.contains("delete it by hand")), "{ended:?}");
+    for lost in &ended[3..] {
+        assert!(lost.as_ref().is_err_and(|why| why.contains("can't tell")), "{ended:?}");
+    }
+    assert!(lock(&session.view).machine.conn.is_live(), "a lost job is no lost connection");
+    // As for a wipe, whose host answers before the backup it makes first.
+    reads.store(0, Ordering::SeqCst);
+    for plan in ["held", "gone", "older", "lost", "restarted"] {
+        session.send(Command::Call(Call {
+            profile: Some("one".into()),
+            label: "Wipe The Island".into(),
+            operation: "wipe",
+            path: "/api/host/1/profiles/one/wipe/execute".into(),
+            body: json!({"planId": plan}),
+        }));
+    }
+    wait_for(&session, "every wipe's end", |view| {
+        view.commands.len() == 10 && view.commands.iter().all(|c| c.ended.is_some())
+    });
+    assert!(reads.load(Ordering::SeqCst) > 1, "one still going on is read again");
+    let ended: Vec<_> = lock(&session.view).commands[5..].iter().map(|c| c.ended.clone().unwrap()).collect();
+    assert_eq!(ended[..2], [Err("Close the programs using D:/ark".into()), Ok(())]);
+    assert!(ended[2].as_ref().is_err_and(|why| why.contains("The wipe failed")), "{ended:?}");
+    for lost in &ended[3..] {
+        assert!(
+            lost.as_ref().is_err_and(|why| why.contains("whether the wipe finished")),
+            "{ended:?}"
+        );
+    }
+    session.stop(Duration::from_secs(5));
+}
+
+#[test]
+fn checking_on_a_request_the_host_is_still_at_work_on_does_not_call_it_refused() {
+    let dir = Dir::new();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = tries.clone();
+    let stub = stub(move |line, _| match line {
+        "GET /api/host/capabilities" => {
+            let mut caps = caps();
+            caps["operations"]["wipe"] = json!(1);
+            Some((200, caps))
+        }
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        // As a host from before wipes ran as jobs, whose first answer this PC stopped waiting for.
+        "POST /api/host/1/profiles/one/wipe/execute" => match counted.fetch_add(1, Ordering::SeqCst) {
+            1 => Some((
+                409,
+                json!({"error": "request_in_progress", "message": "The request already started"}),
+            )),
+            _ => Some((
+                202,
+                json!({"hostId": "stub-host", "jobId": "j", "result": "wiped", "backupKept": true}),
+            )),
+        },
+        _ => None,
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "live", |view| view.machine.conn.is_live());
+    session.send(Command::Call(Call {
+        profile: Some("one".into()),
+        label: "Wipe The Island".into(),
+        operation: "wipe",
+        path: "/api/host/1/profiles/one/wipe/execute".into(),
+        body: json!({"planId": "p"}),
+    }));
+    wait_for(&session, "the older host's own answer", |view| {
+        view.commands.first().is_some_and(|c| c.ended == Some(Ok(())))
+    });
+    let request = {
+        let mut view = lock(&session.view);
+        let command = &mut view.commands[0];
+        (command.outcome, command.ended, command.body) = (Outcome::Unknown, None, json!({"planId": "p"}));
+        command.request_id.clone()
+    };
+    session.send(Command::CheckOutcome(request.clone()));
+    wait_for(&session, "the check", |_| tries.load(Ordering::SeqCst) == 2);
+    session.send(Command::CheckOutcome(request));
+    wait_for(&session, "the end", |view| {
+        assert!(
+            !matches!(view.commands[0].outcome, Outcome::Failed(_)),
+            "{:?}",
+            view.commands[0].outcome
+        );
+        view.commands[0].ended == Some(Ok(()))
+    });
     session.stop(Duration::from_secs(5));
 }
 
@@ -844,6 +1202,147 @@ fn a_save_conflict_keeps_the_draft_until_keep_mine_and_a_second_save() {
     assert!(load_drafts(&dir.0, "stub-host").is_empty());
 }
 
+#[test]
+fn an_edit_saved_at_once_is_there_again_when_the_hub_stops_before_the_answer() {
+    let settings = || {
+        json!({"profile": {"id": "one", "settings": {"schedule": {"auto_update": false, "skip_multi": false}},
+            "revisions": {"schedule": "r1"}}})
+    };
+    for from_dashboard in [false, true] {
+        let dir = Dir::new();
+        let answer = Arc::new(AtomicUsize::new(0));
+        let held = answer.clone();
+        let slow = host(move |line, _| match line {
+            "GET /api/host/1/profiles/one?include=settings" => Some((200, settings())),
+            "POST /api/host/1/profiles/one/edit" => {
+                while held.load(Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                None
+            }
+            _ => None,
+        });
+        let first = session(&slow, &dir);
+        wait_for(&first, "settings", |view| view.settings.contains_key("one"));
+        // As a page sends them: the edit, then Save before the edit was due to be written.
+        assert!(lock(&first.view).set_draft("one", "schedule", "auto_update", json!(true)));
+        first.send(Command::PersistDrafts);
+        let save = {
+            let view = lock(&first.view);
+            if from_dashboard {
+                Command::SaveSwitch(Box::new(DashboardSwitch {
+                    draft: view.drafts[0].clone(),
+                    cluster: None,
+                }))
+            } else {
+                view.save_command("one", None)
+            }
+        };
+        first.send(save);
+        wait_for(&first, "the save on its way", |_| {
+            !slow.seen("POST /api/host/1/profiles/one/edit").is_empty()
+        });
+        assert!(!first.stop(Duration::ZERO), "the answer is still out");
+
+        let again = host(move |line, _| (line == "GET /api/host/1/profiles/one?include=settings").then(|| (200, settings())));
+        let second = session(&again, &dir);
+        wait_for(&second, "live", |view| view.machine.conn.is_live());
+        let kept = lock(&second.view).draft("one", "schedule", "auto_update").map(|d| d.value.clone());
+        assert_eq!(kept, Some(json!(true)), "from_dashboard: {from_dashboard}");
+        answer.store(1, Ordering::SeqCst);
+        assert!(first.stop(Duration::from_secs(20)));
+        assert!(second.stop(Duration::from_secs(5)));
+    }
+}
+
+/// A stub Windows host whose one server gives tools `access`, and which answers everything it is asked.
+fn tool_host(access: u64, os: &'static str, says: Option<bool>) -> Stub {
+    stub(move |line, _| match line {
+        "GET /api/host/capabilities" => {
+            let mut caps = caps();
+            caps["os"] = json!(os);
+            for operation in NEED_WATCH.iter().chain(NEED_CONTROL) {
+                caps["operations"][*operation] = json!(1);
+            }
+            if let Some(says) = says {
+                caps["refused"] = json!({"operations": [], "profileFields": [], "byToolAccess": says});
+            }
+            Some((200, caps))
+        }
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        "GET /api/host/1/profiles/one?include=settings" => Some((
+            200,
+            json!({"profile": {"id": "one", "settings": {"identity_and_network": {"tool_access": access}},
+                "revisions": {"identity_and_network": "r1"}}}),
+        )),
+        _ => Some((200, json!({"hostId": "stub-host", "jobId": "job-1"}))),
+    })
+}
+
+#[test]
+fn a_servers_tool_access_is_answered_here_in_the_hosts_words() {
+    const HIDDEN: u64 = 0;
+    const WATCH: u64 = 1;
+    const CONTROL: u64 = 2;
+    for (access, os, says, read, change) in [
+        (HIDDEN, "windows", Some(true), Some(HIDDEN_SERVER), Some(HIDDEN_SERVER)),
+        (WATCH, "windows", Some(true), None, Some(NEEDS_CONTROL)),
+        (CONTROL, "windows", Some(true), None, None),
+        // Every key of a Windows host from before it said so obeys them, and a Linux operator key never does.
+        (HIDDEN, "windows", None, Some(HIDDEN_SERVER), Some(HIDDEN_SERVER)),
+        (HIDDEN, "linux", None, None, None),
+        (HIDDEN, "linux", Some(false), None, None),
+    ] {
+        let dir = Dir::new();
+        let stub = tool_host(access, os, says);
+        let session = session(&stub, &dir);
+        wait_for(&session, "settings", |view| view.settings.contains_key("one"));
+        session.send(Command::Read {
+            key: "backups:one".into(),
+            operation: "backups",
+            path: "/api/host/1/profiles/one/backups".into(),
+        });
+        session.send(Command::Preview {
+            key: "plan".into(),
+            operation: "backupRestore",
+            path: "/api/host/1/profiles/one/backups/restore/preview".into(),
+            body: json!({}),
+        });
+        session.send(Command::Call(Call {
+            profile: Some("one".into()),
+            label: "Back up".into(),
+            operation: "backupCreate",
+            path: "/api/host/1/profiles/one/backups/create".into(),
+            body: json!({}),
+        }));
+        assert!(lock(&session.view).set_ini_draft("one", "Game.ini", "r1", "[A]\nb=1\n", "[A]\nb=2\n"));
+        let save = lock(&session.view).save_command("one", None);
+        session.send(save);
+        wait_for(&session, "every answer", |view| {
+            matches!(view.saves.get("one"), Some(SaveState::Saved | SaveState::NotSaved(_)))
+        });
+        {
+            let view = lock(&session.view);
+            let said = |key: &str| view.reads[key].result.as_ref().err().map(String::as_str);
+            assert_eq!(said("backups:one"), read, "{access} {os} {says:?}");
+            assert_eq!(said("plan"), change, "{access} {os} {says:?}");
+            let refused = |outcome: &Outcome| match outcome {
+                Outcome::Failed(why) => Some(why.clone()),
+                _ => None,
+            };
+            assert_eq!(refused(&view.commands[0].outcome).as_deref(), change, "{access} {os} {says:?}");
+            let kept = change.map(|why| SaveState::NotSaved(why.into())).unwrap_or(SaveState::Saved);
+            assert_eq!(view.saves.get("one"), Some(&kept), "{access} {os} {says:?}");
+        }
+        let asked = |line: &str| !stub.seen(line).is_empty();
+        assert_eq!(asked("GET /api/host/1/profiles/one/backups"), read.is_none());
+        assert_eq!(asked("POST /api/host/1/profiles/one/backups/restore/preview"), change.is_none());
+        assert_eq!(asked("POST /api/host/1/profiles/one/backups/create"), change.is_none());
+        assert_eq!(asked("POST /api/host/1/profiles/one/ini"), change.is_none());
+        session.stop(Duration::from_secs(5));
+    }
+}
+
 /// A Hub socket in a private folder that answers each request line with `handler`, as hubd's does.
 #[cfg(target_os = "linux")]
 fn socket_hub(dir: &Dir, handler: impl Fn(&Value) -> (u16, Value) + Send + 'static) -> PathBuf {
@@ -924,8 +1423,8 @@ fn linux_desktop_says_when_the_hub_service_is_not_running_or_not_allowed() {
     let dir = Dir::new();
     let session = Session::start_with_socket(HostRef::LocalSocket, dir.0.clone(), Arc::new(|| {}), dir.0.join("missing.sock"));
     wait_for(&session, "not running", |view| matches!(view.machine.conn, Conn::NotRunning { .. }));
-    let words = lock(&session.view).machine.conn.words(Instant::now(), None);
-    assert!(words.starts_with("Service not running"), "{words}");
+    let words = lock(&session.view).machine.conn.words(Instant::now());
+    assert!(words.starts_with("Not answering"), "{words}");
     session.stop(Duration::from_secs(5));
     // A socket this account may not open names its group and says a new login is needed.
     let denied = host_client::Error::new(4, "socket_denied", "No permission to connect to /run/ark-server-hub/control.sock (socket group arkhub (GID 990)). Group changes take effect at your next login.");
@@ -1070,6 +1569,76 @@ fn a_successful_ini_save_keeps_the_settings_failure_from_the_same_click() {
         lock(&session.view).saves.get("one"),
         Some(&SaveState::NotSaved("Schedule rejected".into()))
     );
+    assert!(session.stop(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_save_goes_past_the_hosts_lock_only_for_the_server_unlocked_here() {
+    let dir = Dir::new();
+    // As Beta 5 answers: the override is known on an edit, and refused as unknown on the end of an upload.
+    let stub = stub(move |line, body| match line {
+        "GET /api/host/capabilities" => {
+            let mut caps = caps();
+            caps["operations"]["iniEdit"] = json!(1);
+            caps["operations"]["transfers"] = json!(1);
+            Some((200, caps))
+        }
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        "POST /api/host/1/profiles/one/ini" if body["force"] == true => Some((202, json!({"hostId":"stub-host","jobId":"job-2"}))),
+        "POST /api/host/1/profiles/one/ini" => Some((
+            409,
+            json!({"error":"operation_refused","message":crate::settings_file::RUNNING_LOCK}),
+        )),
+        "POST /api/host/1/transfers" => Some((202, json!({"hostId": "stub-host", "transfer": {"id": "tx", "nextOffset": 0}}))),
+        "POST /api/host/1/transfers/tx/chunk" => {
+            let next = body["offset"].as_u64().unwrap() + INI_TRANSFER_CHUNK_BYTES as u64;
+            Some((
+                200,
+                json!({"hostId": "stub-host", "transfer": {"id": "tx", "nextOffset": next.min(80_000)}}),
+            ))
+        }
+        "POST /api/host/1/transfers/tx/finalize" if body["force"] == true => Some((
+            400,
+            json!({"error":"unknown_field","message":"Request contains unknown fields","fields":["force"]}),
+        )),
+        _ => None,
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "live", |view| view.machine.conn.is_live());
+    let save = |unlocked: Option<&str>| {
+        let mut view = lock(&session.view);
+        view.unlocked = unlocked.map(str::to_owned);
+        view.saves.remove("one");
+        session.send(view.save_command("one", None));
+    };
+    assert!(lock(&session.view).set_ini_draft("one", "Game.ini", "r1", "[Game]\nA=1\n", "[Game]\nA=2\n"));
+    // Another server being unlocked says nothing about this one.
+    for unlocked in [None, Some("two")] {
+        save(unlocked);
+        wait_for(&session, "refused", |view| {
+            view.saves.get("one") == Some(&SaveState::NotSaved(LOCKED_THERE.into()))
+        });
+    }
+    assert!(!LOCKED_THERE.contains("force"));
+    assert!(stub
+        .seen("POST /api/host/1/profiles/one/ini")
+        .iter()
+        .all(|body| body.get("force").is_none()));
+    assert!(lock(&session.view).ini_draft("one", "Game.ini").is_some());
+    save(Some("one"));
+    wait_for(&session, "saved", |view| view.saves.get("one") == Some(&SaveState::Saved));
+    assert!(lock(&session.view).drafts.is_empty(), "the draft it carried is done with");
+    assert_eq!(stub.seen("POST /api/host/1/profiles/one/ini").len(), 3);
+    // One large enough to be uploaded.
+    let large = format!("; mine\n{}", "x".repeat(80_000 - 7));
+    assert!(lock(&session.view).set_ini_draft("one", "Game.ini", "r1", "", &large));
+    save(Some("one"));
+    wait_for(
+        &session,
+        "an old host's answer",
+        |view| matches!(view.saves.get("one"), Some(SaveState::NotSaved(why)) if why.contains("update that Hub") && !why.contains("fields")),
+    );
+    assert_eq!(stub.seen("POST /api/host/1/transfers/tx/finalize")[0]["force"], true);
     assert!(session.stop(Duration::from_secs(5)));
 }
 
@@ -1527,7 +2096,8 @@ fn large_whole_file_ini_edit_uses_chunked_transfer_fallback() {
     assert_eq!(starts[0]["length"], large_text.len());
     assert_eq!(starts[0]["baseRevision"], "r1");
     assert!(received_chunks.lock().unwrap().len() >= 2, "expected multiple 32 KiB chunks");
-    assert_eq!(stub.seen("POST /api/host/1/transfers/tx-ini-1/finalize").len(), 1);
+    let ends = stub.seen("POST /api/host/1/transfers/tx-ini-1/finalize");
+    assert!(ends.len() == 1 && ends[0].get("force").is_none());
     assert!(lock(&session.view).drafts.is_empty());
     assert!(session.stop(Duration::from_secs(5)));
 }

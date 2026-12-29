@@ -1,6 +1,6 @@
 //! One server's control room: what it's doing, how to join, and the main actions.
 use super::client::pages::Built;
-use super::client::Act;
+use super::client::{explained, Act};
 use super::dialogs::Dialog;
 use super::theme::*;
 use super::{put_back, App, Page};
@@ -236,42 +236,48 @@ impl App {
                 }
             }
             State::Stopped => {
-                let known = installed.is_some();
-                if icon_button_if(ui, known, icon::START, "Start", Look::Primary)
-                    .on_disabled_hover_text(LOOKING)
-                    .clicked()
-                {
+                let kept = |app: &Self, operation: &str| {
+                    let looking = || installed.is_none().then(|| LOOKING.to_owned());
+                    app.host_refusal(operation, index).or_else(looking)
+                };
+                let why = kept(self, "start");
+                let start = icon_button_if(ui, why.is_none(), icon::START, "Start", Look::Primary);
+                if explained(start, why.as_deref()).clicked() {
                     self.request_start_server(index);
                 }
+                let why = kept(self, "update");
+                let known = why.is_none();
                 let check = if ui.data(|d| d.get_temp::<bool>(egui::Id::unique(super::TIGHT_HEAD))) == Some(true) {
                     ui.add_enabled(known, egui::Button::new("Check files"))
                 } else {
                     icon_button_if(ui, known, icon::CHECK_FILES, "Check files", Look::Plain)
                 };
-                if check
+                if explained(check, why.as_deref())
                     .on_hover_text("Finds and repairs damaged server files")
-                    .on_disabled_hover_text(LOOKING)
                     .clicked()
                     && !self.client_act(Some(index), Act::Update { validate: true })
                 {
                     self.engine.update(index, true);
                 }
-                if icon_button_if(ui, known, icon::UPDATE, "Update", Look::Plain)
-                    .on_disabled_hover_text(LOOKING)
-                    .clicked()
-                    && !self.client_act(Some(index), Act::Update { validate: false })
-                {
+                let update = icon_button_if(ui, known, icon::UPDATE, "Update", Look::Plain);
+                if explained(update, why.as_deref()).clicked() && !self.client_act(Some(index), Act::Update { validate: false }) {
                     self.engine.update(index, false);
                 }
             }
             State::Running => {
-                if icon_button(ui, icon::REFRESH, "Restart", Look::Primary).clicked() {
+                let why = self.host_refusal("restart", index);
+                let restart = icon_button_if(ui, why.is_none(), icon::REFRESH, "Restart", Look::Primary);
+                if explained(restart, why.as_deref()).clicked() {
                     self.dialog = Some(Dialog::stop(Some(index), true));
                 }
-                if icon_button(ui, icon::STOP, "Stop", Look::Plain).clicked() {
+                let why = self.host_refusal("stop", index);
+                let stop = icon_button_if(ui, why.is_none(), icon::STOP, "Stop", Look::Plain);
+                if explained(stop, why.as_deref()).clicked() {
                     self.dialog = Some(Dialog::stop(Some(index), false));
                 }
-                if icon_button(ui, icon::SAVE, "Save world", Look::Plain).clicked() && !self.client_act(Some(index), Act::SaveWorld) {
+                let why = self.host_refusal(Act::SaveWorld.operation(), index);
+                let save = icon_button_if(ui, why.is_none(), icon::SAVE, "Save world", Look::Plain);
+                if explained(save, why.as_deref()).clicked() && !self.client_act(Some(index), Act::SaveWorld) {
                     self.engine.save_world(index);
                 }
                 self.force_stop(ui, index);
@@ -332,7 +338,8 @@ impl App {
     }
 
     fn force_stop(&mut self, ui: &mut Ui, index: usize) {
-        if danger(ui, "Force stop").clicked() {
+        let why = self.host_refusal("kill", index);
+        if explained(danger_if(ui, why.is_none(), "Force stop"), why.as_deref()).clicked() {
             self.dialog = Some(Dialog::Kill(index));
         }
     }
@@ -349,13 +356,15 @@ impl App {
             if let Some(job) = &now.job {
                 job_view(ui, job);
             }
-            if now.not_responding {
-                banner(
+            if now.not_responding
+                && banner(
                     ui,
                     BAD,
                     "This server isn't answering. It may be frozen, or still busy saving.",
-                    None,
-                );
+                    Some("Open log"),
+                )
+            {
+                self.open_place(&crate::checks::Fix::OpenLog(server.endpoint.clone(), None));
             }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::Vec2::new(28.0, 12.0);
@@ -363,8 +372,9 @@ impl App {
                 fact_tile(ui, "Map", &map_name(&server.map));
                 if let Some(seconds) = now.uptime {
                     fact_tile(ui, "Uptime", &duration_text(seconds));
-                    fact_tile(ui, "CPU", &cpu_text(now.cpu));
-                    fact_tile(ui, "Memory", &process::format_bytes(now.memory));
+                    let [cpu, memory] = load_texts(now.cpu, now.memory);
+                    fact_tile(ui, "CPU", &cpu);
+                    fact_tile(ui, "Memory", &memory);
                 }
                 if let Some(next) = &now.next_restart {
                     fact_tile(ui, "Next scheduled restart", next);
@@ -450,11 +460,13 @@ impl App {
                 for (label, page) in [
                     (format!("Auto updates: {updates}"), Page::Updates),
                     (format!("Scheduled restarts: {restarts}"), Page::Schedule),
-                    (format!("Keep running: {}", on_off(server.auto_start)), Page::Recovery),
                 ] {
                     if shortcut(ui, label) {
                         self.open_page(page);
                     }
+                }
+                if shortcut(ui, format!("Keep running: {}", on_off(server.auto_start))) {
+                    self.open_crash_recovery(ui);
                 }
                 if shortcut(ui, format!("Backups: every {} min", server.backup_period())) {
                     self.open_backup_schedule();
@@ -492,7 +504,7 @@ impl App {
                     let address = crate::net::shown_endpoint(ip, binds.port, hide);
                     ui.label(RichText::new(address.as_str()).monospace().strong());
                     if icon_button_if(ui, !hide, icon::COPY, "Copy address", Look::Plain)
-                        .on_disabled_hover_text("Your public address is hidden. Change this in App settings under Tools.")
+                        .on_disabled_hover_text("Your public address is hidden. Change this in App settings.")
                         .clicked()
                     {
                         ui.ctx().copy_text(address);
@@ -639,6 +651,8 @@ impl App {
     }
 
     fn basics(&mut self, ui: &mut Ui, index: usize, active: bool, installed: bool) {
+        let folder_why = self.client_field_refusal("folder");
+        let access_why = self.client_field_refusal("tool_access");
         section(ui, "Basics", "", |ui| {
             let mut changed = false;
             let mut browse = false;
@@ -659,7 +673,7 @@ impl App {
                         "AI and script access",
                         "What AI assistants and your scripts may do with this server. Risky actions are set in App settings, CLI and MCP.",
                         |ui| {
-                            changed |= super::cli_tools::access_picker(ui, s);
+                            changed |= super::cli_tools::access_picker(ui, s, access_why.as_deref());
                         },
                     );
                 }
@@ -679,7 +693,9 @@ impl App {
                             // or saved. `finish_folder_draft` keeps it at the end of the frame.
                             let draft = self.folder_draft.as_ref().filter(|draft| draft.endpoint == endpoint);
                             let mut text = draft.map_or_else(|| s.folder.clone(), |draft| draft.text.clone());
-                            let edit = ui.add_enabled_ui(!active, |ui| folder_field(ui, &mut text, &mut browse)).inner;
+                            let free = !active && folder_why.is_none();
+                            let edit = ui.add_enabled_ui(free, |ui| folder_field(ui, &mut text, &mut browse)).inner;
+                            let edit = super::client::explained(edit, folder_why.as_deref());
                             if edit.changed() || draft.is_some() {
                                 self.folder_draft = Some(FolderDraft {
                                     endpoint: endpoint.clone(),

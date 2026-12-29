@@ -382,7 +382,7 @@ fn matching(setting: Option<&Setting>, reference: &Found, other: &Found) -> Matc
         return Match::Same;
     }
     if let (Some(known), [], [value]) | (Some(known), [value], []) = (setting, a.as_slice(), b.as_slice()) {
-        if !known.implicit_default() && same_value(setting, value, known.default) {
+        if !known.unknown_default() && same_value(setting, value, known.default) {
             return Match::DefaultOnly;
         }
     }

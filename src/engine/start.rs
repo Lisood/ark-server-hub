@@ -19,6 +19,16 @@ enum ReviewApproval<'a> {
     ModReviewOnce(&'a str),
 }
 
+/// Why a server that isn't stopped can't be started, by what it is doing.
+fn active_text(name: &str, state: State) -> String {
+    match state {
+        State::Running => format!("{name} is already running."),
+        State::Starting => format!("{name} is already starting."),
+        State::Stopping => format!("{name} is still stopping. Try again once it has stopped."),
+        _ => format!("{name} is busy ({}). Try again once that's done.", state.label().to_lowercase()),
+    }
+}
+
 impl Engine {
     pub(crate) fn state_of(&self, index: usize) -> Option<State> {
         self.live().get(index).map(|l| l.state)
@@ -89,10 +99,10 @@ impl Engine {
             (
                 server.clone(),
                 entry.run_generation,
-                entry.update_available && entry.state == State::Stopped,
+                entry.update_due(server) && entry.state == State::Stopped,
             )
         };
-        let update = server.auto_update && pending_update && self.automatic_steam_allowed_with_cache(&server);
+        let update = pending_update && self.automatic_steam_allowed_with_cache(&server);
         if !update {
             // Planned starts keep their own token, update decision and retry budget while they wait.
             match self.start_of(index, Some(&server.endpoint), Some(run.unwrap_or(generation)), token) {
@@ -116,7 +126,7 @@ impl Engine {
                 return Err(CALLED_OFF.into());
             }
             if entry.state != State::Stopped {
-                return Err("That server is already active".into());
+                return Err(active_text(&server.name, entry.state));
             }
             let mut queue = lock(&self.queue);
             if (token.is_none() && entry.start_retry.is_some()) || queue.iter().any(|job| job.index() == index && job.starts_server()) {
@@ -287,14 +297,14 @@ impl Engine {
         )
     }
 
-    fn single_start_ready(&self, index: usize, endpoint: &str) -> Result<u64, String> {
+    pub(super) fn single_start_ready(&self, index: usize, endpoint: &str) -> Result<u64, String> {
         let config = self.config();
         let server = config.servers.get(index).filter(|s| s.endpoint == endpoint).ok_or(LIST_CHANGED)?;
         let live = self.live();
         let entry = live.get(index).ok_or(LIST_CHANGED)?;
         if entry.state != State::Stopped
             || entry.start_retry.is_some()
-            || (server.auto_update && entry.update_available)
+            || entry.update_due(server)
             || lock(&self.queue).iter().any(|job| job.index() == index && job.starts_server())
         {
             return Err("Finish pending work and stop this server before approving a single start.".into());
@@ -390,6 +400,15 @@ impl Engine {
         {
             return Err(LIST_CHANGED.into());
         }
+        // Said before the checks below, which would take the server's own process for a stranger's.
+        // A planned start called off, or meant for an earlier run, gets its own answer further on.
+        let active = self.live().get(index).and_then(|entry| {
+            let asked = run.is_none_or(|run| entry.run_generation == run) && !called_off(entry, token);
+            (asked && entry.state != State::Stopped).then_some(entry.state)
+        });
+        if let Some(state) = active {
+            return Err(active_text(&server.name, state));
+        }
         match approval {
             ReviewApproval::None => self.check_start_review(&server, None)?,
             ReviewApproval::EmptyOnce(revision) => self.check_start_review(&server, Some(revision))?,
@@ -466,6 +485,7 @@ impl Engine {
             self.unreserve(index);
             return Err(Self::repair_text(&server));
         }
+        self.note_world(&server, false);
         let respawn = self.live().get(index).is_some_and(|l| l.respawn_next_start);
         // A panic would otherwise leave the server Starting and launching for good, with its log never read.
         let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -477,8 +497,9 @@ impl Engine {
             return Err("The start stopped unexpectedly".into());
         };
         if result.is_ok() {
-            if let Some(entry) = self.live().get_mut(index) {
-                entry.respawn_next_start = false;
+            let respawned = |entry: &mut Live| std::mem::take(&mut entry.respawn_next_start);
+            if self.live().get_mut(index).is_some_and(respawned) {
+                self.wild_dinos_cleared(&server.endpoint);
             }
             self.worked(&server.endpoint, START);
         } else {
@@ -551,7 +572,7 @@ impl Engine {
                     return Err(CALLED_OFF.into());
                 }
                 if entry.state != State::Stopped {
-                    return Err("That server is already active".into());
+                    return Err(active_text(&server.name, entry.state));
                 }
                 // A force stop puts a cancelled token in place.
                 if !Arc::ptr_eq(&entry.cancel, &cancel) {
@@ -660,7 +681,7 @@ impl Engine {
             return Err(SESSION_ENDING.into());
         }
         if entry.state != State::Stopped {
-            return Err("That server is already active".into());
+            return Err(active_text(&server.name, entry.state));
         }
         // A settings file is still being written for it, from when it was running.
         if entry.writing_settings {
@@ -900,6 +921,9 @@ impl Engine {
                         format!("INI files written. Could not clear the waiting changes. Retry after fixing settings storage. {error}")
                     })?;
                 }
+                if let Some(entry) = self.live().get_mut(index) {
+                    entry.waiting_conflict = None;
+                }
                 if let Some(stored) = self.config().servers.get_mut(index) {
                     let before_ini = stored.pending_ini.len();
                     let before_files = stored.pending_files.len();
@@ -934,7 +958,16 @@ impl Engine {
                 }
             }
             // The passwords live in that file, so starting anyway could open a private server to everyone.
-            Err(error) => return Err(format!("Could not write the server settings, so it wasn't started: {error}")),
+            Err(error) => {
+                let conflict = crate::ini_guard::conflicting(server, &error);
+                if let Some(entry) = self.live().get_mut(index) {
+                    entry.waiting_conflict = conflict;
+                }
+                return Err(match conflict {
+                    Some(file) => format!("{file}: {error}"),
+                    None => format!("Could not write the server settings, so it wasn't started: {error}"),
+                });
+            }
         }
         if let Err(error) = launch::archive_log(server) {
             self.note(index, format!("Could not archive the old log: {error}"));

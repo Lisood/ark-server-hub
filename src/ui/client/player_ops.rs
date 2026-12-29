@@ -18,12 +18,13 @@ use crate::banlist::{valid_id, ID_HELP};
 use crate::config::HistoryEntry;
 use crate::engine::State;
 use crate::logwatch::Player;
+use crate::remote_host::Conn;
 use crate::ui::players::investigate::{
     BackupCandidate, CandidateSource, IdentityLayer, InvestigationReport, InvestigationScope, LiveProfileFinding, LiveProfileKind,
     MapRelevance, RecoveryBlocker, RecoveryReadiness, SourceIssue, SourceIssueKind, TimelineEvent, TransferClue, UncertainLead,
 };
 use crate::ui::players::search::{ClusterMembership, OnlineReading, ProfileSnapshot};
-use crate::ui::theme::when_text;
+use crate::ui::theme::{plural, when_text};
 
 const HISTORY_TTL: Duration = Duration::from_secs(30);
 const ROSTER_TTL: Duration = Duration::from_secs(10);
@@ -144,6 +145,12 @@ impl PlayerOpsState {
         self.pending_reads.clear();
     }
 
+    /// Forgets the reads under way, which a lost connection never answers, and keeps what was read before.
+    fn drop_pending(&mut self, reads: &mut std::collections::BTreeMap<String, crate::remote_host::Fetched>) {
+        reads.retain(|k, _| !is_o6_read_key(k));
+        self.pending_reads.clear();
+    }
+
     fn clear_kind(&mut self, kind: ReadKind, reads: &mut std::collections::BTreeMap<String, crate::remote_host::Fetched>) {
         self.pending_reads.retain(|_, meta| meta.kind != kind);
         reads.retain(|k, _| match kind {
@@ -206,6 +213,8 @@ impl PlayerOpsState {
 
 /// Result of preparing connected-host snapshots for O6 global player search.
 pub(in crate::ui) enum RemoteGlobalPlayers {
+    /// The connection is coming back. What was read before still stands.
+    Waiting(String),
     Unavailable(String),
     Ready {
         host_name: String,
@@ -299,7 +308,7 @@ fn parse_roster_response(body: &Value, endpoint: &str, host: &str) -> Result<Rem
     })
 }
 
-fn parse_utc_to_local(val: &Value) -> Option<DateTime<Local>> {
+pub(super) fn parse_utc_to_local(val: &Value) -> Option<DateTime<Local>> {
     val.as_str()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Local))
@@ -529,31 +538,31 @@ fn parse_investigation_report(body: &Value, expected_eos: &str, host_name: &str)
     if blockers.is_empty() {
         if truncated || has_truncated_issue {
             blockers.push(RecoveryBlocker {
-                title: "Incomplete investigation".into(),
-                detail: format!(
-                    "{host_name} returned truncated investigation results. Review the omitted evidence before considering a restore."
-                ),
+                title: "Incomplete check".into(),
+                detail: format!("{host_name} didn't look at every file. See what is listed below before you restore anything."),
             });
         }
         if timed_out || unreadable_archives > 0 || has_unreadable_issue {
             let detail = if timed_out {
                 format!(
-                    "{host_name} reached its time limit before inspecting every location ({unreadable_archives} unreadable archive(s)). Narrow the scope or rescan when the cluster is stopped."
+                    "{host_name} ran out of time before it had looked everywhere ({} couldn't be read). Stop the cluster or search less, then check again.",
+                    plural(unreadable_archives, "backup file")
                 )
             } else {
                 format!(
-                    "{host_name} reported unreadable or incomplete sources ({unreadable_archives} unreadable archive(s)). Resolve offline or unreadable locations and rescan."
+                    "{host_name} couldn't read everything ({} missing). Make sure its drives are connected and check again.",
+                    plural(unreadable_archives, "backup file")
                 )
             };
             blockers.push(RecoveryBlocker {
-                title: "Incomplete or unreadable sources".into(),
+                title: "Some places couldn't be read".into(),
                 detail,
             });
         }
         if host_blocked && blockers.is_empty() {
             blockers.push(RecoveryBlocker {
-                title: "Restore review blocked".into(),
-                detail: format!("{host_name} marked this investigation as blocked for restore review."),
+                title: "Not ready to restore".into(),
+                detail: format!("{host_name} says this player can't be restored yet."),
             });
         }
     }
@@ -584,7 +593,21 @@ fn parse_investigation_report(body: &Value, expected_eos: &str, host_name: &str)
     })
 }
 
+/// The host is away for now and is being tried again. Any other refusal can mean this account lost its access.
+fn waiting(conn: &Conn) -> bool {
+    matches!(
+        conn,
+        Conn::Connecting | Conn::Stale { .. } | Conn::Reconnecting { .. } | Conn::NotRunning { .. } | Conn::LockedOut { .. }
+    )
+}
+
 impl App {
+    pub(in crate::ui) fn host_coming_back(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|link| waiting(&lock(&link.session.view).machine.conn))
+    }
+
     /// Stable scope token identifying either local desktop or the currently connected host,
     /// used to clear in-memory O6/O10 caches whenever the active host or mode changes.
     pub(in crate::ui) fn player_ops_scope_key(&self) -> String {
@@ -616,7 +639,7 @@ impl App {
             return RemoteGlobalPlayers::Unavailable("Not connected to a host.".into());
         };
         let host_name = link.host_name();
-        let (host_id, conn_reason, has_history, has_players, schedule_meta, loaded_cluster_ids) = {
+        let (host_id, conn_reason, has_history, no_players, schedule_meta, loaded_cluster_ids) = {
             let view = lock(&link.session.view);
             let conn_reason = view.machine.conn.reason(Instant::now(), view.machine.last_ok);
             let host_id = view.host_id.clone().unwrap_or_else(|| host_name.clone());
@@ -650,23 +673,26 @@ impl App {
                 host_id,
                 conn_reason,
                 view.has_operation("playerHistory"),
-                view.has_operation("players"),
+                view.operation_refusal("players", &host_name),
                 schedule_meta,
                 loaded_cluster_ids,
             )
         };
         if let Some(reason) = conn_reason {
             let mut view = lock(&link.session.view);
+            if waiting(&view.machine.conn) {
+                link.player_ops.drop_pending(&mut view.reads);
+                return RemoteGlobalPlayers::Waiting(reason);
+            }
             link.player_ops.clear_global(&mut view.reads);
             return RemoteGlobalPlayers::Unavailable(reason);
         }
-        if !has_history && !has_players {
+        if !has_history && no_players.is_some() {
             let mut view = lock(&link.session.view);
             link.player_ops.clear_global(&mut view.reads);
-            return RemoteGlobalPlayers::Unavailable(format!(
-                "Not supported by this host ({host_name}). Open Players -> All servers on the host computer."
-            ));
+            return RemoteGlobalPlayers::Unavailable(no_players.unwrap_or_default());
         }
+        let has_players = no_players.is_none();
 
         // Capture visible mirrored profiles from the client mirror engine (never local files or unsaved drafts).
         let mirrored: Vec<(String, String, String, Option<ClusterMembership>, State)> = {
@@ -1106,12 +1132,12 @@ impl App {
             link.player_ops.pending_investigation = None;
             let mut view = lock(&link.session.view);
             link.player_ops.sweep_orphan_o10_reads(&mut view.reads);
-            let why = format!("Timed out waiting for survivor investigation from {host_name}.");
+            let why = format!("{host_name} didn't answer the check in time. Check again.");
             link.player_ops.investigation_error = Some(why);
             return RemoteInvestigationPoll::Failed;
         }
 
-        RemoteInvestigationPoll::Pending(format!("Investigating on {host_name}..."))
+        RemoteInvestigationPoll::Pending(format!("Checking on {host_name}..."))
     }
 }
 
@@ -1127,13 +1153,13 @@ mod tests {
     fn older_host_without_capabilities_receives_no_o6_or_o10_requests() {
         let (mut app, commands) = live_host(&[], json!({}));
         match app.client_global_player_snapshots(Local::now(), false) {
-            RemoteGlobalPlayers::Unavailable(msg) => assert!(msg.contains("Not supported"), "{msg}"),
-            RemoteGlobalPlayers::Ready { .. } => panic!("expected capability refusal"),
+            RemoteGlobalPlayers::Unavailable(msg) => assert!(msg.contains("needs a newer Ark Server Hub"), "{msg}"),
+            _ => panic!("expected capability refusal"),
         }
         let err = app
             .client_start_survivor_investigation(EOS_ID, Some("one"), None, None, InvestigationScope::ClusterOrAll, Some("one"))
             .unwrap_err();
-        assert!(err.contains("Not supported"), "{err}");
+        assert!(err.contains("needs a newer Ark Server Hub"), "{err}");
         assert!(sent(&commands).is_empty(), "must never send unsupported host requests");
     }
 

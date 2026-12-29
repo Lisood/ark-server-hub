@@ -328,11 +328,24 @@ impl Engine {
 
     pub(crate) fn start_wait_reason_for(&self, config: &Config, live: &[Live]) -> Option<String> {
         let available = self.start_available.load(Ordering::Relaxed);
-        let (next, queued) = {
+        let (next, queued, updates) = {
             let queue = lock(&self.queue);
-            (Queued::next_start(&queue, live), queue.iter().any(Queued::starts_server))
+            (
+                Queued::next_start(&queue, live),
+                queue.iter().any(Queued::starts_server),
+                queue.iter().any(|job| matches!(job, Queued::Update(..))),
+            )
         };
-        let rolling = !lock(&self.update_line).waiting.is_empty();
+        let (rolling, first) = {
+            let line = lock(&self.update_line);
+            (!line.waiting.is_empty(), line.first.as_ref().and_then(|first| first.trying.clone()))
+        };
+        if let Some(server) = first.and_then(|id| config.servers.iter().find(|s| s.endpoint == id)) {
+            return Some(format!("Waiting for {} to come up", server.name));
+        }
+        if updates && self.steamcmd_setup.load(Ordering::Relaxed) {
+            return Some("Waiting for SteamCMD to finish downloading".into());
+        }
         if queued && next.is_none() {
             return Some("Waiting for the backup to finish before starting the next map.".into());
         }

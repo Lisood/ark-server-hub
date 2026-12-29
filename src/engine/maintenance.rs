@@ -162,7 +162,7 @@ impl Reservation<'_> {
             l.plugin_maintenance && l.state == State::Stopping && Arc::ptr_eq(&l.cancel, cancel) && !cancel.load(Ordering::Relaxed)
         };
         // All countdowns end together. Save every map before requesting even one exit.
-        let deadline = Instant::now() + Duration::from_secs(300);
+        let deadline = Instant::now() + waits().plugin_countdown;
         let ok = thread::scope(|scope| {
             let mut handles = Vec::new();
             for (run, s) in &self.runs {
@@ -193,6 +193,9 @@ impl Reservation<'_> {
             engine
                 .save_confirmed(run, waits().save_wait, true, &allowed)
                 .map_err(|_| UNCONFIRMED)?;
+        }
+        for (run, _) in &self.runs {
+            engine.mark_restart(&run.key, After::Restart);
         }
         for (position, (run, _)) in self.runs.iter().enumerate() {
             self.check()?;
@@ -621,6 +624,59 @@ mod tests {
         assert!(engine.live().iter().all(Live::free_of_file_work));
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
+    #[cfg(windows)]
+    #[test]
+    fn a_plugin_change_marks_the_servers_it_is_about_to_stop() {
+        let marked = Arc::new(AtomicBool::new(false));
+        let engine: Arc<std::sync::OnceLock<Arc<Engine>>> = Arc::default();
+        let (known, seen) = (engine.clone(), marked.clone());
+        let at_exit = move || {
+            let marks = &known.get().unwrap().config().down_marks;
+            seen.store(marks.get("plugin-mark").is_some_and(|mark| mark.planned), Ordering::Release);
+        };
+        let world = std::env::temp_dir().join(crate::config::new_id());
+        let (addr, heard) = super::super::tests::console_with(world.clone(), 0, at_exit);
+        let (root, server, hub, mut run, mut child) = super::super::tests::empty_run("plugin-mark", addr.port());
+        run.world = Some(world.clone());
+        let _ = engine.set(hub.clone());
+        fs::create_dir_all(server.win64()).unwrap();
+        hub.live()[0].state = State::Running;
+        let plan = hub.maintenance_plan(&server.win64()).unwrap();
+        let cancel = {
+            let mut live = hub.live();
+            live[0].state = State::Stopping;
+            live[0].plugin_maintenance = true;
+            live[0].in_countdown = true;
+            live[0].cancel.clone()
+        };
+        let mut held = Reservation {
+            engine: &hub,
+            plan: &plan,
+            cancel: cancel.clone(),
+            runs: vec![(run, &server)],
+            exits: 0,
+        };
+        thread::scope(|scope| {
+            let stopping = scope.spawn(|| held.stop());
+            let asked = || lock(&heard).iter().any(|line| line == "DoExit");
+            let until = Instant::now() + Duration::from_secs(60);
+            while !asked() && !stopping.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(50));
+            }
+            thread::sleep(Duration::from_millis(500));
+            cancel.store(true, Ordering::Release);
+            let stopped = stopping.join().unwrap();
+            let log = hub.live()[0].log.clone();
+            assert!(asked(), "{stopped:?} {log:?}");
+        });
+        assert!(marked.load(Ordering::Acquire));
+        drop(held);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_file(world);
+    }
+
     #[test]
     fn a_replaced_stop_token_or_cancel_prevents_commit_and_restart() {
         let (_dir, engine, root) = sample();

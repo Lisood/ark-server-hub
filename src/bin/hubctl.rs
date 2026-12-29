@@ -48,20 +48,7 @@ const OPERATOR_KEYS: &str = "/api/host/1/operator-keys";
 const PROFILES: &str = "/api/host/1/profiles";
 const FACTS: &str = "/api/host/1/facts";
 const FOLDERS: &str = "/api/host/1/folders";
-const KEY_SETS: &[&str] = &[
-    "read",
-    "operate",
-    "configure",
-    "files",
-    "credentials",
-    "host",
-    "backuplist",
-    "backupdownload",
-    "backupverify",
-    "backuprestore",
-    "backupprune",
-    "backupwipe",
-];
+use host_client::KEY_SETS;
 const LOCAL_IDENTITY: &str = "Get identity from the local Linux socket or run hubctl identity over SSH.";
 
 #[derive(Default)]
@@ -254,6 +241,8 @@ impl HostBackupAction {
             Self::UndoRestore => "backupUndoRestore",
             Self::Wipe => "wipe",
             Self::Prune => "backupPrune",
+            Self::Cancel => "backupCancel",
+            Self::KeepWorld => "backupKeepWorld",
             Self::SideList { player: true } => "playerBackups",
             Self::SideList { player: false } => "settingsBackups",
             Self::SettingsNow => "settingsBackupCreate",
@@ -304,6 +293,10 @@ enum HostBackupAction {
     UndoRestore,
     Wipe,
     Prune,
+    /// Takes the server's waiting backup out of the line.
+    Cancel,
+    /// Answers that the world was started over, after the host's preview.
+    KeepWorld,
     /// The player profile backups (`player`) or settings file backups.
     SideList {
         player: bool,
@@ -384,6 +377,8 @@ enum HostAction {
         minutes: Option<u64>,
         reason: Option<String>,
         update: bool,
+        /// Update all updates one installation before the others.
+        one_first: bool,
         yes: bool,
         confirm: Option<String>,
     },
@@ -1340,7 +1335,7 @@ fn parse_minutes_value(text: &str) -> Result<u64, String> {
 }
 
 fn parse_bulk(words: &[String]) -> Result<(HostAction, bool), String> {
-    let usage = "Use bulk <stop-all|restart-all|update-all|kill-all> [--cluster ID] [--minutes 0..120] [--reason TEXT] [--update] [--yes] [--confirm TEXT] [--json]";
+    let usage = "Use bulk <stop-all|restart-all|update-all|kill-all> [--cluster ID] [--minutes 0..120] [--reason TEXT] [--update] [--no-one-first] [--yes] [--confirm TEXT] [--json]";
     let [sub, rest @ ..] = words else { return Err(usage.into()) };
     let op = match sub.as_str() {
         "stop-all" => BulkKind::Stop,
@@ -1353,6 +1348,7 @@ fn parse_bulk(words: &[String]) -> Result<(HostAction, bool), String> {
     let mut minutes = None;
     let mut reason = None;
     let mut update = false;
+    let mut one_first = true;
     let mut yes = false;
     let mut confirm = None;
     let mut json = false;
@@ -1362,6 +1358,7 @@ fn parse_bulk(words: &[String]) -> Result<(HostAction, bool), String> {
             "--json" => json = true,
             "--yes" => yes = true,
             "--update" if op == BulkKind::Restart => update = true,
+            "--no-one-first" if op == BulkKind::Update => one_first = false,
             "--cluster" | "--minutes" | "--reason" | "--confirm" => {
                 let value = iter.next().ok_or_else(|| format!("Missing value for {word}"))?;
                 if value.starts_with("--") {
@@ -1393,6 +1390,7 @@ fn parse_bulk(words: &[String]) -> Result<(HostAction, bool), String> {
             minutes,
             reason,
             update,
+            one_first,
             yes,
             confirm,
         },
@@ -1472,7 +1470,7 @@ fn parse_host_profile_lifecycle(words: &[String]) -> Option<Result<(HostAction, 
     if !matches!(verb.as_str(), "start" | "update" | "stop" | "restart" | "kill" | "backup") {
         return None;
     }
-    // backup create, search, prune and the side backup and folder commands are the backup family's own.
+    // backup create, search, prune, cancel, keep-world and the side backup and folder commands are the backup family's own.
     if verb == "backup"
         && rest.first().is_some_and(|word| {
             matches!(
@@ -1481,6 +1479,8 @@ fn parse_host_profile_lifecycle(words: &[String]) -> Option<Result<(HostAction, 
                     | "download"
                     | "search"
                     | "prune"
+                    | "cancel"
+                    | "keep-world"
                     | "players"
                     | "settings"
                     | "settings-now"
@@ -1563,6 +1563,8 @@ fn parse_host_backup(words: &[String], remote: Option<RemoteOptions>) -> Option<
         ("backup", Some("download")) => ("backup download", &words[2..]),
         ("backup", Some("search")) => ("backup search", &words[2..]),
         ("backup", Some("prune")) => ("backup prune", &words[2..]),
+        ("backup", Some("cancel")) => ("backup cancel", &words[2..]),
+        ("backup", Some("keep-world")) => ("backup keep-world", &words[2..]),
         (
             "backup",
             Some(
@@ -1602,6 +1604,8 @@ const SIDE_CHANGES: &[&str] = &[
 ];
 
 fn parse_host_backup_args(verb: &str, rest: &[String], remote: Option<RemoteOptions>) -> Result<HostBackupCommand, String> {
+    let asks_first =
+        matches!(verb, "restore" | "undo-restore" | "wipe" | "backup prune" | "backup keep-world") || SIDE_CHANGES.contains(&verb);
     let mut profile_id: Option<String> = None;
     let mut json = false;
     let mut yes = false;
@@ -1618,9 +1622,9 @@ fn parse_host_backup_args(verb: &str, rest: &[String], remote: Option<RemoteOpti
     while let Some(word) = iter.next() {
         match word {
             "--json" => json = true,
-            "--yes" if matches!(verb, "restore" | "undo-restore" | "wipe" | "backup prune") || SIDE_CHANGES.contains(&verb) => yes = true,
+            "--yes" if asks_first => yes = true,
             "--all" => return Err(ALL_RISKY.into()),
-            "--confirm" if matches!(verb, "restore" | "undo-restore" | "wipe" | "backup prune") || SIDE_CHANGES.contains(&verb) => {
+            "--confirm" if asks_first => {
                 if confirm.is_some() {
                     return Err("Repeated option --confirm".into());
                 }
@@ -1751,6 +1755,8 @@ fn parse_host_backup_args(verb: &str, rest: &[String], remote: Option<RemoteOpti
         "undo-restore" => HostBackupAction::UndoRestore,
         "wipe" => HostBackupAction::Wipe,
         "backup prune" => HostBackupAction::Prune,
+        "backup cancel" => HostBackupAction::Cancel,
+        "backup keep-world" => HostBackupAction::KeepWorld,
         "backup players" => HostBackupAction::SideList { player: true },
         "backup settings" => HostBackupAction::SideList { player: false },
         "backup settings-now" => HostBackupAction::SettingsNow,
@@ -2788,6 +2794,11 @@ fn help(tool: Option<&Tool>, name: &str) {
                 "backup download <id>"
             );
             println!("  {:<23} Preview and prune old automatic backups", "backup prune <id>");
+            println!("  {:<23} Cancel a backup that waits for its turn", "backup cancel <id>");
+            println!(
+                "  {:<23} Preview and keep a world that came back much smaller",
+                "backup keep-world <id>"
+            );
             println!("  {:<23} List a server's player profile backups", "backup players <id>");
             println!("  {:<23} List a server's settings file backups", "backup settings <id>");
             println!("  {:<23} Back up a server's settings files now", "backup settings-now <id>");
@@ -3058,11 +3069,27 @@ fn start_hub() -> Result<(), ClientError> {
     }
 }
 
-struct ConsoleProgress;
+/// Prints how a wait goes. An MCP client is told every time, as that keeps its call from timing out, but a person
+/// reads each state once.
+struct ConsoleProgress<W> {
+    out: W,
+    said: String,
+}
 
-impl Sink for ConsoleProgress {
+impl<W: Write> ConsoleProgress<W> {
+    fn new(out: W) -> Self {
+        Self { out, said: String::new() }
+    }
+}
+
+impl<W: Write> Sink for ConsoleProgress<W> {
     fn send(&mut self, message: Value) -> io::Result<()> {
-        writeln!(io::stderr(), "{}", value_text(&message["params"]["message"], ""))
+        let now = value_text(&message["params"]["message"], "");
+        if now == self.said {
+            return Ok(());
+        }
+        self.said = now.to_owned();
+        writeln!(self.out, "{}", self.said)
     }
 }
 
@@ -3093,7 +3120,7 @@ fn run_one(tool: &Tool, mut args: Value, options: &Options, transport: &mut Tran
         }
     }
     let token = json!("cli");
-    let mut output = ConsoleProgress;
+    let mut output = ConsoleProgress::new(io::stderr());
     let mut progress = Progress::new(&mut output, Some(&token));
     let mut retries = 0;
     loop {
@@ -3498,6 +3525,14 @@ fn print_bulk_preview(op: BulkKind, plan: &Value, out: &mut impl Write) -> io::R
             )?;
         }
     }
+    match plan["targets"]["oneFirst"].as_bool() {
+        Some(true) => writeln!(
+            out,
+            "  Update one installation first: yes. The rest wait until it runs. If it doesn't come up, they keep the old version. To turn this off, add --no-one-first."
+        )?,
+        Some(false) => writeln!(out, "  Update one installation first: no")?,
+        None => {}
+    }
     if let Some(warnings) = plan["warnings"].as_array() {
         for warning in warnings.iter().filter_map(Value::as_str) {
             writeln!(out, "  Warning: {warning}")?;
@@ -3683,6 +3718,7 @@ fn execute_host_action<O: Write, E: Write, I: BufRead>(
             minutes,
             reason,
             update,
+            one_first,
             yes,
             confirm,
         } => {
@@ -3705,6 +3741,9 @@ fn execute_host_action<O: Write, E: Write, I: BufRead>(
             }
             if *op == BulkKind::Restart && *update {
                 preview_body["update"] = json!(true);
+            }
+            if !*one_first {
+                preview_body["oneFirst"] = json!(false);
             }
             let preview = local_body(exchange(host_post(&preview_path, preview_body))?)?;
             let plan = &preview["plan"];
@@ -3819,6 +3858,8 @@ fn execute_host_action<O: Write, E: Write, I: BufRead>(
             for check in checks {
                 let fix = check["fix"]["label"]
                     .as_str()
+                    // A page of the desktop app is nothing to do here.
+                    .filter(|_| !check["fix"]["kind"].as_str().is_some_and(|kind| kind.starts_with("open_")))
                     .map(|label| format!("  (fix: {label})"))
                     .unwrap_or_default();
                 writeln!(
@@ -4015,6 +4056,7 @@ fn run_host_action(action: HostAction, json: bool, remote: Option<RemoteOptions>
                     minutes: None,
                     reason,
                     update,
+                    one_first,
                     yes,
                     confirm,
                 } if op.needs_minutes() && prefetched_minutes.is_some() => HostAction::Bulk {
@@ -4023,6 +4065,7 @@ fn run_host_action(action: HostAction, json: bool, remote: Option<RemoteOptions>
                     minutes: prefetched_minutes,
                     reason,
                     update,
+                    one_first,
                     yes,
                     confirm,
                 },
@@ -4134,7 +4177,7 @@ fn create_key(
         .map(Value::as_str)
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| ClientError::Internal("The host reply has no valid sets".into()))?;
-    let output_error = |error: io::Error| ClientError::Internal(format!("Could not print operator key: {error}"));
+    let output_error = |error: io::Error| ClientError::Internal(format!("Could not print access key: {error}"));
     writeln!(stdout, "{token}").map_err(output_error)?;
     writeln!(
         stderr,
@@ -4153,7 +4196,7 @@ fn manage_key(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<(), ClientError> {
-    let output_error = |error: io::Error| ClientError::Internal(format!("Could not print operator keys: {error}"));
+    let output_error = |error: io::Error| ClientError::Internal(format!("Could not print access keys: {error}"));
     let (id, days) = match action {
         KeyAction::List => {
             let reply = key_body(transport(mcp::get(OPERATOR_KEYS, "cli", CLIENT))?, &group)?;
@@ -4162,7 +4205,7 @@ fn manage_key(
             }
             let keys = reply["keys"].as_array().map(Vec::as_slice).unwrap_or_default();
             if keys.is_empty() {
-                return writeln!(stdout, "No operator keys").map_err(output_error);
+                return writeln!(stdout, "No access keys").map_err(output_error);
             }
             for key in keys {
                 let sets = key["sets"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -4839,13 +4882,19 @@ fn run_host_backup(
                     for entry in list {
                         writeln!(
                             stdout,
-                            "{}  {}  {} bytes  {}  verified={}  owner={}",
+                            "{}  {}  {} bytes  {}  verified={}  owner={}{}",
                             value_text(&entry["fileName"], ""),
                             value_text(&entry["utc"], ""),
                             entry["sizeBytes"].as_u64().unwrap_or(0),
                             value_text(&entry["kind"], ""),
                             entry["verified"].as_bool().unwrap_or(false),
                             value_text(&entry["owner"], ""),
+                            match entry["keptFor"].as_str() {
+                                Some("world_shrank") => "  kept: before the world shrank",
+                                Some("after_world_shrank") => "  kept: after the world shrank",
+                                Some("before_update") => "  kept: before an update",
+                                _ => "",
+                            },
                         )
                         .map_err(output_error)?;
                     }
@@ -5087,6 +5136,35 @@ fn run_host_backup(
                 stderr,
             )
         }
+        HostBackupAction::Cancel => {
+            check_capability(&caps, "backupCancel")?;
+            let reply = local_body(transport(host_post(
+                &format!("{base}/backups/cancel"),
+                json!({"hostId": host_id, "requestId": new_request_id()?}),
+            ))?)?;
+            if cmd.json {
+                writeln!(stdout, "{reply}").map_err(output_error)
+            } else {
+                writeln!(stdout, "Backup cancelled").map_err(output_error)
+            }
+        }
+        HostBackupAction::KeepWorld => {
+            check_capability(&caps, "backupKeepWorld")?;
+            execute_destructive_backup(
+                &base,
+                "backups/keep-world",
+                &host_id,
+                json!({"hostId": host_id}),
+                cmd.yes,
+                cmd.confirm.as_deref(),
+                cmd.json,
+                transport,
+                stdin,
+                is_tty,
+                stdout,
+                stderr,
+            )
+        }
         HostBackupAction::Prune => {
             check_capability(&caps, "backupPrune")?;
             execute_destructive_backup(
@@ -5122,18 +5200,43 @@ fn execute_destructive_backup(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<(), ClientError> {
+    let deletes_files = preview_body["deleteFiles"] == true;
     let preview = local_body(transport(host_post(&format!("{base}/{subpath}/preview"), preview_body))?)?;
     let plan = &preview["plan"];
     let plan_id = required_text(plan, "id")?.to_owned();
     print_plan_summary(plan, stderr)?;
     confirm_plan(plan, yes, confirm_arg, stdin, is_tty, stderr)?;
     let request_id = new_request_id()?;
-    let reply = local_body(transport(host_post(
+    let wipes = subpath == "wipe";
+    let mut reply = transport(host_post(
         &format!("{base}/{subpath}/execute"),
         json!({"hostId": host_id, "requestId": request_id, "planId": plan_id}),
-    ))?)?;
+    ))
+    .and_then(local_body)
+    .map_err(|error| maybe_going_on(error, wipes, &request_id))?;
     let output_error = |error: io::Error| ClientError::Internal(format!("Could not write CLI output: {error}"));
+    // An older host answers once the wipe is over.
+    let wiped = reply["result"] == "wiped";
+    // The server is gone from the list whether or not its files could be deleted, so this waits to say which. A wipe
+    // goes on after the host's answer, and can still fail.
+    let followed = reply["jobId"]
+        .as_str()
+        .filter(|_| deletes_files || wipes && !wiped)
+        .map(str::to_owned);
+    let mut follow = |job: &str| {
+        let id = value_text(&plan["targets"]["profileId"], "");
+        let mut console = ConsoleProgress::new(io::stderr());
+        let mut progress = Progress::new(&mut console, None);
+        let request = (job, Some(request_id.as_str()));
+        mcp::wait_host_job(id, request, Duration::ZERO, ("cli", CLIENT), transport, &mut progress).and_then(local_body)
+    };
     if json_out {
+        if let Some(job) = &followed {
+            reply["job"] = follow(job)?["job"].take();
+            if wipes {
+                (reply["result"], reply["backupKept"]) = (json!("wiped"), json!(true));
+            }
+        }
         writeln!(stdout, "{reply}").map_err(output_error)?;
     } else {
         writeln!(
@@ -5146,8 +5249,42 @@ fn execute_destructive_backup(
         if let Some(warning) = reply["warning"].as_str() {
             writeln!(stderr, "Warning: {warning}").map_err(output_error)?;
         }
+        if let Some(job) = &followed {
+            let what = if wipes {
+                "Backing up and wiping the world"
+            } else {
+                "Deleting the files"
+            };
+            writeln!(stderr, "{what}. Waiting for the host to finish.").map_err(output_error)?;
+            follow(job)?;
+        }
+        if wiped || followed.is_some() && wipes {
+            writeln!(stdout, "The world was wiped. A backup was kept.").map_err(output_error)?;
+        } else if followed.is_some() {
+            writeln!(stdout, "The server was removed and its files were deleted").map_err(output_error)?;
+        }
     }
     Ok(())
+}
+
+/// `error` from asking a host to carry out a plan. With no answer in time the host may still be at work, as one from
+/// before wipes ran as jobs is until the wipe is over, so a script must not take it for a failure and send it again.
+fn maybe_going_on(error: ClientError, wipes: bool, request_id: &str) -> ClientError {
+    let mut body = error.body();
+    if !matches!(body["error"].as_str(), Some("timeout" | "remote_connection")) || body["refused"] == true {
+        return error;
+    }
+    let what = if wipes { "The wipe" } else { "The work" };
+    let reason = error.message().trim_end_matches('.');
+    body["message"] = json!(format!(
+        "{reason}. {what} may still be going on, so look at the server before trying again."
+    ));
+    body["outcome"] = json!("unknown");
+    body["requestId"] = json!(request_id);
+    ClientError::Remote {
+        exit: client_exit(&error),
+        body,
+    }
 }
 
 const TRANSFERS: &str = "/api/host/1/transfers";
@@ -7264,6 +7401,16 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_prints_each_state_once_when_it_changes() {
+        let mut out = Vec::new();
+        let mut console = ConsoleProgress::new(&mut out);
+        for state in ["Stopped", "Stopped", "Backing up 10%", "Backing up 10%", "Stopped", "Stopped"] {
+            console.send(json!({"params": {"message": state}})).unwrap();
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), "Stopped\nBacking up 10%\nStopped\n");
+    }
+
+    #[test]
     fn reg_f2_a_host_update_that_restarts_without_warning_is_confirmed_like_a_zero_minute_restart() {
         let caps = json!({"hostId": "host-1", "operations": {"update": 1}});
         let run = |details: Result<PipeReply, ClientError>, yes: bool| {
@@ -7465,6 +7612,12 @@ mod tests {
         assert!(matches!(parse(&words, "hubctl", true), Ok(Cli::KeyCreate(options))
             if options.sets == ["read", "operate"] && options.days == 365 && options.label.as_deref() == Some("CI reader")));
         assert!(matches!(parse(&words, "hubctl", false), Err(message) if message.contains("unavailable on Windows")));
+        // The desktop and the guide give this command to paste.
+        let command = host_client::key_command();
+        assert!(include_str!("../../GUIDE.md").contains(&command), "{command}");
+        let pasted: Vec<_> = command.split(' ').skip(4).map(str::to_owned).collect();
+        assert!(matches!(parse(&pasted, "hubctl", true), Ok(Cli::KeyCreate(options))
+            if options.sets == KEY_SETS && options.days == host_client::KEY_DAYS && options.label.as_deref() == Some("second-pc")));
         let remote: Vec<_> = ["--host", "https://host:443"].into_iter().chain(valid).map(str::to_owned).collect();
         assert!(matches!(parse(&remote, "hubctl", true), Err(message) if message.contains("local Linux socket")));
         for (sets, days) in [
@@ -8604,6 +8757,7 @@ mod tests {
                 None
             )) if id == "island" && check_id == "restart:island"
         ));
+        assert!(linux_parse(&["bulk", "restart-all", "--no-one-first"]).is_err());
         assert!(linux_parse(&["bulk", "unknown"]).is_err());
         assert!(linux_parse(&["bulk", "stop-all", "--minutes", "121"]).is_err());
         assert!(linux_parse(&["check", "fix", "island"]).is_err());
@@ -8712,6 +8866,7 @@ mod tests {
                 minutes: Some(3),
                 reason: Some("maintenance".into()),
                 update: false,
+                one_first: true,
                 yes: true,
                 confirm: Some("The Island".into()),
             },
@@ -8755,6 +8910,59 @@ mod tests {
     }
 
     #[test]
+    fn update_all_says_that_one_installation_goes_first_and_can_turn_it_off() {
+        let caps = json!({"hostId": "host-1", "operations": {"bulkUpdateAll": 1}});
+        for (flag, asked) in [(None, Value::Null), (Some("--no-one-first"), json!(false))] {
+            let words: Vec<_> = ["bulk", "update-all", "--yes", "--confirm", "all"]
+                .into_iter()
+                .chain(flag)
+                .map(str::to_owned)
+                .collect();
+            let Ok(Cli::HostAction(action, ..)) = parse(&words, "ark-server-hubctl", true) else {
+                panic!("{words:?}")
+            };
+            let (mut stdout, mut stderr, mut stdin) = (Vec::new(), Vec::new(), io::Cursor::new(Vec::<u8>::new()));
+            let mut host_io = HostIo {
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdin: &mut stdin,
+                interactive: false,
+            };
+            let target =
+                |id: &str| json!({"profileId": id, "name": id, "state": "running", "playersOnline": 0, "action": "update_restart"});
+            let mut previewed = Value::Null;
+            execute_host_action(
+                &action,
+                &caps,
+                false,
+                &mut |request| {
+                    if request.path.ends_with("/preview") {
+                        previewed = request.body.clone();
+                        let first = request.body["oneFirst"].as_bool().unwrap_or(true);
+                        let targets = json!({"targets": [target("a"), target("b")], "skipped": [], "oneFirst": first});
+                        answer(
+                            200,
+                            json!({"hostId": "host-1", "plan": {"id": "plan-1", "expiresAtMs": 1, "warnings": [], "targets": targets}}),
+                        )
+                    } else {
+                        answer(202, json!({"hostId": "host-1", "jobId": "job", "targets": ["a", "b"]}))
+                    }
+                },
+                &mut host_io,
+            )
+            .unwrap();
+            assert_eq!(previewed["oneFirst"], asked);
+            let said = String::from_utf8(stdout).unwrap();
+            let line = if asked.is_null() {
+                "Update one installation first: yes. The rest wait"
+            } else {
+                "Update one installation first: no"
+            };
+            assert!(said.contains(line), "{said}");
+        }
+    }
+
+    #[test]
     fn host_lifecycle_cli_requires_minutes_when_peer_lacks_countdown_capability_and_enforces_bulk_confirm() {
         let no_countdown_caps = json!({
             "hostId": "host-1",
@@ -8786,6 +8994,7 @@ mod tests {
                 minutes: None,
                 reason: None,
                 update: false,
+                one_first: true,
                 yes: true,
                 confirm: Some("all".into()),
             },
@@ -8795,6 +9004,7 @@ mod tests {
                 minutes: None,
                 reason: None,
                 update: false,
+                one_first: true,
                 yes: true,
                 confirm: Some("all".into()),
             },
@@ -8848,6 +9058,7 @@ mod tests {
                     minutes: Some(1),
                     reason: None,
                     update: false,
+                    one_first: true,
                     yes,
                     confirm,
                 },
@@ -9110,6 +9321,14 @@ mod tests {
             linux_cli(&["backup", "prune", "alpha", "--yes", "--confirm", "alpha"]),
             Ok(Cli::HostBackup(cmd)) if cmd.yes && matches!(cmd.action, HostBackupAction::Prune)
         ));
+        assert!(matches!(
+            linux_cli(&["backup", "keep-world", "alpha", "--yes", "--confirm", "alpha"]),
+            Ok(Cli::HostBackup(cmd)) if cmd.yes && matches!(cmd.action, HostBackupAction::KeepWorld)
+        ));
+        assert!(matches!(
+            linux_cli(&["backup", "cancel", "alpha"]),
+            Ok(Cli::HostBackup(cmd)) if cmd.profile_id == "alpha" && matches!(cmd.action, HostBackupAction::Cancel)
+        ));
         // The `backup <id>` alias is a full backup through the host API, with the /api/v1 call for older Hubs.
         assert!(matches!(linux_cli(&["backup", "alpha"]), Ok(Cli::HostAction(HostAction::Backup { id }, false, None)) if id == "alpha"));
         // Rejects invalid arguments.
@@ -9120,6 +9339,9 @@ mod tests {
             &["restore", "alpha", "--file", "a.zip", "--target", "x"][..],
             &["wipe", "--all", "--yes"][..],
             &["backup", "prune", "--all", "--yes"][..],
+            &["backup", "keep-world", "--all", "--yes"][..],
+            &["backup", "cancel"][..],
+            &["backup", "cancel", "alpha", "--yes"][..],
         ] {
             assert!(linux_cli(bad).is_err(), "{bad:?}");
         }
@@ -9169,6 +9391,8 @@ mod tests {
                 "backupUndoRestore": 1,
                 "wipe": 1,
                 "backupPrune": 1,
+                "backupCancel": 1,
+                "backupKeepWorld": 1,
             }
         });
         let make_plan = |op: &str| {
@@ -9255,6 +9479,7 @@ mod tests {
                     CAPABILITIES => answer(200, caps.clone()),
                     "/api/host/1/profiles/alpha/wipe/preview" => answer(200, make_plan("wipe")),
                     "/api/host/1/profiles/alpha/wipe/execute" => answer(202, json!({"hostId": "host-abc", "jobId": "job-42"})),
+                    "/api/host/1/jobs/job-42" => answer(200, json!({"job": {"id": "job-42", "state": "succeeded"}})),
                     other => panic!("unexpected path {other}"),
                 }
             },
@@ -9264,7 +9489,7 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap();
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 4, "and the job is read once");
         assert_eq!(sent[2].1, "/api/host/1/profiles/alpha/wipe/execute");
         assert_eq!(sent[2].2["hostId"], "host-abc");
         assert_eq!(sent[2].2["planId"], "plan-99");
@@ -9299,6 +9524,44 @@ mod tests {
         assert_eq!(create_req["hostId"], "host-abc");
         assert_eq!(create_req["kind"], "full");
         assert_eq!(create_req["requestId"].as_str().unwrap().len(), 32);
+
+        // 5. backup cancel is one request; keep-world asks first, as whatever lets backups go does.
+        let run = |words: &[&str]| {
+            let Ok(Cli::HostBackup(cmd)) = linux_cli(words) else {
+                panic!("expected HostBackup");
+            };
+            let mut paths = Vec::new();
+            let mut stdout = Vec::new();
+            let result = run_host_backup(
+                cmd,
+                &mut |req| match req.path.as_str() {
+                    CAPABILITIES => answer(200, caps.clone()),
+                    path => {
+                        assert_eq!(req.body["hostId"], "host-abc");
+                        paths.push(path.trim_start_matches("/api/host/1/profiles/alpha/backups/").to_owned());
+                        if path.ends_with("/preview") {
+                            answer(200, make_plan("backup_keep_world"))
+                        } else {
+                            assert_eq!(req.body["requestId"].as_str().unwrap().len(), 32);
+                            answer(202, json!({"hostId": "host-abc", "jobId": "job-c1"}))
+                        }
+                    }
+                },
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut stdout,
+                &mut Vec::new(),
+            );
+            (result.is_ok(), paths, String::from_utf8(stdout).unwrap())
+        };
+        assert_eq!(
+            run(&["backup", "cancel", "alpha"]),
+            (true, vec!["cancel".to_owned()], "Backup cancelled\n".to_owned())
+        );
+        let (done, paths, _) = run(&["backup", "keep-world", "alpha"]);
+        assert!(!done && paths == ["keep-world/preview"], "{paths:?}");
+        let (done, paths, _) = run(&["backup", "keep-world", "alpha", "--yes", "--confirm", "alpha"]);
+        assert!(done && paths == ["keep-world/preview", "keep-world/execute"], "{paths:?}");
     }
 
     const PLAYER: &str = "000a11b2c3d4e5f60718293a4b5c6d7e";
@@ -9747,6 +10010,187 @@ mod tests {
         ] {
             assert!(linux_cli(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_removal_with_files_waits_and_says_how_the_deletion_ended() {
+        let run = |words: &[&str], job: Value| {
+            let Ok(Cli::HostFiles(cmd)) = linux_cli(words) else {
+                panic!("expected HostFiles")
+            };
+            let (mut asked, mut stdout) = (0, Vec::new());
+            let result = run_host_files(
+                cmd,
+                &mut |req| match req.path.as_str() {
+                    CAPABILITIES => answer(200, json!({"hostId": "h", "operations": {"profileRemove": 1, "jobs": 1}})),
+                    "/api/host/1/profiles/alpha/remove/preview" => {
+                        let targets = json!({"profileId": "alpha", "name": "Island"});
+                        answer(
+                            200,
+                            json!({"plan": {"id": "p", "operation": "profile_remove", "targets": targets, "warnings": []}}),
+                        )
+                    }
+                    "/api/host/1/profiles/alpha/remove/execute" => answer(202, json!({"jobId": "job-1", "result": "removed"})),
+                    "/api/host/1/jobs/job-1" => {
+                        asked += 1;
+                        answer(200, json!({"job": job.clone()}))
+                    }
+                    other => panic!("unexpected path {other}"),
+                },
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut stdout,
+                &mut Vec::new(),
+            );
+            (result, asked, String::from_utf8(stdout).unwrap())
+        };
+        let delete = ["remove", "alpha", "--delete-files", "--yes", "--confirm", "Island"];
+        let failed = json!({"id": "job-1", "state": "failed", "message": "On the server PC, delete D:/ark by hand."});
+        let (result, asked, _) = run(&delete, failed.clone());
+        let error = result.unwrap_err();
+        assert_eq!((error.message(), asked), ("On the server PC, delete D:/ark by hand.", 1));
+        assert_ne!(client_exit(&error), 0);
+        let (result, _, stdout) = run(&[&delete[..], &["--json"]].concat(), failed);
+        assert!(
+            result.is_err() && stdout.is_empty(),
+            "a script is not told it was accepted: {stdout}"
+        );
+        let (result, _, stdout) = run(&delete, json!({"id": "job-1", "state": "succeeded"}));
+        assert!(result.is_ok() && stdout.contains("its files were deleted"), "{stdout}");
+        let (result, asked, _) = run(&["remove", "alpha", "--yes", "--confirm", "Island"], Value::Null);
+        assert!(result.is_ok() && asked == 0, "keeping the files is over at once");
+    }
+
+    #[test]
+    fn a_wipe_waits_for_its_job_and_never_takes_a_late_answer_for_a_failure() {
+        let run = |words: &[&str], execute: &dyn Fn() -> Result<PipeReply, ClientError>, job: Value| {
+            let Ok(Cli::HostBackup(cmd)) = linux_cli(words) else {
+                panic!("expected HostBackup")
+            };
+            let (mut asked, mut stdout) = (0, Vec::new());
+            let result = run_host_backup(
+                cmd,
+                &mut |req| match req.path.as_str() {
+                    CAPABILITIES => answer(200, json!({"hostId": "h", "operations": {"wipe": 1, "jobs": 1}})),
+                    "/api/host/1/profiles/alpha/wipe/preview" => {
+                        let targets = json!({"profileId": "alpha", "name": "Island"});
+                        let plan = json!({"id": "p", "operation": "wipe", "targets": targets, "warnings": []});
+                        answer(200, json!({"plan": plan}))
+                    }
+                    "/api/host/1/profiles/alpha/wipe/execute" => execute(),
+                    "/api/host/1/jobs/job-1" => {
+                        asked += 1;
+                        answer(200, json!({"job": job.clone()}))
+                    }
+                    other => panic!("unexpected path {other}"),
+                },
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut stdout,
+                &mut Vec::new(),
+            );
+            (result, asked, String::from_utf8(stdout).unwrap())
+        };
+        let words = ["wipe", "alpha", "--yes", "--confirm", "Island"];
+        let json_words = [&words[..], &["--json"]].concat();
+        let started = || answer(202, json!({"jobId": "job-1", "result": "started"}));
+        let done = json!({"id": "job-1", "state": "succeeded"});
+        let (result, asked, stdout) = run(&words, &started, done.clone());
+        assert!(result.is_ok() && asked == 1 && stdout.contains("The world was wiped"), "{stdout}");
+        let (_, _, stdout) = run(&json_words, &started, done);
+        let printed: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            (&printed["result"], &printed["job"]["state"]),
+            (&json!("wiped"), &json!("succeeded"))
+        );
+
+        let failed = json!({"id": "job-1", "state": "failed", "message": "The backup folder is full."});
+        for words in [&words[..], &json_words] {
+            let (result, _, stdout) = run(words, &started, failed.clone());
+            let error = result.unwrap_err();
+            assert_eq!((error.message(), client_exit(&error)), ("The backup folder is full.", 1));
+            assert!(!stdout.contains("The world was wiped"), "{stdout}");
+        }
+        let (result, ..) = run(&words, &started, json!({"id": "job-1", "state": "unknown"}));
+        assert_eq!(client_exit(&result.unwrap_err()), 1);
+
+        // A host from before wipes ran as jobs has wiped once it answers, if this waits long enough to hear it.
+        let over = || answer(202, json!({"jobId": "job-1", "result": "wiped", "backupKept": true}));
+        let (result, asked, stdout) = run(&words, &over, Value::Null);
+        assert!(result.is_ok() && asked == 0 && stdout.contains("The world was wiped"), "{stdout}");
+        let late = || Err(host_client::Error::new(5, "timeout", "Timed out waiting for the remote Hub").into());
+        for late in [&late as &dyn Fn() -> Result<PipeReply, ClientError>, &|| Err(ClientError::Timeout)] {
+            let error = run(&words, late, Value::Null).0.unwrap_err();
+            assert_eq!(client_exit(&error), 5);
+            let said = error.message();
+            assert!(
+                said.contains("may still be going on") && said.contains("before trying again"),
+                "{said}"
+            );
+            assert_eq!(error.body()["requestId"].as_str().unwrap().len(), 32);
+        }
+        let refused = || answer(409, json!({"error": "plan_stale", "message": "The saves changed"}));
+        assert_eq!(run(&words, &refused, Value::Null).0.unwrap_err().message(), "The saves changed");
+    }
+
+    #[test]
+    fn a_wipe_still_going_on_when_the_wait_ends_is_no_failure() {
+        struct Clock(Instant);
+        impl mcp::Sink for Clock {
+            fn send(&mut self, _: Value) -> io::Result<()> {
+                Ok(())
+            }
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn now(&self) -> Instant {
+                self.0
+            }
+            fn pause(&mut self, wait: Duration) {
+                self.0 += wait;
+            }
+        }
+        let mut clock = Clock(Instant::now());
+        let mut progress = Progress::new(&mut clock, None);
+        let running = &mut |_| answer(200, json!({"job": {"id": "job-1", "state": "running"}}));
+        let request = ("job-1", Some("r"));
+        let ended = mcp::wait_host_job("alpha", request, Duration::ZERO, ("cli", CLIENT), running, &mut progress);
+        let error = ended.and_then(local_body).unwrap_err();
+        assert_eq!(client_exit(&error), 5);
+        assert!(error.message().contains("didn't finish within 10 minutes"), "{}", error.message());
+        assert_eq!(error.body()["outcome"], "unknown");
+    }
+
+    #[test]
+    fn the_backup_list_says_why_one_is_kept() {
+        let Ok(Cli::HostBackup(cmd)) = linux_cli(&["backups", "alpha"]) else {
+            panic!("expected HostBackup")
+        };
+        let mut stdout = Vec::new();
+        let rows = json!([
+            {"fileName": "a.zip", "keptFor": "world_shrank"}, {"fileName": "b.zip", "keptFor": "before_update"},
+            {"fileName": "c.zip"}, {"fileName": "d.zip", "keptFor": "something newer"},
+            {"fileName": "e.zip", "keptFor": "after_world_shrank"}]);
+        run_host_backup(
+            cmd,
+            &mut |req| match req.path.as_str() {
+                CAPABILITIES => answer(200, json!({"hostId": "h", "operations": {"backups": 1}})),
+                "/api/host/1/profiles/alpha/backups" => answer(200, json!({"backups": rows})),
+                other => panic!("unexpected path {other}"),
+            },
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            false,
+            &mut stdout,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let printed = String::from_utf8(stdout).unwrap();
+        let ends: Vec<_> = printed
+            .lines()
+            .map(|line| line.split_once("  kept: ").map(|(_, why)| why))
+            .collect();
+        let (before, after) = (Some("before the world shrank"), Some("after the world shrank"));
+        assert_eq!(ends, [before, Some("before an update"), None, None, after], "{printed}");
     }
 
     #[test]

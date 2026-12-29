@@ -968,7 +968,7 @@ fn list_hint(ui: &mut Ui, kind: ListKind) {
         let what = if kind == ListKind::Creatures { "creature" } else { "item" };
         ui.label(
             RichText::new(format!(
-                "To search by name, import a {what} list on the General tab in App settings."
+                "To search by name, import a {what} list under Advanced on the General tab in App settings."
             ))
             .color(MUTED),
         );
@@ -1190,11 +1190,7 @@ impl App {
                 Some(again) => second_click(ui, ("save-risky-rows", index, prefixes, again), "Save", again),
                 None => ui
                     .add_enabled(dirty && !locked, styled("Save", Look::Primary))
-                    .on_disabled_hover_text(if locked {
-                        "Unlock to change this"
-                    } else {
-                        "Nothing has changed yet"
-                    })
+                    .on_disabled_hover_text(if locked { self.greyed_reason() } else { "Nothing has changed yet" })
                     .clicked(),
             };
             if dirty {

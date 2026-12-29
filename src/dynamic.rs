@@ -1142,7 +1142,7 @@ mod tests {
         };
         server.events[3].scheduled = true;
         server.events[3].profile = "Summer".into();
-        let july = Local.with_ymd_and_hms(2026, 7, 5, 12, 0, 0).unwrap();
+        let july = Local.with_ymd_and_hms(2026, 7, 20, 12, 0, 0).unwrap();
         assert_eq!(active_names(&server, july), ["Summer"]);
         server.dynamic_override = "Boost".into();
         server.dynamic_override_until = Some(july.timestamp() + 60);
@@ -1864,7 +1864,7 @@ XPMultiplier=2.5
             days: 0,
             ..DynamicProfile::default()
         });
-        let july = Local.with_ymd_and_hms(2026, 7, 5, 12, 0, 0).unwrap();
+        let july = Local.with_ymd_and_hms(2026, 7, 20, 12, 0, 0).unwrap();
         assert!(render_with(&server, july, &no_base).starts_with("XPMultiplier=3\n"));
     }
 

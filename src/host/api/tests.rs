@@ -52,6 +52,152 @@ fn legacy_history_and_statistics_obey_per_server_visibility() {
     });
 }
 
+/// What a web password or access key needs on a server, by route. A change here is a change in who may do what.
+#[test]
+fn every_route_declares_what_a_dashboard_login_needs() {
+    use Access::{Control, Risky, Visible};
+    let gated = [
+        ("GET", "checks", Visible),
+        ("POST", "checks/c/fix", Visible),
+        ("POST", "mods/copy", Visible),
+        ("GET", "backups", Visible),
+        ("POST", "backups/player-search", Visible),
+        ("GET", "players", Visible),
+        ("GET", "players/history", Visible),
+        ("GET", "stats/live", Visible),
+        ("GET", "standard", Visible),
+        ("POST", "standard", Visible),
+        ("GET", "ini", Visible),
+        ("POST", "ini", Control),
+        ("POST", "backups/create", Control),
+        ("POST", "backups/test", Control),
+        ("POST", "backups/restore/preview", Control),
+        ("POST", "backups/restore/execute", Risky),
+        ("POST", "backups/undo-restore/preview", Control),
+        ("POST", "backups/undo-restore/execute", Risky),
+        ("POST", "wipe/preview", Control),
+        ("POST", "wipe/execute", Risky),
+        ("POST", "backups/prune/preview", Control),
+        ("POST", "backups/prune/execute", Control),
+    ];
+    for (method, route, need) in gated {
+        let path = format!("{BASE}/profiles/test-id/{route}");
+        let found = Route::parse(method, &path).unwrap().tool_access();
+        assert_eq!(found, Some(("test-id", need)), "{method} {route}");
+    }
+    // Everything an owner does day to day, which must go on working on a server left Hidden, as new ones are.
+    let open = [
+        ("GET", "profiles"),
+        ("GET", "profiles/test-id"),
+        ("POST", "profiles/test-id/edit"),
+        ("POST", "profiles/test-id/rename"),
+        ("POST", "profiles/test-id/start"),
+        ("POST", "profiles/test-id/stop"),
+        ("POST", "profiles/test-id/restart"),
+        ("POST", "profiles/test-id/update"),
+        ("POST", "profiles/test-id/kill/execute"),
+        ("POST", "profiles/test-id/countdown/cancel"),
+        ("POST", "profiles/test-id/rcon"),
+        ("POST", "profiles/test-id/players/kick"),
+        ("POST", "profiles/test-id/mods/add"),
+        ("GET", "profiles/test-id/logs"),
+        ("GET", "profiles/test-id/backups/players"),
+        ("POST", "profiles/test-id/remove/preview"),
+        ("POST", "bulk/stop-all/execute"),
+        ("POST", "bulk/kill-all/execute"),
+        ("GET", "events"),
+        ("GET", "jobs/x"),
+        ("GET", "transfers"),
+    ];
+    for (method, route) in open {
+        let path = format!("{BASE}/{route}");
+        assert_eq!(Route::parse(method, &path).unwrap().tool_access(), None, "{method} {route}");
+    }
+}
+
+#[test]
+fn one_check_refuses_each_level_with_what_to_change() {
+    fixture(|api, engine, _| {
+        let post = |route: &str| {
+            let path = format!("{BASE}/profiles/test-id/{route}");
+            api.dispatch_authenticated(engine, "POST", &path, "{}", Authentication::Legacy("test"), None)
+        };
+        let access = |level: u8, risky: bool| {
+            let mut config = engine.config();
+            config.servers[0].tool_access = level;
+            config.cli_allow_risky = risky;
+        };
+        // A Linux host refuses these callers any settings file edit before it looks at the server.
+        let routes = if cfg!(target_os = "linux") {
+            ["backups/test", "backups/create", "wipe/preview", "wipe/execute"]
+        } else {
+            ["ini", "backups/create", "wipe/preview", "wipe/execute"]
+        };
+        access(0, true);
+        for route in routes {
+            let (status, body) = post(route);
+            assert_eq!((status, &body["error"]), ("404 Not Found", &json!("server_not_found")), "{route}");
+            assert!(body["message"].as_str().unwrap().contains("hidden from tools"), "{body}");
+        }
+        // Signing in is still enough to run the server.
+        let stop = json!({"hostId": HOST_ID, "requestId": "stop-hidden", "minutes": 0}).to_string();
+        let path = format!("{BASE}/profiles/test-id/stop");
+        let (_, body) = api.dispatch_authenticated(engine, "POST", &path, &stop, Authentication::Legacy("test"), None);
+        assert!(!body.to_string().contains("hidden"), "{body}");
+        access(crate::config::WATCH_ONLY, true);
+        for route in routes {
+            let (status, body) = post(route);
+            assert_eq!(
+                (status, &body["error"]),
+                ("403 Forbidden", &json!("permission_required")),
+                "{route}"
+            );
+            assert!(body["message"].as_str().unwrap().contains("needs Control"), "{body}");
+        }
+        access(crate::config::CONTROL, false);
+        let (status, body) = post("wipe/execute");
+        assert_eq!(status, "403 Forbidden");
+        assert!(body["message"].as_str().unwrap().contains("Risky actions are turned off"), "{body}");
+        // Operator keys and the host's own administrators have permission sets instead.
+        access(0, false);
+        let path = format!("{BASE}/profiles/test-id/wipe/execute");
+        let (status, _) = api.dispatch(engine, "POST", &path, "{}", AUTH, None);
+        assert_eq!(status, "400 Bad Request");
+    });
+}
+
+#[test]
+fn the_activity_record_names_changes_by_the_routes_own_words() {
+    let named = |route: &str| change(&format!("{BASE}/{route}")).map(|(action, id)| (action, id.unwrap_or_default()));
+    let expected = [
+        ("profiles/my%2Did/start", "start", "my-id"),
+        ("profiles/a/backups/restore/execute", "backups restore", "a"),
+        ("profiles/a/checks/secret-looking/fix", "checks fix", "a"),
+        ("profiles/a/players/kick", "players kick", "a"),
+        ("profiles/create", "profiles create", ""),
+        ("profiles/import/execute", "profiles import", ""),
+        ("jobs/some-id/cancel", "jobs cancel", ""),
+        ("transfers/some-id/finalize", "transfers finalize", ""),
+        ("bulk/stop-all/execute", "bulk stop-all", ""),
+        ("settings/links/test", "settings links test", ""),
+    ];
+    for (route, action, id) in expected {
+        assert_eq!(named(route), Some((action.to_owned(), id.to_owned())), "{route}");
+    }
+    for route in [
+        "profiles/a/wipe/preview",
+        "profiles/a/backups/test",
+        "profiles/a/backups/player-search",
+        "profiles/a/live/refresh",
+        "players/investigate",
+        "transfers",
+        "transfers/x/chunk",
+        "no/such/route",
+    ] {
+        assert_eq!(named(route), None, "{route}");
+    }
+}
+
 #[test]
 fn calendar_metadata_respects_visibility_and_keeps_profile_shape() {
     fixture(|api, engine, _| {
@@ -446,6 +592,37 @@ fn a_host_stop_or_restart_countdown_can_be_cancelled_by_its_job() {
             assert!(token.load(std::sync::atomic::Ordering::Relaxed));
         });
     }
+}
+
+#[test]
+fn a_host_stop_for_now_replaces_a_countdown_and_ends_its_job() {
+    fixture(|api, engine, _| {
+        engine.config().skip_countdown_if_empty = false;
+        engine.live()[0].state = State::Running;
+        let ask = |action: &str, request: &str, minutes: u32| {
+            call(
+                api,
+                engine,
+                &format!("/profiles/test-id/{action}"),
+                json!({"hostId": HOST_ID, "requestId": request, "minutes": minutes}),
+            )
+        };
+        let first = expect(ask("restart", "first", 1), "202 Accepted");
+        for (action, request) in [("restart", "again"), ("stop", "later")] {
+            let refused = error(ask(action, request, 1), "409 Conflict", "operation_refused");
+            assert!(
+                refused["message"].as_str().unwrap().contains("countdown is already running"),
+                "{refused}"
+            );
+        }
+        expect(ask("stop", "now", 0), "202 Accepted");
+        assert!(engine.live()[0].stop_after == Some(After::Nothing) && !engine.live()[0].in_countdown);
+        let job = expect(
+            call(api, engine, &format!("/jobs/{}", first["jobId"].as_str().unwrap()), Value::Null),
+            "200 OK",
+        );
+        assert_eq!(job["job"]["state"], "cancelled");
+    });
 }
 
 #[test]
@@ -948,6 +1125,194 @@ fn legacy_credentials_cannot_call_host_scoped_profile_or_mod_routes() {
             let reply = api.dispatch_authenticated(engine, "POST", path, &body, Authentication::Legacy(AUTH), None);
             error(reply, "403 Forbidden", "permission_required");
         }
+    });
+}
+
+/// What the capability document lists as refused is exactly what each operation's own request and each settings
+/// field is refused for.
+fn check_refusals(api: &HostApi<'_>, engine: &Arc<Engine>, auth: &dyn Fn() -> Authentication<'static>) -> Vec<String> {
+    let send = |method: &str, path: &str, body: &str| {
+        let (status, reply) = api.dispatch_authenticated(engine, method, path, body, auth(), None);
+        (status == "403 Forbidden", reply)
+    };
+    let names = |list: &Value| -> Vec<String> { serde_json::from_value(list.clone()).unwrap() };
+    let caps = send("GET", PROBE, "").1;
+    let refused = names(&caps["refused"]["operations"]);
+    for (operation, request) in operations() {
+        assert_eq!(caps["operations"][operation], 1, "{operation}");
+        let Some((method, path)) = request else { continue };
+        let path = format!("{BASE}/{path}");
+        assert!(Route::parse(method, &path).is_some(), "{operation}: {method} {path}");
+        let (denied, reply) = send(method, &path, if method == "POST" { "{}" } else { "" });
+        let hidden = reply["error"] == "not found";
+        assert_eq!(refused.iter().any(|op| op == operation), denied || hidden, "{operation}: {reply}");
+    }
+    if refused.iter().any(|op| op == "profileEdit") {
+        return refused;
+    }
+    let fields = names(&caps["refused"]["profileFields"]);
+    let server = Server::default();
+    let mut groups: Vec<(&str, Map<String, Value>)> = profiles::NON_SECRET_GROUPS
+        .iter()
+        .map(|group| (profiles::group_name(group), profiles::group_fields(&server, group)))
+        .collect();
+    groups.push(("passwords", profiles::password_states(&server)));
+    for (group, values) in groups {
+        for (field, value) in values {
+            let edit = match (group, field.as_str()) {
+                ("passwords", _) => json!({"value": null}),
+                (_, "folder") => json!({"base": value, "value": std::env::temp_dir().to_string_lossy()}),
+                (_, "name") => json!({"base": value, "value": "Named"}),
+                _ => json!({"base": value, "value": value}),
+            };
+            let mut edits = Map::new();
+            edits.insert(field.clone(), edit);
+            let mut revisions = Map::new();
+            revisions.insert(group.into(), json!({"baseRevision": "x", "fields": edits}));
+            let body = json!({"hostId": HOST_ID, "requestId": format!("field-{field}"), "revisions": revisions}).to_string();
+            // No such profile, so nothing is changed when the field itself is allowed.
+            let (denied, reply) = send("POST", &format!("{BASE}/profiles/x/edit"), &body);
+            assert_ne!(reply["error"], "invalid_request", "{field}: {reply}");
+            assert_eq!(fields.contains(&field), denied, "{field}: {reply}");
+        }
+    }
+    refused
+}
+
+/// A connected desktop greys what a server's tool access keeps from it by its own list, so that has to be what
+/// these routes ask for.
+#[cfg(feature = "desktop")]
+#[test]
+fn the_tool_access_a_desktop_expects_is_what_each_operation_asks_for() {
+    use crate::remote_host::{NEED_CONTROL, NEED_WATCH};
+    fixture(|api, engine, _| {
+        let caps = expect(
+            api.dispatch_authenticated(engine, "GET", PROBE, "", Authentication::Legacy(AUTH), None),
+            "200 OK",
+        );
+        assert_eq!(caps["refused"]["byToolAccess"], true);
+        let target = Server {
+            endpoint: "target".into(),
+            tool_access: crate::config::CONTROL,
+            ..Default::default()
+        };
+        engine.config().servers.push(target);
+        engine.live().push(Default::default());
+        let (mut wrong, mut checked) = (Vec::new(), 0);
+        for (operation, request) in operations() {
+            let Some((method, path)) = request.filter(|(_, path)| path.starts_with("profiles/x/")) else {
+                continue;
+            };
+            let needs = if NEED_CONTROL.contains(&operation) {
+                2
+            } else {
+                u8::from(NEED_WATCH.contains(&operation))
+            };
+            // Without a real check id, applyCheckFix can't get as far as its fix.
+            if method == "POST" && needs == 0 {
+                continue;
+            }
+            let path = path
+                .replacen("profiles/x/", "profiles/test-id/", 1)
+                .replace("stats/x", "stats/live");
+            let path = format!("{BASE}/{}", path.replace("/execute", "/preview"));
+            let mut answers = Vec::new();
+            for access in 0..=2 {
+                engine.config().servers[0].tool_access = access;
+                let mut body = match operation {
+                    "applyCheckFix" => json!({"requestId": ""}),
+                    "backupCreate" => json!({"requestId": "", "kind": "full"}),
+                    "backupPlayerSearch" => json!({"query": "someone"}),
+                    "backupRestore" => json!({"backupFileName": "none.zip", "scope": "world"}),
+                    "backupTest" => json!({"fileName": "none.zip"}),
+                    "iniEdit" => json!({"requestId": "", "file": "Game.ini", "baseRevision": "0".repeat(64), "content": ""}),
+                    "modCopy" => json!({"targetProfileId": "target", "preview": true}),
+                    "standardSave" => json!({"requestId": "", "baseRevision": "0", "action": "publish", "standard": {}}),
+                    "backupUndoRestore" | "backupPrune" | "backupKeepWorld" | "wipe" => json!({}),
+                    _ => json!({"requestId": ""}),
+                };
+                body["hostId"] = json!(HOST_ID);
+                if body["requestId"].is_string() {
+                    body["requestId"] = json!(format!("{operation}-{access}"));
+                }
+                let body = if method == "POST" { body.to_string() } else { String::new() };
+                let (status, reply) = api.dispatch_authenticated(engine, method, &path, &body, Authentication::Legacy(AUTH), None);
+                answers.push((status, reply["error"].to_string(), reply["message"].to_string()));
+            }
+            // Whatever full control is told is about the request, and anything else said before it is the access.
+            let refused = |access: usize| {
+                (answers[access].0.starts_with("403") || answers[access].0.starts_with("404")) && answers[access] != answers[2]
+            };
+            // Sharing a cluster's standard also needs Control of every member, which the page reads as `writable`.
+            let control = if operation == "standardSave" { refused(1) } else { needs > 1 };
+            if (refused(0), refused(1)) != (needs > 0, control) {
+                wrong.push(format!("{operation} needs {needs}: {answers:?}"));
+            }
+            checked += 1;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert!(checked >= NEED_CONTROL.len() + NEED_WATCH.len(), "{checked}");
+    });
+}
+
+#[test]
+fn the_capability_document_lists_what_the_web_password_is_refused() {
+    fixture(|api, engine, _| {
+        let refused = check_refusals(api, engine, &|| Authentication::Legacy(AUTH));
+        for operation in [
+            "appSettings",
+            "profileCreate",
+            "serverApiInstall",
+            "backupFolderMove",
+            "steamcmdSetup",
+        ] {
+            assert!(refused.iter().any(|op| op == operation), "{operation}: {refused:?}");
+        }
+        for operation in ["start", "stop", "backupRestore", "mods"] {
+            assert!(!refused.iter().any(|op| op == operation), "{operation}: {refused:?}");
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_capability_document_lists_what_each_access_key_is_refused() {
+    use operators::Set::*;
+    fixture(|api, engine, clock| {
+        let dir = lock(&api.state).dir.clone();
+        let now = chrono::Utc.timestamp_millis_opt(clock.now_ms()).unwrap();
+        for (id, sets) in [
+            ("read", vec![Read]),
+            ("backups", vec![BackupList, BackupRestore]),
+            ("configure", vec![Read, Configure]),
+            ("host", vec![Read, Operate, Configure, Host]),
+            (
+                "full",
+                vec![
+                    Read,
+                    Operate,
+                    BackupList,
+                    BackupDownload,
+                    BackupVerify,
+                    BackupRestore,
+                    BackupPrune,
+                    BackupWipe,
+                    Configure,
+                    Files,
+                    Credentials,
+                    Host,
+                ],
+            ),
+        ] {
+            let (_, token) = operators::mint(&dir, id.into(), sets, 1, id.into(), now).unwrap();
+            let key = operators::authenticate(&dir, Some(&format!("Bearer {token}")), now).unwrap();
+            let key: &'static operators::Key = Box::leak(Box::new(key));
+            let refused = check_refusals(api, engine, &|| Authentication::Operator(key));
+            if id == "full" {
+                assert!(refused.iter().all(|op| op.starts_with("operatorKey")), "{refused:?}");
+            }
+        }
+        assert!(check_refusals(api, engine, &|| Authentication::Socket(1000)).is_empty());
     });
 }
 

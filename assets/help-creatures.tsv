@@ -1,5 +1,5 @@
 TamingSpeedMultiplier	Raise this to tame creatures faster. Hunger also affects how often a creature eats during taming.	1 = normal taming speed	https://ark.wiki.gg/wiki/Server_configuration
-MaxPersonalTamedDinos	Limits the tame slots each tribe can use. The server-wide cap still applies.	Tame slots per tribe. ARK defaults to 0 for no tribe cap.	https://ark.wiki.gg/wiki/Server_configuration
+MaxPersonalTamedDinos	Limits the tame slots each tribe can use. The server-wide cap still applies.	Tame slots per tribe. 0 means no tribe cap.	https://ark.wiki.gg/wiki/Server_configuration
 MaxTamedDinos	Limits the combined number of tames across all tribes on this server.	Whole creatures per server	https://ark.wiki.gg/wiki/Server_configuration
 bDisableDinoRiding	Prevents players from riding their tames.	-	https://ark.wiki.gg/wiki/Server_configuration
 bAllowFlyerSpeedLeveling	Lets players spend level points on flyer movement speed. ASA also requires bAllowSpeedLeveling=True.	-	https://ark.wiki.gg/wiki/Server_configuration
@@ -18,8 +18,8 @@ DisableCryopodEnemyCheck	Allows Cryopod releases near enemy players, tames and s
 EnableCryoSicknessPVE	Enables a cooldown after releasing a creature in PvE. Releasing another too soon can knock it out.	-	https://ark.wiki.gg/wiki/Server_configuration
 AllowCryoFridgeOnSaddle	Allows players to place Cryofridges on rafts and platform saddles.	-	https://ark.wiki.gg/wiki/ARK%3A_Survival_Ascended/Patch/33.11
 EnableCryopodNerf	Applies a temporary combat penalty after release. Configure its duration and both damage settings together.	-	https://ark.wiki.gg/wiki/Server_configuration
-CryopodNerfDuration	Sets how long the combat penalty lasts after a Cryopod release. EnableCryopodNerf must be on.	Seconds. ARK defaults to 0. Official servers use 10.	https://ark.wiki.gg/wiki/Server_configuration
-CryopodNerfIncomingDamageMultPercent	Adds extra damage taken by a released tame during the Cryopod penalty.	0.25 = 25% extra damage. ARK defaults to 0.	https://ark.wiki.gg/wiki/Server_configuration
+CryopodNerfDuration	Sets how long the combat penalty lasts after a Cryopod release. EnableCryopodNerf must be on.	Seconds. Official servers use 10.	https://ark.wiki.gg/wiki/Server_configuration
+CryopodNerfIncomingDamageMultPercent	Adds extra damage taken by a released tame during the Cryopod penalty.	0.25 = 25% extra damage	https://ark.wiki.gg/wiki/Server_configuration
 CryopodNerfDamageMult	Sets the fraction of normal attack damage a tame deals during the Cryopod penalty.	0.01 = 1% of normal damage	https://ark.wiki.gg/wiki/Server_configuration
 DisableDinoDecayPvE	Stops abandoned tames from decaying on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
 DisableDinoDecayPvP	Unverified INI key. ARK documents PvPDinoDecay=True to enable PvP tame decay with offline raid protection.	-	https://ark.wiki.gg/wiki/Server_configuration
@@ -50,3 +50,5 @@ ResourceNoReplenishRadiusStructures	Lower this to let resources regrow closer to
 ResourceNoReplenishRadiusPlayers	Lower this to let resources regrow closer to players.	1 = normal exclusion radius	https://ark.wiki.gg/wiki/Server_configuration
 CropGrowthSpeedMultiplier	Raise this to make crops mature sooner in crop plots.	1 = normal growth speed	https://ark.wiki.gg/wiki/Server_configuration
 CropDecaySpeedMultiplier	Raise this to slow crop decay in plots and keep crops alive longer.	1 = normal crop decay	https://ark.wiki.gg/wiki/Server_configuration
+RecallBeaconCountdownMultiplier	Scales the countdown before a Creature Recall Beacon brings a creature back.	From the DevKit, which gives no default. Not tested on a server.	https://hypernatrema.com/ark/browse/settings/recallbeaconcountdownmultiplier
+RecallBeaconCreaturesPerPlayer	Limits how many creatures each player can register at Creature Recall Beacons.	From the DevKit, which gives no default. Not tested on a server.	https://hypernatrema.com/ark/browse/settings/recallbeaconcreaturesperplayer

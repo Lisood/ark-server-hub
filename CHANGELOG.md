@@ -1,5 +1,68 @@
 # Release notes
 
+## v0.1.0-beta.6
+
+Windows x64 · Test release
+
+This update is mostly about not losing a world. The Hub now notices when a save suddenly shrinks and keeps your older backups. Crash messages are more useful, game settings are clearer, and a second PC is easier to connect.
+
+### Before you update
+
+- Back up your worlds, Hub settings and plugin data.
+- If you connect to your servers from another PC, update the Hub on both PCs.
+- Backups may use more disk space. The Hub now keeps the last three made before an update on top of your normal limit.
+- **Update all** now does one installation first and waits for it to be ready before the rest. If servers are running it asks first. Untick **Update one installation first** there to update the old way.
+- If you go back to Beta 5, its next backup can delete the extra backups Beta 6 kept, so copy them somewhere else first. Settings that are new in Beta 6 are lost, and you may have to pair your other PCs again.
+
+### New
+
+- If a world's save drops below half its size, the Hub warns you and stops deleting that map's older backups. Restore the newest backup from before that, or choose **Keep the new world** if you meant to start over. Your normal backup limit then applies again.
+- The Hub checks for free space before each backup. If it has to make room, it deletes the oldest automatic backups but never the newest three.
+- Only two backups run at once, and you can cancel one that is waiting.
+- **Players → Find a player** searches your backups for a lost player and lets you restore them from the same place.
+- The Hub tells you when copies to your remote storage keep failing.
+- On servers that load plugins, automatic updates wait until ArkAPI supports the new game version. **Update anyway** skips the wait. This needs ArkAPI 2.11 or later and **Download updates to a cache, then copy them to each server**, which is on by default.
+- Crash messages say how long the server ran and let you open the log or start the server again. If the log says the save is damaged, you can go straight to your backups.
+- The Hub warns you when a server loads the wrong map, or stays stopped because the Hub closed during a restart.
+- **Kick idle players** is a new switch in **Launch options**. ARK ignores the idle time without it.
+- There are new game settings for third-person view, offline raid protection, generator limits, wireless crafting, transfer storage and recall beacons.
+- Server consoles and the Hub's log show who made a change from the web page, another PC or Discord.
+
+### Changed
+
+- **Hosts** shows how to connect a second PC, step by step. The address and fingerprint you need are on the PC that runs the servers, under **App settings → Web page → Connect another Hub**.
+- From a connected PC you can now change game settings and mods while a server runs, after you choose **Unlock**. They apply at the next start.
+- A connected PC also shows the answers to console commands, and can remove a server together with its files.
+- Game settings show ARK's own default where it is known, and **Reset** goes back to it.
+- **Automation** has four pages instead of six. Less used options in **App settings → General** are now at the bottom, under **Advanced**.
+- To add a server that is already on this PC, pick its folder and check what the Hub found.
+- Yearly event dates you never changed now match the ones ARK used in 2026. Winter Wonderland runs until 11 January.
+- On Discord, only an administrator can change passwords, private links or the admin list by uploading a file.
+
+### Fixed
+
+- A failed safety backup before an update no longer leaves a running server down. It starts again on its old version. With automatic updates on, the Hub tries again about three hours later.
+- Several game defaults were shown wrongly, such as cave building in PvP, structure pickup, the tame limit per tribe and the Cryopod penalty.
+- Timed restarts and messages work again after the PC's clock was wrong.
+- Rolling back a game version also removes files that only the newer version had.
+- Saving **Raw files** on a stopped server no longer drops changes that were waiting for the next start.
+- A wipe started from a connected PC no longer reports a failure while it is still running.
+- Changes you typed on a connected PC are no longer lost if the Hub closes while saving them.
+- A connected PC lists backups in its own local time.
+- A long player name no longer pushes the list of online players partly off the window.
+- Starting several servers that share one installation no longer fails now and then with "The Hub cannot reserve this installation".
+
+### Known limits
+
+- Connecting a second PC has only been tested with two Hubs on one PC.
+- Restoring a player, a full drive and an ArkAPI outage have only been tested with made-up data. Keep your own copy of any world you care about.
+- You can't manage plugins or ArkAPI from a connected PC.
+- Online plugin downloads are still off, so you supply the ZIPs yourself.
+- When you add a server, the Hub doesn't find worlds that are one folder deeper than usual.
+- A daily wild dino wipe that halves the save can keep up to about 60 extra backups.
+
+[How to update](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.6/GUIDE.md#update-the-hub) · [Connect another PC](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.6/GUIDE.md#connect-another-pc) · [When a server stops or does not start](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.6/GUIDE.md#when-a-server-stops-or-does-not-start) · [Every change since Beta 5](https://github.com/Lisood/ark-server-hub/compare/v0.1.0-beta.5...v0.1.0-beta.6)
+
 ## v0.1.0-beta.5
 
 Windows x64 · Test release

@@ -1131,6 +1131,12 @@ enum AltSave {
     Unknown,
 }
 
+/// The save folder of a server whose options name none.
+pub(crate) const USUAL_SAVES: &str = "SavedArks";
+
+/// The game's own folders in Saved, and where the app's restores are, so a world in one would be taken for its files.
+pub(crate) const OWN_FOLDERS: [&str; 6] = [USUAL_SAVES, "SaveGames", "Config", "Logs", "Crashes", "clusters"];
+
 /// What the custom options make of the save folder after they are merged onto the launch line.
 /// Which of two different names, or a flag of that name, the game takes
 /// isn't known. A blank one isn't the usual folder: the game then saves in Saved\TheIsland_WP (seen on a live server).
@@ -1157,13 +1163,11 @@ fn alt_save(extra_args: &str) -> AltSave {
             AltSave::Unknown
         };
     };
-    // The game's other folders and the app's restores are there, so a world in one would be taken for its files.
-    const RESERVED: [&str; 6] = ["SavedArks", "SaveGames", "Config", "Logs", "Crashes", "clusters"];
     let parts: Vec<&str> = value.split(['/', '\\']).collect();
     // Windows drops a dot or space at the end, and a short name is another folder's.
     let usable =
         |part: &&str| crate::config::single_folder(part) && !part.ends_with(['.', ' ']) && !part.starts_with(' ') && !part.contains('~');
-    if let Some(name) = RESERVED
+    if let Some(name) = OWN_FOLDERS
         .into_iter()
         .find(|name| name.eq_ignore_ascii_case(parts[0].trim_end_matches(['.', ' '])))
     {
@@ -1182,6 +1186,25 @@ pub fn alt_save_folder(extra_args: &str) -> Option<String> {
         AltSave::Folder(name) => Some(name),
         _ => None,
     }
+}
+
+/// The custom options with the world kept in `folder` of Saved. None when no option can name it, as one with a space.
+pub(crate) fn with_save_folder(extra_args: &str, folder: &str) -> Option<String> {
+    let mut args = without_options(extra_args, &["altsavedirectoryname"], &["-altsavedirectoryname"]);
+    if folder != USUAL_SAVES {
+        if !args.is_empty() {
+            args.push(' ');
+        }
+        args.push_str(&format!("?AltSaveDirectoryName={folder}"));
+    }
+    // Read back as a launch would, so a name the line loses or cuts short is never taken for set.
+    let kept = match alt_save(&args) {
+        AltSave::Folder(name) => name == folder,
+        AltSave::Unset => folder == USUAL_SAVES,
+        AltSave::Reserved(_) | AltSave::Unknown => false,
+    };
+    // The game's own reading of the line ends an option at a #.
+    (kept && !folder.contains('#')).then_some(args)
 }
 
 /// Whether that option names something this app can't follow.
@@ -2728,6 +2751,28 @@ mod tests {
     }
 
     #[test]
+    fn a_save_folder_is_only_set_when_a_launch_keeps_its_name() {
+        let set = |args: &str, folder: &str| with_save_folder(args, folder);
+        assert_eq!(set("", "MyWorld").as_deref(), Some("?AltSaveDirectoryName=MyWorld"));
+        // The other options stay, and an earlier folder goes.
+        assert_eq!(
+            set("-NoBattlEye ?AltSaveDirectoryName=Old?ServerPVE=true -clusterid=bay", "New").as_deref(),
+            Some("-NoBattlEye ?ServerPVE=true -clusterid=bay ?AltSaveDirectoryName=New")
+        );
+        assert_eq!(set("?AltSaveDirectoryName=Old -log", USUAL_SAVES).as_deref(), Some("-log"));
+        for folder in ["My World", "Logs", "a?listen", "World.", "a#b", ""] {
+            assert_eq!(set("", folder), None, "{folder:?}");
+        }
+        let server = Server {
+            map: "TheIsland_WP".into(),
+            extra_args: set("", "MyWorld").unwrap(),
+            ..Server::default()
+        };
+        assert!(arguments(&server).contains("?AltSaveDirectoryName=MyWorld"));
+        assert!(server.saves_dir().ends_with("MyWorld/TheIsland_WP"));
+    }
+
+    #[test]
     fn an_alt_save_folder_in_the_launch_options_decides_where_saves_and_backups_are() {
         let s = Server {
             map: "TheIsland_WP".into(),
@@ -3197,7 +3242,7 @@ mod tests {
 
     #[test]
     fn automatic_events_do_not_use_manual_flags_or_manual_mods_but_keep_ordinary_mods() {
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
         let mut server = Server {
             active_event: "Birthday".into(),
             mods: vec![42, 927084],
@@ -3228,7 +3273,7 @@ mod tests {
 
     #[test]
     fn padded_event_mods_normalize_to_the_same_id_for_launch_and_retention() {
-        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 5).unwrap();
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 20).unwrap();
         let autumn = chrono::NaiveDate::from_ymd_opt(2026, 9, 5).unwrap();
         let mut server = Server {
             schedule_events: true,
@@ -3705,7 +3750,7 @@ mod tests {
     #[cfg(windows)]
     fn golden_launch_servers() -> Vec<(&'static str, Server, bool, chrono::NaiveDate)> {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
-        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 5).unwrap();
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 20).unwrap();
         let base = Server {
             folder: r"C:\ASA\Servers\Alpha".into(),
             ..Server::default()

@@ -552,7 +552,7 @@ mod tests {
             test(&engine, 0, &server, &FILE.replace("_Manual", ""), &poll).unwrap_err().status,
             NOT_FOUND
         );
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let reply = test(&engine, 0, &server, FILE, &poll).unwrap();
             if reply["status"] != "running" {

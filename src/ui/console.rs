@@ -2,14 +2,15 @@
 use super::client::Act;
 use super::theme::*;
 use super::App;
+use crate::checks::RunLog;
 use crate::engine::{app_log_path, State};
 use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{self, RichText, Ui};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const QUICK: [(&str, &str); 6] = [
     ("Save world", "SaveWorld"),
@@ -33,7 +34,7 @@ const HISTORY_KEPT: usize = 100;
 pub struct ConsoleState {
     /// Whose console this is, by the server's `endpoint`. Indexes move when a server is removed, and profiles can share a folder.
     endpoint: String,
-    command: String,
+    pub(super) command: String,
     history: Vec<String>,
     position: Option<usize>,
     /// What was typed before Up went into the history, so Down can bring it back.
@@ -48,7 +49,7 @@ pub struct ConsoleState {
     log_problem: String,
     log_name: String,
     log_path: Option<PathBuf>,
-    say: String,
+    pub(super) say: String,
     /// Where the lines matching the filter sit in `log_text`, rebuilt only when either changes.
     log_lines: Vec<Range<usize>>,
     shown: (String, String),
@@ -56,8 +57,14 @@ pub struct ConsoleState {
     /// Invalidate the picker immediately if the install folder changes on the same profile.
     listed_dir: Option<PathBuf>,
     log_list_at: Option<Instant>,
-    /// The folder listing being read off the interface thread.
-    log_list_pending: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    /// The folder listing being read off the interface thread, with the log looked for, if one was: None is none there.
+    log_list_pending: Option<mpsc::Receiver<LogListing>>,
+    /// The run whose log is to be opened once the listing finds it. No run is the newest log.
+    wanted_log: Option<Option<RunLog>>,
+    /// Nothing was found for it.
+    log_missing: Option<&'static str>,
+    /// How often a log was opened for someone, so each time it shows its end. Kept from server to server.
+    logs_opened: u32,
     /// Where that listing is read. Kept from server to server.
     log_lister: crate::background::Background,
     /// The log being read off the interface thread. Choosing another log replaces it, so an old read is never shown.
@@ -114,6 +121,7 @@ impl ConsoleState {
     /// Puts this console away and brings back the one for `endpoint`. Log text is left behind, as it can be megabytes.
     pub(super) fn switch_to(&mut self, endpoint: String, kept: &mut HashMap<String, ConsoleState>) {
         let log_lister = std::mem::take(&mut self.log_lister);
+        let logs_opened = self.logs_opened;
         let old = std::mem::take(self);
         if !old.endpoint.is_empty() {
             let later = Self {
@@ -130,6 +138,20 @@ impl ConsoleState {
         *self = kept.remove(&endpoint).unwrap_or_default();
         self.endpoint = endpoint;
         self.log_lister = log_lister;
+        self.logs_opened = logs_opened;
+    }
+
+    pub(super) fn is_of(&self, endpoint: &str) -> bool {
+        self.endpoint == endpoint
+    }
+
+    /// Has the Log files tab find and open the log of `run`, or the newest one.
+    pub(super) fn want_log(&mut self, run: Option<RunLog>) {
+        self.put_log_away();
+        // A listing under way wasn't told to look for it.
+        (self.log_list_pending, self.log_list_at, self.log_missing) = Default::default();
+        self.filters[2].clear();
+        self.wanted_log = Some(run);
     }
 
     /// Drops the log file on screen once the Console page is left, as it can be megabytes.
@@ -256,7 +278,60 @@ fn visible_lines(heights: &[f32], top: f32, bottom: f32) -> (Range<usize>, f32, 
     (first.min(last)..last, above, below)
 }
 
-fn log_files(dir: &std::path::Path) -> Vec<PathBuf> {
+/// A folder's logs for the picker, and the one looked for.
+type LogListing = (Vec<PathBuf>, Option<Option<PathBuf>>);
+type DatedLog = (Option<SystemTime>, PathBuf);
+type DatedLogs = Vec<DatedLog>;
+
+/// How far a file's time may lie outside its run, as some drives keep it to two seconds.
+const FILE_TIME_SLACK: i64 = 2000;
+
+fn millis(at: SystemTime) -> i64 {
+    chrono::DateTime::<chrono::Local>::from(at).timestamp_millis()
+}
+
+/// The files in `logs` and its Archive for the picker, newest first, and the log of the `wanted` run with a crash log
+/// of the same run right after it.
+fn list_logs(logs: &Path, wanted: Option<&Option<RunLog>>) -> LogListing {
+    let live = log_files(logs);
+    let archive = log_files(&logs.join("Archive"));
+    let is = |path: &Path, extension: &str| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
+    let within = |at: &Option<SystemTime>, run: &RunLog| {
+        at.is_some_and(|at| (run.from.saturating_sub(FILE_TIME_SLACK)..=run.to.saturating_add(FILE_TIME_SLACK)).contains(&millis(at)))
+    };
+    let all = || live.iter().chain(&archive);
+    let newest = |of: &dyn Fn(&DatedLog) -> bool| all().filter(|file| of(file)).max_by_key(|(at, _)| *at);
+    // The game's own logs are named after the game, and the archive adds the time of the rename.
+    let named = |path: &Path, name: &str| {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        is(path, "log")
+            && match name {
+                "" => stem.starts_with("ShooterGame"),
+                name => stem
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("-backup-")),
+            }
+    };
+    let found = wanted.map(|run| match run {
+        Some(run) => newest(&|(at, path)| named(path, &run.file) && within(at, run)),
+        None => newest(&|(_, path)| named(path, "")),
+    });
+    let crash = found.flatten().and_then(|_| {
+        let run = wanted?.as_ref().filter(|run| run.to < i64::MAX)?;
+        newest(&|(at, path)| is(path, "crashstack") && within(at, run))
+    });
+    let mut files: Vec<PathBuf> = live.iter().chain(archive.iter().take(10)).map(|(_, path)| path.clone()).collect();
+    if let Some((_, log)) = found.flatten() {
+        let with = [Some(log), crash.map(|(_, path)| path)];
+        files.retain(|path| !with.contains(&Some(path)));
+        files.splice(0..0, with.into_iter().flatten().cloned());
+    }
+    files.push(app_log_path());
+    let found = found.map(|found| found.map(|(_, path)| path.clone()));
+    (files, found)
+}
+
+fn log_files(dir: &Path) -> DatedLogs {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -277,7 +352,7 @@ fn log_files(dir: &std::path::Path) -> Vec<PathBuf> {
         })
         .collect();
     files.sort_unstable_by(|(a, p), (b, q)| b.cmp(a).then_with(|| p.cmp(q)));
-    files.into_iter().map(|(_, path)| path).collect()
+    files
 }
 
 impl App {
@@ -499,6 +574,7 @@ impl App {
                 input.request_focus();
             }
         });
+        letters_note(ui, &[self.console.command.as_str()]);
     }
 
     fn chat_line(&mut self, ui: &mut Ui, index: usize) {
@@ -540,6 +616,7 @@ impl App {
                 self.console.say.clear();
             }
         });
+        letters_note(ui, &[self.console.say.as_str()]);
     }
 
     fn logs_tab(&mut self, ui: &mut Ui, index: usize) {
@@ -551,9 +628,32 @@ impl App {
             self.console.log_list.clear();
             self.console.listed_dir = logs.clone();
         }
+        let archive = server.logs_dir().join("Archive");
+        let file_name = |path: &Path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if path.parent() == Some(archive.as_path()) {
+                format!("Archive / {name}")
+            } else {
+                name.into_owned()
+            }
+        };
         if let Some(result) = self.console.log_list_pending.as_ref().map(mpsc::Receiver::try_recv) {
             match result {
-                Ok(files) => {
+                Ok((files, found)) => {
+                    match found {
+                        Some(Some(path)) => {
+                            self.console.wanted_log = None;
+                            self.console.logs_opened += 1;
+                            self.console.load_log(ui.ctx(), file_name(&path), path);
+                        }
+                        Some(None) => {
+                            self.console.log_missing = Some(match self.console.wanted_log.take().flatten() {
+                                Some(run) if run.from > 0 => "No log file from that run was found.",
+                                _ => "This server hasn't written a log yet.",
+                            });
+                        }
+                        None => {}
+                    }
                     self.console.log_list = files;
                     self.console.log_list_at = Some(Instant::now());
                     self.console.log_list_pending = None;
@@ -570,6 +670,9 @@ impl App {
             }
         }
         if logs.is_none() {
+            if self.console.wanted_log.take().is_some() {
+                self.console.log_missing = Some("This server hasn't written a log yet.");
+            }
             // Never search relative to the app's working directory for an unconfigured server.
             if self.console.log_list.is_empty() {
                 self.console.log_list.push(app_log_path());
@@ -580,12 +683,11 @@ impl App {
             self.console.log_list_pending = Some(receiver);
             let logs = server.logs_dir();
             let ctx = ui.ctx().clone();
+            let wanted = self.console.wanted_log.clone();
             self.console.log_lister.run(move |free| {
-                let mut files = log_files(&logs);
-                files.extend(log_files(&logs.join("Archive")).into_iter().take(10));
-                files.push(app_log_path());
+                let listing = list_logs(&logs, wanted.as_ref());
                 drop(free);
-                let _ = sender.send(files);
+                let _ = sender.send(listing);
                 ctx.request_repaint();
             });
         }
@@ -602,15 +704,6 @@ impl App {
             self.console.shown.0.clear();
         }
         let files = std::mem::take(&mut self.console.log_list);
-        let archive = server.logs_dir().join("Archive");
-        let file_name = |path: &std::path::Path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            if path.parent() == Some(archive.as_path()) {
-                format!("Archive / {name}")
-            } else {
-                name.into_owned()
-            }
-        };
         ui.horizontal_wrapped(|ui| {
             let controls = if self.console.log_name.is_empty() { 275.0 } else { 370.0 };
             let width = (ui.available_width() - controls).clamp(140.0, 440.0);
@@ -673,7 +766,14 @@ impl App {
             self.console.shown = wanted;
         }
         let lines = &self.console.log_lines;
+        if self.console.wanted_log.is_some() {
+            busy_line(ui, "Finding the log…");
+            return;
+        }
         if self.console.log_name.is_empty() {
+            if let Some(missing) = self.console.log_missing {
+                ui.label(RichText::new(missing).color(WARN));
+            }
             section(
                 ui,
                 "Read a saved log",
@@ -725,7 +825,7 @@ impl App {
                 .ctx()
                 .fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(OUTPUT_TEXT_SIZE)));
             egui::ScrollArea::both()
-                .id_salt(("console-log-body", &self.console.log_path))
+                .id_salt(("console-log-body", &self.console.log_path, self.console.logs_opened))
                 .auto_shrink(false)
                 .stick_to_bottom(true)
                 .show_rows(ui, row, lines.len(), |ui, rows| {
@@ -831,7 +931,9 @@ impl App {
                 self.output(ui, index, ui.available_height() - 20.0, false, stamps);
             }
             1 => {
-                self.output(ui, index, ui.available_height() - 66.0, true, stamps);
+                // The note below the box needs a line of its own.
+                let below = if self.console.say.is_ascii() { 66.0 } else { 94.0 };
+                self.output(ui, index, ui.available_height() - below, true, stamps);
                 self.chat_line(ui, index);
             }
             _ => self.logs_tab(ui, index),
@@ -1117,10 +1219,54 @@ mod tests {
             std::fs::write(dir.0.join(name), b"sample").unwrap();
         }
         std::fs::create_dir(dir.0.join("folder.log")).unwrap();
-        let files = log_files(&dir.0);
+        let files: Vec<_> = log_files(&dir.0).into_iter().map(|(_, path)| path).collect();
         assert_eq!(files.len(), 2);
         assert!(files.contains(&dir.0.join("old.LOG")));
         assert!(files.contains(&dir.0.join("test.cRashStack")));
+    }
+
+    #[test]
+    fn a_runs_log_is_found_under_its_archived_name_and_never_another_runs() {
+        let dir = crate::paths::own_dir("console-run-log");
+        let archive = dir.0.join("Archive");
+        std::fs::create_dir(&archive).unwrap();
+        let write = |path: PathBuf, seconds: u64| {
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+            path
+        };
+        let run = |from: i64, to: i64, file: &str| {
+            Some(RunLog {
+                from: from * 1000,
+                to: to * 1000,
+                file: file.into(),
+            })
+        };
+        assert_eq!(list_logs(&dir.0, Some(&None)).1, Some(None), "it never wrote one");
+        let live = write(dir.0.join("ShooterGame.log"), 9000);
+        let twin = write(dir.0.join("ShooterGame_2.log"), 9500);
+        write(dir.0.join("Other.log"), 9900);
+        let crash = write(dir.0.join("Dump.crashstack"), 1999);
+        let first = write(archive.join("ShooterGame-backup-2026.12.01-10.00.00.log"), 2000);
+        for n in 0..12 {
+            write(archive.join(format!("ShooterGame-backup-2026.12.02-10.00.{n:02}.log")), 3000 + n);
+        }
+
+        let found = |run: Option<RunLog>| list_logs(&dir.0, Some(&run)).1.unwrap();
+        let (files, log) = list_logs(&dir.0, Some(&run(1000, 2001, "ShooterGame")));
+        assert_eq!(log, Some(Some(first.clone())), "though older than the ten listed");
+        assert_eq!(files[..2], [first.clone(), crash], "with its crash log next");
+        assert_eq!(found(run(8000, 9100, "ShooterGame")), Some(live.clone()));
+        assert_eq!(
+            found(run(8000, 9600, "ShooterGame_2")),
+            Some(twin.clone()),
+            "the profile sharing the folder"
+        );
+        assert_eq!(found(run(1000, 2001, "")), Some(first), "the file wasn't known");
+        assert_eq!(found(run(4000, 5000, "ShooterGame")), None, "that run left none");
+        assert_eq!(found(Some(RunLog::newest(&live))), Some(live));
+        assert_eq!(found(None), Some(twin));
+        assert_eq!(list_logs(&dir.0, None).1, None, "nothing was asked for");
     }
 
     #[test]

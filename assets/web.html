@@ -134,7 +134,8 @@ h2 { font-size: 17px; font-weight: 600; }
 .extras span { margin-right: auto; }
 .feedback ul { margin: 0; padding-left: 1.25em; color: #ffb9b7; }
 .feedback div:not(:empty), .feedback li, .players li { margin-top: 6px; }
-.feedback li button, .players li button { margin-inline-start: 8px; }
+.feedback li button, .players li button { margin-inline-start: 8px; white-space: nowrap; }
+.history :not(.ranges) > :is(input, button) + button { margin-inline-start: 8px; }
 summary { cursor: pointer; padding: 8px 2px; color: var(--blue); font-weight: 600; }
 details[open] > summary { color: var(--gold); }
 summary:hover { color: #fff; }
@@ -143,6 +144,8 @@ summary:hover { color: #fff; }
 .history .ranges { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .history .ranges button[aria-pressed="true"] { background: #4a3815; border-color: #f7b83d; color: #ffcd70; }
 .history p { margin: 6px 0; color: #c3c7d1; }
+.history details { margin-block: 8px; }
+.history button + div > strong:first-child { display: block; margin-top: 8px; }
 .chart { margin: 12px 0 0; }
 .chart figcaption { color: #c3c7d1; }
 .chart figcaption b { color: #e4e6eb; margin-inline-end: 6px; }
@@ -322,7 +325,7 @@ kbd { font: inherit; color: var(--subtle); }
 </section>
 <section id="empty" hidden>
   <h2>No servers yet</h2>
-  <p>On the host computer, open the Ark Server Hub dashboard and choose <strong>Add server</strong>. Your server will appear here automatically.</p>
+  <p>On the server PC, open the Ark Server Hub dashboard and choose <strong>Add server</strong>. Your server will appear here automatically.</p>
 </section>
 <section id="servers" aria-label="Servers" hidden>
   <div class="columns" aria-hidden="true"><span>Server</span><span>State</span><span>Online</span><span class="cpu">CPU</span><span class="memory">Memory</span></div>
@@ -823,7 +826,7 @@ async function act(id, action) {
     }
   }
   if (CHECK[check] && !confirm(`${entry.serverName}\n\n${CHECK[check](minutes)}`)) return;
-  const label = `${entry.serverName} — ${LABELS[action]}`;
+  const label = `${entry.serverName}, ${LABELS[action]}`;
   pending.add(id);
   setButtons(id);
   entry.status.textContent = `${label}: sending…`;
@@ -920,10 +923,14 @@ function showQueue(data) {
   banner.hidden = !jobs.length;
 }
 
+// A cause that is about the update says more than that there is one.
+const updateShown = s => s.updateAvailable === true && !String(s.attention || '').startsWith('Update ');
+
 // What needs attention on a card, from what the list already says.
 function infoLine(s) {
   const parts = [];
-  if (s.updateAvailable === true) parts.push('Update available');
+  if (typeof s.attention === 'string' && s.attention) parts.push(s.attention);
+  if (updateShown(s)) parts.push('Update available');
   if (s.state === 'Stopping' && Number.isSafeInteger(s.countdownSeconds)) parts.push(`Stopping in ${clock(s.countdownSeconds)}`);
   return parts.join(' · ');
 }
@@ -1112,12 +1119,12 @@ async function load() {
   if (listRequest !== request) return;
   listRequest = undefined;
   if (r && (r.status === 401 || r.status === 403 || (r.status === 429 && !busy))) {
-    if (missingPermission) return signOut('This operator key needs permission to read servers.');
+    if (missingPermission) return signOut('This access key needs permission to read servers.');
     return signOut(r.status === 429 ? 'Too many wrong passwords. Try again in a few minutes.' : r.status === 403 ? 'Remote access from this network is turned off.' : 'Wrong password or access key. Check it and connect again.');
   }
   if (!validList(data)) {
     setStale(true);
-    const reason = !r ? 'Could not reach the app.' : busy ? 'The app is busy.' : !r.ok
+    const reason = !r ? 'Could not reach the app. Check that the server PC is on and Ark Server Hub is open there.' : busy ? 'The app is busy.' : !r.ok
       ? `The app returned an error (${r.status}).` : 'The app sent an unreadable server list.';
     // A busy app says how long to wait, in seconds.
     const after = busy ? Number(r.headers?.get('Retry-After')) * 1000 : 0;
@@ -1373,8 +1380,8 @@ function render(servers) {
       setText(field, field.parentNode.hidden ? '' : String(value));
     }
     const line = infoLine(s);
-    entry.info.setAttribute('data-alert', String(s.updateAvailable === true || s.state === 'Stopping'));
-    entry.info.setAttribute('data-update', String(s.updateAvailable === true));
+    entry.info.setAttribute('data-alert', String(!!s.attention || s.updateAvailable === true || s.state === 'Stopping'));
+    entry.info.setAttribute('data-update', String(updateShown(s)));
     if (entry.info.textContent !== line) entry.info.textContent = line;
     if (entry.info.hidden !== !line) entry.info.hidden = !line;
     const online = `Players (${s.playerCount})`;

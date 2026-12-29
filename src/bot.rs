@@ -2,6 +2,7 @@
 use crate::config::{atomic_write, data_dir, Config, Server};
 use crate::engine::{lock, After, BackupKind, Engine, Killed, Live, Outcome, State, LIST_MOVED, NO_PROCESS};
 use crate::settings_file::store_ini_if;
+use crate::webhooks::escape_markdown;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -632,7 +633,20 @@ fn replace_ini(
         return Err(ini_too_large(file));
     }
     let text = ini_upload_text(&fetch_ini(url, file)?).map_err(|why| format!("{file} was not replaced: {why}"))?;
-    store_ini_if(engine, chosen, file, &text, commit)
+    store_upload(interaction, engine, chosen, file, &text, commit)
+}
+
+/// Only a Discord administrator may change passwords, private links and the admin list with an upload. A role that
+/// was given the command may change everything else in the file.
+fn store_upload(
+    interaction: &Value,
+    engine: &Arc<Engine>,
+    chosen: &Server,
+    file: &str,
+    text: &str,
+    commit: impl Fn() -> Result<(), String>,
+) -> Result<String, String> {
+    store_ini_if(engine, chosen, file, text, is_admin(interaction), commit)
 }
 
 fn ini_too_large(file: &str) -> String {
@@ -683,7 +697,7 @@ fn ini_upload_text(bytes: &[u8]) -> Result<String, String> {
 /// exit, so the text is also queued for the next start, and anything older waiting for this file is dropped.
 #[cfg(test)]
 fn store_ini(engine: &Arc<Engine>, chosen: &Server, file: &str, text: &str) -> Result<String, String> {
-    store_ini_if(engine, chosen, file, text, || Ok(()))
+    store_ini_if(engine, chosen, file, text, true, || Ok(()))
 }
 
 fn read_ini(engine: &Arc<Engine>, index: usize, expected: &str, file: &'static str) -> Reply {
@@ -893,12 +907,13 @@ fn wait_for_update(result: &std::sync::mpsc::Receiver<bool>, limit: Duration) ->
 /// What Discord is told about an update it asked for.
 /// The wait for the result runs after the first answer, on a thread of its own, and only so many
 /// at once; past that the first answer points to the app instead.
-fn update_reply(engine: &Arc<Engine>, index: usize, expected: &str) -> Reply {
+fn update_reply(engine: &Arc<Engine>, index: usize, expected: &str) -> Answered {
     let (done, result) = std::sync::mpsc::channel();
     let started = match engine.update_as(index, Some(expected), false, Some(done)) {
         Ok(Outcome::Started) => true,
         Ok(Outcome::Queued) => false,
-        Ok(Outcome::Completed(text)) | Err(text) => return text.into(),
+        Ok(Outcome::Completed(text)) => return Ok(text.into()),
+        Err(why) => return Err(why.into()),
     };
     let first = if started {
         "Update started."
@@ -906,10 +921,10 @@ fn update_reply(engine: &Arc<Engine>, index: usize, expected: &str) -> Reply {
         "The update is waiting behind another one."
     };
     let Some(flight) = enter(&UPDATE_WAITS, MAX_UPDATE_WAITS) else {
-        return format!("{first} Check the app for the result.").into();
+        return Ok(format!("{first} Check the app for the result.").into());
     };
     let (engine, expected) = (engine.clone(), expected.to_string());
-    Reply::Later(
+    Ok(Reply::Later(
         format!("{first} This message will show the result."),
         UpdateFollowup {
             flight,
@@ -921,16 +936,13 @@ fn update_reply(engine: &Arc<Engine>, index: usize, expected: &str) -> Reply {
                 }
             }),
         },
-    )
+    ))
 }
 
 /// What Discord is told about an update of a running server: the countdown, then how the update ended.
-fn running_update_reply(engine: &Arc<Engine>, index: usize, expected: &str) -> Reply {
+fn running_update_reply(engine: &Arc<Engine>, index: usize, expected: &str) -> Answered {
     let (done, result) = std::sync::mpsc::channel();
-    let (minutes, also) = match engine.update_running_as(index, expected, None, false, Some(done)) {
-        Ok(started) => started,
-        Err(why) => return why.into(),
-    };
+    let (minutes, also) = engine.update_running_as(index, expected, None, false, Some(done))?;
     let mut first = match minutes {
         0 => "Updating now: the server saves, stops, updates and starts again.".to_string(),
         1 => "Players get a 1-minute warning, then the server saves, stops, updates and starts again. Cancel the countdown in the app to call it off.".to_string(),
@@ -944,15 +956,15 @@ fn running_update_reply(engine: &Arc<Engine>, index: usize, expected: &str) -> R
     // A countdown this long leaves too little of the time Discord gives a reply for the update itself.
     let fits = Duration::from_secs(u64::from(minutes) * 60) + UPDATE_MARGIN <= UPDATE_REPLY_LIMIT;
     let Some(flight) = enter(&UPDATE_WAITS, MAX_UPDATE_WAITS).filter(|_| fits) else {
-        return format!("{first} Check the app for the result.").into();
+        return Ok(format!("{first} Check the app for the result.").into());
     };
-    Reply::Later(
+    Ok(Reply::Later(
         format!("{first} This message will show the result."),
         UpdateFollowup {
             flight,
             wait: Box::new(move || running_update_result(&result, UPDATE_REPLY_LIMIT)),
         },
-    )
+    ))
 }
 
 /// How an update of a running server ended. It begins only after the countdown and the stop, so no answer
@@ -969,17 +981,17 @@ fn running_update_result(result: &std::sync::mpsc::Receiver<bool>, limit: Durati
 
 /// A world save asked for from Discord: the first answer says it was asked for, and is changed to say whether
 /// the world reached the disk.
-fn save_reply(engine: &Arc<Engine>, index: usize, expected: &str, name: &str) -> Reply {
+fn save_reply(engine: &Arc<Engine>, index: usize, expected: &str, name: &str) -> Answered {
     let result = match engine.active_run(index, expected).and_then(|run| engine.request_world_save(run)) {
         Ok(result) => result,
-        Err(error) => return format!("Could not request a world save for {name}: {error}").into(),
+        Err(error) => return Err(format!("Could not request a world save for {name}: {error}").into()),
     };
     let first = format!("Save requested for {name}.");
     let Some(flight) = enter(&UPDATE_WAITS, MAX_UPDATE_WAITS) else {
-        return format!("{first} Wait for disk confirmation in the app before copying or stopping the world.").into();
+        return Ok(format!("{first} Wait for disk confirmation in the app before copying or stopping the world.").into());
     };
     let name = name.to_string();
-    Reply::Later(
+    Ok(Reply::Later(
         format!("{first} This message will say when it is on disk."),
         UpdateFollowup {
             flight,
@@ -991,7 +1003,7 @@ fn save_reply(engine: &Arc<Engine>, index: usize, expected: &str, name: &str) ->
         }
             }),
         },
-    )
+    ))
 }
 
 /// As `wait_for_update`, for an update that waits its turn. The queue may drop it without running
@@ -1018,12 +1030,19 @@ fn wait_for_queued_update(engine: &Engine, expected: &str, result: &std::sync::m
     "The update is still waiting or running. Check the app for the result.".into()
 }
 
-/// List each player's name and account ID in roster order.
+/// List each player's name and account ID in roster order. A name is the player's own text, so it is shown as typed
+/// and can't become a link or other formatting, or turn round the ID behind it with a hidden mark.
 fn players_text(name: &str, reply: &str, complete: bool) -> String {
     let lines: Vec<String> = crate::logwatch::players(reply)
         .iter()
         .enumerate()
-        .map(|(i, p)| format!("{i}: {} ({})", p.name, p.id))
+        .map(|(i, p)| {
+            format!(
+                "{i}: {} ({})",
+                escape_markdown(&crate::ipc::strip_marks(&p.name)),
+                escape_markdown(&p.id)
+            )
+        })
         .collect();
     let name = clip(name, MAX_REPLY_CHARS - 120);
     let qualifier = if complete { "" } else { " (partial reply)" };
@@ -1051,6 +1070,7 @@ fn players_text(name: &str, reply: &str, complete: bool) -> String {
     text
 }
 
+/// The console's reply, shown as it came: it can hold names and chat that players wrote.
 fn console_text(reply: crate::rcon::Answer) -> String {
     if reply.complete && reply.text.trim().is_empty() {
         return "Sent. The server had no reply.".into();
@@ -1060,66 +1080,115 @@ fn console_text(reply: crate::rcon::Answer) -> String {
     } else {
         "Sent. The console reply may be incomplete.\n"
     };
-    let (text, _) = crate::webhooks::discord_text(&reply.text, MAX_REPLY_CHARS - prefix.len(), "\n[Display truncated]");
-    format!("{prefix}{text}")
+    const CUT: &str = "\n[Display truncated]";
+    let shown = escape_markdown(&reply.text);
+    let (text, cut) = crate::webhooks::discord_text(&shown, MAX_REPLY_CHARS - prefix.len(), CUT);
+    match text.strip_suffix(CUT).filter(|_| cut) {
+        // Cut between a backslash and what it escapes, which would leave the backslash to be seen.
+        Some(kept) if (kept.len() - kept.trim_end_matches('\\').len()) % 2 == 1 => format!("{prefix}{}{CUT}", &kept[..kept.len() - 1]),
+        _ => format!("{prefix}{text}"),
+    }
 }
 
 /// Check the selected server still matches the request before using its active run.
-fn running_server_command(engine: &Arc<Engine>, index: usize, expected: &str, command: &str) -> Reply {
+fn running_server_command(engine: &Arc<Engine>, index: usize, expected: &str, command: &str) -> Answered {
     let Some(server) = engine.server(index).filter(|s| s.endpoint == expected) else {
-        return LIST_MOVED.into();
+        return Err(LIST_MOVED.into());
     };
     let name = label(&server, &engine.config());
     // Keep the friendly error for stopped profiles; console work must also capture its actual run.
     match engine.running_as(index, expected) {
-        Err(why) if why == LIST_MOVED => return why.into(),
-        Err(_) => return format!("Start {name} before using this command.").into(),
+        Err(why) if why == LIST_MOVED => return Err(why.into()),
+        Err(_) => return Err(format!("Start {name} before using this command.").into()),
         Ok(()) => {}
     }
     let active = || engine.active_run(index, expected);
     match command {
         "players" => match active().and_then(|run| engine.rcon_kept(&run, "ListPlayers")) {
-            Ok(reply) => players_text(&name, &reply.text, reply.complete),
-            Err(error) => format!("Could not read the roster for {name}. {error}"),
+            Ok(reply) => Ok(players_text(&name, &reply.text, reply.complete)),
+            Err(error) => Err(format!("Could not read the roster for {name}. {error}")),
         },
         "saveworld" => return save_reply(engine, index, expected, &name),
         // An operator's full backup takes every save file and is kept until deleted by hand.
         "fullbackup" => match engine.backup_as(index, Some(expected), BackupKind::Full) {
-            Ok(_) => format!("Full backup started for {name}."),
-            Err(why) => why,
+            Ok(_) => Ok(format!("Full backup started for {name}.")),
+            Err(why) => Err(why),
         },
         _ => match engine.clear_wild_dinos_as(index, expected) {
-            Ok(()) => format!("Backup started for {name}. The wild dinos will only be cleared if it succeeds."),
-            Err(why) if why == crate::supervise::NOT_RUNNING => format!("Start {name} before using this command."),
-            Err(why) => why,
+            Ok(()) => Ok(format!(
+                "Backup started for {name}. The wild dinos will only be cleared if it succeeds."
+            )),
+            Err(why) if why == crate::supervise::NOT_RUNNING => Err(format!("Start {name} before using this command.")),
+            Err(why) => Err(why),
         },
     }
-    .into()
+    .map(Reply::Text)
+    .map_err(Reply::Text)
 }
 
-fn send_rcon(interaction: &Value, engine: &Engine, index: usize, expected: &str) -> String {
+fn send_rcon(interaction: &Value, engine: &Engine, index: usize, expected: &str) -> Result<String, String> {
     let text = |name: &str| option(interaction, name).and_then(Value::as_str);
     let Some(command) = rcon_text(text("preset"), text("parameters"), text("raw")) else {
-        return "Choose a preset, or type a command in raw.".into();
+        return Err("Choose a preset, or type a command in raw.".into());
     };
     if !crate::web::single_command(&command) {
-        return "Use a single command of up to 4096 bytes.".into();
+        return Err("Use a single command of up to 4096 bytes.".into());
     }
-    let run = match engine.active_run(index, expected) {
-        Ok(run) => run,
-        Err(why) => return why,
+    let run = engine.active_run(index, expected)?;
+    let reply = engine.rcon_kept(&run, &command);
+    let clean = crate::ipc::Redactor::with_live_secrets(engine.config().secret_values(), &engine.live());
+    match reply {
+        // Secrets go first: escaped, a password with a mark in it would no longer be recognised.
+        Ok(reply) => Ok(console_text(crate::rcon::Answer {
+            text: clean.lines(&reply.text),
+            ..reply
+        })),
+        Err(error) => Err(clean.text(&format!("Could not send that: {error}"), 4096)),
+    }
+}
+
+/// A command's reply: Ok when it did what was asked or has it under way, Err when nothing was done.
+type Answered = Result<Reply, Reply>;
+
+/// Notes who asked for a change in Discord and whether it was done, never what they typed. `refused` is a fixed code.
+fn note_change(interaction: &Value, engine: &Engine, name: &str, server: Option<(String, String)>, refused: Option<&str>) {
+    let user = interaction["member"]["user"]["id"]
+        .as_str()
+        .filter(|id| valid_snowflake(id))
+        .unwrap_or("without an id");
+    crate::ipc::RemoteChange {
+        who: format!("user {user}"),
+        via: "Discord",
+        action: if COMMANDS.contains(&name) { name } else { "an unknown command" }.into(),
+        server,
+    }
+    .answered(engine, if refused.is_some() { 400 } else { 200 }, refused.unwrap_or(""));
+}
+
+/// Notes someone who was turned away, and the server they named if there is one.
+fn note_turned_away(interaction: &Value, engine: &Engine, command: &str, why: &str) {
+    let server = {
+        let config = engine.config();
+        find_server(&config, option(interaction, "server").and_then(Value::as_str))
+            .ok()
+            .and_then(|at| config.servers.get(at))
+            .map(|s| (s.name.clone(), s.endpoint.clone()))
     };
-    let reply = match engine.rcon_kept(&run, &command) {
-        Ok(reply) => console_text(reply),
-        Err(error) => format!("Could not send that: {error}"),
-    };
-    crate::ipc::Redactor::with_live_secrets(engine.config().secret_values(), &engine.live()).text(&reply, 4096)
+    let code = if why == SESSION_OVER { "session_over" } else { "not_allowed" };
+    note_change(interaction, engine, command, server, Some(code));
+}
+
+/// As `may_commit`, noting who was turned away.
+fn admitted(interaction: &Value, command: &str, engine: &Engine, session: &Session) -> Result<(), String> {
+    may_commit(interaction, command, engine, session).inspect_err(|why| note_turned_away(interaction, engine, command, why))
 }
 
 fn run_command(interaction: &Value, engine: &Arc<Engine>, session: &Session) -> Reply {
     let name = interaction["data"]["name"].as_str().unwrap_or("");
     let config = engine.config();
     if let Err(reason) = authorize(interaction, name, &config, session) {
+        drop(config);
+        note_turned_away(interaction, engine, name, &reason);
         return reason.into();
     }
     if name == "help" {
@@ -1161,64 +1230,82 @@ fn run_command(interaction: &Value, engine: &Arc<Engine>, session: &Session) -> 
         Err(reason) => return reason.into(),
     };
     // The acknowledgement may have taken a while, and the bot may have been switched off meanwhile.
-    if let Err(why) = may_commit(interaction, name, engine, session) {
+    if let Err(why) = admitted(interaction, name, engine, session) {
         return why.into();
     }
     act_on(interaction, engine, session, name, index, &endpoint)
 }
 
-/// Runs a command on the server found at `index`, which was `endpoint` when it was found. Every
-/// side effect checks that id again as it is reserved.
+/// Runs a command on the server found at `index`, which was `endpoint` when it was found, and notes the ones that
+/// change something.
 fn act_on(interaction: &Value, engine: &Arc<Engine>, session: &Session, name: &str, index: usize, endpoint: &str) -> Reply {
+    // Read before, as an update or a list that moves can take the server's place meanwhile.
+    let server = engine.server(index).filter(|s| s.endpoint == endpoint);
+    let server = server.map(|s| (s.name, s.endpoint));
+    let answered = perform(interaction, engine, session, name, index, endpoint);
+    if !matches!(name, "get_game_ini" | "get_gus_ini" | "players") {
+        // A command whose answer was lost may still have reached the console.
+        let failed = if name == "rcon" { "not_confirmed" } else { "not_done" };
+        note_change(interaction, engine, name, server, answered.is_err().then_some(failed));
+    }
+    answered.unwrap_or_else(|refused| refused)
+}
+
+/// Every side effect checks the server's id again as it is reserved.
+fn perform(interaction: &Value, engine: &Arc<Engine>, session: &Session, name: &str, index: usize, endpoint: &str) -> Answered {
     let endpoint = endpoint.to_string();
     // A list that moved since gets the reason it moved, not one about whatever is in the place now.
     if !engine.names(index, &endpoint) {
-        return LIST_MOVED.into();
+        return Err(LIST_MOVED.into());
     }
     match name {
         "start" => match engine.start_outcome(index, Some(&endpoint)) {
-            Ok(Outcome::Queued) => "Start queued. Any required update runs first.".into(),
-            Ok(_) => "Starting.".into(),
+            Ok(Outcome::Queued) => Ok("Start queued. Any required update runs first.".into()),
+            Ok(_) => Ok("Starting.".into()),
             Err(why) => {
                 let name = engine.server(index).map(|s| s.name).unwrap_or_default();
                 crate::engine::write_app_log(&name, &format!("Discord asked to start it, but it didn't start: {why}"));
-                why.into()
+                Err(why.into())
             }
         },
-        "get_game_ini" => read_ini(engine, index, &endpoint, "Game.ini"),
-        "get_gus_ini" => read_ini(engine, index, &endpoint, "GameUserSettings.ini"),
+        "get_game_ini" => Ok(read_ini(engine, index, &endpoint, "Game.ini")),
+        "get_gus_ini" => Ok(read_ini(engine, index, &endpoint, "GameUserSettings.ini")),
         "set_game_ini" | "set_gus_ini" => {
             let file = if name == "set_game_ini" { "Game.ini" } else { "GameUserSettings.ini" };
             // Taken before the slow download, so the upload lands on this server whatever happens to the list.
-            let Some(chosen) = engine.server(index).filter(|s| s.endpoint == endpoint) else { return LIST_MOVED.into() };
+            let Some(chosen) = engine.server(index).filter(|s| s.endpoint == endpoint) else { return Err(LIST_MOVED.into()) };
             // Checked again after the download, right before the files change.
             let commit = || may_commit(interaction, name, engine, session);
-            replace_ini(interaction, engine, &chosen, file, commit).unwrap_or_else(|e| e).into()
+            replace_ini(interaction, engine, &chosen, file, commit).map(Reply::Text).map_err(Reply::Text)
         }
         "stop" => {
             if engine.stop_as(index, Some(&endpoint), 0, "", After::Nothing, |_| true) {
-                "Stopping now.".into()
+                Ok("Stopping now.".into())
             } else if engine.names(index, &endpoint) {
-                "That server isn't running.".into()
+                // Discord has no command that cancels a countdown.
+                Err(match engine.counting_down(index) {
+                    true => "A countdown is already running for this server. Cancel the countdown in the app first, then try again.".into(),
+                    false => engine.stop_refusal(index, After::Nothing).into(),
+                })
             } else {
-                LIST_MOVED.into()
+                Err(LIST_MOVED.into())
             }
         }
         "kill" => match engine.kill_as(index, &endpoint) {
-            Ok(Killed::Ended) => "Killed.".into(),
-            Ok(Killed::NoProcess) => NO_PROCESS.into(),
-            Ok(Killed::Refused) => "Windows refused to stop the server, as it was started with administrator rights. Stop it from its console, or run the app as administrator.".into(),
-            Err(why) => why.into(),
+            Ok(Killed::Ended) => Ok("Killed.".into()),
+            Ok(Killed::NoProcess) => Err(NO_PROCESS.into()),
+            Ok(Killed::Refused) => Err("Windows refused to stop the server, as it was started with administrator rights. Stop it from its console, or run the app as administrator.".into()),
+            Err(why) => Err(why.into()),
         },
         "update" => match engine.state_of(index) {
             Some(State::Stopped) => update_reply(engine, index, &endpoint),
             Some(State::Running) => running_update_reply(engine, index, &endpoint),
-            state @ Some(_) => format!("{}.", crate::web::busy_for_update(state)).into(),
-            None => LIST_MOVED.into(),
+            state @ Some(_) => Err(format!("{}.", crate::web::busy_for_update(state)).into()),
+            None => Err(LIST_MOVED.into()),
         },
-        "rcon" => send_rcon(interaction, engine, index, &endpoint).into(),
+        "rcon" => send_rcon(interaction, engine, index, &endpoint).map(Reply::Text).map_err(Reply::Text),
         "players" | "saveworld" | "fullbackup" | "destroy" => running_server_command(engine, index, &endpoint, name),
-        _ => "Unknown command.".into(),
+        _ => Err("Unknown command.".into()),
     }
 }
 
@@ -1458,7 +1545,7 @@ fn handle_interaction(interaction: &Value, engine: &Arc<Engine>, session: &Sessi
         reply(interaction, run_command(interaction, engine, session));
         return;
     }
-    if let Err(reason) = may_commit(interaction, name, engine, session) {
+    if let Err(reason) = admitted(interaction, name, engine, session) {
         reply(interaction, reason.into());
         return;
     }
@@ -2307,7 +2394,7 @@ mod tests {
                 live[0].run_password = Some("pw".into());
                 live[0].run_world = Some(world);
             }
-            let Reply::Later(first, followup) = running_server_command(&engine, 0, "id-a", "saveworld") else {
+            let Ok(Reply::Later(first, followup)) = running_server_command(&engine, 0, "id-a", "saveworld") else {
                 panic!("it must be followed up")
             };
             assert!(first.contains("This message will say"), "{first}");
@@ -2350,14 +2437,15 @@ mod tests {
         // A command that found "id-a" at place 0 before it was removed does nothing to "id-b".
         let engine = bot_engine(config.servers.clone());
         engine.live()[0].state = State::Running;
-        assert!(matches!(running_server_command(&engine, 0, "id-a", "destroy"), Reply::Text(text) if text == LIST_MOVED));
+        assert!(matches!(running_server_command(&engine, 0, "id-a", "destroy"), Err(Reply::Text(text)) if text == LIST_MOVED));
         assert_eq!(
             send_rcon(
                 &json!({ "data": { "options": [{ "name": "raw", "value": "DoExit" }] } }),
                 &engine,
                 0,
                 "id-a"
-            ),
+            )
+            .unwrap_err(),
             LIST_MOVED
         );
         assert!(engine.kill_as(0, "id-a").is_err());
@@ -2384,7 +2472,7 @@ mod tests {
             false,
         );
         let request = json!({ "data": { "options": [{ "name": "raw", "value": "ListPlayers" }] } });
-        assert!(send_rcon(&request, &engine, 0, "stopped").contains("isn't running"));
+        assert!(send_rcon(&request, &engine, 0, "stopped").unwrap_err().contains("isn't running"));
         assert!(matches!(console.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
     }
 
@@ -2508,7 +2596,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hub-bot-revoked-{}", std::process::id()));
         let server = named("A", "a", &root.to_string_lossy());
         let engine = engine_with(server.clone());
-        let refused = store_ini_if(&engine, &server, "Game.ini", "[x]\n", || Err(SESSION_OVER.to_string()));
+        let refused = store_ini_if(&engine, &server, "Game.ini", "[x]\n", true, || Err(SESSION_OVER.to_string()));
         let written = server.ini_dir().join("Game.ini").exists();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(refused.unwrap_err(), SESSION_OVER);
@@ -2529,7 +2617,7 @@ mod tests {
                 Err(SESSION_OVER.to_string())
             }
         };
-        let refused = store_ini_if(&engine, &server, "Game.ini", "[x]\n", commit);
+        let refused = store_ini_if(&engine, &server, "Game.ini", "[x]\n", true, commit);
         let written = server.ini_dir().join("Game.ini").exists();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(refused.unwrap_err(), SESSION_OVER);
@@ -2601,7 +2689,7 @@ mod tests {
         );
         engine.live()[1].state = State::Updating;
         let asked = Instant::now();
-        let Reply::Later(first, rest) = update_reply(&engine, 0, "a") else {
+        let Ok(Reply::Later(first, rest)) = update_reply(&engine, 0, "a") else {
             panic!("a queued update answers at once and reports later")
         };
         assert!(asked.elapsed() < Duration::from_secs(1), "the handler is free at once");
@@ -2673,7 +2761,7 @@ mod tests {
         engine.config().restart_countdown = 5;
         engine.live().iter_mut().for_each(|entry| entry.state = State::Running);
         let reply = match running_update_reply(&engine, 0, "a") {
-            Reply::Text(text) | Reply::Later(text, _) => text,
+            Ok(Reply::Text(text) | Reply::Later(text, _)) => text,
             _ => String::new(),
         };
         assert!(reply.contains(" Center shares its install and restarts with it."), "{reply}");
@@ -3010,6 +3098,122 @@ mod tests {
             Reply::Text(text) => panic!("{text}"),
             Reply::Later(..) => panic!("a late answer"),
         }
+    }
+
+    #[test]
+    fn only_an_administrator_changes_passwords_and_the_admin_list_with_an_upload() {
+        let member = || json!({ "permissions": "0", "roles": [], "user": { "id": "8" } });
+        let file = "GameUserSettings.ini";
+        let kept =
+            "[ServerSettings]\r\nServerPassword=one\r\nAdminListURL=https://example.invalid/a\r\nXPMultiplier=1\r\n[Mod]\r\nApiKey=abc\r\n";
+        let (root, server, engine, path) = with_ini("member-secrets", file, kept.as_bytes());
+        let upload = |who: Value, text: &str| store_upload(&command("set_gus_ini", who), &engine, &server, file, text, || Ok(()));
+        let shown = downloaded(&engine, file);
+        for (what, text) in [
+            ("typed", shown.replace("ServerPassword=", "ServerPassword=two")),
+            ("removed", shown.replace("ServerPassword=\r\n", "")),
+            (
+                "the admin list",
+                shown.replace("AdminListURL=", "AdminListURL=https://example.invalid/b"),
+            ),
+            ("a mod's key", shown.replace("ApiKey=", "ApiKey=def")),
+            ("odd case and spaces", shown.replace("[Mod]", " sPeCtAtOrPaSsWoRd \t= x\r\n[Mod]")),
+            ("another section", format!("{shown}[New]\r\nServerAdminPassword=x\r\n")),
+            ("the section twice", format!("{shown}[ServerSettings]\r\nServerPassword=x\r\n")),
+            ("the line twice", shown.replace("[Mod]", "AdminListURL=x\r\n[Mod]")),
+            ("a list mark", shown.replace("[Mod]", "+AdminListURL=x\r\n[Mod]")),
+            (
+                "split over two lines",
+                shown.replace("[Mod]", "ServerAdmin\\\r\nPassword=x\r\n[Mod]"),
+            ),
+            // Neither line is protected by itself.
+            (
+                "the admin list split over two lines",
+                shown.replace("[Mod]", "AdminList\\\r\nURL=x\r\n[Mod]"),
+            ),
+        ] {
+            let why = upload(member(), &text).unwrap_err();
+            assert!(why.contains("was not replaced"), "{what}: {why}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), kept, "{what}");
+        }
+        upload(member(), &shown.replace("XPMultiplier=1", "XPMultiplier=3")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            kept.replace("XPMultiplier=1", "XPMultiplier=3"),
+            "a role may still change the rest, and blanks keep what they hid"
+        );
+        upload(admin(), &shown.replace("ServerPassword=", "ServerPassword=two")).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ServerPassword=two"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_member_cannot_add_lines_the_game_may_read_as_something_else() {
+        let member = || json!({ "permissions": "0", "roles": [], "user": { "id": "8" } });
+        let file = "GameUserSettings.ini";
+        let kept = "[ServerSettings]\r\nServerPassword=one\r\nAdminListURL=https://example.invalid/a\r\nXPMultiplier=1\r\n\
+            [SessionSettings]\r\nSessionName=[AU] Dodo Land | 5x | [PvE]\r\n[Odd]\r\nNote={kept} | as it is\r\n";
+        let (root, server, engine, path) = with_ini("member-shapes", file, kept.as_bytes());
+        let upload = |who: Value, text: &str| store_upload(&command("set_gus_ini", who), &engine, &server, file, text, || Ok(()));
+        let shown = downloaded(&engine, file);
+        let top = |line: &str| shown.replacen("ServerPassword=", &format!("{line}\r\nServerPassword="), 1);
+        let end = |line: &str| format!("{shown}{line}\r\n");
+        for (line, text) in [
+            // Each of these is the same section to the Hub, and may be none to the game.
+            (2, top("[ServerSettings")),
+            (2, top(" [ServerSettings]")),
+            (2, top("[[ServerSettings]]")),
+            (2, top("[ServerSettings] ")),
+            // Everything below it as one line, or a name put together from parts.
+            (2, top("Junk={")),
+            (9, end("AdminList{}URL=https://example.invalid/b")),
+            // Another line to the game, and another section.
+            (9, end("XPMultiplier=1|AdminListURL=https://example.invalid/b")),
+            (2, top("Junk=1|[Junk]")),
+            (9, end("Junk AdminListURL")),
+        ] {
+            let why = upload(member(), &text).unwrap_err();
+            assert!(
+                why.contains(&format!("Line {line} of the upload")) && why.contains("only a Discord administrator"),
+                "{text}: {why}"
+            );
+            assert!(!why.contains("example.invalid"), "{why}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), kept, "{text}");
+        }
+        assert!(upload(member(), &end("XPMultiplier=1|ServerAdminPassword=x")).is_err());
+        // The lines it had already stay, and what the settings of a real server hold goes through.
+        let edited = shown
+            .replace(
+                "XPMultiplier=1",
+                "XPMultiplier=3\r\nTamingSpeedMultiplier=2.0\r\nActiveMods=928793,929420",
+            )
+            .replace("5x | [PvE]", "10x | [PvE] | No wipes")
+            + "[MessageOfTheDay]\r\nMessage=Welcome! Rules: [1] be kind | [2] no griefing = ban\r\nDuration=30\r\n";
+        upload(member(), &edited).unwrap();
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(now.contains("SessionName=[AU] Dodo Land | 10x | [PvE] | No wipes") && now.contains("Note={kept} | as it is"));
+        assert!(now.contains("ServerPassword=one") && now.contains("[2] no griefing"));
+        upload(admin(), &top("Junk={")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_member_can_upload_an_ordinary_game_ini() {
+        let member = || json!({ "permissions": "0", "roles": [], "user": { "id": "8" } });
+        let kept = "[/Script/ShooterGame.ShooterGameMode]\r\nMatingIntervalMultiplier=1.0\r\n";
+        let (root, server, engine, path) = with_ini("member-game", "Game.ini", kept.as_bytes());
+        let new = "[/Script/ShooterGame.ShooterGameMode]\r\nMatingIntervalMultiplier=0.5\r\n\
+            PerLevelStatsMultiplier_Player[0]=1.5\r\nItemStatClamps[1]=19800\r\n\
+            LevelExperienceRampOverrides=(ExperiencePointsForLevel[0]=1,ExperiencePointsForLevel[1]=5)\r\n\
+            OverridePlayerLevelEngramPoints=8\r\n\
+            ConfigOverrideItemMaxQuantity=(ItemClassString=\"PrimalItemResource_Metal_C\",Quantity=(MaxItemQuantity=600,bIgnoreMultiplier=true))\r\n\
+            ConfigOverrideItemCraftingCosts=(ItemClassString=\"PrimalItem_WeaponStoneHatchet_C\",BaseCraftingResourceRequirements=((ResourceItemTypeString=\"PrimalItemResource_Thatch_C\",BaseResourceRequirement=1.0,bCraftingRequireExactResourceType=false)))\r\n\
+            ConfigAddNPCSpawnEntriesContainer=(NPCSpawnEntriesContainerClassString=\"DinoSpawnEntriesBeach_C\",NPCSpawnEntries=((AnEntryName=\"Dodos (5)\",EntryWeight=0.1,NPCsToSpawnStrings=(\"Dodo_Character_BP_C\"))))\r\n\
+            [/Game/Mods/Example/Settings.Settings_C]\r\nColour=<RichColor Color=\"1, 0, 0, 1\">Red</>\r\n";
+        let done = store_upload(&command("set_game_ini", member()), &engine, &server, "Game.ini", new, || Ok(()));
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), new);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3496,8 +3700,8 @@ mod tests {
             let what = never.to_string();
             assert!(run_after_defer(Err(never), count).is_none(), "{what}");
         }
-        // Nothing listens there, as when a firewall refuses it.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        // Nothing listens there, as when a firewall refuses it. A port given back could be another test's by now.
+        let closed = "127.0.0.1:1";
         let began = Instant::now();
         assert!(run_after_defer(defer(&format!("http://{closed}/callback")), count).is_none());
         assert!(run_after_defer(defer(&format!("https://{closed}/callback")), count).is_none());
@@ -3630,7 +3834,7 @@ mod tests {
         std::fs::write(&path, b"[Before]\n").unwrap();
         assert!(store_ini(&engine, &server, "Game.ini", "[Upload]\n")
             .unwrap_err()
-            .contains("saving settings is switched off"));
+            .contains("Saving settings is switched off"));
         assert_eq!(std::fs::read(&path).unwrap(), b"[Before]\n");
         assert_eq!(engine.config().servers[0].pending_files, server.pending_files);
         assert!(!engine.live()[0].writing_settings);
@@ -3668,8 +3872,8 @@ mod tests {
         assert!(may_resume(&lost, false));
     }
 
-    /// Runs one session against a stand-in gateway that sends `events` after Hello. Gives the host that was
-    /// asked for, what the bot said first, and how the session ended.
+    /// Runs one session against a stand-in gateway that sends `events` after Hello, or closes with the code of a
+    /// `{ "close": code }`. Gives the host that was asked for, what the bot said first, and how the session ended.
     fn one_session(
         engine: &Arc<Engine>,
         resume: &mut Option<Resume>,
@@ -3687,7 +3891,13 @@ mod tests {
                 .unwrap();
             let first: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
             for event in events {
-                socket.send(Message::text(event.to_string())).unwrap();
+                if let Some(code) = event["close"].as_u64() {
+                    let code = (code as u16).into();
+                    let frame = tungstenite::protocol::CloseFrame { code, reason: "".into() };
+                    socket.close(Some(frame)).unwrap();
+                } else {
+                    socket.send(Message::text(event.to_string())).unwrap();
+                }
             }
             let _ = socket.read(); // until the bot hangs up
             first
@@ -3706,6 +3916,21 @@ mod tests {
         let result = session("token", engine, &mut SeenInteractions::default(), resume, count, &dial).map_err(|e| e.to_string());
         let first = gateway.join().unwrap();
         (asked.into_inner(), first, result)
+    }
+
+    #[test]
+    fn a_close_code_from_the_gateway_decides_whether_the_session_resumes() {
+        let engine = bot_engine(vec![]);
+        let (count, mut resume) = (AtomicU64::new(1), None);
+        let ready = json!({ "op": 0, "s": 1, "t": "READY", "d": { "session_id": "abc", "resume_gateway_url": "wss://gateway-us-east1-b.discord.gg" } });
+        // Larger than one read, and not only ASCII, as a real server list is.
+        let large = json!({ "op": 0, "s": 5, "t": "GUILD_CREATE", "d": { "name": "Ærö ☃ ".repeat(200_000) } });
+        let (_, _, ended) = one_session(&engine, &mut resume, &count, vec![ready.clone(), large, json!({ "close": 4000 })]);
+        assert!(ended.unwrap_err().contains("(code 4000)"));
+        let (_, first, ended) = one_session(&engine, &mut resume, &count, vec![ready, json!({ "close": 4004 })]);
+        assert_eq!((first["op"].as_u64(), first["d"]["seq"].as_u64()), (Some(6), Some(5)));
+        assert!(ended.unwrap_err().contains("rejected the bot token"));
+        assert!(resume.is_none(), "a refused token is never carried on");
     }
 
     #[test]
@@ -4010,6 +4235,58 @@ mod tests {
             players_text("Island", "No Players Connected", true),
             "Players online — Island\nThe server is empty."
         );
+    }
+
+    #[test]
+    fn what_players_write_is_shown_as_typed_and_fits() {
+        let roster = "0. [free](https://evil.example), 0002abcd\n1. **bold**, 00ff\n";
+        let text = players_text("Island", roster, true);
+        assert!(text.contains(r"0: \[free\]\(https://evil.example\) (0002abcd)"), "{text}");
+        assert!(text.contains(r"1: \*\*bold\*\* (00ff)"), "{text}");
+        let turned = players_text("Island", "0. \u{202e}Bob\u{2066}\u{200b}, 0002abcd\n", true);
+        assert!(turned.ends_with("\n0: Bob (0002abcd)"), "{turned:?}");
+        let marks: String = (0..120).map(|i| format!("{i}. {}, 000{i:05}\n", "*".repeat(40))).collect();
+        let text = players_text("Island", &marks, true);
+        assert!(discord_len(&text) <= MAX_REPLY_CHARS && text.contains("more"), "{text}");
+        let console = |text: &str| {
+            console_text(crate::rcon::Answer {
+                text: text.into(),
+                complete: true,
+            })
+        };
+        assert_eq!(
+            console("Bob: [x](https://evil.example)\n```"),
+            "Bob: \\[x\\]\\(https://evil.example\\)\n\\`\\`\\`"
+        );
+        for pad in 0..2 {
+            let cut = console(&format!("{}{}", "a".repeat(pad), "*".repeat(MAX_REPLY_CHARS)));
+            let kept = cut.strip_suffix("\n[Display truncated]").unwrap();
+            assert!(kept.ends_with("\\*") && discord_len(&cut) <= MAX_REPLY_CHARS, "{pad}");
+        }
+    }
+
+    #[test]
+    fn discord_changes_are_noted_by_user_and_result() {
+        let engine = bot_engine(vec![named("Island", "a", "C:/a")]);
+        let recent = || {
+            lock(&engine.tools)
+                .recent
+                .front()
+                .map(|event| event.text.clone())
+                .unwrap_or_default()
+        };
+        run_command(&command("status", admin()), &engine, &this_session());
+        run_command(&command("get_gus_ini", admin()), &engine, &this_session());
+        assert_eq!(recent(), "", "reading changes nothing");
+        run_command(&command("stop", admin()), &engine, &this_session());
+        assert_eq!(recent(), "Island / Refused stop (not_done) from user 7 through Discord");
+        let mut stranger = command("rcon", json!({ "permissions": "0", "roles": [], "user": { "id": "99" } }));
+        stranger["data"]["options"] = json!([{ "name": "raw", "value": "SetSecret hunter2" }]);
+        run_command(&stranger, &engine, &this_session());
+        assert_eq!(recent(), "Island / Refused rcon (not_allowed) from user 99 through Discord");
+        let odd = json!({ "guild_id": "1", "member": { "user": { "id": "5 [x](y)" } }, "data": { "name": "hunter2" } });
+        run_command(&odd, &engine, &this_session());
+        assert!(recent().ends_with("Refused an unknown command (not_allowed) from user without an id through Discord"));
     }
 
     #[test]

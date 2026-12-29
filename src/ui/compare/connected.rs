@@ -7,12 +7,12 @@
 use super::model::{load_allowed, mods_on, save_allowed, Allowed, Change, FileSeen, Found, Key, ModCell, NextMod, Risk, FILES};
 use super::standard;
 use super::{close_question, escaped, grid, legend, settle_close, shell, summary};
-use super::{file_text, finished, lines_text, mod_text, sharing_conflict, value_text, worker};
+use super::{file_text, finished, lines_text, mod_text, removes_line, sharing_conflict, value_text, worker};
 use super::{ChangeId, Columns, Job, View, ROW_EDGES, WAIT};
 use crate::catalog::{self, Kind, Setting};
 use crate::config::Server;
 use crate::engine::{lock, State as RunState};
-use crate::remote_host::{segment, Command, Conn, Outcome, Session, View as HostView};
+use crate::remote_host::{segment, Command, Outcome, Session, View as HostView};
 use crate::ui::client::{explained, server_from_host, Act as HostAct, Built};
 use crate::ui::{dialogs::Dialog, theme::*, App, Page};
 use crate::{ini, launch, settings_file};
@@ -839,15 +839,7 @@ impl Panel {
     /// Forgets everything that came from another connection or host, or from one that no longer lets this window
     /// read, and what belongs to servers the host no longer lists.
     fn keep_current(&mut self, shared: &Arc<Mutex<HostView>>, view: &HostView) {
-        let refused = matches!(
-            view.machine.conn,
-            Conn::Denied(_)
-                | Conn::CertificateChanged(_)
-                | Conn::HostChanged(_)
-                | Conn::NoPermission(_)
-                | Conn::Incompatible(_)
-                | Conn::NeedsTrust { .. }
-        );
+        let refused = view.machine.conn.ended();
         let session = Arc::downgrade(shared);
         let same = self.session.ptr_eq(&session) && self.host == view.host_id;
         if !same || refused || (view.machine.conn.is_live() && !view.has_operation("iniRead")) {
@@ -1320,6 +1312,7 @@ impl App {
             view.drafts.iter().any(|d| d.group == "mods" && touches(&d.profile_id))
         });
         self.client_mods_copy_refusal(crate::mods::ModCopyOptions::default())
+            .or_else(|| self.client_mods_copy_kept(&panel.reference, id))
             .or_else(|| drafted.then(|| "Save or discard the mod edits on these servers first.".to_owned()))
     }
 
@@ -1330,14 +1323,11 @@ impl App {
                 ui.colored_label(MUTED, "Reference");
                 pill(ui, &reference.name, ACCENT);
             }
-            ui.colored_label(
-                MUTED,
-                if panel.others.is_empty() {
-                    "No other server on this host to compare with."
-                } else {
-                    "Compare with"
-                },
-            );
+            if !panel.others.is_empty() {
+                ui.colored_label(MUTED, "Compare with");
+            } else if !waiting {
+                ui.colored_label(MUTED, "No other server on this host to compare with.");
+            }
             for (id, name) in &panel.others {
                 if chip(ui, panel.targets.contains(id), name) && offline.is_none() && !panel.reread {
                     todo.push(Do::Toggle(id.clone()));
@@ -1588,7 +1578,11 @@ impl App {
                         Ok(_) if chosen => Some("Already in the review below."),
                         Ok(_) => hold.as_deref(),
                     };
-                    if button(ui, "Add to review", why) {
+                    let mut add = explained(ui.add_enabled(why.is_none(), egui::Button::new("Add to review")), why);
+                    if change.is_ok_and(|change| change.want.is_none()) {
+                        add = add.on_hover_text(removes_line(&column.name));
+                    }
+                    if add.clicked() {
                         todo.push(Do::Review(at, target));
                     }
                     let why = match &panel.allowed {
@@ -1622,7 +1616,7 @@ impl App {
         card(ui, |ui| {
             card_title(ui, "Changes to review");
             ui.colored_label(MUTED, "Nothing is sent to the host until you apply these.");
-            let words = |value: &Option<String>| value.clone().unwrap_or_else(|| "not set".into());
+            let words = |value: &Option<String>| value.clone().unwrap_or_else(|| "Game default".into());
             let area = egui::ScrollArea::vertical().id_salt("connected-review").max_height(180.0);
             area.auto_shrink([false, true]).show(ui, |ui| {
                 for (id, change) in &panel.review {
@@ -1726,7 +1720,7 @@ impl App {
                 let why = if self.locked {
                     Some("Unlock to change this".to_owned())
                 } else {
-                    self.client_refusal(&HostAct::Backup)
+                    self.client_why_for("backupCreate", id)
                 };
                 if button(ui, "Back up now", why.as_deref()) {
                     todo.push(Do::Backup(id.clone()));
@@ -1751,7 +1745,7 @@ impl App {
             if let Some(link) = self.client.as_ref().filter(|link| link.refusal("iniRead").is_none()) {
                 let mut safety = Safety::default();
                 for read in [Read::Checks, Read::Backups] {
-                    match link.refusal(read.route().0) {
+                    match link.refusal_for(read.route().0, &id) {
                         None => panel.ask(&link.session, read, &id),
                         Some(why) if read == Read::Checks => safety.checks = Some(Err(why)),
                         Some(why) => safety.backup = Some(Err(why)),
@@ -1901,7 +1895,7 @@ impl App {
             } else if index.is_none() || revision.is_none() {
                 Some("This server changed on the host. Refresh the comparison.".into())
             } else {
-                self.client_why("iniEdit")
+                self.client_why_for("iniEdit", &batch.id)
             };
             let built = Built {
                 operation: "iniEdit",
@@ -1946,7 +1940,7 @@ fn sharing_line(ui: &mut Ui, column: &Column) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_host::Fetched;
+    use crate::remote_host::{Conn, Fetched};
     use crate::ui::tests::{draw_headless, TALL};
     use std::sync::mpsc::Receiver;
     use std::time::Instant;
@@ -2046,6 +2040,17 @@ mod tests {
             _ => None,
         });
         calls.filter(|(_, path, _)| path.ends_with("/standard")).collect()
+    }
+
+    #[test]
+    fn a_cluster_still_being_read_is_not_called_a_lone_server() {
+        let ctx = egui::Context::default();
+        let (mut app, _commands, _shared) = host(ALL, ["/srv/one", "/srv/two"]);
+        draw(&mut app, &ctx);
+        lock(&panel(&app, &ctx)).open = true;
+        draw(&mut app, &ctx);
+        let frame = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.operations_connected(ui, 0));
+        assert!(frame.text.contains("Waiting for the host") && !frame.text.contains("No other server"));
     }
 
     #[test]

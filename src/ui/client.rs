@@ -61,6 +61,8 @@ pub(super) enum Act {
     },
     UpdateAll {
         cluster: Option<String>,
+        /// Not one installation before the others.
+        at_once: bool,
     },
 }
 
@@ -105,10 +107,10 @@ impl Act {
             Act::Built(built) => built.what.clone(),
             Act::StopAll { cluster: None, .. } => "Stop every server".into(),
             Act::RestartAll { cluster: None, .. } => "Restart every server".into(),
-            Act::UpdateAll { cluster: None } => "Update every server".into(),
+            Act::UpdateAll { cluster: None, .. } => "Update every server".into(),
             Act::StopAll { cluster: Some(c), .. } => format!("Stop cluster {c}"),
             Act::RestartAll { cluster: Some(c), .. } => format!("Restart cluster {c}"),
-            Act::UpdateAll { cluster: Some(c) } => format!("Update cluster {c}"),
+            Act::UpdateAll { cluster: Some(c), .. } => format!("Update cluster {c}"),
         };
         format!("{what} on {host}")
     }
@@ -139,7 +141,17 @@ impl Act {
                 }
                 body
             }
-            Act::UpdateAll { cluster: Some(cluster) } => json!({"cluster": cluster}),
+            Act::UpdateAll { cluster, at_once } => {
+                let mut body = json!({});
+                if let Some(cluster) = cluster {
+                    body["cluster"] = json!(cluster);
+                }
+                // Only a host that offered the choice knows the word, and an older one refuses it.
+                if *at_once {
+                    body["oneFirst"] = json!(false);
+                }
+                body
+            }
             Act::Built(built) => built.preview.as_ref().map_or_else(|| json!({}), |(_, body)| body.clone()),
             _ => json!({}),
         }
@@ -195,8 +207,6 @@ pub(super) fn page_refusal(page: Page) -> Option<&'static str> {
         | Page::Live
         | Page::Schedule
         | Page::Updates
-        | Page::Recovery
-        | Page::Warnings
         | Page::Messages
         | Page::Backups
         | Page::Alerts
@@ -237,6 +247,148 @@ pub(super) struct ClientLink {
     admin: host_admin::AdminState,
     pub(super) player_ops: player_ops::PlayerOpsState,
     stats: stats::StatsState,
+    /// Answers to console commands, which the host's own console doesn't hold.
+    answers: Vec<ConsoleAnswer>,
+    /// Its banner asked for the Hosts window, which the window itself owns.
+    pub(super) open_hosts: bool,
+}
+
+/// An answer to a console command, kept in place among the lines the host sends.
+struct ConsoleAnswer {
+    profile: String,
+    /// The line it came after. None until there is one.
+    after: Option<String>,
+    lines: Vec<String>,
+}
+
+/// The most answers kept, as each can be 64 KB.
+const ANSWERS_KEPT: usize = 50;
+
+/// A line cut as the console cuts it, so a place kept by its line is found again.
+fn shown_line(mut line: String) -> String {
+    crate::engine::limit_display_line(&mut line);
+    line
+}
+
+/// Puts the answers for `profile` where they came in the host's console `lines`, and drops those whose place is gone
+/// from it, as after a restart.
+fn with_answers(mut lines: Vec<String>, answers: &mut Vec<ConsoleAnswer>, profile: &str) -> Vec<String> {
+    answers.retain_mut(|answer| {
+        if answer.profile != profile {
+            return true;
+        }
+        let at = match &answer.after {
+            None => lines.len(),
+            Some(after) => match lines.iter().rposition(|line| line == after) {
+                Some(at) => at + 1,
+                None => return false,
+            },
+        };
+        if answer.after.is_none() {
+            answer.after = lines.last().cloned();
+        }
+        lines.splice(at..at, answer.lines.iter().cloned());
+        true
+    });
+    lines
+}
+
+/// Drops the oldest answers over the limit. One that came right after a dropped one takes over its place, or it and
+/// every later one would lose theirs.
+fn drop_old_answers(answers: &mut Vec<ConsoleAnswer>) {
+    while answers.len() > ANSWERS_KEPT {
+        let old = answers.remove(0);
+        let next = answers.iter_mut().find(|answer| answer.profile == old.profile);
+        if let Some(next) = next.filter(|next| next.after.is_some() && next.after.as_ref() == old.lines.last()) {
+            next.after = old.after;
+        }
+    }
+}
+
+/// The one button beside what is wrong with a connection.
+enum Remedy {
+    Retry(&'static str),
+    OpenHosts,
+}
+
+/// What a server's tool access keeps from the pages of a connected desktop, and who can change it.
+const HIDDEN_HERE: &str = "This server is hidden from tools, so its checks, backups, stats, online players and settings files are not available here. On the server PC, its owner can set it to Control in App settings, CLI and MCP.";
+/// In place of each thing a hidden server's page would list, under `HIDDEN_HERE`.
+const HIDDEN_READ: &str = "This shows here once the server isn't hidden.";
+const WATCHED_HERE: &str = "This server is Watch only, so its backups and settings files can't be changed from here. On the server PC, its owner can set it to Control in App settings, CLI and MCP.";
+
+/// What is wrong with the connection to `host`, in words the person can act on. `had_values` when it was live
+/// before, so its screens still show something.
+fn conn_notice(conn: &Conn, host: &str, address: &str, this_pc: bool, had_values: bool) -> Option<(Color32, String, Option<Remedy>)> {
+    use Remedy::{OpenHosts, Retry};
+    Some(match conn {
+        Conn::Live | Conn::Connecting | Conn::NeedsTrust { .. } => return None,
+        Conn::NotRunning { .. } if this_pc => (
+            WARN,
+            "The Hub service isn't running on this PC. Start it with sudo systemctl start ark-server-hub, or check it with ark-server-hubctl doctor. Changes wait as drafts meanwhile.".into(),
+            Some(Retry("Try now")),
+        ),
+        Conn::NotRunning { .. } => (
+            WARN,
+            format!("Nothing is answering at {address}. On {host}, check that Ark Server Hub is open, its web page is on, and the port is right."),
+            Some(Retry("Try now")),
+        ),
+        Conn::Reconnecting { .. } if !had_values => (
+            WARN,
+            format!("{host} can't be reached. Check that it is on and on this network, that Ark Server Hub is open there with its web page on, that the port is right, and that its firewall allows Ark Server Hub on private networks."),
+            Some(Retry("Try now")),
+        ),
+        Conn::Stale { .. } | Conn::Reconnecting { .. } => (
+            WARN,
+            format!(
+                "Changes wait as drafts until the host answers again.{} Nothing is queued to send later.",
+                if this_pc { "" } else { " Check that it is on and Ark Server Hub is open there." }
+            ),
+            Some(Retry("Try now")),
+        ),
+        Conn::LockedOut { .. } => (
+            WARN,
+            format!("{host} is refusing tries for a while after several wrong keys. If the saved key is wrong, make a new one there, then remove this host and add it again."),
+            Some(OpenHosts),
+        ),
+        Conn::Denied(_) => (
+            BAD,
+            format!("{host} didn't accept the access key. It may be mistyped, revoked or expired. Make a new key there, then remove this host and add it again."),
+            Some(OpenHosts),
+        ),
+        Conn::KeyUnreadable => (
+            BAD,
+            "This account can't read the saved access key. Remove this host and add it again.".into(),
+            Some(OpenHosts),
+        ),
+        Conn::WatchOnly => (
+            BAD,
+            format!("{} On {host}, change its access to Control, under Access keys.", remote_host::WATCH_ONLY),
+            Some(Retry("Try again")),
+        ),
+        Conn::Refused(why) => (BAD, format!("{host} refused this window: {why}"), Some(Retry("Try again"))),
+        Conn::CertificateChanged(_) => (
+            BAD,
+            format!("The connection fingerprint of {host} has changed, so nothing was sent. If you reinstalled Ark Server Hub there, remove this host and add it again. If you didn't, check who is using that address."),
+            Some(OpenHosts),
+        ),
+        Conn::HostChanged(_) => (
+            BAD,
+            "A different Hub answered at this address, so nothing was sent. If you moved the Hub to another PC, remove this host and add it again.".into(),
+            Some(OpenHosts),
+        ),
+        Conn::NoPermission(why) => (BAD, why.clone(), Some(Retry("Try again"))),
+        Conn::Incompatible(_) => (
+            BAD,
+            format!("{host} runs an older Ark Server Hub that can't be controlled from here. Update it, or use its web page."),
+            Some(Retry("Try again")),
+        ),
+        Conn::HostNewer => (
+            BAD,
+            format!("{host} runs a newer Ark Server Hub. Update this PC to control it."),
+            Some(Retry("Try again")),
+        ),
+    })
 }
 
 impl ClientLink {
@@ -259,6 +411,8 @@ impl ClientLink {
             admin: host_admin::AdminState::default(),
             player_ops: player_ops::PlayerOpsState::default(),
             stats: stats::StatsState::default(),
+            answers: Vec::new(),
+            open_hosts: false,
         }
     }
 
@@ -291,17 +445,56 @@ impl ClientLink {
         self.recovery.is_some()
     }
 
-    /// Why a changing control is off: the connection's state, or a capability the host doesn't advertise.
+    /// Why a changing control is off: the connection's state, or an operation the host lacks or keeps from this
+    /// access key.
     pub(super) fn refusal(&self, operation: &str) -> Option<String> {
         let view = lock(&self.session.view);
         if let Some(reason) = view.machine.conn.reason(Instant::now(), view.machine.last_ok) {
             return Some(reason);
         }
-        (!view.has_operation(operation)).then(|| format!("Not supported by this host ({}).", self.session.host.name()))
+        view.operation_refusal(operation, &self.session.host.name())
+    }
+
+    /// As `refusal`, for the server `profile`, whose tool access may also keep it from this access key.
+    pub(super) fn refusal_for(&self, operation: &str, profile: &str) -> Option<String> {
+        self.refusal(operation)
+            .or_else(|| lock(&self.session.view).access_refusal(operation, profile).map(str::to_owned))
+    }
+
+    /// As `refusal_for`, for what a page lists. The page says in full above it that the server is hidden.
+    fn read_refusal(&self, operation: &str, profile: &str) -> Option<String> {
+        self.refusal(operation).or_else(|| {
+            let hidden = lock(&self.session.view).access_refusal(operation, profile).is_some();
+            hidden.then(|| HIDDEN_READ.to_owned())
+        })
+    }
+
+    /// Why a check's `fix` on the server `profile` can't be asked of the host now, or None.
+    fn fix_refusal(&self, fix: &Value, profile: &str) -> Option<String> {
+        let view = lock(&self.session.view);
+        view.machine
+            .conn
+            .reason(Instant::now(), view.machine.last_ok)
+            .or_else(|| view.fix_refusal(fix, &self.host_name(), profile))
     }
 
     /// Asks the host for `path` again once `READ_AGAIN` has passed since the last time.
     fn read_now_and_then(&mut self, key: String, operation: &'static str, path: String) {
+        if self.refusal(operation).is_some() {
+            return;
+        }
+        {
+            // A page that waits for its first answer would wait for good on a server hidden from this key.
+            let mut view = lock(&self.session.view);
+            if view.path_refusal(operation, &path).is_some() {
+                let kept = Err(HIDDEN_READ.to_owned());
+                if view.reads.get(&key).is_none_or(|read| read.result != kept) {
+                    let at = Instant::now();
+                    view.reads.insert(key, remote_host::Fetched { at, result: kept });
+                }
+                return;
+            }
+        }
         // A busy worker may take longer than READ_AGAIN even to start this read.
         // Wait for its answer (including errors) before adding another to the queue.
         if let Some(asked) = self.asked.get(&key) {
@@ -309,10 +502,8 @@ impl ClientLink {
                 return;
             }
         }
-        if self.refusal(operation).is_none() {
-            self.asked.insert(key.clone(), Instant::now());
-            self.session.send(Command::Read { key, operation, path });
-        }
+        self.asked.insert(key.clone(), Instant::now());
+        self.session.send(Command::Read { key, operation, path });
     }
 }
 
@@ -422,6 +613,16 @@ impl App {
                 .settings
                 .get(profile)
                 .is_some_and(|v| v["settings"]["passwords"][field] == "set")
+        })
+    }
+
+    /// True when a connected host has sent this server's settings without `field`, as an older one does.
+    pub(super) fn host_leaves_out(&self, profile: &str, group: &str, field: &str) -> bool {
+        self.client.as_ref().is_some_and(|link| {
+            lock(&link.session.view)
+                .settings
+                .get(profile)
+                .is_some_and(|v| v["settings"][group].get(field).is_none())
         })
     }
 
@@ -550,6 +751,7 @@ impl App {
     pub(super) fn note_client_profile_edits(&mut self) {
         let Some(link) = self.client.as_mut() else { return };
         let servers = self.engine.config().servers.clone();
+        let host_name = link.host_name();
         let mut changed = false;
         let mut refused: BTreeSet<String> = BTreeSet::new();
         {
@@ -559,21 +761,28 @@ impl App {
                     continue;
                 };
                 // Every field of the server, so a field typed back to the host's value drops its draft. A field the
-                // host says it doesn't support keeps its stored value and is never sent.
-                let (wanted, unsupported): (Vec<_>, Vec<_>) = edits_between(host, server)
-                    .into_iter()
-                    .partition(|(_, field, _)| remote_host::field_unsupported(field, &view.features).is_none());
-                for (_, field, _) in unsupported {
-                    refused.insert(
-                        remote_host::field_unsupported(&field, &view.features)
-                            .unwrap_or_default()
-                            .to_owned(),
-                    );
-                }
+                // host doesn't support, or keeps from this access key, keeps its stored value and is never sent.
+                let mut wanted = edits_between(host, server);
+                wanted.retain(|(group, field, value)| {
+                    let kept = || {
+                        let why = view.field_refusal(field, &host_name)?;
+                        Some(format!("{} can't be changed from here. {why}", super::hosts::words(field)))
+                    };
+                    let why = remote_host::field_unsupported(field, &view.features)
+                        .map(str::to_owned)
+                        .or_else(kept);
+                    let wanted = why.is_none();
+                    // An edit already kept as a draft was said to be refused when it was made.
+                    if view.draft(&server.endpoint, group, field).is_none_or(|draft| draft.value != *value) {
+                        refused.extend(why);
+                    }
+                    wanted
+                });
+                // One the host won't take stays until the person discards it.
                 let drafted: Vec<(String, String)> = view
                     .drafts
                     .iter()
-                    .filter(|d| d.profile_id == server.endpoint && d.group != remote_host::INI_GROUP)
+                    .filter(|d| d.profile_id == server.endpoint && d.group != remote_host::INI_GROUP && !view.draft_refused(d))
                     .map(|d| (d.group.clone(), d.field.clone()))
                     .collect();
                 for (group, field) in drafted {
@@ -616,12 +825,9 @@ impl App {
     /// Sends `act` for the server at `index` to the host. False on this PC's own Hub, where the caller does it
     /// itself; true when it was sent, or refused with a toast saying why.
     pub(super) fn client_act(&mut self, index: Option<usize>, act: Act) -> bool {
+        let unlocked = matches!(&act, Act::Built(built) if self.changes_unlocked_mods(index, built));
         let Some(link) = self.client.as_mut() else { return false };
         let host = link.host_name();
-        if let Some(why) = link.refusal(act.operation()) {
-            self.engine.toast_error(why);
-            return true;
-        }
         let (profile, server) = match index {
             Some(index) => match self.engine.config().servers.get(index) {
                 Some(server) => (server.endpoint.clone(), server.name.clone()),
@@ -629,6 +835,10 @@ impl App {
             },
             None => (String::new(), String::new()),
         };
+        if let Some(why) = link.refusal_for(act.operation(), &profile) {
+            self.engine.toast_error(why);
+            return true;
+        }
         let label = act.label(&server, &host);
         if let Some((preview, execute)) = act.plan_paths(&profile) {
             link.previews += 1;
@@ -649,9 +859,34 @@ impl App {
                 asked: Instant::now(),
             });
         } else {
-            link.session.send(Command::Call(act.call(&profile, label)));
+            let mut call = act.call(&profile, label);
+            if unlocked {
+                call.body["force"] = json!(true);
+            }
+            link.session.send(Command::Call(call));
         }
         true
+    }
+
+    /// Whether `built` changes the mods of one server, and that one's settings are unlocked here while it runs.
+    fn changes_unlocked_mods(&self, index: Option<usize>, built: &Built) -> bool {
+        let changed = match built.operation {
+            "modAdd" | "modRemove" | "modImport" => index.and_then(|index| self.endpoint_of(index)),
+            "modCopy" => built.body["targetProfileId"].as_str().map(str::to_owned),
+            "modUpdate" => match built.body["syncTargets"].as_array().map(Vec::as_slice) {
+                Some([target]) => target.as_str().map(str::to_owned),
+                _ => None,
+            },
+            _ => None,
+        };
+        changed.is_some_and(|id| self.open_while_running(&id))
+    }
+
+    /// Whether the server with this id runs and its settings aren't locked in this window: unlocked by its button,
+    /// or the lock is off on this PC. Only then may a change pass the host's own lock.
+    pub(super) fn open_while_running(&self, id: &str) -> bool {
+        let index = self.engine.config().servers.iter().position(|s| s.endpoint == id);
+        index.is_some_and(|index| self.server_running(index) && !self.settings_locked(index))
     }
 
     /// A profile can be listed before its settings arrive. Don't let a placeholder or
@@ -718,9 +953,16 @@ impl App {
         menu_header(ui, &name, &label, colour);
         menu_line(ui);
         let item = |ui: &mut Ui, app: &mut Self, label: &str, act: Act| {
-            let refusal = app.client_refusal(&act);
+            let refusal = app.client_why_for(act.operation(), &endpoint);
             if menu_item_if(ui, refusal.is_none(), label, refusal.as_deref().unwrap_or_default()) {
                 app.client_act(Some(index), act);
+            }
+        };
+        // These open a question first, so they are greyed out here for what would refuse them after it.
+        let ask = |ui: &mut Ui, app: &mut Self, label: &str, operation: &str, dialog: dialogs::Dialog| {
+            let why = app.client_why_for(operation, &endpoint);
+            if menu_item_if(ui, why.is_none(), label, why.as_deref().unwrap_or_default()) {
+                app.dialog = Some(dialog);
             }
         };
         match state {
@@ -736,20 +978,19 @@ impl App {
                 item(ui, self, "Check files", Act::Update { validate: true });
             }
             State::Running => {
-                if menu_item(ui, "Restart...") {
-                    self.dialog = Some(dialogs::Dialog::stop(Some(index), true));
-                }
-                if menu_item(ui, "Stop...") {
-                    self.dialog = Some(dialogs::Dialog::stop(Some(index), false));
-                }
+                ask(ui, self, "Restart...", "restart", dialogs::Dialog::stop(Some(index), true));
+                ask(ui, self, "Stop...", "stop", dialogs::Dialog::stop(Some(index), false));
                 item(ui, self, "Save world", Act::SaveWorld);
             }
             State::Stopping if menu_item(ui, "Cancel countdown") => self.client_cancel_countdown(index),
             State::Updating | State::Installing if menu_item(ui, "Cancel") => self.client_cancel_update(index),
             _ => {}
         }
-        if matches!(state, State::Running | State::Starting | State::Stopping) && menu_danger(ui, true, "Force stop", "") {
-            self.dialog = Some(dialogs::Dialog::Kill(index));
+        if matches!(state, State::Running | State::Starting | State::Stopping) {
+            let why = self.client_why_for("kill", &endpoint);
+            if menu_danger(ui, why.is_none(), "Force stop", why.as_deref().unwrap_or_default()) {
+                self.dialog = Some(dialogs::Dialog::Kill(index));
+            }
         }
         item(ui, self, "Back up now", Act::Backup);
         menu_line(ui);
@@ -771,7 +1012,10 @@ impl App {
             });
         }
         menu_line(ui);
-        if menu_danger(ui, state == State::Stopped, "Wipe world...", "Stop the server first") {
+        let why = (state != State::Stopped)
+            .then(|| "Stop the server first".to_owned())
+            .or_else(|| self.client_why_for("wipe", &endpoint));
+        if menu_danger(ui, why.is_none(), "Wipe world...", why.as_deref().unwrap_or_default()) {
             self.dialog = Some(dialogs::Dialog::Wipe(index));
         }
     }
@@ -793,7 +1037,12 @@ impl App {
         } else {
             self.client_why("survivorInvestigate")
         };
-        if menu_item_if(ui, inv_why.is_none(), "Find survivor...", inv_why.as_deref().unwrap_or_default()) {
+        if menu_item_if(
+            ui,
+            inv_why.is_none(),
+            "Check and restore...",
+            inv_why.as_deref().unwrap_or_default(),
+        ) {
             let ep = self.engine.config().servers.get(index).map(|s| s.endpoint.clone());
             self.start_survivor_investigation(id, vec![name.to_string()], ep, None);
         }
@@ -844,10 +1093,14 @@ impl App {
             return Some(why);
         }
         if self.page == Page::GameSettings && !lock(&link.session.view).has_operation("iniRead") {
-            return Some("Not supported by this host. Open Game settings on the host computer to edit its INI files.");
+            return Some("This host needs a newer Ark Server Hub for this. Open Game settings on that PC to edit its INI files.");
         }
         let id = self.engine.config().servers.get(index).map(|s| s.endpoint.clone())?;
-        (!lock(&link.session.view).settings.contains_key(&id)).then_some("Reading this server's settings from the host.")
+        let view = lock(&link.session.view);
+        if self.page == Page::GameSettings && view.access_refusal("iniRead", &id).is_some() {
+            return Some("Its settings files show here once it isn't hidden.");
+        }
+        (!view.settings.contains_key(&id)).then_some("Reading this server's settings from the host.")
     }
 
     /// Asks for the reads the open page draws from, and puts their answers where this PC's pages look.
@@ -872,8 +1125,24 @@ impl App {
                 format!("/api/host/1/profiles/{profile}/logs?maxLines={lines}"),
             );
         }
+        let mut answers = Vec::new();
         let (players, log) = {
-            let view = lock(&link.session.view);
+            let mut view = lock(&link.session.view);
+            if self.page == Page::Console {
+                for (profile, at, lines) in view.answers.drain(..) {
+                    let at = at.format("%H:%M:%S");
+                    let lines = lines
+                        .iter()
+                        .filter(|line| !line.is_empty())
+                        .map(|line| shown_line(format!("[{at}] {line}")))
+                        .collect();
+                    answers.push(ConsoleAnswer {
+                        profile,
+                        after: None,
+                        lines,
+                    });
+                }
+            }
             let fresh = |key: &str| {
                 let f = view.reads.get(key)?;
                 if link.consumed.get(key).is_some_and(|at| *at == f.at) {
@@ -889,11 +1158,18 @@ impl App {
         if let Some((at, _)) = &log {
             link.consumed.insert(log_key, *at);
         }
-        if players.is_none() && log.is_none() {
+        if players.is_none() && log.is_none() && answers.is_empty() {
             return;
         }
         let mut live = self.engine.live();
         let Some(entry) = live.get_mut(index) else { return };
+        if log.is_none() && answers.iter().any(|answer| answer.profile == id) {
+            // Shown at once below what is there, without waiting for the next read, which may fail.
+            let shown = entry.log.iter().cloned().collect();
+            entry.show_host_log(with_answers(shown, &mut answers, &id));
+        }
+        link.answers.append(&mut answers);
+        drop_old_answers(&mut link.answers);
         if let Some((_, players)) = players {
             let listed: Vec<crate::logwatch::Player> = players["players"]
                 .as_array()
@@ -917,9 +1193,9 @@ impl App {
                 .unwrap_or_default()
                 .iter()
                 .filter_map(Value::as_str)
-                .map(str::to_owned)
+                .map(|line| shown_line(line.to_owned()))
                 .collect();
-            entry.show_host_log(lines);
+            entry.show_host_log(with_answers(lines, &mut link.answers, &id));
         }
     }
 
@@ -930,16 +1206,39 @@ impl App {
         ui.push_id("host-strip", |ui| self.client_strip_inner(ui, index));
     }
 
+    /// Locks what was unlocked on this host's screens, as they are left or the host is lost: its servers can have been
+    /// restarted by the time they are back, and nothing saved meanwhile may pass its lock.
+    pub(super) fn end_unlock(&mut self) {
+        self.unlocked = None;
+        if let Some(link) = &self.client {
+            lock(&link.session.view).unlocked = None;
+        }
+    }
+
     fn client_strip_inner(&mut self, ui: &mut Ui, index: Option<usize>) {
+        let Some(link) = self.client.as_ref() else { return };
+        // One late answer isn't a lost host.
+        let lost = !matches!(lock(&link.session.view).machine.conn, Conn::Live | Conn::Stale { .. });
+        if lost {
+            self.end_unlock();
+        }
         let Some(link) = self.client.as_ref() else { return };
         let host = link.host_name();
         let address = link.session.host.address();
         let profile = index.and_then(|i| self.engine.config().servers.get(i).map(|s| (s.endpoint.clone(), s.name.clone())));
+        let stopped = index.is_some_and(|i| self.engine.state_of(i) == Some(State::Stopped));
         let now = Instant::now();
         let mut send = Vec::new();
         let mut edited = false;
+        let mut open_hosts = false;
+        let open = profile
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .filter(|id| !lost && self.open_while_running(id));
+        let mut unlock = None;
         {
             let mut view = lock(&link.session.view);
+            view.unlocked.clone_from(&open);
             let conn = view.machine.conn.clone();
             let last_ok = view.machine.last_ok;
             if !conn.is_live() {
@@ -949,11 +1248,12 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let colour = match conn {
                     Conn::Live => GOOD,
-                    Conn::Connecting | Conn::Stale { .. } | Conn::Reconnecting { .. } => WARN,
-                    _ => BAD,
+                    Conn::NeedsTrust { .. } => WARN,
+                    _ if conn.ended() => BAD,
+                    _ => WARN,
                 };
-                pill(ui, &conn.words(now, last_ok), colour);
-                let about = if view.app_version.is_empty() {
+                pill(ui, &conn.words(now), colour);
+                let mut about = if view.app_version.is_empty() {
                     format!("{host} at {address}")
                 } else {
                     format!(
@@ -962,42 +1262,36 @@ impl App {
                         view.app_version
                     )
                 };
+                if let Some(age) = conn.values_age(now, last_ok) {
+                    about = format!("{about}, {age}");
+                }
                 ui.label(RichText::new(about).color(MUTED));
             });
-            match &conn {
-                Conn::NeedsTrust { fingerprint } => {
-                    banner(ui, WARN, &format!("First contact with {address}. Its key fingerprint (SPKI SHA-256) is {fingerprint}. Compare it with what ark-server-hubctl identity prints on the host before you trust it. Nothing has been sent yet."), None);
-                    if ui.add(styled("Trust this key", Look::Primary)).clicked() {
-                        send.push(Command::Trust(fingerprint.clone()));
-                    }
+            if let Conn::NeedsTrust { fingerprint } = &conn {
+                banner(
+                    ui,
+                    WARN,
+                    &format!("Compare this connection fingerprint with the one on {host}."),
+                    None,
+                );
+                ui.label(super::hosts::fingerprint_text(fingerprint));
+                ui.label("On Windows it is in App settings, Web page, under Connect another Hub.");
+                ui.label("On Linux, run: ark-server-hubctl identity");
+                ui.label("If it differs, don't connect. Check the address, then the network.");
+                if ui.add(styled("It matches, connect", Look::Primary)).clicked() {
+                    send.push(Command::Trust(fingerprint.clone()));
                 }
-                Conn::CertificateChanged(why) | Conn::HostChanged(why) => {
-                    banner(ui, BAD, &format!("{why} Nothing was sent. Changed keys are never accepted from here; check the host before you pair it again."), None);
-                }
-                Conn::Denied(why) => {
-                    if banner(ui, BAD, &format!("The host refused this window: {why}"), Some("Try again")) {
-                        send.push(Command::Retry);
-                    }
-                }
-                Conn::NoPermission(why) => {
-                    if banner(ui, BAD, why, Some("Try again")) {
-                        send.push(Command::Retry);
-                    }
-                }
-                Conn::Incompatible(why) => {
-                    if banner(ui, BAD, &format!("This app can't control that host: {why}"), Some("Try again")) {
-                        send.push(Command::Retry);
-                    }
-                }
-                Conn::NotRunning { .. } if link.session.host.is_this_pc() => {
-                    if banner(ui, WARN, "The Hub service isn't running on this PC. Start it with sudo systemctl start ark-server-hub, or check it with ark-server-hubctl doctor. Changes wait as drafts meanwhile.", Some("Try now")) {
-                        send.push(Command::Retry);
-                    }
-                }
-                Conn::Live | Conn::Connecting => {}
-                _ => {
-                    if banner(ui, WARN, "Changes wait as drafts until the host answers again. Nothing is queued to send later.", Some("Try now")) {
-                        send.push(Command::Retry);
+            }
+            let notice = conn_notice(&conn, &host, &address, link.session.host.is_this_pc(), last_ok.is_some());
+            if let Some((colour, text, remedy)) = notice {
+                let label = remedy.as_ref().map(|remedy| match remedy {
+                    Remedy::Retry(label) => *label,
+                    Remedy::OpenHosts => "Open Hosts",
+                });
+                if banner(ui, colour, &text, label) {
+                    match remedy {
+                        Some(Remedy::OpenHosts) => open_hosts = true,
+                        _ => send.push(Command::Retry),
                     }
                 }
             }
@@ -1037,18 +1331,25 @@ impl App {
                 });
             }
             if let Some((id, name)) = &profile {
-                if matches!(self.page, Page::Overview | Page::Players | Page::Console) {
+                let hidden = view.server_refusal(id, false).is_some();
+                if hidden {
+                    banner(ui, WARN, HIDDEN_HERE, None);
+                } else if view.server_refusal(id, true).is_some() {
+                    banner(ui, WARN, WATCHED_HERE, None);
+                }
+                if !hidden && matches!(self.page, Page::Overview | Page::Players | Page::Console) {
                     if let Some(read) = view.reads.get(&format!("players:{id}")) {
                         match &read.result {
                             Err(why) => {
                                 banner(
                                     ui,
                                     WARN,
-                                    &format!("Couldn’t refresh online players. {why} The list may be out of date."),
+                                    &format!("Couldn't refresh online players. {} The list may be out of date.", sentence(why)),
                                     None,
                                 );
                             }
-                            Ok(body) if body["partial"] == true => {
+                            // Nobody is on a stopped server, however old the host's list is.
+                            Ok(body) if body["partial"] == true && !stopped => {
                                 banner(
                                     ui,
                                     WARN,
@@ -1065,7 +1366,10 @@ impl App {
                         banner(
                             ui,
                             WARN,
-                            &format!("Couldn’t refresh the console log. {why} Lines shown may be out of date."),
+                            &format!(
+                                "Couldn't refresh the console log. {} Lines shown may be out of date.",
+                                sentence(why)
+                            ),
                             None,
                         );
                     }
@@ -1076,9 +1380,12 @@ impl App {
                     } else {
                         "Waiting for settings."
                     };
-                    banner(ui, WARN, &format!("Couldn’t refresh {name}. {why} {hint}"), None);
+                    banner(ui, WARN, &format!("Couldn't refresh {name}. {} {hint}", sentence(why)), None);
                 }
                 edited |= drafts_card(ui, &mut view, id, name, &host, conn.reason(now, last_ok).as_deref(), &mut send);
+                if view.unlocked != open {
+                    unlock.clone_from(&view.unlocked);
+                }
                 for command in visible_outcomes(&view, id, 3) {
                     outcome_line(ui, command, conn.reason(now, last_ok).as_deref(), &mut send);
                 }
@@ -1090,6 +1397,12 @@ impl App {
         }
         for command in send {
             link.session.send(command);
+        }
+        if unlock.is_some() {
+            self.unlocked = unlock;
+        }
+        if let Some(link) = self.client.as_mut() {
+            link.open_hosts |= open_hosts;
         }
         if edited {
             // A draft taken back or replaced by the host's value shows at once.
@@ -1110,11 +1423,13 @@ impl App {
                 .iter()
                 .filter_map(|c| {
                     let settled = c.outcome != Outcome::Unknown;
-                    if c.outcome == Outcome::Sending || link.told.get(&c.request_id) == Some(&settled) {
+                    // How an accepted job ended is told as well as that it was accepted.
+                    let told = format!("{}{}", c.request_id, if c.ended.is_some() { " ended" } else { "" });
+                    if c.outcome == Outcome::Sending || link.told.get(&told) == Some(&settled) {
                         return None;
                     }
-                    let (text, tone) = outcome_words(&c.outcome);
-                    Some((c.request_id.clone(), settled, format!("{}: {text}", c.label), tone))
+                    let (text, tone) = outcome_words(c);
+                    Some((told, settled, format!("{}: {text}", c.label), tone))
                 })
                 .collect()
         };
@@ -1134,6 +1449,7 @@ impl App {
         let fetched = lock(&link.session.view).reads.get(&plan.key).cloned();
         let mut close = false;
         let mut execute = None;
+        let mut ask_again = None;
         let label = plan.label.clone();
         let shown = modal(ctx, "host-plan", |ui| {
             ui.set_width((ctx.content_rect().width() - 72.0).clamp(280.0, 520.0));
@@ -1170,13 +1486,35 @@ impl App {
                             .max_height((ctx.content_rect().height() - 290.0).max(100.0))
                             .show(ui, |ui| {
                                 for line in &lines {
-                                    ui.label(line);
+                                    ui.label(both_ways(ui, RichText::new(line)));
                                 }
+                                let mut folded = plan
+                                    .review()
+                                    .map_or_else(Vec::new, |review| review.details(&plan.profile, &plan.act.preview_body()));
                                 for warning in plan_doc["warnings"].as_array().map(Vec::as_slice).unwrap_or_default() {
                                     let text = warning.as_str().or_else(|| warning["message"].as_str()).unwrap_or_default();
-                                    ui.label(RichText::new(text).color(WARN));
+                                    if plan.review().is_some() && survivor::Review::told(text) {
+                                        folded.push(text.to_owned());
+                                    } else {
+                                        ui.label(RichText::new(text).color(WARN));
+                                    }
+                                }
+                                if !folded.is_empty() {
+                                    egui::CollapsingHeader::new("Details").id_salt(&plan.key).show(ui, |ui| {
+                                        for line in &folded {
+                                            ui.label(RichText::new(line).size(scale::SMALL).color(MUTED));
+                                        }
+                                    });
                                 }
                             });
+                        if let (Act::UpdateAll { cluster, .. }, Some(mut on)) = (&plan.act, plan_doc["targets"]["oneFirst"].as_bool()) {
+                            if super::dialogs::one_first_tick(ui, &mut on) {
+                                ask_again = Some(Act::UpdateAll {
+                                    cluster: cluster.clone(),
+                                    at_once: !on,
+                                });
+                            }
+                        }
                         ui.label(RichText::new(format!("Jobs {host} accepts carry on there whatever this window does.")).color(MUTED));
                         if let Some(id) = plan_doc["id"].as_str() {
                             let verb = format!("{} on {host}", plan.act_verb());
@@ -1202,7 +1540,7 @@ impl App {
                     || link.refusal("jobs").is_some()
                 {
                     self.engine
-                        .toast_error("Recovery unavailable. Check the original job and host access before retrying.");
+                        .toast_error("The player was not restored. The host can't do it now, or an earlier restore is still going on. Check the server before trying again.");
                     return;
                 }
                 link.recovery = Some(survivor::Watch::new(review.clone(), plan_id.clone(), plan.profile.clone()));
@@ -1214,9 +1552,13 @@ impl App {
                 path: plan.execute,
                 body: json!({"planId": plan_id}),
             }));
-        } else if close || shown.should_close() {
+        } else if ask_again.is_some() || close || shown.should_close() {
             if let Some(plan) = link.plan.take() {
                 lock(&link.session.view).reads.remove(&plan.key);
+            }
+            // The host's plan holds the choice, so another one is a new plan.
+            if let Some(act) = ask_again {
+                self.client_act(None, act);
             }
         }
     }
@@ -1298,6 +1640,16 @@ impl PendingPlan {
     }
 }
 
+/// What a host said, ended so that another sentence can follow it. Most of its answers have no full stop.
+fn sentence(why: &str) -> String {
+    let why = why.trim_end();
+    if why.ends_with(['.', '!', '?']) {
+        why.to_owned()
+    } else {
+        format!("{why}.")
+    }
+}
+
 /// `deleteFiles` as "Delete files".
 fn camel_words(key: &str) -> String {
     let mut text = String::new();
@@ -1308,6 +1660,11 @@ fn camel_words(key: &str) -> String {
         text.push(c.to_ascii_lowercase());
     }
     super::hosts::words(&text)
+}
+
+/// A time the host sent, as this PC writes its own.
+pub(super) fn local_time(value: &Value) -> Option<String> {
+    player_ops::parse_utc_to_local(value).map(|at| when_text(Some(at)))
 }
 
 /// What a host's preview says it would act on, one line each: the servers it names with their players, and
@@ -1338,7 +1695,7 @@ pub(super) fn plan_lines(targets: &Value) -> Vec<String> {
                 .filter_map(|(key, value)| {
                     let shown = match value {
                         Value::Array(items) => plural(items.len(), "item"),
-                        Value::String(text) => text.clone(),
+                        Value::String(text) => local_time(value).unwrap_or_else(|| text.clone()),
                         Value::Number(n) => n.to_string(),
                         Value::Bool(b) => {
                             if *b {
@@ -1357,39 +1714,59 @@ pub(super) fn plan_lines(targets: &Value) -> Vec<String> {
     }
 }
 
-/// Keep Check outcome reachable even after newer commands push it out of the recent list.
+/// Keep Check outcome reachable even after newer commands push it out of the recent list. The host's own page, with
+/// no `profile`, also has the removals, whose servers have no page any more.
 fn visible_outcomes<'a>(
     view: &'a remote_host::View,
     profile: &'a str,
     recent: usize,
 ) -> impl Iterator<Item = &'a remote_host::CommandRecord> {
+    let mut worked = Vec::new();
     view.commands
         .iter()
         .rev()
-        .filter(move |c| c.profile == profile)
+        .filter(move |c| c.profile == profile || (profile.is_empty() && c.operation() == "profileRemove"))
         .enumerate()
-        .filter_map(move |(i, c)| (i < recent || matches!(c.outcome, Outcome::Sending | Outcome::Unknown)).then_some(c))
+        .filter_map(move |(i, c)| {
+            let open = c.followed_job().is_some() || matches!(c.outcome, Outcome::Sending | Outcome::Unknown);
+            // One that went well was told as it did, and the page shows its effect. What failed stays to be read, until the
+            // same thing worked.
+            let failed = matches!(c.ended, Some(Err(_))) || matches!(c.outcome, Outcome::Failed(_));
+            let same = (c.operation(), c.profile.as_str());
+            if c.ended == Some(Ok(())) {
+                worked.push(same);
+            }
+            (open || (i < recent && failed && !worked.contains(&same))).then_some(c)
+        })
 }
 
-fn outcome_words(outcome: &Outcome) -> (String, crate::notices::Tone) {
+fn outcome_words(command: &remote_host::CommandRecord) -> (String, crate::notices::Tone) {
     use crate::notices::Tone;
-    match outcome {
+    match &command.ended {
+        Some(Ok(())) => return ("Done.".into(), Tone::Good),
+        Some(Err(why)) => return (why.clone(), Tone::Bad),
+        None => {}
+    }
+    match &command.outcome {
         Outcome::Sending => ("Sending".into(), Tone::Info),
-        Outcome::Accepted { job } => (
-            format!(
-                "Accepted by the host{}. It carries on there.",
-                job.as_ref().map(|j| format!(" as job {j}")).unwrap_or_default()
-            ),
-            Tone::Good,
-        ),
+        Outcome::Accepted { .. } if command.followed_job().is_some() => ("Working on it. How it ended will show here.".into(), Tone::Good),
+        Outcome::Accepted { .. } => ("Accepted by the host.".into(), Tone::Good),
         Outcome::Failed(why) => (format!("Not done: {why}"), Tone::Bad),
-        Outcome::Unknown => ("Outcome unknown. It was not sent again.".into(), Tone::Bad),
+        // An older host answers only when the wipe is over, which can be long after this PC stopped waiting.
+        Outcome::Unknown if command.operation() == "wipe" => (
+            "The host didn't answer. The wipe may still be going on, so look at the server before trying again.".into(),
+            Tone::Bad,
+        ),
+        Outcome::Unknown => (
+            "The host didn't answer, so it isn't known whether this was done. It was not sent again.".into(),
+            Tone::Bad,
+        ),
     }
 }
 
 fn outcome_line(ui: &mut Ui, command: &remote_host::CommandRecord, reason: Option<&str>, send: &mut Vec<Command>) {
     ui.horizontal_wrapped(|ui| {
-        let (text, tone) = outcome_words(&command.outcome);
+        let (text, tone) = outcome_words(command);
         let colour = match tone {
             crate::notices::Tone::Good => GOOD,
             crate::notices::Tone::Bad => BAD,
@@ -1399,7 +1776,7 @@ fn outcome_line(ui: &mut Ui, command: &remote_host::CommandRecord, reason: Optio
         ui.label(RichText::new(text).color(colour));
         if command.outcome == Outcome::Unknown && !command.request_id.is_empty() {
             let pressed = explained(ui.add_enabled(reason.is_none(), styled("Check outcome", Look::Plain)), reason)
-                .on_hover_text("Resends the same request ID. If the host missed the first request, it can carry out the action now.")
+                .on_hover_text("Asks the host whether this was done. If the host never got it, it does it now.")
                 .clicked();
             if pressed {
                 send.push(Command::CheckOutcome(command.request_id.clone()));
@@ -1432,6 +1809,7 @@ fn drafts_card(
         .filter(|d| d.profile_id == id && d.conflict.is_some())
         .cloned()
         .collect();
+    let refused: Vec<String> = view.refused_drafts(id).map(|d| super::hosts::words(&d.field)).collect();
     let save = view.saves.get(id).cloned();
     if drafts == 0 && !matches!(save, Some(SaveState::Saving | SaveState::NotSaved(_))) {
         if save == Some(SaveState::Saved) {
@@ -1492,29 +1870,47 @@ fn drafts_card(
                 }
             });
         }
+        if !refused.is_empty() {
+            let left_out = format!("{} can't be saved from here. Do this on {host} itself.", refused.join(", "));
+            ui.label(RichText::new(left_out).color(WARN));
+        }
         ui.horizontal(|ui| {
             let settings_count = drafts - files.len();
             let why = reason.map(str::to_owned).or_else(|| {
-                if id == remote_host::APP_SETTINGS {
-                    if !view.has_operation("appSettingsEdit") {
-                        return Some("Not supported by this host: it doesn't take app settings edits.".into());
-                    }
+                let operation = if id == remote_host::APP_SETTINGS {
+                    Some("appSettingsEdit")
                 } else {
-                    if settings_count > 0 && !view.has_operation("profileEdit") {
-                        return Some("Not supported by this host: it doesn't take settings edits.".into());
-                    }
-                    if !files.is_empty() && !view.has_operation("iniEdit") {
-                        return Some("Not supported by this host: it doesn't take INI file edits.".into());
-                    }
+                    (settings_count > 0).then_some("profileEdit")
+                };
+                let operations = operation.into_iter().chain((!files.is_empty()).then_some("iniEdit"));
+                if let Some(why) = operations.into_iter().find_map(|operation| view.operation_refusal(operation, host)) {
+                    return Some(why);
                 }
-                if !conflicts.is_empty() {
+                // The other settings still save on a server that only keeps its files to itself.
+                if let Some(why) = view.access_refusal("iniEdit", id).filter(|_| settings_count == 0 && drafts > 0) {
+                    return Some(why.into());
+                }
+                if drafts > 0 && refused.len() == drafts {
+                    return Some(format!("Do this on {host} itself."));
+                }
+                if save == Some(SaveState::Saving) {
+                    Some(format!("Already saving to {host}."))
+                } else if !conflicts.is_empty() {
                     Some("Choose Keep mine or Use theirs for each marked setting first.".into())
                 } else {
                     (drafts == 0).then(|| "Nothing has changed.".into())
                 }
             });
-            let label = format!("Save to {host}");
+            let locked = matches!(&save, Some(SaveState::NotSaved(why)) if why == remote_host::LOCKED_THERE);
+            let label = if locked {
+                "Unlock and save".to_owned()
+            } else {
+                format!("Save to {host}")
+            };
             if explained(ui.add_enabled(why.is_none(), styled(&label, Look::Primary)), why.as_deref()).clicked() {
+                if locked {
+                    view.unlocked = Some(id.to_owned());
+                }
                 send.push(view.save_command(id, None));
             }
             if ui.add_enabled(drafts > 0, styled("Discard changes", Look::Plain)).clicked() {
@@ -1583,9 +1979,11 @@ impl App {
             }
             Dialog::Stop(plan) if plan.edit_only => (
                 format!("Stop options on {host}"),
-                vec![format!(
-                    "Open App settings, choose General and find Stopping servers. Change the countdown settings there, then save them to {host}."
-                )],
+                vec![if self.client_app_settings_refused().is_some() {
+                    format!("On {host}, open App settings, choose General and find Stopping servers under Advanced. The countdown settings are changed there.")
+                } else {
+                    format!("Open App settings, choose General and find Stopping servers under Advanced. Change the countdown settings there, then save them to {host}.")
+                }],
                 None,
                 None,
             ),
@@ -1614,7 +2012,7 @@ impl App {
             ),
             Dialog::Wipe(index) => (
                 format!("Wipe {} on {host}?", name(self, *index)),
-                Vec::new(),
+                vec!["A full backup is made first, then the world and all player data are deleted. You can bring it back from the Backups page. If the backup fails, nothing is deleted.".into()],
                 Some(Act::Wipe),
                 Some(*index),
             ),
@@ -1658,7 +2056,10 @@ impl App {
                 (
                     format!("Update {what} on {host}?"),
                     Vec::new(),
-                    Some(Act::UpdateAll { cluster: cluster.clone() }),
+                    Some(Act::UpdateAll {
+                        cluster: cluster.clone(),
+                        at_once: false,
+                    }),
                     None,
                 )
             }
@@ -1681,9 +2082,7 @@ impl App {
             }
             _ => (
                 "Unavailable on this host".into(),
-                vec![format!(
-                    "Not supported by this host from this window. Use {host}'s own window or ark-server-hubctl for this."
-                )],
+                vec![format!("Do this on {host} itself.")],
                 None,
                 None,
             ),
@@ -1697,6 +2096,11 @@ impl App {
                 }
             }
         }
+        // Said in the question, and not only once it has been answered.
+        let refusal = act.as_ref().zip(self.client.as_ref()).and_then(|(act, link)| {
+            let id = link.question_about.as_deref().unwrap_or_default();
+            link.refusal_for(act.operation(), id)
+        });
         let mut minutes = self.client_minutes;
         let shows_minutes = matches!(
             act,
@@ -1719,6 +2123,10 @@ impl App {
                     ui.label("Minutes of warning for the players");
                     number(ui, amount(&mut minutes).range(0..=120));
                 });
+            }
+            if let Some(why) = &refusal {
+                ui.label(RichText::new(why).color(WARN));
+                return (ui.add(styled("Close", Look::Plain)).clicked() || close).then_some(false);
             }
             match &act {
                 Some(act) => {

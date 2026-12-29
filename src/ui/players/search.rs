@@ -9,8 +9,8 @@ use crate::config::{HistoryEntry, Server};
 use crate::engine::{Live, State};
 use crate::logwatch::Player;
 use crate::ui::theme::{
-    banner, busy_line, card, card_title, chip, entry_row, map_name, moment_text, pill, plural, scale, search_field, when_text, GOOD, LINK,
-    MUTED, TEXT, WARN,
+    banner, both_ways, busy_line, card, card_title, entry_row, map_name, moment_text, pill, plural, scale, search_field, spoken, styled,
+    when_text, Look, GOOD, LINK, MUTED, TEXT, WARN,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDateTime};
 use eframe::egui::{self, RichText, Ui};
@@ -679,7 +679,7 @@ impl StatusFilter {
             Self::All => "Any status",
             Self::Online => "Online",
             Self::OfflineConfirmed => "Offline",
-            Self::UnknownOffline => "Status unconfirmed",
+            Self::UnknownOffline => "May be online",
         }
     }
 }
@@ -856,6 +856,8 @@ pub(super) struct GlobalSearchContext<'a> {
     pub(super) can_find_in_backups: bool,
     pub(super) backups_why: Option<&'a str>,
     pub(super) show_refresh: bool,
+    /// The host can't be asked right now, so what was last found is drawn as it is.
+    pub(super) offline: bool,
 }
 
 impl Default for GlobalSearchContext<'_> {
@@ -869,6 +871,7 @@ impl Default for GlobalSearchContext<'_> {
             can_find_in_backups: true,
             backups_why: None,
             show_refresh: false,
+            offline: false,
         }
     }
 }
@@ -884,6 +887,10 @@ pub(super) enum GlobalSearchAction {
         endpoint: String,
         id: String,
     },
+    /// Look for the typed words in the backups of the server whose page is open.
+    SearchBackups {
+        term: String,
+    },
     InvestigateSurvivor {
         eos_id: String,
         names: Vec<String>,
@@ -892,7 +899,7 @@ pub(super) enum GlobalSearchAction {
     },
 }
 
-/// In-memory UI state for the O6 "All servers" tab. Never persisted.
+/// What Find a player holds. Never saved.
 #[derive(Default)]
 pub(super) struct GlobalSearchState {
     pub(super) index: GlobalPlayerIndex,
@@ -908,6 +915,10 @@ pub(super) struct GlobalSearchState {
     pub(super) hits: Vec<SearchHit>,
     pub(super) page: usize,
     pub(super) selected: Option<PlayerKey>,
+    /// Puts the cursor in the search box the next time it is drawn.
+    pub(super) focus: bool,
+    /// The ID of the player whose check was just left. Their button takes the focus, or else the search box.
+    pub(super) came_from: Option<String>,
 }
 
 /// Exact totals and page window for the current O6 query.
@@ -934,6 +945,7 @@ impl GlobalSearchState {
         self.hits.clear();
         self.page = 0;
         self.selected = None;
+        self.came_from = None;
     }
 
     /// Synchronizes the index, clears filters that point to removed/revoked profiles, and refreshes cached hits.
@@ -990,6 +1002,14 @@ impl GlobalSearchState {
         }
     }
 
+    /// Their button is gone, so whoever came back goes on in the search box.
+    fn focus_box_for(&mut self, ui: &Ui, left: Option<String>) {
+        if left.is_some() {
+            self.focus = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn commit_now(&mut self) {
         self.debounce_since = None;
         if self.criteria.term != self.draft_term {
@@ -1035,12 +1055,12 @@ impl GlobalSearchState {
         }
     }
 
-    /// Draws the O6 "All servers" tab with default local context.
+    /// Draws Find a player for this PC.
     pub(super) fn show(&mut self, ui: &mut Ui, snapshots: &[ProfileSnapshot], now: DateTime<Local>) -> Option<GlobalSearchAction> {
         self.show_with_context(ui, snapshots, now, &GlobalSearchContext::default())
     }
 
-    /// Draws the O6 "All servers" tab for local or connected-host profiles and returns any requested action.
+    /// Draws Find a player for this PC or a connected host and returns any requested action.
     pub(super) fn show_with_context(
         &mut self,
         ui: &mut Ui,
@@ -1048,10 +1068,12 @@ impl GlobalSearchState {
         now: DateTime<Local>,
         ctx: &GlobalSearchContext<'_>,
     ) -> Option<GlobalSearchAction> {
-        self.settle_debounce(ui.ctx());
-        self.sync_and_query(snapshots, now.naive_local());
+        if !ctx.offline {
+            self.settle_debounce(ui.ctx());
+            self.sync_and_query(snapshots, now.naive_local());
+        }
 
-        if snapshots.is_empty() {
+        if snapshots.is_empty() && !ctx.offline {
             card(ui, |ui| {
                 if let Some(host) = ctx.remote_host {
                     card_title(ui, &format!("No servers on {host}"));
@@ -1066,8 +1088,11 @@ impl GlobalSearchState {
 
         let mut action = None;
 
+        // Until the first answers are in, a server that has not answered yet is not one that didn't answer.
+        let first_read = ctx.loading_count > 0 && self.index.records.is_empty();
+
         // Partial history coverage notice when connected host histories are incomplete or failed.
-        if !ctx.history_incomplete.is_empty() {
+        if !first_read && !ctx.history_incomplete.is_empty() {
             let names: Vec<String> = ctx
                 .history_incomplete
                 .iter()
@@ -1080,37 +1105,30 @@ impl GlobalSearchState {
                 ui,
                 WARN,
                 &format!(
-                    "Player history coverage is partial: {}{suffix}. Missing servers may still have player sightings.",
+                    "The player history of some servers couldn't be read: {}{suffix}. Players seen only there are missing here.",
                     names.join(", ")
                 ),
                 None,
             );
         }
 
-        // Coverage banner when any running/starting server has incomplete live readings.
-        if !self.index.coverage.incomplete_servers.is_empty() {
-            let names: Vec<String> = self
-                .index
-                .coverage
-                .incomplete_servers
-                .iter()
-                .take(3)
-                .map(|(name, why)| format!("{name} ({why})"))
-                .collect();
-            let more = self.index.coverage.incomplete_servers.len().saturating_sub(names.len());
+        if !first_read && !self.index.coverage.incomplete_servers.is_empty() {
+            let servers = &self.index.coverage.incomplete_servers;
+            let names: Vec<&str> = servers.iter().take(3).map(|(name, _)| name.as_str()).collect();
+            let more = servers.len().saturating_sub(names.len());
             let suffix = if more > 0 { format!(" and {more} more") } else { String::new() };
             banner(
                 ui,
                 WARN,
                 &format!(
-                    "Online status coverage is partial: {}{suffix}. Players not listed online cannot be confirmed offline.",
+                    "Some servers didn't answer: {}{suffix}. Players there may be online.",
                     names.join(", ")
                 ),
                 None,
             );
         }
 
-        if !self.index.coverage.unknown_cluster_servers.is_empty() {
+        if !first_read && !self.index.coverage.unknown_cluster_servers.is_empty() {
             let names: Vec<&str> = self
                 .index
                 .coverage
@@ -1125,7 +1143,7 @@ impl GlobalSearchState {
                 ui,
                 WARN,
                 &format!(
-                    "Cluster membership is unconfirmed for {}{suffix}. Cluster filters may omit those servers.",
+                    "The cluster of {}{suffix} isn't known. A cluster filter can leave out players seen there.",
                     names.join(", ")
                 ),
                 None,
@@ -1136,9 +1154,12 @@ impl GlobalSearchState {
             ui.horizontal_wrapped(|ui| {
                 let input = ui.add(
                     search_field(&mut self.draft_term)
-                        .hint_text("Account, survivor or EOS ID")
+                        .hint_text("Name or player ID")
                         .desired_width(285.0),
                 );
+                if std::mem::take(&mut self.focus) {
+                    input.request_focus();
+                }
                 if input.changed() {
                     self.debounce_since = Some(Instant::now());
                     ui.ctx().request_repaint_after(DEBOUNCE);
@@ -1154,46 +1175,53 @@ impl GlobalSearchState {
                     action = Some(GlobalSearchAction::Refresh);
                 }
 
-                // Cluster filter
-                let mut cluster_changed = false;
-                egui::ComboBox::from_id_salt("global-players-cluster")
-                    .truncate()
-                    .selected_text(self.criteria.cluster.label())
-                    .show_ui(ui, |ui| {
-                        cluster_changed |= ui
-                            .selectable_value(&mut self.criteria.cluster, ClusterFilter::All, "All clusters")
-                            .changed();
-                        if self.index.coverage.has_unclustered {
+                // A filter with one choice says nothing.
+                let coverage = &self.index.coverage;
+                let groups = coverage.clusters.len()
+                    + usize::from(coverage.has_unclustered)
+                    + usize::from(!coverage.unknown_cluster_servers.is_empty());
+                if groups > 1 || self.criteria.cluster != ClusterFilter::All {
+                    let mut cluster_changed = false;
+                    egui::ComboBox::from_id_salt("global-players-cluster")
+                        .truncate()
+                        .selected_text(self.criteria.cluster.label())
+                        .show_ui(ui, |ui| {
                             cluster_changed |= ui
-                                .selectable_value(&mut self.criteria.cluster, ClusterFilter::Unclustered, "No cluster")
+                                .selectable_value(&mut self.criteria.cluster, ClusterFilter::All, "All clusters")
                                 .changed();
-                        }
-                        for cluster in &self.index.coverage.clusters {
-                            cluster_changed |= ui
-                                .selectable_value(&mut self.criteria.cluster, ClusterFilter::Cluster(cluster.clone()), cluster)
-                                .changed();
-                        }
-                    });
-                if cluster_changed {
-                    self.bump_query();
+                            if self.index.coverage.has_unclustered {
+                                cluster_changed |= ui
+                                    .selectable_value(&mut self.criteria.cluster, ClusterFilter::Unclustered, "No cluster")
+                                    .changed();
+                            }
+                            for cluster in &self.index.coverage.clusters {
+                                cluster_changed |= ui
+                                    .selectable_value(&mut self.criteria.cluster, ClusterFilter::Cluster(cluster.clone()), cluster)
+                                    .changed();
+                            }
+                        });
+                    if cluster_changed {
+                        self.bump_query();
+                    }
                 }
 
-                // Map filter
-                let mut map_changed = false;
-                let map_label = self.criteria.map.as_deref().map_or_else(|| "All maps".to_string(), map_name);
-                egui::ComboBox::from_id_salt("global-players-map")
-                    .truncate()
-                    .selected_text(map_label)
-                    .show_ui(ui, |ui| {
-                        map_changed |= ui.selectable_value(&mut self.criteria.map, None, "All maps").changed();
-                        for map in &self.index.coverage.maps {
-                            map_changed |= ui
-                                .selectable_value(&mut self.criteria.map, Some(map.clone()), map_name(map))
-                                .changed();
-                        }
-                    });
-                if map_changed {
-                    self.bump_query();
+                if self.index.coverage.maps.len() > 1 || self.criteria.map.is_some() {
+                    let mut map_changed = false;
+                    let map_label = self.criteria.map.as_deref().map_or_else(|| "All maps".to_string(), map_name);
+                    egui::ComboBox::from_id_salt("global-players-map")
+                        .truncate()
+                        .selected_text(map_label)
+                        .show_ui(ui, |ui| {
+                            map_changed |= ui.selectable_value(&mut self.criteria.map, None, "All maps").changed();
+                            for map in &self.index.coverage.maps {
+                                map_changed |= ui
+                                    .selectable_value(&mut self.criteria.map, Some(map.clone()), map_name(map))
+                                    .changed();
+                            }
+                        });
+                    if map_changed {
+                        self.bump_query();
+                    }
                 }
 
                 // Status filter
@@ -1234,8 +1262,12 @@ impl GlobalSearchState {
             });
 
             // Re-evaluate immediately if any filter changed during this frame.
-            self.ensure_hits(now.naive_local());
+            if !ctx.offline {
+                self.ensure_hits(now.naive_local());
+            }
         });
+        // What is left of it after the lists says that their button is not there.
+        let mut back_to = self.came_from.take();
         let summary = self.summary();
         ui.horizontal_wrapped(|ui| {
             let total = summary.total_indexed;
@@ -1252,7 +1284,7 @@ impl GlobalSearchState {
             card_title(ui, &count_text);
             ui.label(
                 RichText::new(format!(
-                    "{} live, {} stopped",
+                    "{} running, {} stopped",
                     self.index.coverage.live_servers, self.index.coverage.stopped_servers
                 ))
                 .size(scale::SMALL)
@@ -1260,16 +1292,7 @@ impl GlobalSearchState {
             );
             if let Some(at) = self.index.coverage.observed_at {
                 ui.label(
-                    RichText::new(format!("Observed {}", when_text(Some(at))))
-                        .size(scale::SMALL)
-                        .color(MUTED),
-                );
-            }
-            if ctx.loading_count > 0 {
-                let host_label = ctx.remote_host.unwrap_or("the host");
-                busy_line(
-                    ui,
-                    RichText::new(format!("Reading {} from {host_label}...", plural(ctx.loading_count, "server")))
+                    RichText::new(format!("As of {}", when_text(Some(at))))
                         .size(scale::SMALL)
                         .color(MUTED),
                 );
@@ -1278,35 +1301,29 @@ impl GlobalSearchState {
                 ui.label(RichText::new("Updating results...").size(scale::SMALL).color(MUTED));
             }
         });
-
-        if self.index.records.is_empty() {
-            card(ui, |ui| {
-                if let Some(host) = ctx.remote_host {
-                    if ctx.loading_count > 0 {
-                        busy_line(ui, RichText::new(format!("Reading player data from {host}...")).color(MUTED));
-                    } else {
-                        card_title(ui, &format!("No player history across servers on {host}"));
-                        ui.label(
-                            RichText::new("Once players join a server on this host, you can search them here across all visible maps.")
-                                .color(MUTED),
-                        );
-                    }
-                } else {
-                    card_title(ui, "No player history across local servers");
-                    ui.label(
-                        RichText::new("Once players join any locally managed server, you can search them here across all maps.")
-                            .color(MUTED),
-                    );
-                }
-            });
-            return action;
+        // On its own line, as the spinner and its words don't wrap. The first read is told in the card below.
+        if ctx.loading_count > 0 && !first_read {
+            let host = ctx.remote_host.unwrap_or("the host");
+            busy_line(
+                ui,
+                RichText::new(format!("Reading player data from {host}..."))
+                    .size(scale::SMALL)
+                    .color(MUTED),
+            );
         }
 
-        if self.hits.is_empty() {
-            card(ui, |ui| {
-                card_title(ui, "No matching players");
-                ui.label(RichText::new("Try another EOS ID, account name, survivor name or broaden the filters.").color(MUTED));
+        if self.index.records.is_empty() || self.hits.is_empty() {
+            card(ui, |ui| match ctx.remote_host {
+                Some(host) if first_read => {
+                    busy_line(ui, RichText::new(format!("Reading player data from {host}...")).color(MUTED));
+                }
+                _ => {
+                    if let Some(chosen) = self.nobody_found(ui, ctx, &mut back_to) {
+                        action = Some(chosen);
+                    }
+                }
             });
+            self.focus_box_for(ui, back_to);
             return action;
         }
 
@@ -1343,7 +1360,7 @@ impl GlobalSearchState {
             .show(ui, |ui| {
                 if let Some(selected_key) = self.selected.clone() {
                     if let Some(record) = self.index.get_by_key(&selected_key) {
-                        if let Some(chosen) = show_player_details(ui, record, &mut self.selected, ctx) {
+                        if let Some(chosen) = show_player_details(ui, record, &mut self.selected, ctx, &mut back_to) {
                             action = Some(chosen);
                         }
                     }
@@ -1357,10 +1374,11 @@ impl GlobalSearchState {
                         card(ui, |ui| {
                             let identity = |ui: &mut Ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(format_record_heading(record)).strong().color(TEXT).size(scale::LEAD));
+                                    let name = RichText::new(format_record_heading(record));
+                                    ui.label(both_ways(ui, name.strong().color(TEXT).size(scale::LEAD)));
                                     status_pill(ui, &record.status);
                                     if record.verified_id().is_none() {
-                                        pill(ui, "Unresolved ID", WARN);
+                                        id_not_known(ui);
                                     }
                                 });
                                 ui.label(RichText::new(&record.display_id).monospace().size(scale::SMALL).color(MUTED));
@@ -1371,14 +1389,19 @@ impl GlobalSearchState {
                             };
                             let mut actions = |ui: &mut Ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    if chip(ui, is_selected, if is_selected { "Hide details" } else { "Details" }) {
+                                    let (text, says) = if is_selected {
+                                        ("Hide details", "Hide details of")
+                                    } else {
+                                        ("Details", "Details of")
+                                    };
+                                    let button = ui.add(styled(text, Look::Plain));
+                                    if spoken(button, &format!("{says} {}", format_record_heading(record))).clicked() {
                                         self.selected = if is_selected { None } else { Some(record.key.clone()) };
                                     }
-                                    if let Some(eos_id) = record.verified_id() {
-                                        let btn = ui.add_enabled(ctx.can_investigate, egui::Button::new("Investigate survivor"));
-                                        if btn.on_disabled_hover_text(ctx.investigate_why.unwrap_or_default()).clicked() {
-                                            action = Some(investigate_action(record, eos_id));
-                                        }
+                                    if let Some(chosen) =
+                                        record.verified_id().and_then(|id| check_button(ui, record, id, ctx, &mut back_to))
+                                    {
+                                        action = Some(chosen);
                                     }
                                 });
                             };
@@ -1408,8 +1431,87 @@ impl GlobalSearchState {
                 }
             });
 
+        self.focus_box_for(ui, back_to);
         action
     }
+
+    /// Nobody to show, and what can still be tried: the check of a pasted ID, and the backups, which also hold
+    /// tribes and players no server here has seen.
+    fn nobody_found(&self, ui: &mut Ui, ctx: &GlobalSearchContext<'_>, back_to: &mut Option<String>) -> Option<GlobalSearchAction> {
+        let term = self.criteria.term.trim();
+        let (title, help) = if self.index.records.is_empty() {
+            (
+                "No players seen yet",
+                "The Hub lists players once they join a server while it runs. For someone who played before that, type a name or ID above and search this server's backups.",
+            )
+        } else if term.is_empty() {
+            ("No matching players", "Try wider filters.")
+        } else {
+            (
+                "No matching players",
+                "No server here has seen that name or ID. Try fewer letters or wider filters.",
+            )
+        };
+        card_title(ui, title);
+        ui.label(RichText::new(help).color(MUTED));
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            if valid_id(term) {
+                let check = ui.add_enabled(ctx.can_investigate, styled("Check and restore", Look::Plain));
+                take_focus(&check, &term.to_lowercase(), back_to);
+                if check.on_disabled_hover_text(ctx.investigate_why.unwrap_or_default()).clicked() {
+                    let id = term.to_lowercase();
+                    // A filter can hide someone whose names and maps are known.
+                    let known = self.index.records.iter().find(|r| r.verified_id() == Some(id.as_str()));
+                    action = Some(known.map_or_else(
+                        || GlobalSearchAction::InvestigateSurvivor {
+                            eos_id: id.clone(),
+                            names: Vec::new(),
+                            source_endpoint: None,
+                            destination_endpoint: None,
+                        },
+                        |record| investigate_action(record, &id),
+                    ));
+                }
+            }
+            let search = ui.add_enabled(ctx.can_find_in_backups, styled("Search this server's backups", Look::Plain));
+            if search.on_disabled_hover_text(ctx.backups_why.unwrap_or_default()).clicked() {
+                action = Some(GlobalSearchAction::SearchBackups { term: term.to_owned() });
+            }
+        });
+        action
+    }
+}
+
+/// The way on to one player's check, the same in the list and in the details.
+fn check_button(
+    ui: &mut Ui,
+    record: &GlobalPlayer,
+    eos_id: &str,
+    ctx: &GlobalSearchContext<'_>,
+    back_to: &mut Option<String>,
+) -> Option<GlobalSearchAction> {
+    let button = ui.add_enabled(ctx.can_investigate, styled("Check and restore", Look::Plain));
+    take_focus(&button, eos_id, back_to);
+    spoken(button, &format!("Check and restore {}", format_record_heading(record)))
+        .on_disabled_hover_text(ctx.investigate_why.unwrap_or_default())
+        .clicked()
+        .then(|| investigate_action(record, eos_id))
+}
+
+/// Gives the focus back to the button that opened the check of `back_to`.
+fn take_focus(button: &egui::Response, eos_id: &str, back_to: &mut Option<String>) {
+    if button.enabled() && back_to.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(eos_id)) {
+        *back_to = None;
+        button.request_focus();
+        button.scroll_to_me(None);
+    }
+}
+
+fn id_not_known(ui: &mut Ui) {
+    ui.scope(|ui| pill(ui, "ID not known", WARN))
+        .response
+        .on_hover_text("This name was seen without its account ID, so its files can't be matched.");
 }
 
 fn total_pages(len: usize) -> usize {
@@ -1445,9 +1547,9 @@ fn format_record_heading(record: &GlobalPlayer) -> String {
 fn status_pill(ui: &mut Ui, status: &GlobalOnlineStatus) {
     match status {
         GlobalOnlineStatus::Online { stale_only: false } => pill(ui, "Online", GOOD),
-        GlobalOnlineStatus::Online { stale_only: true } => pill(ui, "Status unconfirmed", WARN),
+        GlobalOnlineStatus::Online { stale_only: true } => pill(ui, "May be online", WARN),
         GlobalOnlineStatus::OfflineConfirmed => pill(ui, "Offline", MUTED),
-        GlobalOnlineStatus::OfflineUnconfirmed { .. } => pill(ui, "Offline unconfirmed", WARN),
+        GlobalOnlineStatus::OfflineUnconfirmed { .. } => pill(ui, "May be online", WARN),
     }
 }
 
@@ -1473,6 +1575,7 @@ fn show_player_details(
     record: &GlobalPlayer,
     selected: &mut Option<PlayerKey>,
     ctx: &GlobalSearchContext<'_>,
+    back_to: &mut Option<String>,
 ) -> Option<GlobalSearchAction> {
     let mut action = None;
     card(ui, |ui| {
@@ -1480,16 +1583,11 @@ fn show_player_details(
             card_title(ui, &record.primary_name);
             status_pill(ui, &record.status);
             if record.verified_id().is_some() {
-                pill(ui, "Verified EOS ID", LINK);
+                pill(ui, "ID known", LINK);
             } else {
-                pill(ui, "Unresolved ID (scoped to one map)", WARN);
+                id_not_known(ui);
             }
-            if let Some(eos_id) = record.verified_id() {
-                let btn = ui.add_enabled(ctx.can_investigate, egui::Button::new("Investigate survivor"));
-                if btn.on_disabled_hover_text(ctx.investigate_why.unwrap_or_default()).clicked() {
-                    action = Some(investigate_action(record, eos_id));
-                }
-            }
+            action = record.verified_id().and_then(|id| check_button(ui, record, id, ctx, back_to));
             if ui.button("Copy ID").clicked() {
                 ui.ctx().copy_text(record.display_id.clone());
             }
@@ -1500,28 +1598,22 @@ fn show_player_details(
 
         ui.label(RichText::new(format!("Account ID: {}", record.display_id)).monospace().color(MUTED));
         if !record.account_names.is_empty() {
-            ui.label(
-                RichText::new(format!("Account names: {}", record.account_names.join(", ")))
-                    .size(scale::SMALL)
-                    .color(TEXT),
-            );
+            let names = RichText::new(format!("Account names: {}", record.account_names.join(", ")));
+            ui.label(both_ways(ui, names.size(scale::SMALL).color(TEXT)));
         }
         if !record.survivor_names.is_empty() {
-            ui.label(
-                RichText::new(format!("Known survivor names: {}", record.survivor_names.join(", ")))
-                    .size(scale::SMALL)
-                    .color(TEXT),
-            );
+            let names = RichText::new(format!("Known survivor names: {}", record.survivor_names.join(", ")));
+            ui.label(both_ways(ui, names.size(scale::SMALL).color(TEXT)));
         }
         ui.label(
-            RichText::new("Session counts are recorded per map from sightings and do not establish total playtime.")
+            RichText::new("Sessions are counted for each map and don't show how long someone played.")
                 .size(scale::SMALL)
                 .color(MUTED),
         );
         if let GlobalOnlineStatus::OfflineUnconfirmed { incomplete_sources } = record.status {
             ui.label(
                 RichText::new(format!(
-                    "Online status is unconfirmed because {} have incomplete console readings.",
+                    "They may be online, as {} didn't answer.",
                     plural(incomplete_sources, "server")
                 ))
                 .size(scale::SMALL)
@@ -1545,7 +1637,7 @@ fn show_player_details(
                             pill(
                                 ui,
                                 if sighting.reading.is_incomplete() {
-                                    "Stale roster"
+                                    "Online, not confirmed"
                                 } else {
                                     "Online now"
                                 },
@@ -1584,7 +1676,8 @@ fn show_player_details(
                     if !last.trim().is_empty() {
                         details.push(format!("Last seen: {last}"));
                     }
-                    ui.label(RichText::new(details.join(", ")).size(scale::SMALL).color(MUTED));
+                    let details = RichText::new(details.join(", ")).size(scale::SMALL).color(MUTED);
+                    ui.label(both_ways(ui, details));
                 });
             });
             ui.add_space(4.0);

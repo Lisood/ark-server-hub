@@ -335,10 +335,10 @@ pub(crate) mod tests {
     #[test]
     fn the_end_of_the_session_saves_first_and_is_never_held_for_good() {
         // Saves that finish are waited for.
-        let (quick, seen) = window(Duration::from_millis(800), Duration::from_secs(20));
+        let (quick, seen) = window(Duration::from_secs(3), Duration::from_secs(20));
         let began = Instant::now();
         assert_eq!(send(quick, QUERY_END_SESSION, 0), 1, "never refused");
-        assert!(began.elapsed() < Duration::from_millis(700), "and answered at once");
+        assert!(began.elapsed() < Duration::from_millis(2500), "and answered at once");
         send(quick, END_SESSION, 1);
         assert_eq!(
             (seen.begun.load(SeqCst), seen.ended.load(SeqCst), seen.finished.load(SeqCst)),

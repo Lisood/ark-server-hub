@@ -731,9 +731,9 @@ pub fn remove_key(text: &str, section: &str, key: &str) -> (String, usize) {
 pub(crate) fn remove_matching_values(text: &str, section: &str, key: &str, matches: impl Fn(&str) -> bool) -> (String, usize) {
     let mut inside = false;
     let mut removed = 0;
-    let kept: Vec<&str> = lines_of(text)
-        .filter(|line| {
-            let tidy = line.trim();
+    let left = rows(text)
+        .filter(|row| {
+            let tidy = row.trim();
             if tidy.starts_with('[') {
                 inside = section_of(tidy).eq_ignore_ascii_case(section);
                 return true;
@@ -746,11 +746,7 @@ pub(crate) fn remove_matching_values(text: &str, section: &str, key: &str, match
             !hit
         })
         .collect();
-    if removed == 0 {
-        return (text.to_string(), 0);
-    }
-    let out = if kept.is_empty() { String::new() } else { kept.join("\n") + "\n" };
-    (keep_endings(text, out), removed)
+    (left, removed)
 }
 
 /// How many lines of `key` `[section]` holds, the number `remove_key` would take out, counted
@@ -1299,6 +1295,9 @@ mod tests {
         let (out, gone) = remove_key(text, "a", "rate");
         assert_eq!((out.as_str(), gone), ("[A]\nRateExtra=5\n;Rate=9\n[B]\nRate=3\n", 2));
         assert_eq!(remove_key(text, "A", "Missing"), (text.to_string(), 0));
+        let mixed = "[A]\r\nFirst=1\n; note\r\nRate=2\r\nOther=3\rLast=4";
+        assert_eq!(remove_key(mixed, "A", "Rate"), (mixed.replace("Rate=2\r\n", ""), 1));
+        assert_eq!(remove_key(mixed, "A", "Last").0, mixed.replace("Last=4", ""));
         assert_eq!(
             remove_key("[A]\r\nRate=1\r\nOther=2\r\n", "A", "Rate"),
             ("[A]\r\nOther=2\r\n".to_string(), 1),

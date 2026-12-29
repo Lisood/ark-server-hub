@@ -63,6 +63,29 @@ def check_links(notes, document, tag, previous):
                 raise SystemExit(f"Missing release document heading: {link}")
 
 
+HEADINGS = ["Before you update", "New", "Changed", "Fixed", "Known limits"]
+PADDING = re.compile(r"\b(seamless\w*|robust|leverag\w+|streamlin\w+|enhanc\w+|comprehensive|powerful|effortless\w*|"
+                     r"intuitive\w*|delv\w+|crucial|pivotal|elevat\w+|empower\w*|game.changing|cutting.edge)\b", re.I)
+
+
+def check_style(notes):
+    """The parts of "Write for the server owner" in packaging/RELEASING.md that a script can measure."""
+    problems = []
+    headings = re.findall(r"^#+ +(.+)$", notes, re.M)
+    if headings != [name for name in HEADINGS if name in headings]:
+        problems.append(f"Use only these headings, in this order: {', '.join(HEADINGS)}")
+    for line in filter(None, notes.splitlines()):
+        text = re.sub(r"\]\([^)]*\)", "]", line)
+        if len(text) > 300:
+            problems.append(f"Shorten or split this, it has {len(text)} characters and 300 is the most: {text[:80]}")
+        if "\u2014" in text:
+            problems.append(f"Use a comma or a full stop instead of an em dash: {text[:80]}")
+        if word := PADDING.search(text):
+            problems.append(f"Say what it does instead of '{word[0]}': {text[:80]}")
+    if problems:
+        raise SystemExit("\n".join(problems))
+
+
 def render(readme, changelog, version):
     sections = re.split(r"^## (.+)$", changelog, flags=re.MULTILINE)
     tag = "v" + version
@@ -107,5 +130,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="refresh the marked section of README.md")
     args = parser.parse_args()
-    check(lambda name: (ROOT / name).read_bytes(), write=args.write)
+    check_style(check(lambda name: (ROOT / name).read_bytes(), write=args.write))
     print("README and release notes match Cargo.toml.")

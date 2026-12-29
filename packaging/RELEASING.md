@@ -21,7 +21,7 @@ The two public keys live in `packaging/release-keys`. The signer reads the encry
 ## Update the documentation
 
 1. Add a section at the top of [CHANGELOG.md](../CHANGELOG.md) headed `## vVERSION`, using the exact package version from Cargo.toml. Describe the visible change, who needs it and any upgrade steps. Use absolute links in release notes so they work on the GitHub release page.
-2. Check the [full feature list](../README.md#full-feature-list) against the build. Add new features, remove retired ones and note any platform limits. Review the [screenshots](../README.md#explore-the-desktop) and replace changed screens with sample data. Check the operator guide, permissions, network connections and in-app help for changes to defaults or behaviour.
+2. Check the [full feature list](../README.md#full-feature-list) against the build. Add new features, remove retired ones and note any platform limits. Review the [screenshots](../README.md#explore-the-desktop) and replace changed screens with sample data: run the test `readme_screens_show_sample_data` with `HUB_PICTURES` set to an empty folder and copy the four pictures to `assets/screenshots`. Check the operator guide, permissions, network connections and in-app help for changes to defaults or behaviour.
 3. Run `python -I tools/release_docs.py --write` and review the diff. Commit the notes, README and any updated guides or screenshots together. Run `python -I tools/release_docs.py` to check them.
 
 The README shows the first entry. The publisher takes the same text from the signed source archive for the GitHub draft. If a change is needed, update the source and rebuild before signing.
@@ -37,11 +37,28 @@ The release owner keeps one working table outside the public package. Start it w
 1. Start with the plan, outstanding review decisions and changes since the previous **public** tag. In the public checkout, run `git diff --stat <previous-tag> <candidate-sha>` and `git diff --name-status <previous-tag> <candidate-sha>`. Check newly added files, settings catalogues, platform flags, defaults, UI labels, API routes, installers and recovery behaviour. A single import can contain several features. Repeat the comparison for any commits after the first candidate.
 2. Give every planned item and every extra user-facing change a row. Mark it **shipped**, **limited**, **deferred** or **removed**. Record verification separately as source review, automated test, live test or unverified. A successful archive check only establishes what the verifier measured. Record a game load separately. Escalate any unmet release gate for an explicit decision.
 3. Trace each action from its visible control to the handler in the candidate. Check the local desktop, connected desktop, browser and host API separately. Record operating system, supported package, required role, default, opt-in behaviour and older-host limits. Confirm disabled features have a clear boundary in the notes. Check the actual downloadable packages before promising platform support.
-4. Match each shipped or limited row to a specific bullet. Record a reason for omissions such as internal refactoring. Put deferred work in the follow-up list with a next test or decision. A second reviewer should be able to find each advertised action in the candidate and each new user-facing action in the notes.
+4. Match each shipped or limited row to a bullet. Small related changes can share one, and details belong in GUIDE.md. Record a reason for omissions such as internal refactoring. Put deferred work in the follow-up list with a next test or decision. A second reviewer should be able to find each advertised action in the candidate and each new user-facing action in the notes.
 
 ### Write for the server owner
 
-Lead with platform, who should update and any action needed before restarting. Group changes by task and distinguish additions, changed defaults, fixes and removals. For each bullet name the control, what it does, and the most important limit or risk. For example, “In Players → Find survivor, enter an EOS ID to compare transfer clues and backup candidates. The search is read-only. Restore separately after reviewing the map and archive.”
+The reader runs a server at home and wants to know three things: do I need to do anything first, what is new, and is my problem fixed. Every release uses the same layout:
+
+1. The platform line, then two or three sentences on what this release is about.
+2. `### Before you update`: only what the owner must do or will be surprised by.
+3. `### New`, `### Changed` and `### Fixed`, most useful first. Leave out a heading with nothing under it.
+4. `### Known limits`: what doesn't work or wasn't tried for real, said plainly.
+5. One line of links.
+
+Write each bullet like this:
+
+- One change per bullet, in one or two short sentences. Use a third only for a warning. If it needs more, explain it in GUIDE.md.
+- Start with what the owner sees or can do. A fix names the problem they had, such as “A wipe started from a connected PC no longer reports a failure while it is still running.”
+- Use the words on the screen, and bold only the names of buttons, switches and pages.
+- Give numbers and names. Leave out praise, sales talk, and how it works inside.
+- Keep any risk to worlds, backups or settings, even when shortening.
+- Read it aloud. If you wouldn't say it to a friend who runs a server, rewrite it. Watch for the habits of generated text: everything in threes, “not just X but Y”, stock words such as “seamless” or “robust”, and sentences that only repeat the heading.
+
+`python -I tools/release_docs.py` refuses other headings, lines over 300 characters, em dashes and the worst stock words. CI runs it too. It can't tell whether the text is clear or true, so someone who didn't write the notes reads them as an owner would before the release.
 
 Use [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) for the human-facing summary. Use [GitHub’s generated notes](https://docs.github.com/en/repositories/releasing-projects-on-github/automatically-generated-release-notes) to cross-check merged pull requests and contributors. Link the full tag comparison at the end. Keep internal plans, test paths, credentials and unpublished work out of the public text.
 

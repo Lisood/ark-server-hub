@@ -844,7 +844,7 @@ test('reg_web02_timeout_does_not_resend_a_command_with_an_unknown_outcome', asyn
   await waiting;
   await pause();
   assert.equal(button.getAttribute('aria-disabled'), 'false');
-  assert.match(page.card('north').textContent, /North — Start: .*outcome is unknown/);
+  assert.match(page.card('north').textContent, /North, Start: .*outcome is unknown/);
   assert.equal(page.calls.filter(call => call.options.method === 'POST').length, 1);
   assert.deepEqual(page.delays(), [5000]);
   page.done();
@@ -891,17 +891,17 @@ test('reg_n16_concurrent_results_keep_each_failure_until_dismissed', async () =>
   await second;
   north.resolve(response({ status: 'started' }, 202));
   await first;
-  assert.match(page.card('north').textContent, /North — Start: started/);
-  assert.match(page.card('south').textContent, /South — Start: Insufficient free space/);
+  assert.match(page.card('north').textContent, /North, Start: started/);
+  assert.match(page.card('south').textContent, /South, Start: Insufficient free space/);
   assert.doesNotMatch(page.card('north').textContent, /Insufficient free space/);
 
   page.reply(response({ status: 'started' }, 202), response(list));
   await page.button('south', 'Start').onclick();
-  assert.match(page.card('south').textContent, /South — Start: started/);
+  assert.match(page.card('south').textContent, /South, Start: started/);
   assert.match(page.card('south').textContent, /Insufficient free space/);
   const feedback = page.card('south').children.find(child => child.className === 'feedback');
   const dismiss = feedback.children[1].children[0].children[0];
-  assert.equal(dismiss.attributes.get('aria-label'), 'Dismiss South — Start message');
+  assert.equal(dismiss.attributes.get('aria-label'), 'Dismiss South, Start message');
   dismiss.onclick();
   assert.doesNotMatch(page.card('south').textContent, /Insufficient free space/);
   page.done();
@@ -946,7 +946,7 @@ test('a_timed_out_status_read_keeps_the_cards_and_restarts_the_backoff_once', as
   assert.equal(page.calls.length, 2, 'immediate refreshes do not launch a second read');
   await page.fire(10000); // The read's deadline, before a backoff timer exists.
   await active;
-  assert.match(page.dom.note.textContent, /Could not reach/);
+  assert.match(page.dom.note.textContent, /Could not reach.*Check that the server PC is on and Ark Server Hub is open there/);
   assert.equal(page.button('north', 'Start').getAttribute('aria-disabled'), 'true');
   assert.deepEqual(page.delays(), [10000]);
   await page.fire(10000);
@@ -963,7 +963,7 @@ test('reg_net23_the_page_draws_and_acts_in_a_browser_without_object_hasown', asy
   await page.connect();
   assert.deepEqual(page.card('north').children.slice(0, 3).map(el => el.textContent), ['North', 'Running', '0 online']);
   await page.button('north', 'Force stop').onclick();
-  assert.match(page.card('north').textContent, /North — Force stop: Server killed/);
+  assert.match(page.card('north').textContent, /North, Force stop: Server killed/);
   page.done();
 });
 
@@ -1222,6 +1222,26 @@ test('an old kick cannot sign out a new session or unlock its pending kick', asy
   page.done();
 });
 
+test('a card puts what went wrong first, and a cause about the update stands in for it', async () => {
+  const page = harness();
+  const base = { ...server('north', 'North'), updateAvailable: true };
+  for (const [attention, words, update] of [
+    ['Crashed', 'Crashed · Update available', 'true'],
+    ['Update waits for ArkAPI', 'Update waits for ArkAPI', 'false'],
+    [null, 'Update available', 'true'],
+  ]) {
+    page.reply(response([{ ...base, attention }]));
+    if (page.calls.length) await page.fire(5000);
+    else await page.connect();
+    const row = page.card('north').children.find(el => el.className === 'state');
+    const info = row.children.find(el => el.className === 'info');
+    assert.equal(info.textContent, words);
+    assert.equal(info.getAttribute('data-alert'), 'true');
+    assert.equal(info.getAttribute('data-update'), update);
+  }
+  page.done();
+});
+
 test('reg_ux11_a_card_shows_what_needs_attention_and_can_kick_a_player', async () => {
   const page = harness();
   const asked = [];
@@ -1307,7 +1327,7 @@ test('reg_pri304_a_success_line_says_when_it_was_true', async () => {
   page.reply(response([server('north', 'North')]), response({ status: 'started' }, 202), response([server('north', 'North', 'Running')]));
   await page.connect();
   await page.button('north', 'Start').onclick();
-  assert.match(page.card('north').textContent, /North — Start: started \(\d{1,2}[:.]\d{2}/);
+  assert.match(page.card('north').textContent, /North, Start: started \(\d{1,2}[:.]\d{2}/);
   page.done();
 });
 
@@ -1332,7 +1352,7 @@ test('reg_f2_a_running_server_updates_with_its_own_warning_and_says_who_restarts
   assert.equal(post.url, '/api/v1/servers/north/update');
   assert.equal(post.options.body, '{}');
   assert.ok(!page.calls.some(call => call.url === '/api/v1/status'), 'the restart countdown is not asked for');
-  assert.match(page.card('north').textContent, /North — Update: players are warned for 9 minutes, then it saves, stops, updates and starts again; South restarts with it \(/);
+  assert.match(page.card('north').textContent, /North, Update: players are warned for 9 minutes, then it saves, stops, updates and starts again; South restarts with it \(/);
   page.done();
 });
 
@@ -1396,7 +1416,7 @@ test('reg_f2_a_stopped_server_updates_without_a_question_or_a_countdown', async 
   await pause();
   assert.deepEqual(asked, []);
   assert.deepEqual(JSON.parse(page.calls.find(call => call.options.method === 'POST').options.body), { requireStopped: true });
-  assert.match(page.card('north').textContent, /North — Update: is waiting for another job to finish/);
+  assert.match(page.card('north').textContent, /North, Update: is waiting for another job to finish/);
   // Busy states offer no update.
   for (const state of ['Starting', 'Stopping', 'Updating']) {
     page.reply(response([server('north', 'North', state)]));
@@ -1859,7 +1879,7 @@ test('player search discards earlier sightings if another host answers or access
     root.children[0].value = 'alice';
     await root.children[1].onclick();
     assert.match(root.textContent,/changed/);
-    assert.doesNotMatch(root.textContent,/Alice|Find survivor|Showing/);
+    assert.doesNotMatch(root.textContent,/Alice|Check and restore|Showing/);
   }
 });
 
@@ -1879,11 +1899,11 @@ test('player search groups exact IDs, keeps names separate and sends only logica
   const root = box.children[2].children[0];
   root.children[0].value = 'alex';
   await root.children[1].onclick();
-  assert.match(root.textContent,/Showing 1 to 2 of 2.*1 incomplete live/);
+  assert.match(root.textContent,/Showing 1 to 2 of 2.*not fully known on 1 server/);
   const [online,unknown] = root.children[2].children[0].children[1].children;
-  assert.match(online.textContent, /Status unconfirmed.*Alias.*Incomplete roster/);
-  assert.doesNotMatch(online.textContent, /Online|Live roster/);
-  assert.match(unknown.textContent, /Status unconfirmed/);
+  assert.match(online.textContent, /Not known if online.*Alias.*Player list incomplete/);
+  assert.doesNotMatch(online.textContent, /Online/);
+  assert.match(unknown.textContent, /Not known if online/);
   await online.children.find(c => c.tagName === 'button').onclick();
   assert.equal(page.calls.at(-1).url, '/api/host/1/players/investigate');
   assert.deepEqual(JSON.parse(page.calls.at(-1).options.body), {hostId:'host',eosId:eos,scope:'all',sourceProfileId:'north'});
@@ -1913,11 +1933,11 @@ test('guided survivor restoration requires the exact host review and explicit ap
     const row = root.children[2].children[0].children[1].children[0];
     const find = (node,label) => node.tagName === 'button' && node.textContent === label ? node :
       node.children.map(child => find(child,label)).find(Boolean);
-    await find(row,'Find survivor').onclick();
-    await find(row,'Review recovery on host').onclick();
+    await find(row,'Check and restore').onclick();
+    await find(row,'Review and restore').onclick();
     assert.deepEqual(JSON.parse(page.calls.at(-1).options.body), {hostId:'host',scope:'survivor',file:copy.entryName,
       backupFileName:copy.archiveName,recoveryRevision:copy.recoveryRevision});
-    const approve = find(row,'Restore this survivor');
+    const approve = find(row,'Restore this player');
     if (mismatch) { assert.equal(approve,undefined); page.done(); continue; }
     page.page.confirm = () => false;
     await approve.onclick();
@@ -1932,8 +1952,8 @@ test('guided survivor restoration requires the exact host review and explicit ap
     assert.equal(JSON.parse(page.calls.at(-3).options.body).planId,'approved');
     assert.ok(page.calls.at(-2).url.endsWith('/jobs/job-1'));
     assert.ok(page.calls.at(-1).url.endsWith('/players/investigate'));
-    assert.match(row.textContent,/Recovery completed.*verify the survivor/);
-    assert.equal(find(row,'Review recovery on host'),undefined);
+    assert.match(row.textContent,/The player was restored.*check the player in game/);
+    assert.equal(find(row,'Review and restore'),undefined);
     page.done();
   }
 });
@@ -1968,9 +1988,9 @@ test('survivor transfer filters use logical IDs, discard superseded results and 
   incident.oninput();
   slow.resolve(response(report));
   await pending;
-  assert.doesNotMatch(row.textContent,/old.zip|Checking survivor/);
+  assert.doesNotMatch(row.textContent,/old.zip|Checking saves/);
   await find.onclick();
-  assert.match(row.textContent,/incomplete.*Recovery blocked.*Unverified leads.*old.zip.*Unknown owner/);
+  assert.match(row.textContent,/incomplete.*Not ready to restore.*Unverified leads.*old.zip.*Unknown owner/);
 });
 
 test('history cancels superseded reads, rejects mismatched ranges and expires with the session', async () => {

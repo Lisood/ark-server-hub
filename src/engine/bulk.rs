@@ -294,6 +294,19 @@ impl Engine {
             .count()
     }
 
+    /// Whether Update all has more than one installation to update, so one of them can go first.
+    pub(crate) fn updates_several_installs(&self, cluster: Option<&str>) -> bool {
+        let folders: Vec<String> = self
+            .group(cluster)
+            .into_iter()
+            .filter(|i| self.up_to_date(*i) != Some(true))
+            .filter_map(|i| self.server(i))
+            .filter(|server| server.installed() && self.launch_hold(server).is_none())
+            .map(|server| server.folder)
+            .collect();
+        super::several_installs(&folders)
+    }
+
     /// Asks Steam for the newest build when its last answer is too old to act on, so the window counts the servers to
     /// restart by the new one. It finds the answer is in by `update_all_ask`. False when there is no need to.
     pub fn update_all_asks_steam(self: &Arc<Self>, cluster: Option<&str>) -> bool {
@@ -333,17 +346,23 @@ impl Engine {
 
     /// Stopped servers update one after another. Running ones warn players, stop, update and come back.
     /// Servers known to have the latest build are left alone, so nobody is kicked for nothing.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update_all(self: &Arc<Self>, cluster: Option<&str>) {
+        self.update_all_as(cluster, true);
+    }
+
+    /// With `one_first`, one installation is updated before the others when there is more than one.
+    pub(crate) fn update_all_as(self: &Arc<Self>, cluster: Option<&str>, one_first: bool) {
         // Without this, running servers would lose their players and come back not updated.
         if !self.has_steamcmd() {
             let cluster = cluster.map(str::to_string);
-            self.fetch_steamcmd(move |engine| engine.update_all(cluster.as_deref()));
+            self.fetch_steamcmd(move |engine| engine.update_all_as(cluster.as_deref(), one_first));
             return;
         }
         // The badge's answer can be minutes old, so Steam is asked again before any player is sent off, or any server skipped.
         if self.build_answer_old() {
             let cluster = cluster.map(str::to_string);
-            return self.ask_steam_first(move |engine| engine.update_all(cluster.as_deref()));
+            return self.ask_steam_first(move |engine| engine.update_all_as(cluster.as_deref(), one_first));
         }
         let (mut current, mut skipped) = (0, 0);
         let (mut stopped, mut running) = (Vec::new(), Vec::new());
@@ -352,7 +371,7 @@ impl Engine {
             match self.up_to_date(index) {
                 Some(true) => current += 1,
                 Some(false) if server.installed() => match self.state_of(index) {
-                    Some(State::Stopped) => stopped.push(index),
+                    Some(State::Stopped) => stopped.push((index, server.endpoint)),
                     Some(State::Running | State::Starting) if self.launch_hold(&server).is_none() => running.push((index, server.endpoint)),
                     _ => skipped += 1,
                 },
@@ -362,9 +381,13 @@ impl Engine {
         let shared = self.config().shared_download().is_some();
         let mut added = 0;
         let mut already = 0;
+        // The running ones first, so the stopped ones are known to wait before their updates are in line.
+        let first = one_first.then_some(stopped.as_slice());
+        let queued = self.queue_turns(&running, TurnPlan::Update(self.restart_countdown()), None, first);
+        self.mark_in_line(stopped.iter().map(|(index, _)| *index));
         {
             let mut queue = lock(&self.queue);
-            for index in stopped {
+            for (index, _) in stopped {
                 if queue_update(&mut queue, index, false) {
                     already += 1;
                 } else {
@@ -372,7 +395,6 @@ impl Engine {
                 }
             }
         }
-        let queued = self.queue_turns(&running, TurnPlan::Update(self.restart_countdown()), None);
         let line = lock(&self.update_line);
         for (index, id) in &running {
             if !queued.contains(id) {
@@ -405,14 +427,16 @@ impl Engine {
     }
 
     /// Lines up running servers in the host update-all turn queue with explicit countdown minutes
-    /// and optional caller authorization recheck.
+    /// and optional caller authorization recheck. `first`, the stopped servers of the same request, updates one
+    /// installation before the others and those.
     pub(crate) fn queue_update_line_host(
         self: &Arc<Self>,
         targets: &[(usize, String)],
         minutes: u32,
         auth: Option<RestartAuth>,
+        first: Option<&[(usize, String)]>,
     ) -> Vec<String> {
-        self.queue_turns(targets, TurnPlan::Update(minutes), auth)
+        self.queue_turns(targets, TurnPlan::Update(minutes), auth, first)
     }
 
     pub(crate) fn queue_rolling_restarts(
@@ -431,16 +455,23 @@ impl Engine {
                 reason: reason.into(),
             },
             auth,
+            None,
         )
     }
 
-    fn queue_turns(self: &Arc<Self>, targets: &[(usize, String)], plan: TurnPlan, auth: Option<RestartAuth>) -> Vec<String> {
+    fn queue_turns(
+        self: &Arc<Self>,
+        targets: &[(usize, String)],
+        plan: TurnPlan,
+        auth: Option<RestartAuth>,
+        first: Option<&[(usize, String)]>,
+    ) -> Vec<String> {
         // Publish membership, grant and work together. Cancellation must see either
         // the entire request or none of it, even during a repeated Update all.
         let mut queued_ids = Vec::new();
         let start = {
             let config = self.config();
-            let live = self.live();
+            let mut live = self.live();
             let mut queue = lock(&self.queue);
             let mut pending = lock(&self.pending_restarts);
             let mut line = lock(&self.update_line);
@@ -471,6 +502,13 @@ impl Engine {
                 pending.push(*index);
                 line.waiting.push_back((*index, id.clone(), plan.clone()));
                 queued_ids.push(id.clone());
+            }
+            if let Some(stopped) = first.filter(|_| !queued_ids.is_empty()) {
+                let held = &mut line.first.get_or_insert_default().stopped;
+                held.extend(stopped.iter().map(|(_, id)| id.clone()));
+            }
+            if plan.updates() && !queued_ids.is_empty() {
+                live.iter_mut().for_each(|entry| entry.line_stopped = None);
             }
             !queued_ids.is_empty() && !std::mem::replace(&mut line.working, true)
         };
@@ -643,6 +681,7 @@ impl Engine {
                 let mut line = lock(&self.update_line);
                 if line.waiting.is_empty() {
                     line.working = false;
+                    line.first = None;
                     return;
                 }
                 line.waiting.iter().cloned().collect()
@@ -680,12 +719,18 @@ impl Engine {
                     }
                 })
                 .collect();
-            let turn = self.rolling_turn(&waiting, &installs);
+            let mut turn = self.rolling_turn(&waiting, &installs);
             // A member already starting when Restart all was requested must
             // finish attaching before we can safely stage or reserve its stop.
             if turn.is_empty() {
                 thread::sleep(waits().update_turn_poll);
                 continue;
+            }
+            let install_of = |member: &TurnMember| waiting.iter().position(|other| other == member).map(|at| &installs[at]);
+            let lead = install_of(&turn[0]);
+            let first = turn[0].2.updates() && lead.is_some_and(|lead| self.goes_first(&waiting, &installs, lead, &mut key));
+            if first {
+                turn.retain(|member| install_of(member) == lead);
             }
             // Leave the whole turn visible and cancellable while waiting for
             // the files. Recheck membership, pressure and permissions afterwards.
@@ -724,7 +769,7 @@ impl Engine {
                     continue;
                 }
                 DownloadStage::Cancelled => {
-                    self.end_update_line(true);
+                    self.end_update_line(LineEnd::Cancelled);
                     retries.0.clear();
                     busy_since.clear();
                     continue;
@@ -769,6 +814,19 @@ impl Engine {
                 }
                 line.waiting.retain(|member| !turn.contains(member));
             }
+            let build = |begun: &[(usize, String)]| {
+                let folder = begun.first().and_then(|(index, id)| self.server(self.place_of(*index, id)?));
+                folder.and_then(|server| steam::installed_build(server.folder.as_ref()))
+            };
+            let before = first
+                .then(|| build(&turn.iter().map(|(index, id, _)| (*index, id.clone())).collect::<Vec<_>>()))
+                .flatten();
+            let runs: HashMap<String, u64> = {
+                let live = self.live();
+                turn.iter()
+                    .filter_map(|(index, id, _)| Some((id.clone(), live.get(*index)?.run_generation)))
+                    .collect()
+            };
             let begun = self.begin_turn(&turn);
             self.wait_for_turn(&begun);
             if !begun.is_empty() {
@@ -778,7 +836,162 @@ impl Engine {
             for (_, id, _) in &turn {
                 stops.remove(id);
             }
+            drop(stops);
+            if first && !begun.is_empty() {
+                match self.first_came_up(&begun, &runs) {
+                    Some(Ok(())) if build(&begun).is_some_and(|now| Some(now) != before) => lock(&self.update_line).first = None,
+                    // It came back as it was or left the list, which says nothing about the new build. The next one is the first then.
+                    Some(Ok(())) | None => {
+                        if let Some(first) = &mut lock(&self.update_line).first {
+                            first.trying = None;
+                        }
+                    }
+                    Some(Err(index)) => {
+                        self.stop_after_first(index);
+                        retries.0.clear();
+                    }
+                }
+            }
         }
+    }
+
+    /// Whether the installation `lead` is to be updated before the others. Over when there are no others.
+    fn goes_first(&self, waiting: &[TurnMember], installs: &[String], lead: &str, key: &mut impl FnMut(&str) -> String) -> bool {
+        let Some(stopped) = lock(&self.update_line).first.as_ref().map(|first| first.stopped.clone()) else {
+            return false;
+        };
+        let folders: Vec<String> = {
+            let config = self.config();
+            let theirs = config.servers.iter().filter(|s| stopped.contains(&s.endpoint));
+            theirs.map(|s| s.folder.clone()).collect()
+        };
+        let others = waiting
+            .iter()
+            .zip(installs)
+            .any(|((_, _, plan), install)| plan.updates() && install != lead)
+            || folders.iter().any(|folder| key(folder) != lead);
+        if !others {
+            lock(&self.update_line).first = None;
+        }
+        others
+    }
+
+    /// Waits until the installation updated first is ready for players, as its log says. A running game alone is no
+    /// proof. `Err` is the server that didn't get there, and None that nothing waits for it any more, or that it was
+    /// stopped on purpose, which is no proof either way. `runs` has each
+    /// server's run before its turn: one still on it was never stopped, so there is nothing to wait for.
+    fn first_came_up(&self, begun: &[(usize, String)], runs: &HashMap<String, u64>) -> Option<Result<(), usize>> {
+        let began = Instant::now();
+        let most = begun.iter().filter_map(|(listed, id)| {
+            let index = self.place_of(*listed, id)?;
+            let startup = Duration::from_secs(u64::from(self.server(index)?.startup_timeout_minutes) * 60);
+            let usual = self.live().get(index)?.last_load.unwrap_or_default();
+            // One that hangs is started afresh once, and gets the same time again.
+            let twice = if startup.is_zero() {
+                startup
+            } else {
+                startup * 2 + Duration::from_secs(300)
+            };
+            Some(twice.max(usual * 3))
+        });
+        let limit = most.fold(waits().first_ready, Duration::max);
+        if let Some(first) = &mut lock(&self.update_line).first {
+            first.trying = begun.first().map(|(_, id)| id.clone());
+        }
+        let mut idle = HashMap::<&str, Instant>::new();
+        let mut asked_down = HashSet::<(&str, u64)>::new();
+        loop {
+            if !self.waits_behind_first() {
+                return None;
+            }
+            let (mut waiting, mut silent) = (false, None);
+            for (listed, id) in begun {
+                let Some(index) = self.place_of(*listed, id) else { continue };
+                let planned = self.waiting_for(index).is_some();
+                let live = self.live();
+                let Some(entry) = live.get(index) else { continue };
+                let new_runs = entry.run_generation - runs.get(id).copied().unwrap_or_default().min(entry.run_generation);
+                if new_runs > FIRST_RUNS {
+                    return Some(Err(index));
+                }
+                let ready = new_runs == 0 || entry.event_counts[crate::logwatch::Event::Ready.slot()] > 0;
+                if entry.state == State::Running && ready {
+                    continue;
+                }
+                waiting = true;
+                // Nothing was to follow this stop, or it was a force stop.
+                let to_stay_down = entry.stop_after == Some(After::Nothing) || entry.cancel.load(Ordering::Relaxed);
+                if !entry.in_countdown && to_stay_down {
+                    asked_down.insert((id.as_str(), entry.run_generation));
+                }
+                if entry.state == State::Stopped && !planned && !entry.after_stop {
+                    if idle.entry(id).or_insert_with(Instant::now).elapsed() >= turn_idle() {
+                        // Stopped on purpose while it came up, which says nothing about the new build.
+                        let asked = asked_down.contains(&(id.as_str(), entry.run_generation));
+                        return (!asked).then_some(Err(index));
+                    }
+                } else {
+                    idle.remove(id.as_str());
+                }
+                // A log that can't be read says nothing, while an answer from this run's console still does.
+                if entry.state != State::Running || !entry.has_fresh_roster() {
+                    silent = Some(index);
+                }
+            }
+            if !waiting {
+                return Some(Ok(()));
+            }
+            if began.elapsed() >= limit {
+                return Some(silent.map_or(Ok(()), Err));
+            }
+            thread::sleep(waits().update_turn_poll);
+        }
+    }
+
+    /// Whether anything still waits for the first installation. Nothing does once it is cancelled.
+    fn waits_behind_first(&self) -> bool {
+        let config = self.config();
+        let queue = lock(&self.queue);
+        let line = lock(&self.update_line);
+        line.first.as_ref().is_some_and(|first| {
+            line.waiting.iter().any(|(_, _, plan)| plan.updates())
+                || queue.iter().any(|queued| {
+                    matches!(queued, Queued::Update(..))
+                        && config
+                            .servers
+                            .get(queued.index())
+                            .is_some_and(|s| first.stopped.contains(&s.endpoint))
+                })
+        })
+    }
+
+    /// The first installation didn't come up on the new build, so nobody else gets it.
+    fn stop_after_first(&self, index: usize) {
+        let off = self.end_update_line(LineEnd::First);
+        let Some(server) = self.server(index) else { return };
+        let wait = FirstWait {
+            endpoint: server.endpoint.clone(),
+            build: steam::installed_build(server.folder.as_ref()),
+            until: Instant::now() + FIRST_WAIT,
+        };
+        {
+            let mut live = self.live();
+            for other in &off {
+                if let Some(entry) = live.get_mut(*other) {
+                    entry.first_wait = Some(wait.clone());
+                }
+            }
+            if let Some(entry) = live.get_mut(index) {
+                entry.line_stopped = Some((Local::now(), off.len()));
+            }
+        }
+        let others = match off.len() {
+            1 => "1 other server keeps".to_string(),
+            n => format!("{n} other servers keep"),
+        };
+        let text = format!("Didn't come up after its update. Update all stopped, and {others} the old version.");
+        self.fail(Some(index), &text);
+        self.link_notice(&server.endpoint, &text, None, true);
     }
 
     /// Stage only public builds on hosts with a usable shared cache. A
@@ -1078,6 +1291,7 @@ impl Engine {
                             let server = &config.servers[*i];
                             let cancel = Arc::new(AtomicBool::new(false));
                             stops.insert(id.clone());
+                            live[*i].in_line = Some(live[*i].run_generation);
                             let stop = stop::reserve_stop(*i, server, &mut live[*i], plan, after, &cancel, group);
                             (*i, server.clone(), stop)
                         })
@@ -1273,8 +1487,19 @@ impl Engine {
         }
     }
 
+    /// The updates about to be queued for these stopped servers belong together, so one that fails ends the rest.
+    pub(crate) fn mark_in_line(&self, stopped: impl Iterator<Item = usize>) {
+        let mut live = self.live();
+        for index in stopped {
+            if let Some(entry) = live.get_mut(index) {
+                entry.in_line = Some(entry.run_generation);
+            }
+        }
+    }
+
     /// Lines up updates for stopped servers, once each, so pressing a button twice doesn't update them twice.
     fn queue_updates(&self, stopped: Vec<usize>) {
+        self.mark_in_line(stopped.iter().copied());
         let mut queue = lock(&self.queue);
         for index in stopped {
             queue_update(&mut queue, index, false);
@@ -1449,6 +1674,25 @@ impl Engine {
         true
     }
 
+    /// Drops the queued or pending restart of the server `entry`, under the locks. Starts and updates asked for on
+    /// their own stay. True when there was one.
+    pub(super) fn drop_planned_return(&self, index: usize, endpoint: &str, entry: &mut Live) -> bool {
+        let mut queue = lock(&self.queue);
+        let mut pending = lock(&self.pending_restarts);
+        let before = (queue.len(), pending.len(), entry.start_retry);
+        queue.retain(|job| {
+            !matches!(job, Queued::Restart(i) if *i == index)
+                && (entry.start_is_independent || !matches!(job, Queued::UpdateStart(i, _) | Queued::StartOnly(i) if *i == index))
+        });
+        pending.retain(|waiting| *waiting != index);
+        lock(&self.update_line).waiting.retain(|(_, id, _)| id != endpoint);
+        if !entry.start_is_independent {
+            entry.cancel_start_retry();
+        }
+        let turn = entry.bulk_restart.take().is_some();
+        turn || before != (queue.len(), pending.len(), entry.start_retry)
+    }
+
     /// Calls off this server's stop, restart or update countdown and its queued or pending restart, whoever began
     /// them. Queued starts and updates stay. True when there was something to call off.
     pub(crate) fn cancel_countdown_or_restart(&self, endpoint: &str) -> bool {
@@ -1459,21 +1703,8 @@ impl Engine {
             };
             let mut live = self.live();
             let Some(entry) = live.get_mut(index) else { return false };
-            let mut queue = lock(&self.queue);
-            let mut pending = lock(&self.pending_restarts);
-            let before = (queue.len(), pending.len(), entry.start_retry);
-            queue.retain(|job| {
-                !matches!(job, Queued::Restart(i) if *i == index)
-                    && (entry.start_is_independent || !matches!(job, Queued::UpdateStart(i, _) | Queued::StartOnly(i) if *i == index))
-            });
-            pending.retain(|waiting| *waiting != index);
-            lock(&self.update_line).waiting.retain(|(_, id, _)| id != endpoint);
-            if !entry.start_is_independent {
-                entry.cancel_start_retry();
-            }
             let counting = countdown_cancellable(entry);
-            let turn = entry.bulk_restart.take().is_some();
-            let cancelled = counting || turn || before != (queue.len(), pending.len(), entry.start_retry);
+            let cancelled = self.drop_planned_return(index, endpoint, entry) || counting;
             if counting {
                 stop::call_off_countdown(&live, &live[index]);
             }
@@ -1605,6 +1836,7 @@ impl Engine {
             wanted && self.automatic_steam_allowed_with_cache(server)
         });
         let automatic = force_update.is_none() && plan.update;
+        plan.unasked |= automatic;
         if !self.try_start(&mut plan) {
             if plan.waiting_for_turn && !plan.update {
                 // The update and its ticket have finished. Keep the prepared
@@ -1934,6 +2166,203 @@ mod tests {
         assert!(lock(&engine.toasts).iter().any(|toast| toast.text.contains("four hours")));
     }
 
+    /// One server on each installation, all on build 4. The first of them is to be updated before the others.
+    fn one_first(name: &str, ids: &[&str]) -> (crate::paths::TestDir, Arc<Engine>) {
+        let root = crate::paths::TestDir::new(name);
+        let servers = ids.iter().map(|id| {
+            let server = Server {
+                endpoint: (*id).into(),
+                name: (*id).into(),
+                folder: root.join(id).display().to_string(),
+                ..Server::default()
+            };
+            fs::create_dir_all(server.program().parent().unwrap()).unwrap();
+            fs::write(server.program(), "x").unwrap();
+            fs::create_dir_all(root.join(id).join("steamapps")).unwrap();
+            installed(&root, id, 4);
+            server
+        });
+        let servers = servers.collect();
+        let engine = Engine::new(
+            Config {
+                servers,
+                no_save: true,
+                shared_cache: false,
+                ..Config::default()
+            },
+            false,
+        );
+        lock(&engine.update_line).first = Some(FirstInstall::default());
+        (root, engine)
+    }
+
+    fn installed(root: &Path, id: &str, build: u32) {
+        let manifest = root.join(id).join("steamapps/appmanifest_2430930.acf");
+        fs::write(manifest, format!("\"buildid\"\t\t\"{build}\"\n")).unwrap();
+    }
+
+    fn member(index: usize, id: &str) -> TurnMember {
+        (index, id.to_owned(), TurnPlan::Update(0))
+    }
+
+    #[test]
+    fn the_first_installation_counts_once_its_log_says_ready() {
+        let (_root, engine) = one_first("first-ready", &["a", "b"]);
+        lock(&engine.update_line).waiting.push_back(member(1, "b"));
+        let begun = [(0, "a".to_owned())];
+        let runs = HashMap::from([("a".to_owned(), 0)]);
+        engine.live()[0].state = State::Running;
+        assert_eq!(engine.first_came_up(&begun, &runs), Some(Ok(())), "its countdown was called off");
+        engine.live()[0].run_generation = 1;
+        let waiting = {
+            let (engine, begun, runs) = (engine.clone(), begun.clone(), runs.clone());
+            thread::spawn(move || engine.first_came_up(&begun, &runs))
+        };
+        thread::sleep(Duration::from_millis(400));
+        assert!(!waiting.is_finished(), "a running game alone is no proof");
+        assert_eq!(engine.start_wait_reason().as_deref(), Some("Waiting for a to come up"));
+        engine.live()[0].event_counts[crate::logwatch::Event::Ready.slot()] = 1;
+        assert_eq!(waiting.join().unwrap(), Some(Ok(())));
+
+        engine.live()[0].event_counts = Default::default();
+        assert_eq!(engine.first_came_up(&begun, &runs), Some(Err(0)), "out of time without a word");
+        lock(&engine.update_line).waiting.clear();
+        assert_eq!(engine.first_came_up(&begun, &runs), None, "Cancel all waiting ends the wait");
+    }
+
+    #[test]
+    fn a_first_installation_that_stays_down_or_keeps_crashing_did_not_come_up() {
+        let (_root, engine) = one_first("first-down", &["a", "b"]);
+        lock(&engine.update_line).waiting.push_back(member(1, "b"));
+        let begun = [(0, "a".to_owned())];
+        let runs = HashMap::from([("a".to_owned(), 0)]);
+        super::super::tests::TURN_IDLE.set(Some(Duration::from_millis(300)));
+        assert_eq!(
+            engine.first_came_up(&begun, &runs),
+            Some(Err(0)),
+            "stopped with nothing to start it"
+        );
+        super::super::tests::TURN_IDLE.set(None);
+        let crashing = {
+            let (engine, begun) = (engine.clone(), begun.clone());
+            engine.live()[0].state = State::Starting;
+            engine.live()[0].run_generation = 1;
+            thread::spawn(move || engine.first_came_up(&begun, &runs))
+        };
+        thread::sleep(Duration::from_millis(300));
+        engine.live()[0].run_generation += FIRST_RUNS;
+        assert!(
+            super::super::tests::within(Duration::from_secs(1), || crashing.is_finished()),
+            "it isn't given all its time"
+        );
+        assert_eq!(crashing.join().unwrap(), Some(Err(0)));
+    }
+
+    #[test]
+    fn a_first_installation_its_owner_stopped_is_not_one_that_did_not_come_up() {
+        let (_root, engine) = one_first("first-stopped", &["a", "b"]);
+        lock(&engine.update_line).waiting.push_back(member(1, "b"));
+        let begun = [(0, "a".to_owned())];
+        let runs = HashMap::from([("a".to_owned(), 0)]);
+        let down = |change: &dyn Fn(&mut Live)| {
+            {
+                let mut live = engine.live();
+                live[0].run_generation += 1;
+                live[0].state = State::Stopped;
+                live[0].cancel = Arc::default();
+                live[0].stop_after = None;
+                change(&mut live[0]);
+            }
+            super::super::tests::TURN_IDLE.set(Some(Duration::from_millis(300)));
+            let came_up = engine.first_came_up(&begun, &runs);
+            super::super::tests::TURN_IDLE.set(None);
+            came_up
+        };
+        assert_eq!(down(&|entry| entry.cancel.store(true, Ordering::Relaxed)), None, "a force stop");
+        let now = |entry: &mut Live| (entry.run_generation, entry.stop_after) = (0, Some(After::Nothing));
+        assert_eq!(down(&now), None, "a stop for now during the countdown of its turn");
+        // A new build that quits by itself says so in its log, just as a stop asked for elsewhere does.
+        assert_eq!(down(&|entry| entry.exit_asked = true), Some(Err(0)));
+    }
+
+    #[test]
+    fn when_the_first_installation_stays_down_the_others_keep_their_build() {
+        let (root, engine) = one_first("first-stops", &["a", "b", "stopped", "other"]);
+        engine.live()[1].state = State::Running;
+        {
+            let mut line = lock(&engine.update_line);
+            line.waiting.push_back(member(1, "b"));
+            line.first = Some(FirstInstall {
+                stopped: vec!["stopped".into()],
+                trying: None,
+            });
+        }
+        lock(&engine.queue).extend([Queued::Update(2, false), Queued::Update(3, false)]);
+        installed(&root, "a", 5);
+        engine.stop_after_first(0);
+        assert!(lock(&engine.update_line).waiting.is_empty());
+        assert!(!engine.held_for_first("stopped"));
+        assert!(
+            matches!(lock(&engine.queue).make_contiguous(), [Queued::Update(3, false)]),
+            "an update from elsewhere goes ahead"
+        );
+        assert_eq!(engine.state_of(1), Some(State::Running), "nobody was sent off");
+        assert_eq!(engine.live()[0].line_stopped.map(|(_, others)| others), Some(2));
+        assert!(lock(&engine.notices)
+            .list()
+            .iter()
+            .any(|n| n.text.contains("Update all stopped, and 2 other servers keep the old version")));
+        // Automatic updates stay off that build, and Start uses the old one, while the first server is down.
+        assert!(engine.waits_for_first(1, Some("5")));
+        {
+            let config = engine.config();
+            let live = engine.live();
+            assert!(live[1].update_waits(&config.servers[1]) && live[2].update_waits(&config.servers[2]));
+            assert!(!live[3].update_waits(&config.servers[3]));
+        }
+        assert!(!engine.waits_for_first(2, Some("6")), "a newer build is another matter");
+        engine.live()[0].line_stopped = None;
+        assert!(!engine.waits_for_first(1, Some("5")), "it came up after all");
+        let config = engine.config();
+        assert!(!engine.live()[1].update_waits(&config.servers[1]));
+    }
+
+    #[test]
+    fn update_all_holds_the_others_only_when_there_are_others() {
+        let (_root, engine) = one_first("first-others", &["a", "b"]);
+        let mut key = |folder: &str| folder.to_owned();
+        let folder = |i: usize| engine.server(i).unwrap().folder;
+        let waiting = [member(0, "a")];
+        assert!(!engine.goes_first(&waiting, &[folder(0)], &folder(0), &mut key));
+        assert!(
+            lock(&engine.update_line).first.is_none(),
+            "one installation has nothing to wait for it"
+        );
+        lock(&engine.update_line).first = Some(FirstInstall {
+            stopped: vec!["b".into()],
+            trying: None,
+        });
+        assert!(engine.goes_first(&waiting, &[folder(0)], &folder(0), &mut key));
+        lock(&engine.update_line).first = Some(FirstInstall::default());
+        let both = [member(0, "a"), member(1, "b")];
+        assert!(engine.goes_first(&both, &[folder(0), folder(1)], &folder(0), &mut key));
+        // A held update stays in line however long it takes, and a press for it later doesn't pass it.
+        lock(&engine.update_line).first.as_mut().unwrap().stopped = vec!["b".into()];
+        lock(&engine.queue).push_back(Queued::Update(1, false));
+        engine.pump_queue();
+        assert_eq!(engine.queued(), 1);
+        assert_eq!(engine.state_of(1), Some(State::Stopped));
+    }
+
+    #[test]
+    fn update_all_offers_one_installation_first_only_with_several() {
+        let (_root, engine) = one_first("first-offer", &["a", "b"]);
+        assert!(engine.updates_several_installs(None));
+        let shared = engine.server(0).unwrap().folder;
+        engine.config().servers[1].folder = shared;
+        assert!(!engine.updates_several_installs(None));
+    }
+
     #[test]
     fn panicking_worker_releases_only_turns_still_in_line() {
         let engine = Engine::new(Config::default(), false);
@@ -2157,7 +2586,7 @@ mod tests {
         lock(&engine.update_line).working = true;
         for update_first in [true, false] {
             let restart = || engine.queue_rolling_restarts(&targets, false, Some(7), "maintenance", None);
-            let update = || engine.queue_update_line_host(&targets, 5, None);
+            let update = || engine.queue_update_line_host(&targets, 5, None, None);
             if update_first {
                 assert_eq!(update(), ["a"]);
                 assert_eq!(restart(), ["a"]);

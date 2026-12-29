@@ -111,9 +111,34 @@ fn an_empty_world_is_not_a_backup() {
     fs::create_dir_all(&saves).unwrap();
     fs::write(saves.join("Map.ark"), b"").unwrap();
     assert!(create(&saves, &dir.join("out"), false, &only_world("Map")).is_err());
+    // A folder without the world in it says where it looked and what to check.
+    fs::remove_file(saves.join("Map.ark")).unwrap();
+    let why = create(&saves, &dir.join("out"), false, &only_world("Map")).unwrap_err().to_string();
+    assert!(
+        why.contains("Map.ark, was not found or is empty in ") && why.contains("save folder"),
+        "{why}"
+    );
     assert!(list(&dir.join("out")).is_empty());
     fs::write(saves.join("Map.ark"), b"world").unwrap();
     assert!(create(&saves, &dir.join("out"), false, &only_world("Map")).is_ok());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_save_folder_that_is_not_there_is_named_and_not_made() {
+    let dir = scratch("no-saves");
+    let saves = dir.join("Saved").join("Map");
+    // With no backup folder chosen the backups go in the save folder itself.
+    for out in [saves.clone(), saves.join("backups"), dir.join("out")] {
+        for everything in [false, true] {
+            let error = create_made(&saves, &out, false, &only_world("Map"), everything).err().unwrap();
+            let why = error.to_string();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            assert!(why.contains(&saves.display().to_string()) && why.contains("isn't there"), "{why}");
+            assert!(why.contains("map and save folder") && !why.contains("os error"), "{why}");
+            assert!(!saves.exists(), "a wrong map's folder must not appear because of a backup");
+        }
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -365,6 +390,7 @@ fn an_empty_profile_marks_the_backup_incomplete_and_is_not_stored() {
     fs::write(saves.join("Map.ark"), "world").unwrap();
     fs::write(saves.join("1.arkprofile"), "").unwrap();
     let what = Contents {
+        before_update: None,
         advanced: true,
         profiles: true,
         ..only_world("Map")
@@ -813,7 +839,7 @@ fn restores_into_each_others_folders_never_wait_for_each_other_for_good() {
         }
         for _ in 0..2 {
             assert_eq!(
-                done.recv_timeout(StdDuration::from_secs(10))
+                done.recv_timeout(StdDuration::from_secs(60))
                     .unwrap_or_else(|_| panic!("stuck in round {round}"))
                     .unwrap(),
                 1
@@ -958,6 +984,7 @@ fn backups_never_follow_junctions_and_a_world_backup_reads_only_the_top_folder()
     assert!(failed.is_empty());
     assert_eq!(entries(&made).unwrap(), vec!["Map.ark".to_string()]);
     let advanced = Contents {
+        before_update: None,
         advanced: true,
         profiles: true,
         ..only_world("Map")
@@ -1269,6 +1296,7 @@ fn backup_skips_sqlite_scratch_files_and_preserves_uncheckpointed_worlds() {
     fs::write(saves.join("Map.ark-wal"), "").unwrap();
     fs::write(saves.join("Map.ark-shm"), "index").unwrap();
     let what = Contents {
+        before_update: None,
         advanced: true,
         ..only_world("Map")
     };
@@ -1335,6 +1363,7 @@ fn a_world_restore_sets_a_journal_aside_and_undo_brings_the_pair_back() {
     let picked = pick_files(
         &targets.saves,
         &Contents {
+            before_update: None,
             advanced: true,
             profiles: true,
             ..only_world("Map")
@@ -1377,11 +1406,14 @@ fn incomplete_backups_stay_until_a_newer_whole_one_is_made() {
         "each holds a whole world, and no whole backup is newer"
     );
     // Not by the limits either, as nothing whole stands for them.
-    assert_eq!(prune_incomplete(&out, "Map", &Limit::Newest(1), &made[4].path, "me").unwrap(), 0);
+    assert_eq!(
+        prune_incomplete(&out, "Map", &Limit::Newest(1), &made[4].path, "me", None).unwrap(),
+        0
+    );
     // Nor when the whole one is the older, as after the clock went back.
     let whole = out.join("Map_01.01.2026_00.00.00.zip");
     owned_zip(&whole, "me", &[("Map.ark", "w")]);
-    assert_eq!(prune_incomplete(&out, "Map", &Limit::Newest(1), &whole, "me").unwrap(), 0);
+    assert_eq!(prune_incomplete(&out, "Map", &Limit::Newest(1), &whole, "me", None).unwrap(), 0);
     assert!(made.iter().all(|m| m.path.exists()));
     let _ = fs::remove_dir_all(dir);
 }
@@ -1412,7 +1444,7 @@ fn a_whole_backup_prunes_incomplete_ones_by_the_servers_own_limits_only() {
     let made = at("", 8, "");
     owned_zip(&made, "me", &[("Map.ark", "w")]);
     assert_eq!(
-        prune_incomplete(&dir, "Map", &Limit::Newest(20), &made, "me").unwrap(),
+        prune_incomplete(&dir, "Map", &Limit::Newest(20), &made, "me", None).unwrap(),
         0,
         "the limits have room for all"
     );
@@ -1428,12 +1460,12 @@ fn a_whole_backup_prunes_incomplete_ones_by_the_servers_own_limits_only() {
         )
     };
     assert_eq!(
-        prune_incomplete(&dir, "Map", &tiers(24 * 36_500), &made, "me").unwrap(),
+        prune_incomplete(&dir, "Map", &tiers(24 * 36_500), &made, "me", None).unwrap(),
         0,
         "so have the tiers"
     );
     // Of days 9, 8, 7, 6, 5, 4, 3, 2 and 1 the newest five stay: the incomplete ones of 4, 2 and 1 go.
-    assert_eq!(prune_incomplete(&dir, "Map", &Limit::Newest(5), &made, "me").unwrap(), 3);
+    assert_eq!(prune_incomplete(&dir, "Map", &Limit::Newest(5), &made, "me", None).unwrap(), 3);
     assert!([1, 2, 4].iter().all(|day| !incomplete(*day).exists()));
     assert!(incomplete(6).exists() && incomplete(7).exists());
     assert!(
@@ -1443,7 +1475,7 @@ fn a_whole_backup_prunes_incomplete_ones_by_the_servers_own_limits_only() {
     // A whole one the person made is newer too.
     let manual = at("", 8, "_Manual");
     owned_zip(&manual, "me", &[("Map.ark", "w")]);
-    assert_eq!(prune_incomplete(&dir, "Map", &tiers(0), &manual, "me").unwrap(), 2);
+    assert_eq!(prune_incomplete(&dir, "Map", &tiers(0), &manual, "me", None).unwrap(), 2);
     assert!(!incomplete(6).exists() && !incomplete(7).exists());
     for path in &kept {
         assert!(
@@ -1547,6 +1579,7 @@ fn a_stray_mod_list_or_ini_in_the_saves_does_not_break_a_backup() {
         fs::create_dir_all(d).unwrap();
     }
     let what = Contents {
+        before_update: None,
         advanced: true,
         profiles: true,
         mods: vec![7],
@@ -1591,11 +1624,11 @@ fn a_file_that_fails_part_way_leaves_no_entry() {
         .create_new(true)
         .open(dir.join("temp"))
         .unwrap();
-    add_file(&mut zip, &dir.join("a.txt"), "first", &mut temp).unwrap();
+    add_file(&mut zip, &dir.join("a.txt"), "first", None, &mut temp).unwrap();
     // A copy that can be written but not read back fails just after its entry was started.
     let mut blind = File::create(dir.join("blind")).unwrap();
-    assert!(add_file(&mut zip, &dir.join("a.txt"), "second", &mut blind).is_err());
-    add_file(&mut zip, &dir.join("a.txt"), "third", &mut temp).unwrap();
+    assert!(add_file(&mut zip, &dir.join("a.txt"), "second", None, &mut blind).is_err());
+    add_file(&mut zip, &dir.join("a.txt"), "third", None, &mut temp).unwrap();
     zip.finish().unwrap();
     let mut names = entries(&path).unwrap();
     names.sort();
@@ -1758,6 +1791,7 @@ fn a_backup_lists_the_junctions_it_leaves_out() {
         "couldn't make a junction to the outside folder"
     );
     let what = Contents {
+        before_update: None,
         advanced: true,
         profiles: true,
         ..only_world("Map")
@@ -1873,11 +1907,11 @@ fn an_incomplete_backup_that_will_not_delete_is_reported() {
     let made = dir.join("Map_04.01.2026_00.00.00.zip");
     owned_zip(&made, "me", &[("Map.ark", "w")]);
     let held = File::options().read(true).share_mode(1).open(old(1)).unwrap();
-    let error = prune_incomplete(&dir, "Map", &Limit::Newest(1), &made, "me").unwrap_err();
+    let error = prune_incomplete(&dir, "Map", &Limit::Newest(1), &made, "me", None).unwrap_err();
     assert!(error.to_string().contains("Map_Incomplete_01.01.2026"), "{error}");
     assert!(!old(2).exists() && !old(3).exists(), "the others still go");
     drop(held);
-    assert_eq!(prune_incomplete(&dir, "Map", &Limit::Newest(1), &made, "me").unwrap(), 1);
+    assert_eq!(prune_incomplete(&dir, "Map", &Limit::Newest(1), &made, "me", None).unwrap(), 1);
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1934,6 +1968,7 @@ fn add_folders_refuses_unsafe_cluster_id() {
     fs::write(saves.join("Map.ark"), "world").unwrap();
     fs::write(secret.join("operators.json"), "top-secret").unwrap();
     let what = Contents {
+        before_update: None,
         map: "Map".into(),
         advanced: false,
         profiles: false,

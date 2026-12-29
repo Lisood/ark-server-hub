@@ -36,6 +36,7 @@ impl Domain {
             | "LimitCloningChambersInTribeNum"
             | "NumGachasPerTribeForPenalty"
             | "MaxHexagonsToAward" => Self::CountOrMinusOne,
+            "RecallBeaconCreaturesPerPlayer" | "LimitGeneratorsNum" | "MaxTributeDinos" | "MaxTributeItems" => Self::Count,
             _ if is_dlc(group) && kind == Kind::Int => Self::Count,
             _ if is_dlc(group) && kind == Kind::Float => Self::Scale,
             _ => Self::Standard,
@@ -115,9 +116,9 @@ impl Provenance {
 
     pub fn default_policy(&self) -> &'static str {
         if self.documented_default {
-            "The Hub default is an explicit value. Omit the line to use ARK’s own default."
+            "Without this line the game uses its own default."
         } else {
-            "Default not documented. Remove the override to let ARK use its own default."
+            "No reliable source gives the game’s own value. Without this line the game decides."
         }
     }
 
@@ -163,7 +164,7 @@ impl Setting {
             applicable_build,
             evidence_date,
             note,
-            documented_default: !self.implicit_default(),
+            documented_default: !self.unknown_default(),
         }
     }
 
@@ -197,10 +198,27 @@ impl Setting {
             .unwrap_or("Not documented")
     }
 
-    /// No value was published for these limits or the memorial. Absence delegates to ARK.
-    /// Empty text (for example an admin list URL) remains a valid explicit value.
-    pub fn implicit_default(&self) -> bool {
-        self.default.is_empty() && (self.kind == Kind::Int || self.domain == Domain::Names)
+    /// No reliable source gives the value the game uses without this line, or they disagree.
+    /// Empty text, as for an admin list address, is a known default.
+    pub fn unknown_default(&self) -> bool {
+        self.default.is_empty() && (self.kind != Kind::Text || self.domain == Domain::Names)
+    }
+
+    /// The game's own value in the words a sentence uses, such as `1` or `on`. None when it isn't known.
+    pub fn default_words(&self) -> Option<&'static str> {
+        match self.default {
+            "" if self.unknown_default() => None,
+            "" => Some("empty"),
+            _ if self.kind != Kind::Bool => Some(self.default),
+            on if on.eq_ignore_ascii_case("true") => Some("on"),
+            _ => Some("off"),
+        }
+    }
+
+    /// Whether two values of this setting are one number to the game, which reads decimals as 32-bit floats and
+    /// writes 0.3 back as 0.300000012.
+    pub fn same_number(&self, a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9 || self.kind == Kind::Float && a as f32 == b as f32
     }
 
     pub fn default_label(&self) -> &str {
@@ -238,7 +256,11 @@ impl Setting {
 }
 
 /// Each supported INI section belongs to a single game file.
-/// A blank default is valid for text fields such as the administrator list URL.
+/// A default is what the game uses without the line. Values a server wrote into its own new file come first (see
+/// the test `defaults_match_what_a_server_wrote`). Then https://ark.wiki.gg/wiki/Server_configuration counts, with its
+/// tables of stats for the ones counted per stat, and after it the game's patch notes. Each of those only as long as
+/// https://hypernatrema.com/ark/browse/settings, read from the DevKit, gives no other value. Leave the default blank
+/// when they disagree or none gives one.
 pub fn all() -> &'static [Setting] {
     static LIST: OnceLock<Vec<Setting>> = OnceLock::new();
     LIST.get_or_init(|| {
@@ -276,11 +298,6 @@ pub fn all() -> &'static [Setting] {
                 // Build the index once. Insert and Outline both search on every visible frame.
                 let label = pretty(key);
                 let domain = Domain::for_setting(group, key, kind);
-                let default_text = match default {
-                    "" if kind == Kind::Int || domain == Domain::Names => "Game default".into(),
-                    "" => "Hub default · blank".into(),
-                    _ => format!("Hub default · {default}"),
-                };
                 let search = [
                     group,
                     GROUPS.iter().find(|(id, _)| *id == group).expect("known group").1,
@@ -300,10 +317,10 @@ pub fn all() -> &'static [Setting] {
                 ]
                 .join("\n")
                 .to_ascii_lowercase();
-                Setting {
+                let mut setting = Setting {
                     domain,
                     label,
-                    default_text,
+                    default_text: String::new(),
                     help,
                     search,
                     group,
@@ -314,7 +331,11 @@ pub fn all() -> &'static [Setting] {
                     kind,
                     default,
                     mode,
-                }
+                };
+                setting.default_text = setting
+                    .default_words()
+                    .map_or_else(|| "Game default unknown".into(), |value| format!("Game default: {value}"));
+                setting
             })
             .collect()
     })
@@ -367,6 +388,7 @@ pub fn label(key: &str) -> String {
         _ => key,
     };
     let chars: Vec<char> = key.chars().collect();
+    let camel = key.contains(char::is_uppercase);
     // shortcut: acronym split is a heuristic, fine for this fixed catalogue.
     let mut out = String::with_capacity(key.len() + 8);
     for (i, c) in chars.iter().enumerate() {
@@ -375,7 +397,8 @@ pub fn label(key: &str) -> String {
         if c.is_uppercase() && (after_lower || ends_acronym) {
             out.push(' ');
         }
-        out.push(*c);
+        // Only for names like `noTributeDownloads`: a plugin's own `vip` or `secret-name` stays as written.
+        out.push(if i == 0 && camel { c.to_ascii_uppercase() } else { *c });
     }
     out.replace("Pv E", "PvE").replace("Pv P", "PvP")
 }
@@ -485,6 +508,17 @@ pub fn pretty(key: &str) -> String {
         "LimitCloningChambersInRangeNum" => return "Cloning chambers in range".into(),
         "LimitCloningChambersInTribeNum" => return "Cloning chambers per tribe".into(),
         "TribeTowerBonusMultiplier" => return "PvP buff multiplier".into(),
+        "AllowThirdPersonPlayer" => return "Allow third-person view".into(),
+        "RecallBeaconCountdownMultiplier" => return "Recall countdown multiplier".into(),
+        "RecallBeaconCreaturesPerPlayer" => return "Creatures per player".into(),
+        "PreventOfflinePvP" => return "Protect offline tribes".into(),
+        "PreventOfflinePvPInterval" => return "Delay before protection (seconds)".into(),
+        "LimitGeneratorsNum" => return "Generators in range".into(),
+        "LimitGeneratorsRange" => return "Generator check radius".into(),
+        "WirelessCraftingRangeOverride" => return "Wireless crafting range".into(),
+        "MaxTributeDinos" => return "Stored creatures".into(),
+        "MaxTributeItems" => return "Stored items".into(),
+        "KickIdlePlayersPeriod" => return "Idle time before a kick (seconds)".into(),
         _ => {}
     }
     let Some((base, rest)) = key.split_once('[') else {
@@ -597,7 +631,7 @@ mod tests {
             assert_eq!(p.applicable_build, Some("ASA 103.5 (build 27513674)"));
             assert_eq!(p.evidence_date, Some("19 Dec 2026"));
             assert!(p.note.is_some_and(|n| n.contains("Gameplay effect unverified")));
-            assert_eq!(p.documented_default, !s.implicit_default());
+            assert_eq!(p.documented_default, !s.unknown_default());
         }
 
         let devkit: Vec<_> = all()
@@ -623,10 +657,23 @@ mod tests {
         assert_eq!(p.evidence_date_label(), "Not documented");
 
         let no_default: Vec<_> = all().iter().filter(|s| !s.provenance().documented_default).collect();
-        assert_eq!(no_default.len(), 10);
-        assert!(no_default.iter().all(|s| {
-            s.implicit_default() && s.default.is_empty() && s.provenance().default_policy().contains("Default not documented")
-        }));
+        assert_eq!(no_default.len(), 29);
+        for key in [
+            "MaxDifficulty",
+            "bDisableDinoDecayClaiming",
+            "ForceAllowCaveFlyers",
+            "DisableDinoDecayPvP",
+            "DisableStructureDecayPvP",
+            "AutoDestroyStructures",
+        ] {
+            assert!(
+                no_default.iter().any(|s| s.key == key),
+                "{key}: no server file, DevKit page or wiki gives one"
+            );
+        }
+        assert!(no_default
+            .iter()
+            .all(|s| { s.unknown_default() && s.default.is_empty() && s.provenance().default_policy().starts_with("No reliable source") }));
         assert!(
             all()
                 .iter()
@@ -665,8 +712,11 @@ mod tests {
         assert!(find("FastDecayInterval").matches_search("12 hours"));
         assert!(find("MaxActiveDTGoldIslands").matches_search("dragontopia limit game.ini"));
         assert!(!find("MaxActiveDTGoldIslands").matches_search("dragontopia gameusersettings.ini"));
-        assert_eq!(find("AdminListURL").default_label(), "Hub default · blank");
-        assert_eq!(find("MaxActiveDTGoldIslands").default_label(), "Game default");
+        assert_eq!(find("AdminListURL").default_label(), "Game default: empty");
+        assert_eq!(find("XPMultiplier").default_label(), "Game default: 1");
+        assert_eq!(find("AllowCaveBuildingPvP").default_label(), "Game default: on");
+        assert_eq!(find("DifficultyOffset").default_label(), "Game default unknown");
+        assert_eq!(find("MaxActiveDTGoldIslands").default_label(), "Game default unknown");
         assert!(find("MaxActiveDTGoldIslands").input_label().contains("2,147,483,647"));
         assert!(find("CryoHospitalHoursToRegenHP").matches_search("lost colony health"));
         assert!(find("AllowTeslaCoilCaveBuildingPVP").matches_search("aberration tesla"));
@@ -681,16 +731,14 @@ mod tests {
     #[test]
     fn catalogue_has_unique_keys_and_typed_defaults() {
         let mut keys = std::collections::HashSet::new();
-        assert_eq!(all().len(), 209);
+        assert_eq!(all().len(), 221);
         for row in all() {
             assert!(!row.title.is_empty() && !row.key.is_empty());
             assert!(keys.insert(row.key.to_ascii_lowercase()), "duplicate {}", row.key);
             let valid = match row.kind {
+                _ if row.unknown_default() => true,
                 Kind::Float => row.default.parse::<f64>().is_ok_and(f64::is_finite),
-                Kind::Int => {
-                    row.default.parse::<i64>().is_ok()
-                        || (row.group == "dragontopia" || row.group == "lostcolony") && row.implicit_default()
-                }
+                Kind::Int => row.default.parse::<i64>().is_ok(),
                 Kind::Bool => matches!(row.default.to_ascii_lowercase().as_str(), "true" | "false"),
                 Kind::Text => true,
             };
@@ -716,6 +764,8 @@ mod tests {
         assert_eq!(label("DisablePvEGamma"), "Disable PvE Gamma");
         assert_eq!(label("XPMultiplier"), "XP Multiplier");
         assert_eq!(label("AdminListURL"), "Admin List URL");
+        assert_eq!(label("noTributeDownloads"), "No Tribute Downloads");
+        assert_eq!(label("secret-name"), "secret-name");
         assert_eq!(pretty("PerLevelStatsMultiplier_Player[8]"), "Player, per level: Melee damage");
     }
 
@@ -801,9 +851,67 @@ mod tests {
             ("LimitReplicatorsPerSaddle", GAME),
             ("LimitCloningChambersInRangeNum", GAME),
             ("TribeTowerBonusMultiplier", GAME),
+            ("AllowThirdPersonPlayer", USER),
+            ("PreventOfflinePvP", USER),
+            ("PreventOfflinePvPInterval", USER),
+            ("MaxTributeDinos", USER),
+            ("MaxTributeItems", USER),
+            ("LimitGeneratorsNum", GAME),
+            ("LimitGeneratorsRange", GAME),
+            ("bDisableWirelessCrafting", GAME),
+            ("WirelessCraftingRangeOverride", GAME),
+            // Seen in the DevKit only: https://hypernatrema.com/ark/browse/settings
+            ("RecallBeaconCountdownMultiplier", GAME),
+            ("RecallBeaconCreaturesPerPlayer", GAME),
         ] {
             let found: Vec<_> = all().iter().filter(|s| s.key == key).map(|s| (s.file, s.section)).collect();
             assert_eq!(found, [place], "{key}");
+        }
+    }
+
+    /// The lines ASA 104.11 added by itself to a GameUserSettings.ini without them, on The Island on 23 Dec 2026.
+    #[test]
+    fn defaults_match_what_a_server_wrote() {
+        for (key, wrote) in [
+            ("AllowThirdPersonPlayer", "True"),
+            ("NeedsPowerToActivateAquaticCompartments", "True"),
+            ("PlatformSaddleBuildAreaBoundsMultiplier", "1"),
+            ("AlwaysAllowStructurePickup", "True"),
+            ("StructurePickupHoldDuration", "0.5"),
+            ("AllowHideDamageSourceFromLogs", "True"),
+            ("RaidDinoCharacterFoodDrainMultiplier", "1"),
+            ("PvEDinoDecayPeriodMultiplier", "1"),
+            ("PerPlatformMaxStructuresMultiplier", "1"),
+            ("MaxTamedDinos", "5000"),
+            ("OverrideSecondsUntilBuriedTreasureAutoReveals", "1209600"),
+            ("ItemStackSizeMultiplier", "1"),
+            ("KickIdlePlayersPeriod", "3600"),
+            ("bChatShowSteamName", "True"),
+            ("ForceGachaUnhappyInCaves", "True"),
+            ("LimitBunkersPerTribe", "True"),
+            ("LimitBunkersPerTribeNum", "3"),
+            ("AllowRidingDinosInsideBunkers", "True"),
+            ("AllowDinoAIInsideBunkers", "True"),
+            ("MinDistanceBetweenBunkers", "3000"),
+            ("EnemyAccessBunkerHPThreshold", "0.25"),
+            ("BunkerUnderHPThresholdDmgMultiplier", "0.0500000007"),
+            ("CryoHospitalHoursToRegenHP", "1"),
+            ("CryoHospitalHoursToRegenFood", "24"),
+            ("CryoHospitalHoursToDrainTorpor", "1"),
+            ("CryoHospitalMatingCooldownReduction", "2"),
+            ("BloodforgeReinforceExtraDurability", "0.300000012"),
+            ("BloodforgeReinforceResourceCostMultiplier", "3"),
+            ("BloodforgeReinforceSpeedMultiplier", "0.100000001"),
+            ("OutpostSigilRewardMultiplier", "1"),
+            ("ElementalIslandShutdownFrequencyMultiplier", "1.66666663"),
+            ("ElementalIslandShutdownDurationMultiplier", "1"),
+        ] {
+            let row = all().iter().find(|s| s.key == key).unwrap();
+            let same = match (row.default.parse(), wrote.parse()) {
+                (Ok(ours), Ok(wrote)) => row.same_number(ours, wrote),
+                _ => row.default.eq_ignore_ascii_case(wrote),
+            };
+            assert!(same, "{key}: {} here, {wrote} written", row.default);
         }
     }
 

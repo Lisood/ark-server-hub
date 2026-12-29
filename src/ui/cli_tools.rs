@@ -34,18 +34,24 @@ fn server_name(server: &Server) -> &str {
     }
 }
 
-pub(super) fn access_picker(ui: &mut Ui, server: &mut Server) -> bool {
+/// `held` is why the choice can't be changed from here.
+pub(super) fn access_picker(ui: &mut Ui, server: &mut Server, held: Option<&str>) -> bool {
     let current = TOOL_ACCESS.get(server.tool_access as usize).copied().unwrap_or(TOOL_ACCESS[0]);
     let mut changed = false;
-    let picker = egui::ComboBox::from_id_salt(("tool-access", &server.endpoint))
-        .width(160.0)
-        .selected_text(current)
-        .show_ui(ui, |ui| {
-            for (position, name) in TOOL_ACCESS.iter().enumerate() {
-                changed |= ui.selectable_value(&mut server.tool_access, position as u8, *name).changed();
-            }
-        });
-    spoken(picker.response, &format!("AI and script access for {}", server_name(server)));
+    let endpoint = server.endpoint.clone();
+    let picker = ui.add_enabled_ui(held.is_none(), |ui| {
+        egui::ComboBox::from_id_salt(("tool-access", &endpoint))
+            .width(160.0)
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                for (position, name) in TOOL_ACCESS.iter().enumerate() {
+                    changed |= ui.selectable_value(&mut server.tool_access, position as u8, *name).changed();
+                }
+            })
+            .response
+    });
+    let picker = spoken(picker.inner, &format!("AI and script access for {}", server_name(server)));
+    super::client::explained(picker, held);
     changed
 }
 
@@ -135,7 +141,7 @@ impl App {
             for index in config.tab_order() {
                 let server = &mut config.servers[index];
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width().min(580.0), BUTTON_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
-                    changed |= access_picker(ui, server);
+                    changed |= access_picker(ui, server, None);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let name = server_name(server);
                         let label = ui.add(egui::Label::new(name).truncate());
@@ -164,9 +170,9 @@ impl App {
         }
 
         self.connect_assistant(ui);
-        section(ui, "Recent activity", "What tools changed or were refused, newest first.", |ui| {
+        section(ui, "Recent activity", "From tools, the web and Discord, newest first.", |ui| {
             if recent.is_empty() {
-                ui.label(RichText::new("No tool activity to show since the app started.").color(MUTED));
+                ui.label(RichText::new("No activity to show since the app started.").color(MUTED));
             }
             // shortcut: in-memory list, lost on restart. Each server's console and hub.log keep the record.
             for event in &recent {
@@ -287,7 +293,9 @@ impl App {
                 }
                 if let Some(exe) = exe {
                     let path = exe.to_string_lossy();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // One row high: a layout centred on the height left would push the row down a tall window.
+                    let row = egui::vec2(ui.available_width(), BUTTON_HEIGHT);
+                    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                         if spoken(icon_button(ui, icon::COPY, "Copy", Look::Plain), "Copy command line program path").clicked() {
                             ui.ctx().copy_text(path.to_string());
                             self.engine.toast("Path copied");

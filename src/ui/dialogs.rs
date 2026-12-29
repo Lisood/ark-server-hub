@@ -338,6 +338,12 @@ pub(super) enum Dialog {
         index: usize,
         endpoint: String,
     },
+    /// `check` is the notice it was chosen on, of the loss `lost`.
+    KeepWorld {
+        endpoint: String,
+        check: String,
+        lost: backup::Shrank,
+    },
     Stagger {
         index: usize,
         cluster_only: bool,
@@ -440,6 +446,8 @@ pub(super) enum Dialog {
     UpdateAll {
         cluster: Option<String>,
         running: usize,
+        /// None when there is one installation to update.
+        one_first: Option<bool>,
     },
     Bulk {
         kind: super::home::Bulk,
@@ -938,6 +946,13 @@ fn index_of(servers: &[Server], endpoint: &str) -> Option<usize> {
     servers.iter().position(|s| !endpoint.is_empty() && s.endpoint == endpoint)
 }
 
+/// The choice in Update all's question, here and on a host. True when it was changed.
+pub(super) fn one_first_tick(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    let changed = tick(ui, on, "Update one installation first").changed();
+    ui.label(RichText::new("The rest wait until it runs. If it doesn't come up, they keep the old version.").color(MUTED));
+    changed
+}
+
 /// How long ago the restore that can be undone was, None when its file couldn't be read.
 fn undo_age_text(age: Option<std::time::Duration>) -> String {
     match age.map(|age| age.as_secs() / 60) {
@@ -1088,7 +1103,7 @@ fn confirm(ui: &mut egui::Ui, main: impl FnOnce(&mut egui::Ui) -> egui::Response
 }
 
 /// A server's name as a pop-up's button holds it, cut to fit on one line. The pop-up says the whole name.
-fn button_name(name: &str) -> String {
+pub(super) fn button_name(name: &str) -> String {
     const MOST: usize = 22;
     if name.chars().count() <= MOST {
         name.to_string()
@@ -1221,13 +1236,32 @@ pub(super) fn countdown_minutes(ui: &mut egui::Ui, minutes: &mut u32) -> bool {
     *minutes != was
 }
 
+impl StopPlan {
+    /// The reason the app comes with names an update, so players are told it only when there is one. Stop options
+    /// edits the saved reason itself, which stays as it is.
+    fn fit_reason(&mut self) {
+        let stock = crate::engine::DEFAULT_REASON;
+        if self.edit_only {
+            return;
+        }
+        if !self.update && self.reason.trim() == stock {
+            self.reason.clear();
+        } else if self.loaded && self.update && self.reason.trim().is_empty() {
+            self.reason = stock.into();
+        }
+    }
+}
+
 fn stop_body(ui: &mut egui::Ui, plan: &mut StopPlan, keep_running_minutes: Option<u32>) {
     tick(ui, &mut plan.countdown, "Warn players with a countdown first");
-    if plan.countdown {
+    // Scheduled restarts count down even with this off, so Stop options still offers what they use.
+    if plan.countdown || plan.edit_only {
         form(ui, "stop-countdown", |ui| {
-            field(ui, "Countdown", "", |ui| {
-                countdown_minutes(ui, &mut plan.minutes);
-            });
+            if plan.countdown {
+                field(ui, "Countdown", "", |ui| {
+                    countdown_minutes(ui, &mut plan.minutes);
+                });
+            }
             field(ui, "Reason", "Shown to players in the countdown.", |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut plan.reason)
@@ -1268,7 +1302,10 @@ fn stop_body(ui: &mut egui::Ui, plan: &mut StopPlan, keep_running_minutes: Optio
                     }
                 });
             });
-        let preview = countdown_text(schedule::round_countdown(plan.minutes) * 60, &plan.reason, &plan.texts);
+        let texts = &plan.texts;
+        letters_note(ui, &[&plan.reason, &texts.start, &texts.minutes, &texts.seconds, &texts.end]);
+        let minutes = if plan.countdown { plan.minutes } else { plan.automatic_minutes };
+        let preview = countdown_text(schedule::round_countdown(minutes) * 60, &plan.reason, &plan.texts);
         ui.label(RichText::new(format!("Players will see: {preview}")).color(MUTED));
     }
     if plan.edit_only {
@@ -1281,7 +1318,10 @@ fn stop_body(ui: &mut egui::Ui, plan: &mut StopPlan, keep_running_minutes: Optio
         ui.separator();
         tick(ui, &mut plan.restart, "Start again afterwards");
     }
-    tick(ui, &mut plan.update, "Update the server").on_hover_text("Updates even if auto update is off");
+    let update = tick(ui, &mut plan.update, "Update the server").on_hover_text("Updates even if auto update is off");
+    if update.changed() {
+        plan.fit_reason();
+    }
     if let Some(minutes) = keep_running_minutes.filter(|_| !plan.restart && !plan.edit_only) {
         let text = if minutes == 0 {
             "Keep running is on, but it waits until you next start this server or reopen this app.".to_string()
@@ -1302,6 +1342,7 @@ impl App {
         plan.minutes = c.stop_minutes;
         plan.reason.clone_from(&c.shutdown_reason);
         plan.update = plan.force_update || c.stop_update;
+        plan.fit_reason();
         plan.texts = c.stop_texts.clone();
         plan.chat = c.countdown_chat;
         plan.broadcast = c.countdown_broadcast;
@@ -1360,6 +1401,8 @@ impl App {
 
     fn run_stop(&mut self, plan: &StopPlan) {
         let minutes = if plan.countdown { plan.minutes } else { 0 };
+        // Players see what the dialog showed. An empty reason would stand for the saved one.
+        let reason = if plan.reason.trim().is_empty() { " " } else { &plan.reason };
         let after = match (plan.restart, plan.update) {
             (false, false) => After::Nothing,
             (false, true) => After::Update,
@@ -1369,24 +1412,20 @@ impl App {
         match plan.target {
             Some(index) => {
                 if let Some(fix) = &plan.check {
-                    let confirmation = crate::engine::CheckConfirmation::Restart {
-                        minutes,
-                        reason: &plan.reason,
-                        after,
-                    };
+                    let confirmation = crate::engine::CheckConfirmation::Restart { minutes, reason, after };
                     if let Err(error) = self.engine.apply_check_fix(fix, |_| true, confirmation) {
                         self.engine.toast(error);
                         return;
                     }
                 } else {
-                    self.engine.stop_by_user(index, minutes, &plan.reason, after);
+                    self.engine.stop_by_user(index, minutes, reason, after);
                 }
                 if self.view == View::Server(index) {
                     self.page = Page::Console;
                     self.tab = 0;
                 }
             }
-            None => self.engine.stop_all(plan.cluster.as_deref(), minutes, &plan.reason, after),
+            None => self.engine.stop_all(plan.cluster.as_deref(), minutes, reason, after),
         }
     }
 
@@ -1750,7 +1789,11 @@ impl App {
                     .min_scrolled_height(room)
                     .show(ui, |ui| match &mut dialog {
                         Dialog::Stop(plan) => close = self.stop_dialog(ui, room, plan),
-                        Dialog::UpdateAll { cluster, running } => close = self.update_all_dialog(ui, cluster, running),
+                        Dialog::UpdateAll {
+                            cluster,
+                            running,
+                            one_first,
+                        } => close = self.update_all_dialog(ui, cluster, running, one_first),
                         Dialog::Bulk { kind, cluster } => close |= self.bulk_dialog(ui, kind, cluster.as_deref()),
                         Dialog::Notice(..) => close = self.notice_dialog(ui, &mut dialog),
                         Dialog::ImportIni {
@@ -1781,6 +1824,7 @@ impl App {
                         Dialog::RemoveHook(at) => close = self.remove_hook_dialog(ui, at),
                         Dialog::CleanMods(index) => close = self.clean_mods_dialog(ui, index),
                         Dialog::UndoRestore { .. } => close = self.undo_restore_dialog(ui, &mut dialog),
+                        Dialog::KeepWorld { endpoint, check, lost } => close = self.keep_world_dialog(ui, endpoint, check, lost),
                         Dialog::Stagger { index, cluster_only } => close = self.stagger_dialog(ui, index, cluster_only),
                         Dialog::ConfirmDinoWipe { index, endpoint } => close = self.confirm_dino_wipe_dialog(ui, index, endpoint),
                         Dialog::NoRcon(run) => close = self.no_rcon_dialog(ui, run),
@@ -1863,7 +1907,11 @@ impl App {
         if !plan.loaded {
             self.load_stop_choices(plan);
         }
-        let verb = if plan.restart { "Restart" } else { "Stop" };
+        let verb = match (plan.restart, plan.update) {
+            (true, true) => "Update and restart",
+            (true, false) => "Restart",
+            (false, _) => "Stop",
+        };
         let everyone = plan
             .cluster
             .as_ref()
@@ -1888,6 +1936,21 @@ impl App {
                 if names.is_empty() { "none".to_string() } else { names.join(", ") }
             );
             ui.label(RichText::new(text).color(if players > 0 && !plan.countdown { WARN } else { MUTED }));
+        }
+        let before_plugins = plan.restart
+            && plan.update
+            && plan.target.is_some_and(|i| {
+                let config = self.engine.config();
+                let live = self.engine.live();
+                let wait = live.get(i).and_then(|entry| entry.api_wait.as_ref());
+                config
+                    .servers
+                    .get(i)
+                    .zip(wait)
+                    .is_some_and(|(s, wait)| wait.holds(s, std::time::Instant::now()))
+            });
+        if before_plugins || matches!(plan.check, Some(crate::checks::Fix::UpdateAnyway(_))) {
+            ui.label(RichText::new(crate::checks::PLUGINS_MAY_NOT_LOAD).color(WARN));
         }
         if !plan.edit_only && plan.restart {
             if let Some(index) = plan.target {
@@ -1932,22 +1995,18 @@ impl App {
                 }
             }
         }
-        // The choices scroll on their own, so the buttons stay in view in a small window.
+        // The choices scroll on their own, so the buttons stay in view in a small window, however much is said above.
+        let above = ui.cursor().top() - ui.min_rect().top();
+        let below = 6.0 + BUTTON_HEIGHT + 2.0 * ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
             .id_salt("stop-body")
-            .max_height(room - 90.0)
+            .max_height((room - above - below).max(64.0))
             .auto_shrink([false, true])
             .show(ui, |ui| stop_body(ui, plan, keep_running));
         ui.add_space(6.0);
         let held = !plan.edit_only && plan.restart && plan.mod_hold.is_some();
         actions(ui, |ui| {
-            let action = if plan.edit_only {
-                "Save"
-            } else if plan.restart {
-                "Restart"
-            } else {
-                "Stop"
-            };
+            let action = if plan.edit_only { "Save" } else { verb };
             let go = ui
                 .add_enabled(!held, styled(action, Look::Primary))
                 .on_disabled_hover_text("Restore active mods or stop the server first to review a single start");
@@ -1991,7 +2050,7 @@ impl App {
         close
     }
 
-    fn update_all_dialog(&mut self, ui: &mut egui::Ui, cluster: &Option<String>, running: &usize) -> bool {
+    fn update_all_dialog(&mut self, ui: &mut egui::Ui, cluster: &Option<String>, running: &usize, one_first: &mut Option<bool>) -> bool {
         let mut close = false;
         dialog_title(ui, "Update all servers?");
         let minutes = self.engine.restart_countdown();
@@ -2007,18 +2066,21 @@ impl App {
         let limit = self.engine.config().update_parallelism();
         if limit > 1 {
             ui.label(format!(
-                "When capacity allows, up to {limit} independent installations can begin their countdown together. More can follow while previous maps load."
+                "Up to {limit} installations can count down at the same time when this PC has room. The next ones can follow while those load."
             ));
             if self.engine.config().skip_countdown_if_empty {
-                ui.label("When every running map is confirmed empty, all maps may briefly be offline together.");
+                ui.label("If nobody is online on any map, all of them can be offline together for a while.");
             }
         } else {
             ui.label("Update all waits for each installation to restart before moving on.");
         }
-        ui.label("Confirmed empty installations go first. Servers sharing an installation restart together. Stopped servers stay stopped. Current installations are skipped.");
+        if let Some(on) = one_first {
+            one_first_tick(ui, on);
+        }
+        ui.label("Installations with nobody online go first. Servers that share an installation restart together. Stopped servers stay stopped. Servers that are up to date are skipped.");
         actions(ui, |ui| {
             if danger(ui, "Update all").clicked() {
-                self.engine.update_all(cluster.as_deref());
+                self.engine.update_all_as(cluster.as_deref(), one_first.unwrap_or(true));
                 close = true;
             }
             close |= ui.button("Cancel").clicked();
@@ -2228,7 +2290,10 @@ impl App {
 
     fn reset_events_dialog(&mut self, ui: &mut egui::Ui, index: &usize) -> bool {
         dialog_title(ui, format!("Reset the yearly events on {}?", name(&self.engine, *index)));
-        ui.label("Every event goes back to its usual dates, and any live settings profile linked to one is unlinked.");
+        ui.label(format!(
+            "Every event goes back to its {} dates, and any live settings profile linked to one is unlinked.",
+            crate::events::DATES_YEAR
+        ));
         confirm(
             ui,
             |ui| danger(ui, "Reset them"),
@@ -2549,6 +2614,26 @@ impl App {
         )
     }
 
+    fn keep_world_dialog(&mut self, ui: &mut egui::Ui, endpoint: &str, check: &str, lost: &backup::Shrank) -> bool {
+        let Some(index) = index_of(&self.engine.config().servers, endpoint) else {
+            self.engine.toast_error(crate::engine::LIST_MOVED);
+            return true;
+        };
+        let name = name(&self.engine, index);
+        dialog_title(ui, format!("Keep the new world of {name}?"));
+        for line in crate::checks::keep_world_question(&name, lost) {
+            ui.label(line);
+        }
+        confirm(
+            ui,
+            |ui| danger(ui, "Keep the new world"),
+            || {
+                self.engine.check_later(check);
+                self.engine.keep_new_world(endpoint.to_owned(), lost.clone());
+            },
+        )
+    }
+
     fn undo_restore_dialog(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
         let Dialog::UndoRestore { index, endpoint } = dialog else {
             return false;
@@ -2674,7 +2759,8 @@ impl App {
 
     fn reset_page_dialog(&mut self, ui: &mut egui::Ui, index: &usize, group: &usize) -> bool {
         dialog_title(ui, format!("Reset this page on {}?", name(&self.engine, *index)));
-        ui.label("Every setting on it goes back to its default.");
+        let text = self.reset_page_text(*index, *group);
+        ui.label(text);
         confirm(
             ui,
             |ui| danger(ui, "Reset"),
@@ -3015,6 +3101,7 @@ impl App {
         if ui.memory(|m| m.focused().is_none()) {
             input.request_focus();
         }
+        letters_note(ui, &[text.as_str()]);
         let problem = self.local_player_problem(*index, id);
         if let Some(reason) = problem {
             banner(ui, WARN, reason, None);
@@ -4217,6 +4304,13 @@ impl App {
         let mut close = false;
         dialog_title(ui, "Find a player in backups");
         ui.label(RichText::new("Search by name, player ID or tribe ID, then choose which backup to bring them back from.").color(MUTED));
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(MUTED, "This doesn't check other maps or transfers.");
+            if crate::banlist::valid_id(term.trim()) && ui.link("Check everything").clicked() {
+                self.start_survivor_investigation(term, Vec::new(), Some(endpoint.clone()), None);
+                close = true;
+            }
+        });
         match pending.as_ref().map(Searching::try_recv) {
             Some(Ok(search)) => {
                 *found = Some(search);
@@ -4300,7 +4394,8 @@ impl App {
                                 }
                                 ui.label(RichText::new(crate::process::format_bytes(item.size)).color(MUTED));
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.add(egui::Label::new(format!("{}  {}", when_text(Some(item.when)), item.who)).truncate());
+                                    let found = RichText::new(format!("{}  {}", when_text(Some(item.when)), item.who));
+                                    ui.add(egui::Label::new(both_ways(ui, found)).truncate());
                                 });
                             });
                         });
@@ -5136,6 +5231,73 @@ mod tests {
     }
 
     #[test]
+    fn letters_the_games_console_garbles_are_told_where_a_message_is_typed() {
+        const SAID: &str = "ARK can't show letters like \u{e9} or \u{fc} in messages from the console.";
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        for (reason, start, told) in [("for a wipe", "", 0), ("caf\u{e9}", "", 1), ("", "\u{5cf6} {time}", 1)] {
+            let mut plan = StopPlan::new(None, None, false);
+            (plan.loaded, plan.reason) = (true, reason.into());
+            if !start.is_empty() {
+                plan.texts.start = start.into();
+            }
+            app.dialog = Some(Dialog::Stop(plan));
+            let text = dialog_frames(&ctx, &mut app).text;
+            assert_eq!(text.matches(SAID).count(), told, "{reason:?} {start:?}: {text}");
+        }
+        app.dialog = None;
+        let page = |app: &mut App, page: Page, tab: usize| {
+            (app.view, app.page, app.tab) = (View::Server(0), page, tab);
+            draw_headless(&ctx, TALL, Vec::new(), &mut |ui| match page {
+                Page::Console => app.console_page(ui, 0),
+                _ => app.messages_page(ui, 0),
+            })
+            .text
+        };
+        for (text, told) in [("Vote now", 0), ("Vote \u{5cf6}", 1)] {
+            app.console.say = text.into();
+            app.console.command = format!("ServerChat {text}");
+            app.engine.config().servers[0].messages = vec![crate::config::Message {
+                text: text.into(),
+                ..Default::default()
+            }];
+            for (at, tab) in [(Page::Console, 0), (Page::Console, 1), (Page::Messages, 1)] {
+                // The console's box makes room for the note on the frame after it is needed.
+                page(&mut app, at, tab);
+                let said = page(&mut app, at, tab);
+                assert_eq!(said.matches(SAID).count(), told, "{text} on tab {tab}: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn players_are_told_of_an_update_only_when_there_is_one() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let stock = crate::engine::DEFAULT_REASON;
+        let reason = |app: &App| match &app.dialog {
+            Some(Dialog::Stop(plan)) => plan.reason.clone(),
+            _ => unreachable!(),
+        };
+        app.dialog = Some(Dialog::stop(None, true));
+        assert!(!dialog_frames(&ctx, &mut app).text.contains(stock));
+        assert_eq!(reason(&app), "");
+        for expected in [stock, ""] {
+            click_named(&ctx, TALL, "Update the server", &mut |ui| app.show_dialog(ui.ctx()));
+            assert_eq!(reason(&app), expected);
+        }
+        // What the owner wrote stays, and Stop options shows the saved reason as it is.
+        app.dialog = Some(Dialog::stop_options());
+        dialog_frames(&ctx, &mut app);
+        assert_eq!(reason(&app), stock);
+        app.engine.config().shutdown_reason = "for a wipe".into();
+        app.dialog = Some(Dialog::stop(None, true));
+        dialog_frames(&ctx, &mut app);
+        click_named(&ctx, TALL, "Update the server", &mut |ui| app.show_dialog(ui.ctx()));
+        assert_eq!(reason(&app), "for a wipe");
+    }
+
+    #[test]
     fn unticking_the_last_channel_ticks_chat_again() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
@@ -5961,7 +6123,7 @@ mod tests {
         let saved_path = root.join("app").join("config.json");
         app.engine.use_test_settings_target(&saved_path);
         assert!(app.engine.config().no_save);
-        copy(&mut app, "saving settings is switched off");
+        copy(&mut app, "Saving settings is switched off");
         {
             let config = app.engine.config();
             assert!(

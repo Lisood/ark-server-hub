@@ -142,7 +142,7 @@ fn shown_print(engine: &Engine, shown: Shown, minute: u64) -> u64 {
             format!("{:?}", l.state),
             l.console_down,
             l.countdown,
-            l.backing_up,
+            (l.backing_up, l.backup_waiting.is_some()),
             l.update_available,
             &l.api_latest,
             &l.api_problem,

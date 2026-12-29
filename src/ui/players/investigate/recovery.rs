@@ -3,7 +3,7 @@ use super::*;
 use crate::engine::{restore::RestoreHandle, Engine};
 use std::time::Instant;
 
-const STALE: &str = "Recovery evidence changed. Stop the affected maps and scan again.";
+const STALE: &str = "Something changed since the check, so nothing was restored. Stop these servers and check again.";
 
 #[derive(Default)]
 pub(super) struct Recovery {
@@ -12,9 +12,18 @@ pub(super) struct Recovery {
     confirmed: bool,
     running: Option<RestoreHandle>,
     running_inputs: Option<InvestigationInputs>,
+    /// What to say once the running restore is done.
+    running_words: String,
 }
 
 impl Recovery {
+    /// Shows the review for one tested backup. Nothing is confirmed by it.
+    pub(super) fn open_review(&mut self, key: &CandidateVerificationKey) {
+        self.selected = Some(key.clone());
+        self.opened = Some(Instant::now());
+        self.confirmed = false;
+    }
+
     pub(super) fn reset_review(&mut self) {
         self.selected = None;
         self.opened = None;
@@ -24,6 +33,7 @@ impl Recovery {
     pub(super) fn review(
         &mut self,
         ui: &mut Ui,
+        name: Option<&str>,
         request: &InvestigationRequest,
         report: &InvestigationReport,
         candidate: &BackupCandidate,
@@ -35,48 +45,60 @@ impl Recovery {
         }
         let key = key(candidate);
         if self.selected.as_ref() != Some(&key) {
-            if primary(ui, "Review recovery").clicked() {
-                self.selected = Some(key);
-                self.opened = Some(Instant::now());
-                self.confirmed = false;
+            if primary(ui, "Review and restore").clicked() {
+                self.open_review(&key);
             }
             return false;
         }
         let mut restore = false;
-        card(ui, |ui| {
-            card_title(ui, "Restore one survivor");
-            ui.strong(format!("{} ({})", candidate.server_name, map_name(&candidate.map)));
-            ui.label(format!("Account {}", report.eos_id));
-            ui.monospace(&candidate.entry_name);
-            ui.label(format!(
-                "Backup {} ({} bytes, checksum {})",
-                when_text(candidate.timestamp),
-                candidate.entry_size,
-                candidate.profile_crc32.as_deref().unwrap_or_default()
-            ));
-            ui.label(candidate.archive_path.file_name().unwrap_or_default().to_string_lossy().as_ref());
-            if let Some(at) = request.incident_time {
-                ui.label(format!("Reported transfer {} (local time)", at.format("%Y-%m-%d %H:%M:%S")));
+        ui.add_space(8.0);
+        card_title(ui, "Restore one player");
+        let who = name.map_or_else(|| format!("Player {}", report.eos_id), str::to_owned);
+        ui.label(both_ways(ui, RichText::new(who).strong()));
+        ui.strong(format!("{} ({})", candidate.server_name, map_name(&candidate.map)));
+        ui.strong(backup_words(&when_text(candidate.timestamp), &candidate.elapsed_text));
+        if let Some(at) = request.incident_time {
+            ui.label(format!("Transfer at {}", moment_text(at)));
+        }
+        let replaces = report.live_profiles.iter().any(|f| f.kind == LiveProfileKind::ActiveArkProfile);
+        for line in what_it_does(replaces) {
+            ui.colored_label(WARN, line);
+        }
+        ui.label(OTHERS_STAY);
+        crate::ui::theme::tick(ui, &mut self.confirmed, "I checked the player, the server and the backup time");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Cancel").clicked() {
+                self.reset_review();
             }
-            let change = if report.live_profiles.iter().any(|f| f.kind == LiveProfileKind::ActiveArkProfile) {
-                "Replace the current profile"
-            } else {
-                "Create the missing profile"
-            };
-            ui.colored_label(WARN, format!("{change} on this map. This replaces the previous Undo point. Other survivors, tribes and transfer files stay unchanged."));
-            crate::ui::theme::tick(ui, &mut self.confirmed, "I checked the account, map and backup time");
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Cancel review").clicked() {
-                    self.reset_review();
-                }
-                restore = crate::ui::theme::danger_if(ui, self.confirmed, "Restore this survivor").clicked();
-            });
+            restore = crate::ui::theme::danger_if(ui, self.confirmed, "Restore this player").clicked();
         });
         restore
     }
 }
 
-fn key(c: &BackupCandidate) -> CandidateVerificationKey {
+pub(in crate::ui) const OTHERS_STAY: &str = "Other players, tribes and transfers stay as they are.";
+
+/// What a restore does to the player and to the last undo, in the same words on this PC and on a host.
+pub(in crate::ui) fn what_it_does(replaces: bool) -> [&'static str; 2] {
+    [
+        if replaces {
+            "The character this player has on this server now is replaced."
+        } else {
+            "This player has no character on this server now. The one in the backup is put back."
+        },
+        "You can undo this restore afterwards. An earlier restore on this server can't be undone any more.",
+    ]
+}
+
+pub(super) fn backup_words(when: &str, age: &str) -> String {
+    if age.is_empty() {
+        format!("Backup from {when}")
+    } else {
+        format!("Backup from {when} ({age})")
+    }
+}
+
+pub(super) fn key(c: &BackupCandidate) -> CandidateVerificationKey {
     CandidateVerificationKey {
         archive_path: c.archive_path.clone(),
         endpoint: c.endpoint.clone(),
@@ -102,19 +124,21 @@ fn eligible(
         || c.profile_crc32.is_none()
         || !c.entry_name.eq_ignore_ascii_case(&format!("{}.arkprofile", report.eos_id))
     {
-        return Err("Recovery needs a complete scan and verification of this exact world backup.");
+        return Err("Check again and test this backup before you restore from it.");
     }
     if request.profiles.iter().any(|p| p.live_state != State::Stopped) {
-        return Err("Stop all maps in this scan and scan again before recovery.");
+        return Err("Stop every server in this check and check again.");
     }
     if report.live_profiles.iter().any(|f| f.local_revision.is_none()) {
-        return Err("A live profile could not be identified. Check access and scan again.");
+        return Err("The file this player has now couldn't be read. Make sure the Hub can open it and check again.");
     }
     if report.live_profiles.iter().any(|f| {
         f.kind == LiveProfileKind::ActiveArkProfile
             && (f.endpoints.as_slice() != [c.endpoint.as_str()] || f.path.file_name() != Some(c.entry_name.as_ref()))
     }) {
-        return Err("A live survivor exists on another map or under a different file name. Resolve that copy before recovery.");
+        return Err(
+            "This player also has a character on another server, or under another file name. Sort that out first, then check again.",
+        );
     }
     Ok(())
 }
@@ -157,7 +181,7 @@ impl Review {
                         || shared(&p.active_saves, &now.active_saves)
                         || shared(&p.active_cluster_dir, &now.active_cluster_dir)
                 }) {
-                    return Err("Other maps share this cluster or its recovery folders. Scan all servers before recovery.".into());
+                    return Err("Other servers share this cluster or its folders. Check all servers before you restore.".into());
                 }
                 continue;
             };
@@ -231,12 +255,20 @@ impl Review {
             crc,
             engine.survivor_map_keys(&affected)?,
         )
-        .map_err(|e| format!("Survivor recovery stopped. {e}"))?;
+        .map_err(|e| format!("The restore stopped. {e}"))?;
         Ok(format!(
-            "Restored one survivor on {}. Rescan, then check in game. Undo requires the cluster stopped and the profile unchanged. Playing may change it.",
+            "The player was restored on {}. Look for them in game. Undo works while the cluster is stopped, until they play again.",
             c.server_name
         ))
     }
+}
+
+/// What this screen says after a restore.
+pub(super) fn restored_words(name: Option<&str>, server: &str, when: &str) -> String {
+    format!(
+        "{} was restored on {server} from {when}. Start the server and check in game. You can undo this under Backups, Undo last restore.",
+        name.unwrap_or("The player")
+    )
 }
 
 impl InvestigationState {
@@ -277,10 +309,13 @@ impl InvestigationState {
                     .any(|p| Some(&p.endpoint) == anchor && !p.cluster_id.trim().is_empty()),
             started,
         };
+        // Worded before the report goes, as only that may know the name.
+        let words = restored_words(self.name().as_deref(), &c.server_name, &when_text(c.timestamp));
         engine.refuse_on_client_copy()?;
         let handle = engine.start_restore_task(&c.endpoint, move |engine, _| review.execute(engine))?;
         let done = handle.done.clone();
         self.recovery.running_inputs = Some(self.current_inputs());
+        self.recovery.running_words = words;
         self.invalidate_report();
         self.recovery.running = Some(handle);
         Ok(done)
@@ -292,14 +327,20 @@ impl InvestigationState {
             self.recovery.running = None;
             let same = self.recovery.running_inputs.take().as_ref() == Some(&self.current_inputs());
             return Some(match result {
-                Ok(_) => same.then_some(InvestigationAction::RunScan),
+                Ok(_) => same.then(|| {
+                    self.restored = Some(std::mem::take(&mut self.recovery.running_words));
+                    InvestigationAction::RunScan
+                }),
+                // The engine has told it already. On this page it belongs beside the player it was for.
                 Err(why) => {
-                    self.input_error = Some(why);
+                    if same {
+                        self.input_error = Some(why);
+                    }
                     None
                 }
             });
         }
-        busy_line(ui, "Checking survivor evidence and restoring the selected profile…");
+        busy_line(ui, "Restoring the player…");
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         Some(None)
     }
@@ -341,6 +382,7 @@ mod tests {
             }
             fs::write(island.saves_dir().join(&profile), b"rescued").unwrap();
             let what = crate::backup::Contents {
+                before_update: None,
                 map: island.map.clone(),
                 advanced: true,
                 profiles: true,
@@ -486,6 +528,45 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_restore_is_told_only_beside_its_own_player() {
+        let root = own_dir("guided-refused");
+        let (engine, ..) = fixture(&root);
+        let ctx = eframe::egui::Context::default();
+        for (next, told) in [(OTHER_ID, None), (EOS_ID, Some("refused"))] {
+            let mut state = InvestigationState::default();
+            state.prefill(EOS_ID.into(), Vec::new(), None, None);
+            state.recovery.running_inputs = Some(state.current_inputs());
+            state.recovery.running = Some(engine.start_restore_task("island", |_, _| Err("refused".into())).unwrap());
+            // Someone else is opened while it runs.
+            state.prefill(next.into(), Vec::new(), None, None);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while state.recovery.running.is_some() {
+                assert!(Instant::now() < deadline);
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    state.recovery_status(ui);
+                });
+                output.textures_delta.clear();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(state.input_error.as_deref(), told);
+        }
+    }
+
+    #[test]
+    fn nothing_in_the_way_may_be_passed_over() {
+        let root = own_dir("guided-blocked");
+        let (_, request, mut report) = fixture(&root);
+        let candidate = report.candidates[0].clone();
+        let stamp = candidate.archive_stamp.clone().unwrap();
+        eligible(&request, &report, &candidate, &stamp).unwrap();
+        report.readiness.blockers.push(RecoveryBlocker {
+            title: "In the way".into(),
+            detail: String::new(),
+        });
+        assert!(eligible(&request, &report, &candidate, &stamp).is_err());
+    }
+
+    #[test]
     fn unscanned_maps_cannot_share_a_recovery_folder_or_cluster() {
         let root = own_dir("guided-shared");
         let (engine, mut request, report) = fixture(&root);
@@ -509,7 +590,7 @@ mod tests {
             config.servers[1].folder = config.servers[0].folder.clone();
             review.request.backup_claims = backup_claims(&config.servers, &engine.live());
         }
-        assert!(review.check_maps(&engine).unwrap_err().contains("Scan all servers"));
+        assert!(review.check_maps(&engine).unwrap_err().contains("Check all servers"));
     }
 
     #[test]

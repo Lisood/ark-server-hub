@@ -191,11 +191,11 @@
           "scheduled": true,
           "start": [
             4,
-            16
+            1
           ],
           "end": [
             4,
-            30
+            15
           ]
         },
         {
@@ -205,11 +205,11 @@
           "scheduled": true,
           "start": [
             6,
-            5
+            2
           ],
           "end": [
             6,
-            17
+            18
           ]
         },
         {
@@ -219,11 +219,11 @@
           "scheduled": true,
           "start": [
             7,
-            2
+            17
           ],
           "end": [
-            7,
-            17
+            8,
+            5
           ]
         },
         {
@@ -233,11 +233,11 @@
           "scheduled": true,
           "start": [
             10,
-            29
+            28
           ],
           "end": [
             11,
-            12
+            11
           ]
         },
         {
@@ -251,7 +251,7 @@
           ],
           "end": [
             12,
-            8
+            1
           ]
         },
         {
@@ -261,11 +261,11 @@
           "scheduled": true,
           "start": [
             12,
-            19
+            22
           ],
           "end": [
             1,
-            5
+            11
           ]
         }
       ],
@@ -488,11 +488,11 @@
           "scheduled": true,
           "start": [
             4,
-            16
+            1
           ],
           "end": [
             4,
-            30
+            15
           ]
         },
         {
@@ -502,11 +502,11 @@
           "scheduled": true,
           "start": [
             6,
-            5
+            2
           ],
           "end": [
             6,
-            17
+            18
           ]
         },
         {
@@ -516,11 +516,11 @@
           "scheduled": true,
           "start": [
             7,
-            2
+            17
           ],
           "end": [
-            7,
-            17
+            8,
+            5
           ]
         },
         {
@@ -530,11 +530,11 @@
           "scheduled": true,
           "start": [
             10,
-            29
+            28
           ],
           "end": [
             11,
-            12
+            11
           ]
         },
         {
@@ -548,7 +548,7 @@
           ],
           "end": [
             12,
-            8
+            1
           ]
         },
         {
@@ -558,11 +558,11 @@
           "scheduled": true,
           "start": [
             12,
-            19
+            22
           ],
           "end": [
             1,
-            5
+            11
           ]
         }
       ],
@@ -736,5 +736,6 @@
   ],
   "mod_page_size": 50,
   "mod_compact": false,
+  "event_dates_year": 0,
   "settings_last_writer": "<settings-version>"
 }

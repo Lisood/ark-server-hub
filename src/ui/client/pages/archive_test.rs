@@ -146,7 +146,7 @@ impl History {
 
 /// Only consume a response once, from the connection that requested it.
 pub(super) fn panel(link: &mut ClientLink, ui: &mut Ui, profile: &str, listing: Option<&remote_host::Fetched>) -> Option<String> {
-    let connected = link.refusal("backupTest").is_none() && link.refusal("backups").is_none();
+    let connected = link.refusal_for("backupTest", profile).is_none() && link.refusal("backups").is_none();
     let enabled = connected
         && listing
             .and_then(|f| f.result.as_ref().ok())

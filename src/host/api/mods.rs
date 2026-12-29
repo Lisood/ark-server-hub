@@ -21,7 +21,9 @@ use super::super::{
     canonical_digest,
     error::{ErrorCode, HostError},
 };
-use super::{error, invalid_field, lock, profiles, validate_host_path_arg, ApiFailure, Caller, HostApi, Input, Result, ACCEPTED, OK};
+use super::{
+    error, invalid_field, lock, profiles, validate_host_path_arg, Access, ApiFailure, Caller, HostApi, Input, Result, ACCEPTED, OK,
+};
 
 const IMPORT_PREVIEW_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -499,8 +501,8 @@ impl HostApi<'_> {
                             .ok_or_else(profiles::no_server)?;
                         self.check_base_revision(&config.servers[index], base_revision)?;
                         if has_config_edit {
-                            if hold_empty.is_some() && caller.tool_controls && !crate::ipc::controls(&config.servers[index]) {
-                                return Err(error(ErrorCode::PermissionRequired, "This server does not allow mod changes"));
+                            if hold_empty.is_some() {
+                                caller.access(&config.servers[index], Access::Control)?;
                             }
                             let entry = live.get(index).ok_or_else(profiles::no_server)?;
                             check_config_writable(config.lock_while_running, force, entry)?;
@@ -609,15 +611,8 @@ impl HostApi<'_> {
         let copy_revision = parse_optional_revision(&input, "copyRevision")?;
         let force = parse_optional_bool(&input, "force")?.unwrap_or(false);
         let check_access = |source: &Server, target: &Server| {
-            if caller.tool_controls {
-                if !crate::ipc::visible(source) || !crate::ipc::visible(target) {
-                    return Err(profiles::no_server());
-                }
-                if !crate::ipc::controls(target) {
-                    return Err(error(ErrorCode::PermissionRequired, "The target server does not allow mod changes"));
-                }
-            }
-            Ok(())
+            caller.access(source, Access::Visible)?;
+            caller.access(target, Access::Control)
         };
 
         if preview_only {

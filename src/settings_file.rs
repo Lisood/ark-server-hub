@@ -55,15 +55,17 @@ fn install_ini_dir(server: &Server) -> Result<std::path::PathBuf, String> {
 }
 
 /// As `store_ini`, only while `commit` still agrees, asked once this upload's turn has come and
-/// right before anything is written: the bot may have been switched off while it waited.
+/// right before anything is written: the bot may have been switched off while it waited. Without `private`,
+/// refused when it would change what `same_protected` compares.
 pub(crate) fn store_ini_if(
     engine: &Arc<Engine>,
     chosen: &Server,
     file: &str,
     text: &str,
+    private: bool,
     commit: impl Fn() -> Result<(), String>,
 ) -> Result<String, String> {
-    store_ini_with(engine, chosen, file, text, commit, &|| {})
+    store_ini_with(engine, chosen, file, text, private, commit, &|| {})
 }
 
 /// As `store_ini_if`, calling `copied` once the safety copy is made.
@@ -72,6 +74,7 @@ pub(crate) fn store_ini_with(
     chosen: &Server,
     file: &str,
     text: &str,
+    private: bool,
     commit: impl Fn() -> Result<(), String>,
     copied: &dyn Fn(),
 ) -> Result<String, String> {
@@ -108,7 +111,16 @@ pub(crate) fn store_ini_with(
             |old, written| {
                 // An unreadable file was never sent as a download, so an upload is its replacement.
                 let old = old.unwrap_or_else(|_| crate::ini::decode(written));
-                keep_passwords(text, &old).map_err(|why| format!("{file} was not replaced: {why}"))
+                let next = keep_passwords(text, &old).map_err(|why| format!("{file} was not replaced: {why}"))?;
+                if !private {
+                    if !same_protected(&old, &next) {
+                        return Err(format!("{file} was not replaced. The upload changes a password, a private link or the admin list, and only a Discord administrator can do that here. Download the file again, leave those lines as they are and try once more."));
+                    }
+                    if let Some((line, why)) = unclear_line(&old, &next) {
+                        return Err(format!("{file} was not replaced. Line {line} of the upload {why}, and only a Discord administrator can add that here. Take that line out and try once more, or ask an administrator to upload the file."));
+                    }
+                }
+                Ok(next)
             },
         );
         engine.release_settings(&held);
@@ -419,7 +431,7 @@ fn write_held_ini(
     commit()?;
     if engine.config().no_save {
         return Err(format!(
-            "{file} was not replaced: saving settings is switched off until the settings file is recovered"
+            "{file} was not replaced. Saving settings is switched off until the settings file is recovered"
         ));
     }
     // Asked before the write as well as at the commit, so an edit the app's queue would undo never reaches the disk.
@@ -512,7 +524,11 @@ fn line_end(line: &str) -> &str {
 /// names (Monkey, TekKey) look like secrets, and by what can only be one in a value. A switch under such a name
 /// (bPassiveDefenses) is none. Hiding too much does no harm, as an upload gets it back.
 pub(crate) fn is_secret(key: &str, value: &str) -> bool {
-    let key = key.trim_start_matches([';', '#', ' ', '\t', '\u{feff}']).trim().to_lowercase();
+    // Unreal settings can carry a list mark before the name (`+Key=`).
+    let key = key
+        .trim_start_matches([';', '#', ' ', '\t', '\u{feff}', '+', '-', '.', '!', '*', '@', '^'])
+        .trim()
+        .to_lowercase();
     let value = value.trim().to_lowercase();
     let switch = matches!(value.as_str(), "true" | "false");
     // A list of the game's own names classes ("PrimalItemResource_Token_C"), and only those are left out.
@@ -576,6 +592,57 @@ pub(crate) fn ini_values(text: &str) -> Vec<IniValue<'_>> {
             Some((at, (section.clone(), key.trim().to_lowercase()), value))
         })
         .collect()
+}
+
+/// Whether both texts hold the same protected settings: the ones `is_secret` names, with the same values in the
+/// same sections and order. Whoever may edit other settings but not these is refused when they differ.
+pub(crate) fn same_protected(old: &str, new: &str) -> bool {
+    fn protected(text: &str) -> impl Iterator<Item = (usize, (Option<String>, String), &str)> {
+        let mut counts = std::collections::BTreeMap::new();
+        ini_values(text).into_iter().filter_map(move |(_, setting, value)| {
+            let occurrence = counts.entry(setting.clone()).or_insert(0);
+            *occurrence += 1;
+            is_secret(&setting.1, value).then_some((*occurrence, setting, value))
+        })
+    }
+    // A backslash at the end of a line can carry it on to the next, which would hide a name split over two.
+    let joined = |text: &str| text.replace("\\\r\n", "").replace("\\\n", "").replace("\\\r", "");
+    let (old_joined, new_joined) = (joined(old), joined(new));
+    let same = protected(old).eq(protected(new)) && protected(&old_joined).eq(protected(&new_joined));
+    same
+}
+
+/// The first line `new` adds to `old`, by number, that the game may read as something else than the Hub does, which
+/// could change a protected setting past `same_protected`, and what is wrong with it. Lines the file already has are
+/// left alone wherever they are.
+pub(crate) fn unclear_line(old: &str, new: &str) -> Option<(usize, &'static str)> {
+    let lines = |text| crate::ini::rows(text).map(|line: &str| line.trim_end_matches(['\r', '\n']));
+    let mut had = std::collections::BTreeMap::new();
+    for line in lines(old) {
+        *had.entry(line).or_insert(0usize) += 1;
+    }
+    // Unreal can end a line at `|`. Server names often hold one, so only what it would change counts.
+    let split = |text: &str| text.replace('|', "\n");
+    let hides = !same_protected(&split(old), &split(new));
+    lines(new).zip(1..).find_map(|(line, number)| {
+        if let Some(left) = had.get_mut(line).filter(|left| **left > 0) {
+            *left -= 1;
+            return None;
+        }
+        let section = line.strip_prefix('[').and_then(|line| line.strip_suffix(']'));
+        let why = if line.trim_start().starts_with('[') && section.is_none_or(|name| name.is_empty() || name.contains(['[', ']'])) {
+            "looks like a section but isn't written as [Name]"
+        } else if line.contains(['{', '}']) {
+            "holds { or }, which can join lines together"
+        } else if line.to_lowercase().contains("adminlisturl") {
+            "names the admin list"
+        } else if hides && line.contains('|') {
+            "holds | and could change a password, a private link or the admin list"
+        } else {
+            return None;
+        };
+        Some((number, why))
+    })
 }
 
 /// A download has its secrets blanked, so a blank one in an upload means "unchanged", not "remove". A setting

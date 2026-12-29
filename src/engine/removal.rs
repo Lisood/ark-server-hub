@@ -327,6 +327,13 @@ impl Engine {
         if !folder.is_absolute() {
             return Err("Choose a full install path before deleting files".into());
         }
+        // Everything else on the drive would go with the server.
+        if folder.file_name().is_none() {
+            return Err(
+                "This server is installed straight onto a drive, so its files can't be deleted from here. Remove it, keep its files, and delete the server's own folders by hand"
+                    .into(),
+            );
+        }
         let claim = FileClaim::take(&[folder])?;
         let identity = crate::paths::FileId::directory(folder).map_err(|e| format!("The install directory could not be verified: {e}"))?;
         // Asked again just before deleting; asked here too so a preview refuses at once.
@@ -346,11 +353,11 @@ impl Engine {
 
     /// Shifts indexes in the caller's frame, but leaves the durable save and all final disk checks
     /// to the counted worker. Returning the exact index lets the UI update its own indexed data.
-    /// `finished` is told once the worker deleted the install (`true`) or kept it (`false`).
+    /// `finished` is told once the worker deleted the install, or why files are left and what to do about it.
     pub(crate) fn complete_install_deletion(
         self: &Arc<Self>,
         plan: PreparedDeletion,
-        finished: Option<mpsc::Sender<bool>>,
+        finished: Option<mpsc::Sender<Result<(), String>>>,
     ) -> Result<usize, String> {
         self.check_saving_enabled().map_err(|e| e.to_string())?;
         let index = {
@@ -371,9 +378,17 @@ impl Engine {
         let worker = thread::Builder::new().name("delete-install".into()).spawn(move || {
             let PreparedDeletion { server, claim, identity } = plan;
             let _running = running;
+            let failed = |why: String, next: String| {
+                let told = format!("{}. {next}", why.trim_end_matches('.'));
+                engine.toast_error(told.clone());
+                Err(told)
+            };
             let kept = |why: String| {
-                engine.toast_error(why);
-                false
+                let next = format!(
+                    "The server is no longer in the list. On the server PC, check {} before you delete it by hand.",
+                    server.folder
+                );
+                failed(why, next)
             };
             let deleted = (|| {
                 if let Err(error) = engine.try_save() {
@@ -403,15 +418,33 @@ impl Engine {
                     return kept("The install was kept because its physical location or identity changed".into());
                 }
                 #[cfg(not(target_os = "linux"))]
-                let removed = fs::remove_dir_all(folder);
+                let removed = take_away(folder, |folder| fs::remove_dir_all(folder));
+                // Renaming finds no open file here. The checks above did, and each file goes under a lease.
                 #[cfg(target_os = "linux")]
-                let removed = remove_install(folder);
+                let removed = remove_install(folder).map_err(|error| Left::Some(folder.into(), error));
+                let next = |folder: &Path| {
+                    format!(
+                        "The server is no longer in the list. On the server PC, close the programs using {} and delete it by hand.",
+                        folder.display()
+                    )
+                };
                 match removed {
                     Ok(()) => {
                         engine.toast(format!("{}'s install deleted. Files outside it were kept.", server.name));
-                        true
+                        Ok(())
                     }
-                    Err(e) => kept(format!("Could not delete the install: {e}")),
+                    #[cfg(any(test, not(target_os = "linux")))]
+                    Err(Left::All(error)) => failed(
+                        format!(
+                            "None of {}'s files were deleted. A program is using them, or the Hub isn't allowed to change the folder: {error}",
+                            server.name
+                        ),
+                        next(folder),
+                    ),
+                    Err(Left::Some(left, error)) => failed(
+                        format!("Some of {}'s files could not be deleted: {error}", server.name),
+                        next(&left),
+                    ),
                 }
             })();
             super::transfer::report(finished, deleted);
@@ -559,7 +592,7 @@ impl Engine {
             return Ok((0, None));
         }
         let prepared = self.prepare_install_deletion(&server)?;
-        if let Some(why) = self.install_deletion_blocker(&server.folder) {
+        if let Some(why) = self.install_deletion_blocker_besides(&server.folder, endpoint) {
             return Err(why);
         }
         let folder = Path::new(&server.folder);
@@ -737,6 +770,39 @@ fn plugin_deletion_blocker(server: &Server) -> Option<String> {
     }
 }
 
+/// What a deletion that failed left behind.
+#[derive(Debug)]
+enum Left {
+    /// Every file, where it was.
+    #[cfg(any(test, not(target_os = "linux")))]
+    All(io::Error),
+    /// Some files, in this folder.
+    Some(PathBuf, io::Error),
+}
+
+/// Deletes `folder` with `remove`, under another name. Windows refuses to rename a folder while a file in it is
+/// open, so a program still using the install is found while all of it is there, and none can open more meanwhile.
+#[cfg(any(test, not(target_os = "linux")))]
+fn take_away(folder: &Path, remove: impl FnOnce(&Path) -> io::Result<()>) -> Result<(), Left> {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let mark = crate::secure::to_hex(&crate::secure::random_bytes(4));
+    let aside = folder.with_file_name(format!("{name}.deleting-{mark}"));
+    // A virus scanner can hold a file for a moment.
+    let mut tries = 0;
+    while let Err(error) = crate::paths::rename_new(folder, &aside) {
+        tries += 1;
+        if tries == 10 {
+            return Err(Left::All(error));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    remove(&aside).map_err(|error| {
+        // Under its own name again if it can be, as that is the one the owner knows.
+        let back = crate::paths::rename_new(&aside, folder).is_ok();
+        Left::Some(if back { folder.into() } else { aside }, error)
+    })
+}
+
 /// Why a Linux install can't be deleted now, if it can't (LINUX_RELEASE_PLAN.md "Open files are not
 /// protected on Linux"): unlink succeeds on a file another process has open, so nothing may use the
 /// install first. The profile's game unit must provably hold nobody, and no process may run from,
@@ -885,6 +951,95 @@ mod tests {
         fs::remove_file(&journal).unwrap();
         assert_eq!(engine.preview_remove_by_endpoint("ep-2", false), Ok((0, None)));
         assert_eq!(engine.remove_profile_by_endpoint("ep-2"), Ok(0));
+    }
+
+    #[test]
+    fn a_server_straight_on_a_drive_is_never_deleted_with_its_files() {
+        let engine = Engine::new(Config::default(), false);
+        let drive = std::env::temp_dir().ancestors().last().unwrap().to_path_buf();
+        assert!(drive.is_absolute() && drive.parent().is_none());
+        // The second is the same place by another name.
+        for folder in [drive.clone(), drive.join("Users").join("..")] {
+            let server = Server {
+                folder: folder.to_string_lossy().into_owned(),
+                ..Server::default()
+            };
+            let why = engine.prepare_install_deletion(&server).err().unwrap_or_default();
+            assert!(
+                why.contains("straight onto a drive") && why.contains("by hand"),
+                "{folder:?}: {why}"
+            );
+        }
+    }
+
+    // Linux has no such lock: it asks every process instead, and deletes each file under a lease.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_using_the_install_is_found_while_every_file_is_still_there() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = TestDir::new("hub-delete-in-use");
+        let folder = root.join("install");
+        let saves = folder.join("ShooterGame").join("Saved");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("a-world.ark"), "world").unwrap();
+        fs::write(saves.join("z-held.log"), "log").unwrap();
+        let server = Server {
+            name: "Island".into(),
+            endpoint: "ep-1".into(),
+            folder: folder.to_string_lossy().into_owned(),
+            ..Server::default()
+        };
+        let delete = || {
+            let config = Config {
+                servers: vec![server.clone()],
+                ..Config::default()
+            };
+            let engine = Engine::new(config, false);
+            engine.use_test_settings_target(&root.join("settings").join("config.json"));
+            let (told, ended) = mpsc::channel();
+            let plan = engine.prepare_install_deletion(&server).unwrap();
+            engine.complete_install_deletion(plan, Some(told)).unwrap();
+            ended.recv_timeout(Duration::from_secs(20)).unwrap()
+        };
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(saves.join("z-held.log"))
+            .unwrap();
+        let why = delete().unwrap_err();
+        assert_eq!(fs::read_to_string(saves.join("a-world.ark")).unwrap(), "world", "{why}");
+        assert!(why.contains("None of Island's files were deleted"), "{why}");
+        assert!(why.contains(&server.folder) && why.contains("delete it by hand"), "{why}");
+        drop(held);
+        assert_eq!(delete(), Ok(()));
+        let left: Vec<_> = fs::read_dir(&*root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["settings"], "nothing is left under any name");
+    }
+
+    #[test]
+    fn a_deletion_that_fails_half_way_names_the_folder_that_is_left() {
+        let root = TestDir::new("hub-delete-half");
+        let folder = root.join("install");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("gone"), "x").unwrap();
+        fs::write(folder.join("left"), "x").unwrap();
+        let half = |aside: &Path| {
+            fs::remove_file(aside.join("gone")).unwrap();
+            Err(io::Error::other("no luck"))
+        };
+        let Err(Left::Some(left, why)) = take_away(&folder, half) else {
+            panic!("some files are left")
+        };
+        assert_eq!((left.as_path(), why.to_string().as_str()), (&*folder, "no luck"));
+        assert!(folder.join("left").is_file() && !folder.join("gone").exists());
+        // Its name was taken meanwhile, so what is left keeps the other one, and that is the one told.
+        let Err(Left::Some(left, _)) = take_away(&folder, |_| {
+            fs::create_dir(&folder).unwrap();
+            Err(io::Error::other("no luck"))
+        }) else {
+            panic!("some files are left")
+        };
+        assert!(left != *folder && left.join("left").is_file(), "{left:?}");
     }
 
     #[test]

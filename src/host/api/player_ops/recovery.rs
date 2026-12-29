@@ -6,8 +6,9 @@ use crate::{engine::restore::RecoveryAccess, host::canonical_digest};
 use std::sync::Arc;
 
 type Checked<T> = std::result::Result<T, &'static str>;
-const STALE: &str = "Recovery evidence changed or is incomplete. Stop the affected maps, test the world backup and scan the cluster again.";
-const VERIFY: &str = "Test this world backup on the host and scan again within five minutes.";
+const STALE: &str =
+    "Something changed since the check, or it was incomplete. Stop the servers in it, test the backup and check the cluster again.";
+const VERIFY: &str = "Test this world backup on the host and check again within five minutes.";
 
 fn evidence(profiles: &[ProfileTarget], live: &[LiveFinding], endpoint: &str, entry: &str) -> Checked<(String, bool)> {
     let mut maps = Vec::new();
@@ -263,7 +264,7 @@ impl Reviewed {
             self.crc,
             engine.survivor_map_keys(&affected)?,
         )
-        .map_err(|_| "The survivor restore failed. Check the host log before retrying.")?;
-        Ok("One survivor restored. Scan again, then check in game. Only use Undo while all maps are stopped.".into())
+        .map_err(|_| "The player couldn't be restored. Check the host log before you try again.")?;
+        Ok("One player restored. Check again, then check in game. Only use Undo while all maps are stopped.".into())
     }
 }

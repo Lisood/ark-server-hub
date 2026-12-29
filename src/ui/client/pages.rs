@@ -4,7 +4,9 @@
 //! this PC's game files.
 
 use super::*;
+use crate::backup::KeptFor;
 use crate::config::HistoryEntry;
+use crate::ui::backups::{backup_mark, kept_label};
 use dialogs::Dialog;
 
 mod archive_test;
@@ -158,6 +160,21 @@ impl Built {
             profile_path(profile, "queue/cancel"),
             json!({}),
         )
+    }
+
+    fn cancel_backup(profile: &str, server: &str) -> Self {
+        Self::new(
+            "backupCancel",
+            format!("Cancel the waiting backup of {server}"),
+            profile_path(profile, "backups/cancel"),
+            json!({}),
+        )
+    }
+
+    pub(in crate::ui) fn keep_world(profile: &str, server: &str) -> Self {
+        let what = format!("Keep the new world of {server}");
+        let path = profile_path(profile, "backups/keep-world");
+        Self::planned("backupKeepWorld", what, path, json!({}), "Keep the new world")
     }
 
     /// `kind` is `all`, `starts`, `updates`, `restarts` or `countdowns`.
@@ -545,7 +562,9 @@ impl Ask {
 /// A cached row of a host's backup list, parsed once per fetched snapshot.
 #[derive(Clone)]
 struct BackupRow {
-    utc: String,
+    when: String,
+    /// Made by hand, or why the backup limits leave it alone.
+    label: Option<(&'static str, Color32)>,
     file: String,
     size: String,
     testable: bool,
@@ -561,30 +580,78 @@ fn host_restore_button(ui: &mut Ui, reason: Option<&str>, roomy: bool) -> bool {
     explained(button, reason).clicked()
 }
 
+/// The button beside Restore... in a list of a host's backups.
+#[derive(Clone, Copy)]
+enum Second {
+    Delete,
+    Test,
+}
+
 /// Reserve space for the size and actions before a long filename can push them off the grid.
-fn host_backup_columns(width: f32, with_delete: bool) -> (bool, f32, f32) {
-    let roomy = width >= if with_delete { 740.0 } else { 640.0 };
+fn host_backup_columns(width: f32, second: Option<Second>) -> (bool, f32, f32) {
+    let roomy = width >= if second.is_some() { 740.0 } else { 640.0 };
     let gap = if roomy { 18.0 } else { 8.0 };
     let restore = if roomy { 118.0 } else { 94.0 };
     // Include the horizontal spacing between Restore... and Delete... inside column 4.
-    let delete = if with_delete { 114.0 } else { 0.0 };
-    let room = width - 80.0 - restore - delete - 3.0 * gap;
+    let second = second.map_or(0.0, |second| match second {
+        Second::Delete => 114.0,
+        Second::Test => 56.0 + gap,
+    });
+    let room = width - 80.0 - restore - second - 3.0 * gap;
     (roomy, gap, room)
 }
 
-/// One line per cell for fixed-height virtualization. Truncated labels reveal their full text on hover.
-fn host_backup_labels(ui: &mut Ui, room: f32, date: &str, name: &str) {
-    let date_width = (room * 0.45).clamp(48.0, 184.0);
-    let name_width = (room - date_width).max(48.0);
-    for (text, width) in [(date, date_width), (name, name_width)] {
+/// The widths of a backup's time and name.
+fn host_backup_widths(room: f32) -> [f32; 2] {
+    // The time tells backups apart, so in a small window the name gives way first, down to the room "Manual" needs.
+    let date = (room - 58.0).clamp(48.0, (room * 0.45).clamp(168.0, 184.0));
+    [date, (room - date).max(48.0)]
+}
+
+/// The room a name needs beside why its backup is kept. With less, that goes on a line of its own.
+const KEPT_ROOM: f32 = 270.0;
+const KEPT_LINE: f32 = 24.0;
+
+/// One line per cell for fixed-height virtualization, or two with the `label` `below`. Truncated labels reveal their full
+/// text on hover.
+fn host_backup_labels(ui: &mut Ui, room: f32, date: &str, name: &str, label: Option<(&str, Color32)>, below: bool) {
+    let [date_width, name_width] = host_backup_widths(room);
+    if let Some((words, colour)) = label.filter(|_| below) {
+        for (text, width) in [(date, date_width), (name, name_width)] {
+            let (cell, _) = ui.allocate_exact_size(egui::vec2(width, BUTTON_HEIGHT + KEPT_LINE), egui::Sense::hover());
+            let line = |top: f32, size: egui::Vec2| {
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_size(cell.min + egui::vec2(0.0, top), size))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center))
+            };
+            ui.new_child(line(0.0, egui::vec2(width, BUTTON_HEIGHT)))
+                .add(egui::Label::new(text).truncate());
+            if text == date {
+                backup_mark(
+                    &mut ui.new_child(line(BUTTON_HEIGHT - 2.0, egui::vec2(room, 22.0))),
+                    (words, colour),
+                );
+            }
+        }
+        return;
+    }
+    for (text, width, label) in [(date, date_width, None), (name, name_width, label)] {
         ui.allocate_ui_with_layout(
             egui::vec2(width, BUTTON_HEIGHT),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
+                if let Some(label) = label {
+                    backup_mark(ui, label);
+                }
                 ui.add(egui::Label::new(text).truncate());
             },
         );
     }
+}
+
+/// When a backup was made. A time that can't be read is shown as the host sent it.
+fn backup_time(backup: &Value) -> String {
+    local_time(&backup["utc"]).unwrap_or_else(|| backup["utc"].as_str().unwrap_or_default().to_owned())
 }
 
 /// The pages' own state on a host's screens.
@@ -593,6 +660,8 @@ pub(in crate::ui) struct PagesState {
     pub(in crate::ui) ask: Option<Ask>,
     /// The words searched for in the host's backups, and the key its answer is kept under.
     search: String,
+    /// The words came from another page, so they are looked for as soon as this one shows.
+    search_now: bool,
     searched: Option<String>,
     searches: u64,
     archive_test: Option<archive_test::Test>,
@@ -659,7 +728,7 @@ pub(super) fn ini_conflict(
     match remote_host::ini_key_edits(current, mine) {
         Some(edits) => {
             for edit in edits.iter().take(6) {
-                let theirs = edit.base.as_deref().unwrap_or("not set");
+                let theirs = edit.base.as_deref().unwrap_or("Game default");
                 let yours = edit.value.as_deref().unwrap_or("taken out");
                 ui.label(format!("{} {}: theirs {theirs}, yours {yours}", edit.section, edit.key));
             }
@@ -809,6 +878,11 @@ impl App {
         self.link().and_then(|link| link.refusal(operation))
     }
 
+    /// As `client_why`, for the server with profile id `id`, whose tool access may also keep it.
+    pub(in crate::ui) fn client_why_for(&self, operation: &str, id: &str) -> Option<String> {
+        self.link().and_then(|link| link.refusal_for(operation, id))
+    }
+
     /// The admin list revision the host last served for a server, which an admin change begins from.
     fn admin_revision(&self, id: &str) -> String {
         self.link()
@@ -869,13 +943,16 @@ impl App {
             ui.label(status);
         }
         if failed {
-            ui.colored_label(WARN, "Draft recovery failed. Check the drafts file on this PC before closing.");
+            ui.colored_label(
+                WARN,
+                "Your unsaved changes from last time couldn't be read. Look at the drafts file on this PC before you close the Hub.",
+            );
         }
         if !lossless {
-            ui.label("This host does not confirm encoding and line ending preservation.");
+            ui.label("This host has an older Hub. Saving here can change special letters or line endings in the file.");
         }
         if !guarded {
-            ui.label("This host does not confirm protection against changes to waiting edits.");
+            ui.label("This host has an older Hub. An edit waiting for the next start can be overwritten there.");
         }
         ui.horizontal_wrapped(|ui| {
             if link.refusal("iniRead").is_none() {
@@ -975,7 +1052,7 @@ impl App {
 
     /// Sends `file`'s draft for the server with profile id `id` to the host now.
     pub(in crate::ui) fn client_ini_save(&mut self, id: &str, file: &str) {
-        if let Some(why) = self.client_why("iniEdit") {
+        if let Some(why) = self.client_why_for("iniEdit", id) {
             self.engine.toast_error(why);
             return;
         }
@@ -1207,6 +1284,13 @@ impl App {
             .and_then(|link| remote_host::field_unsupported(field, &lock(&link.session.view).features))
     }
 
+    /// Why the host keeps a setting it has from this access key. None on this PC's own Hub.
+    pub(in crate::ui) fn client_field_refusal(&self, field: &str) -> Option<String> {
+        let link = self.link()?;
+        let why = lock(&link.session.view).field_refusal(field, &link.host_name());
+        why
+    }
+
     /// What the server at `index` waits in line to do on the host, in words that follow "to".
     pub(in crate::ui) fn client_waiting(&self, index: usize) -> Option<String> {
         let (id, _) = self.named(index)?;
@@ -1333,7 +1417,8 @@ impl App {
                 let why = (!others)
                     .then(|| super::super::menus::NO_OTHERS.to_owned())
                     .or_else(|| (!has_mods).then(|| "This server has no mods to copy".to_owned()))
-                    .or_else(|| self.client_mods_copy_refusal(crate::mods::ModCopyOptions::default()));
+                    .or_else(|| self.client_mods_copy_refusal(crate::mods::ModCopyOptions::default()))
+                    .or_else(|| self.client_why_for("modCopy", &id));
                 if explained(
                     icon_button_if(ui, why.is_none(), icon::COPY, "Copy mods to...", Look::Plain),
                     why.as_deref(),
@@ -1351,7 +1436,7 @@ impl App {
             self.client_import_files(ui, index, stopped);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                let why = stop_first.clone().or_else(|| self.client_refusal(&Act::Wipe));
+                let why = stop_first.clone().or_else(|| self.client_why_for("wipe", &id));
                 if explained(ui.add_enabled(why.is_none(), styled("Wipe world", Look::Danger)), why.as_deref()).clicked() {
                     self.dialog = Some(Dialog::Wipe(index));
                 }
@@ -1379,6 +1464,13 @@ impl App {
             return Some("Update the host before copying mods so it can verify the preview.".into());
         }
         None
+    }
+
+    /// Why the mods of `source` can't be copied onto `target`: the host changes only a server it gives Control of.
+    pub(in crate::ui) fn client_mods_copy_kept(&self, source: &str, target: &str) -> Option<String> {
+        let view = lock(&self.link()?.session.view);
+        let kept = view.access_refusal("modCopy", source).or_else(|| view.server_refusal(target, true));
+        kept.map(str::to_owned)
     }
 
     pub(in crate::ui) fn client_ask_open(&mut self, ask: Ask) {
@@ -1543,7 +1635,9 @@ impl App {
                 } else {
                     format!("Copy on {host}")
                 };
-                let cap_why = self.client_mods_copy_refusal(*options);
+                let cap_why = self
+                    .client_mods_copy_refusal(*options)
+                    .or_else(|| self.client_mods_copy_kept(&id, to.as_deref()?));
                 let why = if revision.is_none() {
                     Some("Choose a server".to_owned())
                 } else if preview.as_ref().is_some_and(|p| p.selected_count == 0) {
@@ -2053,6 +2147,7 @@ impl App {
                     Some("This server already has all matching mods".to_owned())
                 } else {
                     self.client_mods_copy_refusal(*options)
+                        .or_else(|| self.client_mods_copy_kept(from.as_deref()?, &id))
                 };
                 let button = if !options.replace {
                     format!("Copy on {host}")
@@ -2148,14 +2243,11 @@ impl App {
                 pressed
             }
             Dialog::ResetPage { group, .. } => {
+                let text = self.reset_page_text(now, *group);
                 let pressed = question(
                     ctx,
                     &format!("Reset this page of {server}'s game settings?"),
-                    |ui| {
-                        drop(ui.label(format!(
-                            "Its settings go back to their defaults here, and are sent once you save to {host}."
-                        )))
-                    },
+                    |ui| drop(ui.label(format!("{text} Nothing changes on {host} until you save."))),
                     &[("Reset", Look::Danger, None)],
                 );
                 if pressed == Some(1) {
@@ -2290,7 +2382,7 @@ impl App {
                     ui.label(RichText::new(message).color(MUTED));
                     return;
                 }
-                let (roomy, gap, room) = host_backup_columns(ui.available_width(), true);
+                let (roomy, gap, room) = host_backup_columns(ui.available_width(), Some(Second::Delete));
                 egui::Grid::new(("host-side-backups", &id, player))
                     .num_columns(4)
                     .spacing([gap, 6.0])
@@ -2303,7 +2395,7 @@ impl App {
                             } else {
                                 file
                             };
-                            host_backup_labels(ui, room, backup["utc"].as_str().unwrap_or_default(), name);
+                            host_backup_labels(ui, room, &backup_time(backup), name, None, false);
                             ui.label(crate::process::format_bytes(backup["sizeBytes"].as_u64().unwrap_or_default()));
                             ui.horizontal(|ui| {
                                 if host_restore_button(ui, restore_why.as_deref(), roomy) {
@@ -2398,13 +2490,7 @@ impl App {
         );
         let facts = self.client_host_facts(false).unwrap_or_default();
         section(ui, "Network", "", |ui| {
-            let mut hide = self.engine.config().hide_public_ip;
-            if tick(ui, &mut hide, "Hide public addresses on this PC")
-                .on_hover_text("Hide public addresses across all hosts viewed on this PC. Address lookups continue on the host.")
-                .changed()
-            {
-                self.engine.config().hide_public_ip = hide;
-            }
+            let hide = self.engine.config().hide_public_ip;
             let ip = facts
                 .public
                 .as_deref()
@@ -2428,6 +2514,7 @@ impl App {
                 );
                 self.client_host_facts(true);
             }
+            self.address_switch_button(ui);
         });
         let history = self.client.as_mut().and_then(|link| {
             link.refusal("settingsHistory").is_none().then(|| {
@@ -2452,7 +2539,8 @@ impl App {
                         for copy in copies.iter().take(30) {
                             ui.horizontal(|ui| {
                                 let file = copy["fileName"].as_str().unwrap_or_default();
-                                ui.label(copy["utc"].as_str().unwrap_or_default());
+                                let when = backup_time(copy);
+                                ui.label(&when);
                                 ui.label(
                                     RichText::new(plural(copy["servers"].as_u64().unwrap_or_default() as usize, "server")).color(MUTED),
                                 );
@@ -2464,7 +2552,7 @@ impl App {
                                 {
                                     let built = Built::planned(
                                         "settingsHistoryRestore",
-                                        format!("Go back to the settings of {}", copy["utc"].as_str().unwrap_or(file)),
+                                        format!("Go back to the settings of {}", if when.is_empty() { file } else { &when }),
                                         "/api/host/1/settings/history/restore".into(),
                                         json!({"fileName": file}),
                                         "Go back",
@@ -2510,7 +2598,7 @@ impl App {
             return;
         }
         let ready = backup_granted(body, "create")
-            && self.client_why("backupCreate").is_none()
+            && self.client_why_for("backupCreate", id).is_none()
             && crate::ui::backups::backup_wait(Some(state)).is_none();
         let period = self.link().and_then(|link| {
             let view = lock(&link.session.view);
@@ -2539,6 +2627,24 @@ impl App {
         });
     }
 
+    /// Why no backup of the server `id` can be restored now. `granted` is what the host said with its list.
+    fn client_restore_why(&self, id: &str, granted: bool, stopped: bool) -> Option<String> {
+        if let Some(why) = self.client_why_for("backupRestore", id) {
+            return Some(why);
+        }
+        if !granted {
+            // With Control of the server, only the host's switch for risky actions is left to keep it.
+            let risky = self.link().is_some_and(|link| lock(&link.session.view).tool_access(id).is_some());
+            let why = if risky {
+                remote_host::RISKY_OFF
+            } else {
+                "This access key can't restore backups on this server."
+            };
+            return Some(why.to_owned());
+        }
+        (!stopped).then(|| "Stop the server first".to_owned())
+    }
+
     pub(in crate::ui) fn client_backups(&mut self, ui: &mut Ui, index: usize) {
         let Some((id, state)) = self.named(index).map(|(id, _)| id).zip(self.engine.state_of(index)) else {
             return;
@@ -2554,30 +2660,23 @@ impl App {
                 .and_then(|f| f.result.as_ref().ok())
                 .is_none_or(|body| backup_granted(body, grant))
         };
-        let restore_why = if !allowed("restore") {
-            Some("This key cannot restore backups on this server.".to_owned())
-        } else if stopped {
-            self.client_why("backupRestore")
-        } else {
-            Some("Stop the server first".to_owned())
-        };
+        let restore_why = self.client_restore_why(&id, allowed("restore"), stopped);
         ui.horizontal(|ui| {
-            let why = if allowed("create") {
-                self.client_refusal(&Act::Backup)
-            } else {
-                Some("This key cannot create backups on this server.".to_owned())
-            };
+            let why = self
+                .client_why_for("backupCreate", &id)
+                .or_else(|| (!allowed("create")).then(|| "This key cannot create backups on this server.".to_owned()));
             let backup = icon_button_if(ui, why.is_none(), icon::BACKUPS, "Back up now", Look::Primary);
             if explained(backup, why.as_deref()).clicked() {
                 self.client_act(Some(index), Act::Backup);
             }
+            self.restore_player_button(ui);
             let can_undo = fetched
                 .as_ref()
                 .and_then(|f| f.result.as_ref().ok())
                 .is_some_and(|body| body["canUndoRestore"] == true && backup_granted(body, "restore"));
             if can_undo {
                 let why = if stopped {
-                    self.client_why("backupUndoRestore")
+                    self.client_why_for("backupUndoRestore", &id)
                 } else {
                     Some("Stop the server first".to_owned())
                 };
@@ -2594,8 +2693,36 @@ impl App {
                 }
             }
         });
+        let waiting = fetched.as_ref().and_then(|f| f.result.as_ref().ok());
+        if waiting.is_some_and(|body| body["backupWaiting"] == true) {
+            const WAITS: &str = "This server's backup starts when the ones being made have finished.";
+            // A host from before it could be cancelled from here only says so.
+            if self.link().is_some_and(|link| lock(&link.session.view).knows("backupCancel")) {
+                let why = self
+                    .client_why_for("backupCancel", &id)
+                    .or_else(|| (!allowed("create")).then(|| "This key cannot cancel backups on this server.".to_owned()));
+                ui.horizontal_wrapped(|ui| {
+                    crate::ui::theme::busy(ui);
+                    ui.label(WAITS);
+                    let cancel = ui.add_enabled(why.is_none(), egui::Button::new("Cancel backup"));
+                    if explained(cancel, why.as_deref()).clicked() {
+                        if let Some((id, name)) = self.named(index) {
+                            self.client_send(Some(index), Built::cancel_backup(&id, &name));
+                        }
+                    }
+                });
+            } else {
+                busy_line(ui, WAITS);
+            }
+        }
+        // Only the Windows app has Remote copies.
+        let there = self.link().and_then(|link| {
+            let windows = lock(&link.session.view).os == "windows";
+            windows.then(|| link.host_name())
+        });
+        let there = there.as_deref().unwrap_or("a Windows PC with Ark Server Hub");
         ui.label(
-            RichText::new("To manage copies on S3 or a network share, open Remote copies on the local Windows host.")
+            RichText::new(format!("To manage copies on S3 or a network share, open Remote copies on {there}."))
                 .small()
                 .color(MUTED),
         );
@@ -2612,7 +2739,13 @@ impl App {
             .as_ref()
             .is_some_and(|link| link.pages.archive_test.as_ref().is_some_and(|test| !test.done));
         let mut test_file = None;
-        if let Some(at) = fetched.as_ref().map(|f| f.at) {
+        let hidden = |link: &ClientLink| lock(&link.session.view).access_refusal("backups", &id).is_some();
+        if self.link().is_some_and(hidden) {
+            ui.label(RichText::new(HIDDEN_READ).color(MUTED));
+            return;
+        }
+        // One that failed listed nothing, and says so below.
+        if let Some(at) = fetched.as_ref().filter(|f| f.result.is_ok()).map(|f| f.at) {
             ui.label(
                 RichText::new(format!("Listed by the host {} ago", remote_host::ago(at.elapsed())))
                     .small()
@@ -2650,7 +2783,14 @@ impl App {
                                 .unwrap_or_default()
                                 .iter()
                                 .map(|backup| BackupRow {
-                                    utc: backup["utc"].as_str().unwrap_or_default().to_owned(),
+                                    when: backup_time(backup),
+                                    label: match backup["keptFor"].as_str() {
+                                        _ if backup["kind"] == "manual" => Some(("Manual", ACCENT)),
+                                        Some("world_shrank") => Some(kept_label(KeptFor::BeforeLoss)),
+                                        Some("after_world_shrank") => Some(kept_label(KeptFor::AfterLoss)),
+                                        Some("before_update") => Some(kept_label(KeptFor::BeforeUpdate)),
+                                        _ => None,
+                                    },
                                     file: backup["fileName"].as_str().unwrap_or_default().to_owned(),
                                     size: crate::process::format_bytes(backup["sizeBytes"].as_u64().unwrap_or_default()),
                                     testable: archive_test::eligible(backup),
@@ -2673,20 +2813,27 @@ impl App {
                                 RichText::new("Host testing is unavailable. To check a local copy, open Test a download.").color(MUTED),
                             );
                         }
-                        let row_height = ui.spacing().interact_size.y.max(BUTTON_HEIGHT) + 4.0;
+                        let second = test_host.is_some().then_some(Second::Test);
+                        let room = host_backup_columns(ui.available_width(), second).2;
+                        let kept = |row: &BackupRow| row.label.is_some_and(|(words, _)| words != "Manual");
+                        let below = host_backup_widths(room)[1] < KEPT_ROOM && rows.iter().any(kept);
+                        // Every row is as high as the highest, as the list draws only those in sight.
+                        let cell = ui.spacing().interact_size.y.max(BUTTON_HEIGHT) + if below { KEPT_LINE } else { 0.0 };
+                        let row_height = cell + 4.0;
                         egui::ScrollArea::vertical()
                             .id_salt(("host-backups", &id))
                             .auto_shrink(false)
                             .show_rows(ui, row_height, rows.len(), |ui, range| {
                                 // Measure inside the scroller so its scrollbar doesn't take space from Restore.
-                                let (roomy, gap, room) = host_backup_columns(ui.available_width(), test_host.is_some());
+                                let (roomy, gap, room) = host_backup_columns(ui.available_width(), second);
                                 egui::Grid::new(("host-backups-grid", &id))
                                     .num_columns(if test_host.is_some() { 5 } else { 4 })
                                     .spacing([gap, 4.0])
+                                    .min_row_height(cell)
                                     .striped(true)
                                     .show(ui, |ui| {
                                         for backup in &rows[range] {
-                                            host_backup_labels(ui, room, &backup.utc, &backup.file);
+                                            host_backup_labels(ui, room, &backup.when, &backup.file, backup.label, below);
                                             ui.label(backup.size.as_str());
                                             if test_host.is_some() {
                                                 let why = if testing {
@@ -2714,6 +2861,8 @@ impl App {
                     }
                 }
             }
+        } else if let Some(why) = self.client_why_for("backups", &id) {
+            banner(ui, MUTED, &why, None);
         } else {
             busy_line(ui, "Reading the host's backups");
         }
@@ -2731,11 +2880,18 @@ impl App {
         }
     }
 
+    /// Looks for these words in the host's backups once its Backups page shows.
+    pub(in crate::ui) fn client_search_backups_for(&mut self, words: &str) {
+        let Some(link) = self.client.as_mut() else { return };
+        link.pages.search = words.to_owned();
+        link.pages.search_now = true;
+    }
+
     /// Finds a player's or tribe's files in the host's backups, each with a restore of just that file.
     fn client_backup_search(&mut self, ui: &mut Ui, id: &str, restore_why: Option<&str>) {
-        let why = self.client_why("backupPlayerSearch");
+        let why = self.client_why_for("backupPlayerSearch", id);
         let Some(link) = self.client.as_mut() else { return };
-        let mut search = false;
+        let mut search = std::mem::take(&mut link.pages.search_now) && why.is_none() && !link.pages.search.trim().is_empty();
         ui.horizontal(|ui| {
             let typed = ui.add_enabled(
                 why.is_none(),
@@ -2745,7 +2901,7 @@ impl App {
             );
             let enter = typed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let empty = link.pages.search.trim().is_empty();
-            search = explained(
+            search |= explained(
                 icon_button_if(ui, why.is_none() && !empty, icon::SEARCH, "Find", Look::Plain),
                 why.as_deref(),
             )
@@ -2848,6 +3004,116 @@ mod tests {
             assert!(!backup_granted(&limited, verb));
         }
         assert!(!backup_granted(&json!({"backupGrants":null}), "verify"));
+    }
+
+    #[test]
+    fn a_restore_says_what_is_off_on_the_server_pc() {
+        let (app, _commands) = live_host(OPERATIONS, json!({}));
+        let why = |granted, stopped| app.client_restore_why("one", granted, stopped);
+        assert_eq!(
+            why(false, true).as_deref(),
+            Some("This access key can't restore backups on this server.")
+        );
+        assert_eq!(why(true, false).as_deref(), Some("Stop the server first"));
+        assert_eq!(why(true, true), None);
+        let set = |access: u8| {
+            let mut view = lock(&app.client.as_ref().unwrap().session.view);
+            view.tool_controls = true;
+            view.settings.get_mut("one").unwrap()["settings"]["identity_and_network"]["tool_access"] = json!(access);
+        };
+        for (access, granted, said) in [
+            (0, true, Some(remote_host::HIDDEN_SERVER)),
+            (1, false, Some(remote_host::NEEDS_CONTROL)),
+            (2, false, Some(remote_host::RISKY_OFF)),
+            (2, true, None),
+        ] {
+            set(access);
+            assert_eq!(why(granted, true).as_deref(), said, "{access} {granted}");
+        }
+    }
+
+    #[test]
+    fn times_from_the_host_show_in_this_pcs_time_and_a_backup_made_by_hand_says_so() {
+        use crate::ui::tests::draw_headless;
+        let (mut app, _commands) = live_host(&with(&["settingsBackups"]), json!({}));
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let (utc, other) = ("2026-09-30T23:59:58Z", "2026-10-02T11:00:00Z");
+        let here = |utc: &str| {
+            when_text(
+                chrono::DateTime::parse_from_rfc3339(utc)
+                    .ok()
+                    .map(|at| at.with_timezone(&chrono::Local)),
+            )
+        };
+        let rows = json!({"hostId":"stub-host","profileId":"one","backups": [
+            {"fileName": "a.zip", "utc": utc, "sizeBytes": 5, "kind": "manual"},
+            {"fileName": "b.zip", "utc": other, "sizeBytes": 5, "kind": "timed"},
+        ]});
+        answer(&app, "settingsBackups:one", rows.clone());
+        answer(&app, "backups:one", rows);
+        for (side, by_hand) in [(false, 1), (true, 0)] {
+            let mut draw = |ui: &mut Ui| {
+                if side {
+                    app.client_side_backups(ui, 0, false);
+                } else {
+                    app.client_backups(ui, 0);
+                }
+            };
+            let text = draw_headless(&ctx, egui::vec2(1200.0, 620.0), Vec::new(), &mut draw).text;
+            assert!(
+                !text.contains(utc) && text.contains(&here(utc)) && text.contains(&here(other)),
+                "{text}"
+            );
+            assert_eq!(text.matches("Manual").count(), by_hand, "{text}");
+        }
+        let lines = crate::ui::client::plan_lines(&json!({"utc": utc, "file": "a.zip"}));
+        assert!(lines.contains(&format!("Utc: {}", here(utc))), "{lines:?}");
+        assert_eq!(backup_time(&json!({"utc": "yesterday"})), "yesterday");
+    }
+
+    #[test]
+    fn a_failed_backup_listing_does_not_say_when_it_was_listed() {
+        use crate::ui::tests::draw_headless;
+        let (mut app, _commands) = live_host(OPERATIONS, json!({}));
+        let ctx = egui::Context::default();
+        for (result, listed) in [(Ok(json!({"backups": []})), true), (Err("No answer".to_owned()), false)] {
+            let at = Instant::now();
+            lock(&app.client.as_ref().unwrap().session.view)
+                .reads
+                .insert("backups:one".into(), remote_host::Fetched { at, result });
+            let drawn = draw_headless(&ctx, egui::vec2(900.0, 620.0), vec![], &mut |ui| app.client_backups(ui, 0));
+            assert_eq!(drawn.text.contains("Listed by the host"), listed, "{}", drawn.text);
+        }
+    }
+
+    /// Nothing is read from a host that is away, so its page would say it is reading for as long as that lasts.
+    #[test]
+    fn backups_never_listed_say_why_while_the_host_is_away() {
+        use crate::ui::tests::draw_headless;
+        let (mut app, _commands) = live_host(OPERATIONS, json!({}));
+        let ctx = egui::Context::default();
+        for away in [false, true] {
+            if away {
+                lock(&app.client.as_ref().unwrap().session.view).machine.conn = remote_host::Conn::Stale { since: Instant::now() };
+            }
+            let drawn = draw_headless(&ctx, egui::vec2(900.0, 620.0), vec![], &mut |ui| app.client_backups(ui, 0));
+            assert_eq!(drawn.text.contains("Reading the host's backups"), !away, "{}", drawn.text);
+            assert_eq!(drawn.text.contains("The host stopped answering"), away, "{}", drawn.text);
+        }
+    }
+
+    #[test]
+    fn find_a_player_warns_of_no_server_before_the_first_answers() {
+        use crate::ui::tests::draw_headless;
+        let (mut app, _commands) = live_host(&with(&["playerHistory", "players"]), json!({}));
+        app.tab = 5;
+        let ctx = egui::Context::default();
+        let drawn = draw_headless(&ctx, egui::vec2(900.0, 620.0), vec![], &mut |ui| app.players_page(ui, 0));
+        assert!(drawn.text.contains("Reading player data from"), "{}", drawn.text);
+        for early in ["couldn't be read", "didn't answer", "isn't known", "servers from"] {
+            assert!(!drawn.text.contains(early), "{early}: {}", drawn.text);
+        }
     }
 
     #[test]
@@ -3046,7 +3312,7 @@ mod tests {
         assert!(!app.players.can_copy_host_list("one", false));
         app.tab = 3;
         let page = draw_headless(&ctx, TALL, vec![], &mut |ui| app.players_page(ui, 0));
-        assert!(page.text.contains("Not supported by this host"), "{}", page.text);
+        assert!(page.text.contains("needs a newer Ark Server Hub for this"), "{}", page.text);
         app.tab = 1;
         assert!(app.client_player_lists(0).unwrap().contains("player history"));
         answer(&app, "bans:one", json!({"profileId":"two", "bans":[]}));
@@ -3250,7 +3516,7 @@ mod tests {
         };
         draw(&mut app);
         assert!(lock(&app.client.as_ref().unwrap().session.view).drafts.is_empty());
-        app.apply_preset(0, 0);
+        app.apply_preset(0, 1);
         draw(&mut app);
         let view = lock(&app.client.as_ref().unwrap().session.view);
         let drafted: Vec<&str> = view.drafts.iter().map(|d| d.field.as_str()).collect();
@@ -3266,6 +3532,46 @@ mod tests {
         // This PC's copy of the server has nothing waiting to be written to any file.
         let server = app.engine.server(0).unwrap();
         assert!(server.pending_ini.is_empty() && server.pending_files.is_empty());
+    }
+
+    #[test]
+    fn reset_on_a_hosts_game_settings_page_only_drafts_the_file_without_the_line() {
+        use crate::ui::tests::{click_named, draw_headless, TALL};
+        let ctx = egui::Context::default();
+        let label = crate::catalog::pretty("DifficultyOffset");
+        for whole_page in [false, true] {
+            let (mut app, commands) = live_host(&with(&["iniRead", "iniEdit"]), json!({}));
+            app.view = View::Server(0);
+            app.page = Page::GameSettings;
+            let base = "[ServerSettings]\nDifficultyOffset=0.5\nMine=1\n";
+            answer(
+                &app,
+                "ini:one",
+                json!({"files": {"GameUserSettings.ini": {"revision": "r1", "content": base}, "Game.ini": {"revision": "g1", "content": ""}}}),
+            );
+            let mut draw = |ui: &mut Ui| app.game_settings(ui, 0);
+            draw_headless(&ctx, TALL, Vec::new(), &mut draw);
+            if whole_page {
+                app.engine.live()[0].state = State::Stopped;
+                app.reset_page(0, 0);
+                draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.game_settings(ui, 0));
+            } else {
+                click_named(&ctx, TALL, &format!("Reset {label}"), &mut draw);
+            }
+            let view = lock(&app.client.as_ref().unwrap().session.view);
+            let drafts: Vec<_> = view.drafts.iter().map(|d| (d.field.as_str(), d.value.to_string())).collect();
+            assert_eq!(drafts.len(), 1, "{drafts:?}");
+            assert!(
+                drafts[0].0 == "GameUserSettings.ini" && drafts[0].1.contains("Mine=1"),
+                "{drafts:?}"
+            );
+            assert!(!drafts[0].1.contains("DifficultyOffset"), "{drafts:?}");
+            drop(view);
+            assert!(
+                !sent(&commands).iter().any(|c| matches!(c, Command::Call(_) | Command::Save(_))),
+                "nothing is saved by itself"
+            );
+        }
     }
 
     #[test]

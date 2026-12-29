@@ -1,7 +1,7 @@
 //! Colours, type and the small reusable pieces every page is built from.
 use crate::engine::State;
 use eframe::egui::containers::menu::{self, MenuConfig, MenuState, SubMenu, SubMenuButton};
-use eframe::egui::text::{LayoutJob, TextWrapping};
+use eframe::egui::text::{ByteIndex, LayoutJob, LayoutSection, TextWrapping};
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2,
 };
@@ -188,12 +188,14 @@ pub fn apply(ctx: &egui::Context) {
     ctx.tessellation_options_mut(|options| options.feathering = !sw);
 }
 
-/// What the keyboard is on, unless it's a box that shows that itself.
+/// The part in view of what the keyboard is on, unless it's a box that shows that itself. Once it is scrolled away
+/// there is none, or its ring would lie over the page's heading.
 fn focused_rect(ctx: &egui::Context) -> Option<egui::Rect> {
     let id = ctx.memory(|memory| memory.focused())?;
     ctx.read_response(id)
         .filter(|response| !response.sense.senses_drag())
-        .map(|response| response.rect)
+        .map(|response| response.interact_rect)
+        .filter(egui::Rect::is_positive)
 }
 
 /// One ring for every widget, as filled and hand-painted ones have no edge of their own to light up.
@@ -349,7 +351,7 @@ pub fn area_menu(response: &Response, add: impl FnOnce(&mut Ui)) {
 pub(super) fn one_line(ui: &Ui, text: &str, size: f32, colour: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), colour);
     job.wrap = TextWrapping::truncate_at_width(width);
-    ui.painter().layout_job(job)
+    ui.painter().layout_job(split_ways(job))
 }
 
 struct Row<'a> {
@@ -829,7 +831,8 @@ pub fn in_card(ui: &Ui) -> bool {
 
 /// The title of a pop-up.
 pub fn dialog_title(ui: &mut Ui, title: impl Into<String>) {
-    ui.label(RichText::new(title).family(semibold()).size(scale::TITLE));
+    let title = RichText::new(title).family(semibold()).size(scale::TITLE);
+    ui.label(both_ways(ui, title));
 }
 
 /// The X closes the current surface, never the application behind it.
@@ -848,7 +851,8 @@ pub fn closable_title(ui: &mut Ui, title: impl Into<String>) -> bool {
         ui.allocate_ui_with_layout(Vec2::new(width, 32.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(width);
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(title).family(semibold()).size(scale::TITLE)).wrap());
+            let title = RichText::new(title).family(semibold()).size(scale::TITLE);
+            ui.add(egui::Label::new(both_ways(ui, title)).wrap());
         });
         close_button(ui).clicked()
     })
@@ -861,7 +865,72 @@ pub fn plural(count: usize, word: &str) -> String {
 }
 
 pub fn card_title(ui: &mut Ui, title: &str) {
-    ui.label(RichText::new(title).family(semibold()).size(scale::LEAD));
+    let title = RichText::new(title).family(semibold()).size(scale::LEAD);
+    ui.label(both_ways(ui, title));
+}
+
+/// Where a text turns from reading left to right to right to left, and back.
+/// shortcut: the pieces keep the order they are written in, and a long name that wraps starts with its last words.
+/// Real two-way text belongs in egui.
+fn one_way_pieces(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut pieces = Vec::new();
+    if text.is_ascii() {
+        return pieces;
+    }
+    let (mut start, mut turned) = (0, None);
+    for (at, c) in text.char_indices() {
+        let leftward = matches!(c as u32, 0x0590..=0x065F | 0x066A..=0x06EF | 0x06FA..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF);
+        if leftward {
+            if turned.is_none() {
+                pieces.push(start..at);
+                start = at;
+            }
+            turned = Some(at + c.len_utf8());
+        } else if c.is_alphanumeric() || matches!(c, '(' | ')' | '[' | ']' | ',') {
+            // Spaces and dots inside a name stay with it.
+            if let Some(end) = turned.take() {
+                pieces.push(start..end);
+                start = end;
+            }
+        }
+    }
+    if let Some(end) = turned {
+        pieces.push(start..end);
+        start = end;
+    }
+    pieces.push(start..text.len());
+    pieces.retain(|piece| !piece.is_empty());
+    pieces
+}
+
+/// `LayoutJob::append` would join the pieces again, as they look the same.
+fn split_ways(mut job: LayoutJob) -> LayoutJob {
+    let pieces = one_way_pieces(&job.text);
+    let [section] = job.sections.as_slice() else { return job };
+    if pieces.len() < 2 {
+        return job;
+    }
+    let format = section.format.clone();
+    job.sections = pieces
+        .into_iter()
+        .map(|piece| LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(piece.start)..ByteIndex(piece.end),
+            format: format.clone(),
+        })
+        .collect();
+    job
+}
+
+/// Text that can hold a player's name. egui draws a whole text in the direction of its first letter, so an Arabic or
+/// Hebrew name after English words came out backwards and unjoined.
+pub fn both_ways(ui: &Ui, text: RichText) -> egui::WidgetText {
+    if one_way_pieces(text.text()).len() < 2 {
+        return text.into();
+    }
+    let mut job = LayoutJob::default();
+    text.append_to(&mut job, ui.style(), egui::FontSelection::Default, ui.text_valign());
+    split_ways(job).into()
 }
 
 /// A titled card with a line of plain help under the title.
@@ -1163,8 +1232,15 @@ pub fn banner(ui: &mut Ui, colour: Color32, text: &str, action: Option<&str>) ->
     pressed
 }
 
-/// Decorate the whole tab strip only when all the labels still fit on one line.
-pub fn marked_tabs<const N: usize>(ui: &mut Ui, current: &mut usize, names: &[&str; N], marks: &[&str; N]) {
+/// Decorate the whole tab strip only when all the labels still fit on one line. True when a tab was chosen, also the
+/// one already shown.
+pub fn marked_tabs<const N: usize>(ui: &mut Ui, current: &mut usize, names: &[&str; N], marks: &[&str; N]) -> bool {
+    named_tabs(ui, current, names, marks, names)
+}
+
+/// The same, with fuller names for a screen reader.
+pub fn named_tabs<const N: usize>(ui: &mut Ui, current: &mut usize, names: &[&str; N], marks: &[&str; N], spoken: &[&str; N]) -> bool {
+    let mut chosen = false;
     let row = ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(2.0, 4.0);
         let font = FontId::new(scale::BODY, semibold());
@@ -1182,11 +1258,11 @@ pub fn marked_tabs<const N: usize>(ui: &mut Ui, current: &mut usize, names: &[&s
         let padding = room_per_tab.clamp(4.0, 16.0);
         let extra = if show_marks { mark_width } else { 0.0 };
         let selected_tab = *current;
-        for (i, (name, galley)) in names.iter().zip(labels).enumerate() {
+        for (i, galley) in labels.into_iter().enumerate() {
             let selected = selected_tab == i;
             // A whole tab wraps as one target, even when the title contains spaces.
             let (rect, response) = ui.allocate_exact_size(Vec2::new(galley.size().x + padding + extra, 32.0), Sense::click());
-            spoken_tab(&response, name, selected);
+            spoken_tab(&response, spoken[i], selected);
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let highlighted = response.hovered() || response.has_focus();
             if selected {
@@ -1219,12 +1295,14 @@ pub fn marked_tabs<const N: usize>(ui: &mut Ui, current: &mut usize, names: &[&s
             );
             if response.clicked() {
                 *current = i;
+                chosen = true;
             }
         }
     });
     ui.painter()
         .hline(ui.max_rect().x_range(), row.response.rect.bottom() + 6.0, Stroke::new(1.0, LINE));
     ui.add_space(8.0);
+    chosen
 }
 
 /// A toggle shown as a pill you click, used for days and platforms.
@@ -1418,7 +1496,8 @@ fn text_and_controls<R>(
 }
 
 fn wrapped(ui: &Ui, text: &str, font: FontId, colour: Color32, room: f32) -> std::sync::Arc<egui::Galley> {
-    ui.painter().layout(text.to_owned(), font, colour, room)
+    ui.painter()
+        .layout_job(split_ways(LayoutJob::simple(text.to_owned(), font, colour, room)))
 }
 
 fn row_lines(ui: &Ui, title: &str, notes: &[(Color32, &str)], room: f32) -> Vec<std::sync::Arc<egui::Galley>> {
@@ -2193,18 +2272,7 @@ pub fn title_label(server: &crate::config::Server, style: u8, now: chrono::DateT
     }
 }
 
-/// `TheIsland_WP` -> `The Island`.
-pub fn map_name(map: &str) -> String {
-    let plain = map.trim_end_matches("_WP");
-    let mut out = String::new();
-    for c in plain.chars() {
-        if c.is_uppercase() && !out.is_empty() {
-            out.push(' ');
-        }
-        out.push(c);
-    }
-    out
-}
+pub use crate::import::map_name;
 
 /// Keep live readings and the redraw watcher in sync at the low end of the scale.
 pub fn cpu_text(cpu: f32) -> String {
@@ -2212,6 +2280,24 @@ pub fn cpu_text(cpu: f32) -> String {
         "< 1%".into()
     } else {
         format!("{cpu:.0}%")
+    }
+}
+
+/// The CPU and memory of a running game. It always holds memory, so none means that nobody measured it, as on a
+/// connected PC, whose host doesn't send these.
+pub fn load_texts(cpu: f32, memory: u64) -> [String; 2] {
+    if memory == 0 {
+        ["-".into(), "-".into()]
+    } else {
+        [cpu_text(cpu), crate::process::format_bytes(memory)]
+    }
+}
+
+/// Said below a box for a message to players once it holds letters the game's console garbles: it shows each byte of
+/// them as another letter.
+pub fn letters_note(ui: &mut Ui, texts: &[&str]) {
+    if !texts.iter().all(|text| text.is_ascii()) {
+        ui.label(RichText::new("ARK can't show letters like é or ü in messages from the console.").color(WARN));
     }
 }
 
@@ -2226,6 +2312,56 @@ pub fn duration_text(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arabic_or_hebrew_name_is_a_piece_of_its_own() {
+        let pieces = |text: &str| {
+            one_way_pieces(text)
+                .into_iter()
+                .map(|piece| text[piece].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(pieces("Check and restore Bobbie (Rex)").is_empty());
+        assert_eq!(pieces("Zoë"), ["Zoë"]);
+        assert_eq!(pieces("Restore נועה כהן now"), ["Restore ", "נועה כהן", " now"]);
+        assert_eq!(pieces("عمر 7 (نور)"), ["عمر", " 7 (", "نور", ")"]);
+        assert_eq!(pieces("نور ٤٢, نور"), ["نور", " ٤٢, ", "نور"]);
+        assert_eq!(pieces("نور"), ["نور"]);
+    }
+
+    /// Segoe UI has these letters. The Linux build's own fonts don't.
+    #[cfg(windows)]
+    #[test]
+    fn an_arabic_or_hebrew_name_looks_the_same_inside_a_sentence() {
+        for name in ["نور الدين", "נועה כהן"] {
+            let ctx = egui::Context::default();
+            apply(&ctx);
+            let drawn = |text: &str| {
+                let mut glyphs = Vec::new();
+                for _ in 0..2 {
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let text = both_ways(ui, RichText::new(text));
+                        let galley = text.into_galley(ui, None, f32::INFINITY, TextStyle::Body);
+                        assert_eq!(galley.rows.len(), 1);
+                        glyphs = galley.rows[0]
+                            .glyphs
+                            .iter()
+                            .map(|g| (g.chr, (g.advance_width * 100.0).round()))
+                            .collect::<Vec<_>>();
+                    });
+                    output.textures_delta.clear();
+                }
+                glyphs
+            };
+            let alone = drawn(name);
+            // Segoe UI draws some Arabic letters and their dots apart.
+            assert!(alone.len() >= name.chars().count(), "{name}");
+            let sentence = drawn(&format!("Check and restore {name} (Rex 7)"));
+            let word = drawn("Check and restore ").len();
+            assert_eq!(&sentence[word..word + alone.len()], alone.as_slice(), "{name}");
+            assert_eq!(sentence.last().map(|(c, _)| *c), Some(')'));
+        }
+    }
 
     #[test]
     fn reg_1222_n4_a_named_area_that_takes_clicks_is_a_button() {
@@ -2706,6 +2842,32 @@ mod menu_tests {
         assert!(run(Vec::new()).is_some(), "the button shows it has the keyboard");
         run(vec![tab()]);
         assert!(run(Vec::new()).is_none(), "the text box has its own edge");
+    }
+
+    #[test]
+    fn the_keyboards_ring_goes_when_its_button_is_scrolled_away() {
+        let ctx = egui::Context::default();
+        let run = |offset: f32| {
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
+            let input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().vertical_scroll_offset(offset).show(ui, |ui| {
+                    let button = primary(ui, "Start");
+                    ui.memory_mut(|m| m.request_focus(button.id));
+                    ui.add_space(900.0);
+                });
+            })
+            .textures_delta
+            .clear();
+            focused_rect(&ctx)
+        };
+        run(0.0);
+        assert!(run(0.0).is_some());
+        run(300.0);
+        assert!(run(300.0).is_none());
     }
 
     /// Draws one number box with the keyboard in it and then sends it each of `events`. The values it held after each.

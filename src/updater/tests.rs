@@ -1074,7 +1074,14 @@ fn reg_f4_start_up_stops_at_a_file_it_cannot_put_back() {
                 .spawn()
                 .unwrap()
         };
+        // As a virus scanner reads the new file, for a moment.
+        let scanner = held_sharing(&program, READ);
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(scanner);
+        });
         let found = settle(&setup.install.0, &setup.staging);
+        scan.join().unwrap();
         let _ = running.kill();
         let _ = running.wait();
         assert_eq!(found, Found::PutBack(None));

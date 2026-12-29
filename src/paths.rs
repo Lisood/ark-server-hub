@@ -73,7 +73,7 @@ impl ArchiveRead {
         if !held.insert(volume) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "Another backup scan is using this volume",
+                "Another backup on this drive is being checked",
             ));
         }
         Ok(Self(volume))
@@ -320,6 +320,21 @@ extern "system" {
 #[cfg(windows)]
 pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// Does `act`, again for up to a second while Windows says another program holds the file: a virus scanner or indexer
+/// reads what was just written.
+pub(crate) fn while_held<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const SHARING_VIOLATION: i32 = 32;
+    for _ in 0..10 {
+        match act() {
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(SHARING_VIOLATION) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+    act()
 }
 
 /// Nul-terminated UTF-16 of a path. One with a nul inside is an error.

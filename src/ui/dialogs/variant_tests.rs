@@ -45,6 +45,7 @@ fn kind(dialog: &Dialog) -> &'static str {
         Dialog::DeleteCache => "DeleteCache",
         Dialog::CleanMods(..) => "CleanMods",
         Dialog::UndoRestore { .. } => "UndoRestore",
+        Dialog::KeepWorld { .. } => "KeepWorld",
         Dialog::Stagger { .. } => "Stagger",
         Dialog::ConfirmDinoWipe { .. } => "ConfirmDinoWipe",
         Dialog::KillAll => "KillAll",
@@ -161,8 +162,8 @@ fn rows() -> Vec<Row> {
             &["Ban Rex?\nThey can't join The Island PvE again until you unban them on the Banned tab.\nBan\nBan on every server\nCancel\n"], "Ban", |app, _| banned(app)),
         row("ConfirmUnban", |app, _| { let list = app.engine.config().servers[0].ban_list(); std::fs::create_dir_all(list.parent().unwrap()).unwrap(); std::fs::write(&list, crate::banlist::added("", &player().0)).unwrap(); assert!(banned(app)); Dialog::ConfirmUnban { index: 0, id: player().0, name: player().1 } },
             &["Unban Rex?\nThey can join The Island PvE again.\nUnban\nUnban on every server\nCancel\n"], "Unban", |app, _| !banned(app)),
-        row("ConfirmPreset", |app, _| { app.settings.loaded_for = Some(0); app.settings.loaded_endpoint = Some(id_of(app, 0)); app.preset_dialog(0, 0) },
-            &["Use Official rates on The Island PvE?\nThe game's normal rates\n"], "Use these rates", |app, _| toasted(app, "Official rates applied")),
+        row("ConfirmPreset", |app, _| { app.settings.loaded_for = Some(0); app.settings.loaded_endpoint = Some(id_of(app, 0)); app.preset_dialog(0, 1) },
+            &["Use Relaxed rates on The Island PvE?\nDouble XP and harvesting"], "Use these rates", |app, _| toasted(app, "Relaxed rates applied")),
         row("ClearDownloads", |_, _| Dialog::ClearDownloads(0),
             &["Clear stuck downloads of The Island PvE?\nThis deletes Steam's own data"], "Clear them", |app, _| toasted(app, "Steam download files cleared")),
         // With no install folder it is refused before Steam is needed.
@@ -186,6 +187,12 @@ fn rows() -> Vec<Row> {
             &["Clean up the mods folder of The Island PvE?\nThis deletes files for mods"], "Clean up", |app, _| toasted(app, "No unused mod folders to remove")),
         row("UndoRestore", |app, _| Dialog::UndoRestore { index: 0, endpoint: id_of(app, 0) },
             &["Undo the last restore on The Island PvE?\nThat restore was "], "Undo restore", |app, _| toasted(app, "Undo failed: There is no restore to undo")),
+        row("KeepWorld", |app, _| {
+            let lost = crate::backup::Shrank { was: 412 << 20, now: 38 << 20, since: chrono::Local::now(), kept: 0, trimmed: false, at_start: false, dinos: false };
+            app.engine.live()[0].shrank = Some(lost.clone());
+            Dialog::KeepWorld { endpoint: id_of(app, 0), check: "world-shrank:1".into(), lost }
+        },
+            &["Keep the new world of The Island PvE?\nThe Island PvE's world shrank from 412.0 MB to 38.0 MB. Keep the new world only if you started it over.\n", "later backups can push out those made before "], "Keep the new world", |app, _| app.engine.live()[0].shrank.is_none()),
         row("Stagger", |app, _| { app.engine.config().servers[0].restart_enabled = true; Dialog::Stagger { index: 0, cluster_only: false } },
             &["Copy the restart schedule of The Island PvE?\nThis replaces the restart schedule on all your other servers", "Ragnarok Cluster: every day at 04:30."], "Copy", |app, _| app.engine.config().servers[1].restart_time == "04:30"),
         Row { closes: false, ..row("ConfirmDinoWipe", |app, _| Dialog::ConfirmDinoWipe { index: 0, endpoint: id_of(app, 0) },
@@ -217,8 +224,8 @@ fn rows() -> Vec<Row> {
             &["Copy the ban list to which servers?\nRagnarok Cluster\n", "\nMerge\nReplace\nCancel\n"], "Merge", |app, _| toasted(app, "Could not read the source ban list")),
         row("KillCluster", |app, _| { app.engine.config().servers[0].cluster_id = "c".into(); running(app); Dialog::KillCluster("c".into()) },
             &["Force stop cluster c?\nEvery server in it closes instantly"], "Force stop cluster", forced),
-        row("ResetPage", |app, _| { app.settings.loaded_for = Some(0); app.settings.loaded_endpoint = Some(id_of(app, 0)); Dialog::ResetPage { index: 0, group: 0 } },
-            &["Reset this page on The Island PvE?\nEvery setting on it goes back to its default.\n"], "Reset", |app, _| toasted(app, "Settings reset")),
+        row("ResetPage", |app, _| { app.settings.loaded_for = Some(0); app.settings.loaded_endpoint = Some(id_of(app, 0)); app.settings.replace_file("GameUserSettings.ini", "[ServerSettings]\nDinoCountMultiplier=2\nDifficultyOffset=1\nDayCycleSpeedScale=1\n".into()); Dialog::ResetPage { index: 0, group: 0 } },
+            &["Reset this page on The Island PvE?\nRemoves 3 lines from this page, so the game uses its own defaults. 2 of them have a value you changed.\n"], "Reset", |app, _| toasted(app, "settings use the game default again")),
         row("MessagePlayer", |app, _| {
             // The player is online when Send is pressed. No process exists in the fixture,
             // so the engine then reports that the run ended without opening a connection.
@@ -239,7 +246,7 @@ fn rows() -> Vec<Row> {
         row("ConfirmAdmin", |_, _| Dialog::ConfirmAdmin { index: 0, id: player().0, name: player().1, admin: true },
             &["Make Rex an admin?\nThey get full control of the server in the game.\n"], "Make", |app, _| app.engine.config().servers[0].admins == [player().0]),
         // A SteamCMD that is there and a fresh answer, so nothing is fetched, and a cluster with nobody in it.
-        row("UpdateAll", |app, dir| { let exe = dir.join("steamcmd.txt"); std::fs::write(&exe, "not a program").unwrap(); app.engine.config().steamcmd_path = exe.display().to_string(); *crate::engine::lock(&app.engine.latest_build) = Some((std::time::Instant::now(), Some("5".into()))); Dialog::UpdateAll { cluster: Some("nobody".into()), running: 3 } },
+        row("UpdateAll", |app, dir| { let exe = dir.join("steamcmd.txt"); std::fs::write(&exe, "not a program").unwrap(); app.engine.config().steamcmd_path = exe.display().to_string(); *crate::engine::lock(&app.engine.latest_build) = Some((std::time::Instant::now(), Some("5".into()))); Dialog::UpdateAll { cluster: Some("nobody".into()), running: 3, one_first: None } },
             &["Update all servers?\nServers to restart: 3. They warn players for 15 minutes"], "Update all", |app, _| toasted(app, "No servers can be updated right now.")),
         row("Bulk", |app, _| { running(app); Dialog::Bulk { kind: crate::ui::home::Bulk::Restart, cluster: None } },
             &["Restart all servers?\n1 running server will restart."], "Restart 1 server", |app, _| app.engine.live()[0].state == State::Stopping),
@@ -258,7 +265,7 @@ fn rows() -> Vec<Row> {
         },
             &["Copy mods into Ragnarok Cluster\n", "2 mods to add\n", "Alpha Mod\n"], "Copy mods", |app, _| app.engine.config().servers[1].mods == [101, 102]),
         Row { back: "Close", closes: false, ..row("FindPlayer", |app, _| { let mut dialog = Dialog::find_player(0, &id_of(app, 0), "Rex"); if let Dialog::FindPlayer { search_now, .. } = &mut dialog { *search_now = false; } dialog },
-            &["Find a player in backups\nSearch by name, player ID or tribe ID", "Rex\nSearch\nClose\n"], "Search", |app, _| matches!(&app.dialog, Some(Dialog::FindPlayer { found: Some(_), .. }))) },
+            &["Find a player in backups\nSearch by name, player ID or tribe ID", "This doesn't check other maps or transfers.\n", "Rex\nSearch\nClose\n"], "Search", |app, _| matches!(&app.dialog, Some(Dialog::FindPlayer { found: Some(_), .. }))) },
         Row { closes: false, ..row("SettingsHistory", |_, dir| Dialog::SettingsHistory { items: vec![saved_copy(dir)], picked: Some(0), pending: None },
             &["Go back to earlier settings\nThis restores Hub and server settings", "keeps current permissions for web access, the Discord bot, tools and managed server administrators", "Sun 1 Nov 2026, 00:00, 2 servers, 9 B\n"], "Restore and reopen", |app, _| toasted(app, "Couldn't bring those settings back: that copy can't be read")) },
         row("ModWarning", |app, _| {
@@ -318,7 +325,7 @@ fn ui246_the_table_has_every_pop_up_once() {
         .filter_map(|line| line.trim().strip_prefix("Dialog::")?.split_once("=> \"")?.1.strip_suffix("\","))
         .collect();
     let mut rows: Vec<&str> = rows().iter().map(|row| row.kind).collect();
-    assert_eq!(rows.len(), 51);
+    assert_eq!(rows.len(), 52);
     rows.sort_unstable();
     names.sort_unstable();
     assert_eq!(rows, names);

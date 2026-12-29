@@ -1,12 +1,13 @@
 tab	heading	mode	section	key	type	default
-world	Wild levels and population	both	ServerSettings	DifficultyOffset	float	0.2
-world	Wild levels and population	both	ServerSettings	OverrideOfficialDifficulty	float	1
-world	Wild levels and population	both	/script/shootergame.shootergamemode	MaxDifficulty	bool	false
+world	Wild levels and population	both	ServerSettings	DifficultyOffset	float	
+world	Wild levels and population	both	ServerSettings	OverrideOfficialDifficulty	float	0
+world	Wild levels and population	both	/script/shootergame.shootergamemode	MaxDifficulty	bool	
 world	Wild levels and population	both	ServerSettings	DinoCountMultiplier	float	1
 world	Clock speed	both	ServerSettings	DayCycleSpeedScale	float	1
 world	Clock speed	both	ServerSettings	NightTimeSpeedScale	float	1
 world	Clock speed	both	ServerSettings	DayTimeSpeedScale	float	1
 world	Visibility and combat feedback	both	ServerSettings	ShowFloatingDamageText	bool	False
+world	Visibility and combat feedback	both	ServerSettings	AllowThirdPersonPlayer	bool	True
 world	Visibility and combat feedback	pvp	ServerSettings	EnablePvPGamma	bool	False
 world	Visibility and combat feedback	pve	ServerSettings	DisablePvEGamma	bool	False
 world	Supply drops	both	/script/shootergame.shootergamemode	SupplyCrateLootQualityMultiplier	float	1
@@ -53,17 +54,17 @@ survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	Per
 survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[10]	float	1
 survivors	Attribute gains per level	both	/script/shootergame.shootergamemode	PerLevelStatsMultiplier_Player[11]	float	1
 creatures	Tame speed and ownership limits	both	ServerSettings	TamingSpeedMultiplier	float	1
-creatures	Tame speed and ownership limits	both	ServerSettings	MaxPersonalTamedDinos	int	250
+creatures	Tame speed and ownership limits	both	ServerSettings	MaxPersonalTamedDinos	int	0
 creatures	Tame speed and ownership limits	both	ServerSettings	MaxTamedDinos	int	5000
 creatures	Riding and flight	both	/script/shootergame.shootergamemode	bDisableDinoRiding	bool	False
 creatures	Riding and flight	both	/script/shootergame.shootergamemode	bAllowFlyerSpeedLeveling	bool	False
-creatures	Riding and flight	both	ServerSettings	ForceAllowCaveFlyers	bool	False
+creatures	Riding and flight	both	ServerSettings	ForceAllowCaveFlyers	bool	
 creatures	Riding and flight	pve	ServerSettings	AllowFlyerCarryPvE	bool	False
 creatures	Feeding and torpor	both	ServerSettings	DinoCharacterFoodDrainMultiplier	float	1
 creatures	Feeding and torpor	both	/script/shootergame.shootergamemode	TamedDinoCharacterFoodDrainMultiplier	float	1
 creatures	Feeding and torpor	both	/script/shootergame.shootergamemode	TamedDinoTorporDrainMultiplier	float	1
 creatures	Feeding and torpor	both	ServerSettings	AllowRaidDinoFeeding	bool	False
-creatures	Feeding and torpor	both	ServerSettings	RaidDinoCharacterFoodDrainMultiplier	float	1.0
+creatures	Feeding and torpor	both	ServerSettings	RaidDinoCharacterFoodDrainMultiplier	float	1
 creatures	Creature combat	both	ServerSettings	DinoResistanceMultiplier	float	1
 creatures	Creature combat	both	ServerSettings	DinoDamageMultiplier	float	1
 creatures	Creature combat	both	/script/shootergame.shootergamemode	DinoTurretDamageMultiplier	float	1
@@ -72,14 +73,16 @@ creatures	Cryopod deployment	both	ServerSettings	DisableCryopodEnemyCheck	bool	F
 creatures	Cryopod deployment	pve	ServerSettings	EnableCryoSicknessPVE	bool	False
 creatures	Cryopod deployment	both	ServerSettings	AllowCryoFridgeOnSaddle	bool	false
 creatures	Combat after release	both	ServerSettings	EnableCryopodNerf	bool	false
-creatures	Combat after release	both	ServerSettings	CryopodNerfDuration	float	10
-creatures	Combat after release	both	ServerSettings	CryopodNerfIncomingDamageMultPercent	float	0.25
-creatures	Combat after release	both	ServerSettings	CryopodNerfDamageMult	float	0.01
+creatures	Combat after release	both	ServerSettings	CryopodNerfDuration	float	0
+creatures	Combat after release	both	ServerSettings	CryopodNerfIncomingDamageMultPercent	float	0
+creatures	Combat after release	both	ServerSettings	CryopodNerfDamageMult	float	
 creatures	Abandoned tames	pve	ServerSettings	DisableDinoDecayPvE	bool	False
-creatures	Abandoned tames	pvp	ServerSettings	DisableDinoDecayPvP	bool	False
+creatures	Abandoned tames	pvp	ServerSettings	DisableDinoDecayPvP	bool	
 creatures	Abandoned tames	pve	ServerSettings	PvEDinoDecayPeriodMultiplier	float	1
 creatures	Abandoned tames	both	ServerSettings	AutoDestroyDecayedDinos	bool	False
-creatures	Abandoned tames	both	/script/shootergame.shootergamemode	bDisableDinoDecayClaiming	bool	True
+creatures	Abandoned tames	both	/script/shootergame.shootergamemode	bDisableDinoDecayClaiming	bool	
+creatures	Creature Recall Beacons	both	/script/shootergame.shootergamemode	RecallBeaconCountdownMultiplier	float	
+creatures	Creature Recall Beacons	both	/script/shootergame.shootergamemode	RecallBeaconCreaturesPerPlayer	int	
 nursery	Mating and eggs	both	/script/shootergame.shootergamemode	MatingIntervalMultiplier	float	1
 nursery	Mating and eggs	both	/script/shootergame.shootergamemode	MatingSpeedMultiplier	float	1
 nursery	Mating and eggs	both	/script/shootergame.shootergamemode	LayEggIntervalMultiplier	float	1
@@ -109,9 +112,9 @@ building	Placement limits	both	ServerSettings	IgnoreLimitMaxStructuresInRangeTyp
 building	Placement limits	both	ServerSettings	EnableExtraStructurePreventionVolumes	bool	false
 building	Placement limits	both	/script/shootergame.shootergamemode	bIgnoreStructuresPreventionVolumes	bool	False
 building	Placement limits	pve	ServerSettings	AllowCaveBuildingPvE	bool	False
-building	Placement limits	pvp	ServerSettings	AllowCaveBuildingPvP	bool	False
+building	Placement limits	pvp	ServerSettings	AllowCaveBuildingPvP	bool	True
 building	Access and pickup	both	ServerSettings	ForceAllStructureLocking	bool	False
-building	Access and pickup	both	ServerSettings	AlwaysAllowStructurePickup	bool	False
+building	Access and pickup	both	ServerSettings	AlwaysAllowStructurePickup	bool	True
 building	Access and pickup	both	ServerSettings	StructurePickupHoldDuration	float	0.5
 building	Saddle platforms	both	ServerSettings	PerPlatformMaxStructuresMultiplier	float	1
 building	Saddle platforms	both	ServerSettings	MaxPlatformSaddleStructureLimit	float	75
@@ -120,24 +123,31 @@ building	Saddle platforms	both	/script/shootergame.shootergamemode	bAllowPlatfor
 building	Damage and repairs	both	ServerSettings	StructureResistanceMultiplier	float	1
 building	Damage and repairs	both	/script/shootergame.shootergamemode	StructureDamageRepairCooldown	float	180
 building	Damage and repairs	pvp	/script/shootergame.shootergamemode	PvPZoneStructureDamageMultiplier	float	6
+building	Offline raid protection	both	ServerSettings	PreventOfflinePvP	bool	False
+building	Offline raid protection	both	ServerSettings	PreventOfflinePvPInterval	float	0
 building	Structure lifetime	pve	ServerSettings	DisableStructureDecayPvE	bool	False
-building	Structure lifetime	pvp	ServerSettings	DisableStructureDecayPvP	bool	False
+building	Structure lifetime	pvp	ServerSettings	DisableStructureDecayPvP	bool	
 building	Structure lifetime	pve	ServerSettings	PvEStructureDecayPeriodMultiplier	float	1
 building	Structure lifetime	both	ServerSettings	OnlyDecayUnsnappedCoreStructures	bool	false
 building	Structure lifetime	both	ServerSettings	FastDecayUnsnappedCoreStructures	bool	false
 building	Structure lifetime	both	/script/shootergame.shootergamemode	FastDecayInterval	int	43200
-building	Automatic demolition	both	ServerSettings	AutoDestroyStructures	bool	False
-building	Automatic demolition	both	ServerSettings	AutoDestroyOldStructuresMultiplier	float	1
+building	Automatic demolition	both	ServerSettings	AutoDestroyStructures	bool	
+building	Automatic demolition	both	ServerSettings	AutoDestroyOldStructuresMultiplier	float	0
 building	Automatic demolition	both	ServerSettings	OnlyAutoDestroyCoreStructures	bool	False
+building	Generator limits	both	/script/shootergame.shootergamemode	LimitGeneratorsNum	int	3
+building	Generator limits	both	/script/shootergame.shootergamemode	LimitGeneratorsRange	float	15000
+building	Wireless crafting	both	/script/shootergame.shootergamemode	bDisableWirelessCrafting	bool	False
+building	Wireless crafting	both	/script/shootergame.shootergamemode	WirelessCraftingRangeOverride	float	3000
 community	Membership and alliances	both	/script/shootergame.shootergamemode	MaxNumberOfPlayersInTribe	int	0
 community	Membership and alliances	both	ServerSettings	PreventTribeAlliances	bool	False
-community	Membership and alliances	both	/script/shootergame.shootergamemode	MaxTribesPerAlliance	int	0
-community	Membership and alliances	both	/script/shootergame.shootergamemode	MaxAlliancesPerTribe	int	0
+community	Membership and alliances	both	/script/shootergame.shootergamemode	MaxTribesPerAlliance	int	
+community	Membership and alliances	both	/script/shootergame.shootergamemode	MaxAlliancesPerTribe	int	
 community	Friendly fire	pvp	/script/shootergame.shootergamemode	bDisableFriendlyFire	bool	False
 community	Friendly fire	pve	/script/shootergame.shootergamemode	bPvEDisableFriendlyFire	bool	False
-community	Chat and tribe logs	both	/script/shootergame.shootergameusersettings	bChatShowSteamName	bool	False
-community	Chat and tribe logs	both	ServerSettings	AllowHideDamageSourceFromLogs	bool	False
+community	Chat and tribe logs	both	/script/shootergame.shootergameusersettings	bChatShowSteamName	bool	True
+community	Chat and tribe logs	both	ServerSettings	AllowHideDamageSourceFromLogs	bool	True
 community	Chat and tribe logs	both	ServerSettings	TribeLogDestroyedEnemyStructures	bool	False
+community	Idle players	both	ServerSettings	KickIdlePlayersPeriod	float	3600
 community	Administrator access	both	ServerSettings	AdminListURL	text
 community	Administrator access	both	ServerSettings	UpdateAllowedCheatersInterval	float	600
 transfers	Downloads to this server	both	ServerSettings	noTributeDownloads	bool	false
@@ -148,8 +158,10 @@ transfers	Downloads to this server	both	ServerSettings	CrossARKAllowForeignDinoD
 transfers	Uploads from this server	both	ServerSettings	PreventUploadSurvivors	bool	false
 transfers	Uploads from this server	both	ServerSettings	PreventUploadItems	bool	false
 transfers	Uploads from this server	both	ServerSettings	PreventUploadDinos	bool	false
+transfers	Transfer storage	both	ServerSettings	MaxTributeDinos	int	
+transfers	Transfer storage	both	ServerSettings	MaxTributeItems	int	
 dragontopia	Elemental island shutdowns	both	ServerSettings	ElementalIslandShutdownDurationMultiplier	float	1
-dragontopia	Elemental island shutdowns	both	ServerSettings	ElementalIslandShutdownFrequencyMultiplier	float	1
+dragontopia	Elemental island shutdowns	both	ServerSettings	ElementalIslandShutdownFrequencyMultiplier	float	1.6666666
 dragontopia	Active islands and outposts	both	/script/shootergame.shootergamemode	MaxActiveDTGoldIslands	int
 dragontopia	Active islands and outposts	both	/script/shootergame.shootergamemode	MaxActiveDTDragonNestOutposts	int
 dragontopia	Active islands and outposts	both	/script/shootergame.shootergamemode	MaxActiveDTTrenchDragonNestOutposts	int
@@ -177,7 +189,7 @@ lostcolony	Cryo Hospital	both	ServerSettings	CryoHospitalMatingCooldownReduction
 lostcolony	Bloodforge	both	ServerSettings	BloodforgeReinforceExtraDurability	float	0.3
 lostcolony	Bloodforge	both	ServerSettings	BloodforgeReinforceResourceCostMultiplier	float	3
 lostcolony	Bloodforge	both	ServerSettings	BloodforgeReinforceSpeedMultiplier	float	0.1
-lostcolony	Veilwyn	both	ServerSettings	YoungIceFoxDeathCooldown	float	3600
+lostcolony	Veilwyn	both	ServerSettings	YoungIceFoxDeathCooldown	float	
 extinction	Wandering King Titan	both	ServerSettings	WorldBossKingKaijuSpawnTime	text	19:00:00
 extinction	Gachas in caves	both	ServerSettings	ForceGachaUnhappyInCaves	bool	True
 extinction	Gacha feeding	both	/script/shootergame.shootergamemode	NumGachasPerTribeForPenalty	int	100
@@ -185,9 +197,9 @@ extinction	Gacha feeding	both	/script/shootergame.shootergamemode	GachasOverTrib
 bobs	Scorched Earth · Frontier Showdown	both	ServerSettings	MaxTrainCars	int	8
 bobs	Scorched Earth · Frontier Showdown	both	ServerSettings	OverrideSecondsUntilBuriedTreasureAutoReveals	int	1209600
 bobs	Aberration · Steampunk Ascent	pvp	ServerSettings	AllowTeslaCoilCaveBuildingPVP	bool	False
-bobs	Aberration · Steampunk Ascent	both	ServerSettings	MaxCosmoWeaponAmmo	float	-1
-bobs	Aberration · Steampunk Ascent	both	ServerSettings	CosmoWeaponAmmoReloadAmount	float	1
-bobs	Extinction · Wasteland War	both	ServerSettings	ArmadoggoDeathCooldown	float	3600
+bobs	Aberration · Steampunk Ascent	both	ServerSettings	MaxCosmoWeaponAmmo	float	
+bobs	Aberration · Steampunk Ascent	both	ServerSettings	CosmoWeaponAmmoReloadAmount	float	
+bobs	Extinction · Wasteland War	both	ServerSettings	ArmadoggoDeathCooldown	float	
 genesis	Genesis missions and Club ARK	both	/script/shootergame.shootergamemode	BaseHexagonRewardMultiplier	float	1
 genesis	Genesis missions and Club ARK	both	/script/shootergame.shootergamemode	HexagonCostMultiplier	float	1
 genesis	Genesis mission controls	both	/script/shootergame.shootergamemode	HexagonRewardMultiplier	float	1
@@ -207,4 +219,4 @@ shared_dlc	Tek construction	both	/script/shootergame.shootergamemode	LimitReplic
 shared_dlc	Tek construction	both	/script/shootergame.shootergamemode	LimitCloningChambersRange	float	10000
 shared_dlc	Tek construction	both	/script/shootergame.shootergamemode	LimitCloningChambersInRangeNum	int	10
 shared_dlc	Tek construction	both	/script/shootergame.shootergamemode	LimitCloningChambersInTribeNum	int	50
-shared_dlc	Tribe Tower	pvp	/script/shootergame.shootergamemode	TribeTowerBonusMultiplier	float	2
+shared_dlc	Tribe Tower	pvp	/script/shootergame.shootergamemode	TribeTowerBonusMultiplier	float	

@@ -89,7 +89,7 @@ impl App {
                             for (label, page) in [
                                 ("Console", Page::Console), ("Launch options", Page::Launch), ("Mods", Page::Mods),
                                 ("Game settings", Page::GameSettings), ("Server plugins", Page::ServerApi),
-                                ("Updates", Page::Updates), ("Backups", Page::Backups),
+                                ("Updates and crashes", Page::Updates), ("Backups", Page::Backups),
                             ] {
                                 if ui.link(label).clicked() {
                                     self.open_page(page);

@@ -1,4 +1,4 @@
-# Remote copies in Beta 3
+# Remote copies
 
 Remote copies are optional. Set up one destination in the local Windows Hub under **Backups → Remote copies** or **App settings → Tools → Earlier settings → Remote copies**. The second route works without a server profile. Connected clients, including the service-backed Linux desktop, cannot configure uploads or browse storage. Keep local backups and a separate record of your recovery password.
 
@@ -92,7 +92,7 @@ The Hub must be running. By default, one upload runs at a time at 1,024 KiB/s (a
 
 Under **Schedule & bandwidth**, automatic copies start in the 01:00–06:00 local window by default. Windows can cross midnight. Equal start and end hours allow automatic copies all day. Use the quiet hours switch to block transfers during play. Manual work has priority over waiting automatic work and can run outside the upload window. Quiet hours stop both, including destination tests.
 
-The queue holds up to 256 jobs. **Pause uploads** preserves pending jobs. **Clear queue** cancels waiting work. **Stop all** also requests interruption of the active copy. Network calls already in progress may finish. Transient S3 part failures get two retries. Automatic jobs retry after 1, 5, 15 and 60 minutes when allowed. Check the destination after an uncertain final response. Existing local retention still applies, so keep the source available until confirmation.
+The queue holds up to 256 jobs. For each map only the newest automatic world backup waits: a newer one takes the place of the one before it. Manual copies, the active copy and the last copy from before a world shrank are not replaced. **Pause uploads** preserves pending jobs. **Clear queue** cancels waiting work. **Stop all** also requests interruption of the active copy. Network calls already in progress may finish. Transient S3 part failures get two retries. Automatic jobs retry after 1, 5, 15 and 60 minutes when allowed. If the last retry fails too, the Hub tells you at most once a day until a copy arrives. Check the destination after an uncertain final response. Existing local retention still applies, so keep the source available until confirmation.
 
 When the queue fills, the Hub first removes waiting automatic jobs whose local backup no longer exists and reports the count in recent activity. An automatic job that finds its source removed is also dropped without retries. Manual requests, the active copy and jobs whose folder is unreachable stay queued. This cleanup leaves local and remote files untouched.
 

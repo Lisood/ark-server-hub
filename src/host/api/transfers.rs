@@ -18,7 +18,7 @@ use crate::{config::Server, engine::Engine, ini, settings_file};
 use super::{
     super::{audit::MutationPolicy, error::ErrorCode, hex, new_id},
     error,
-    files::{is_sha256_hex, ParsedIniBody},
+    files::{is_sha256_hex, optional_bool, ParsedIniBody},
     invalid_field, lock, profiles, validate_host_path_arg, ApiFailure, Caller, HostApi, Input, Result, OK,
 };
 
@@ -949,7 +949,9 @@ impl HostApi<'_> {
         body: &str,
         caller: &Caller,
     ) -> Result<(u16, Value)> {
-        let input = Input::read(body, &["hostId", "requestId"], &[])?;
+        let input = Input::read(body, &["hostId", "requestId"], &["force"])?;
+        // As an INI edit's: past the lock on a running server's settings. Nothing else has one.
+        let force = optional_bool(&input, "force")?;
         let id = crate::web::decoded(id);
         validate_transfer_id(&id)?;
         #[cfg(target_os = "linux")]
@@ -1067,7 +1069,7 @@ impl HostApi<'_> {
                             &base,
                             None,
                             ParsedIniBody::WholeFile(text),
-                            false,
+                            force,
                             caller,
                             event,
                         ) {
@@ -1600,6 +1602,46 @@ mod tests {
             "400 Bad Request",
             "invalid_request",
         );
+    }
+
+    #[test]
+    fn an_uploaded_ini_keeps_the_running_lock_unless_told_to_pass_it() {
+        let fixture = Fixture::new("transfers-ini-lock");
+        let engine = &fixture.engine;
+        let api = fixture.api();
+        let before = fs::read(fixture.ini()).unwrap();
+        let current = sha256_hex(&before);
+        let text = b"[ServerSettings]\nRate=3\n";
+        engine.config().lock_while_running = true;
+        engine.live()[0].state = crate::engine::State::Running;
+        for (force, status) in [(json!(false), "409 Conflict"), (json!(true), "202 Accepted")] {
+            let transfer = start(
+                &api,
+                engine,
+                &format!("start-{force}"),
+                "ini_gus",
+                text,
+                json!({"baseRevision": current}),
+            );
+            let id = transfer["id"].as_str().unwrap().to_owned();
+            upload(&api, engine, &id, text);
+            let reply = expect(
+                request(
+                    &api,
+                    engine,
+                    &format!("/transfers/{id}/finalize"),
+                    json!({"hostId": HOST_ID, "requestId": format!("end-{force}"), "force": force}),
+                    AUTH,
+                ),
+                status,
+            );
+            if force == false {
+                assert_eq!(reply["message"], crate::settings_file::RUNNING_LOCK);
+            }
+            // The game writes the file again as it exits, so what is saved also waits for the next start.
+            assert_eq!(fs::read(fixture.ini()).unwrap() == before, force == false);
+            assert_eq!(engine.config().servers[0].pending_files.is_empty(), force == false);
+        }
     }
 
     #[test]

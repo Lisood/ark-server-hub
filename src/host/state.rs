@@ -37,6 +37,14 @@ const ADDITIVE_SCHEMA: &str = "
     BEGIN
         DELETE FROM job_origins WHERE job = OLD.id;
     END;
+    CREATE TABLE IF NOT EXISTS job_messages (
+        job TEXT PRIMARY KEY NOT NULL,
+        message TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS forget_job_message AFTER DELETE ON jobs
+    BEGIN
+        DELETE FROM job_messages WHERE job = OLD.id;
+    END;
     CREATE TABLE IF NOT EXISTS questions (
         id TEXT PRIMARY KEY NOT NULL,
         server TEXT NOT NULL,
@@ -205,12 +213,13 @@ impl HostState {
             let existing: i64 = db
                 .query_row(
                     "SELECT count(*) FROM sqlite_schema WHERE type='table'
-                     AND name IN ('questions', 'question_notices', 'intents', 'audit_pending', 'job_origins', 'cluster_standards')",
+                     AND name IN ('questions', 'question_notices', 'intents', 'audit_pending', 'job_origins', 'cluster_standards',
+                     'job_messages')",
                     [],
                     |r| r.get(0),
                 )
                 .map_err(state_sql)?;
-            if existing < 6 {
+            if existing < 7 {
                 let tx = db.transaction().map_err(state_sql)?;
                 tx.execute_batch(ADDITIVE_SCHEMA).map_err(state_sql)?;
                 tx.commit().map_err(state_sql)?;
@@ -533,7 +542,7 @@ fn check_database(path: &Path, recover_hot_journal: bool) -> Result<bool, HostEr
 
     let mut probe = inspect(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
     if recover_hot_journal
-        && matches!(&probe, Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+        && matches!(&probe, Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
     {
         // A hot rollback journal blocks the read-only pragma. Check SQLite's header before recovery can write.
         let mut header = [0; 64];

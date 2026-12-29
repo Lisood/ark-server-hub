@@ -7,6 +7,9 @@ use serde_json::{json, Map, Value};
 use super::*;
 use crate::host::api::app_settings::{self as host_app, mirror as app_mirror};
 use crate::remote_host::APP_SETTINGS;
+use crate::ui::title_bar::{link_button, spoken_action};
+
+mod install;
 
 /// How long the host may take to answer a fix before the window stops waiting for it.
 const FIX_WAIT: Duration = Duration::from_secs(15);
@@ -23,6 +26,7 @@ pub(in crate::ui) struct AdminState {
     fix: Option<PendingFix>,
     plan: Option<AdminPlan>,
     import: Option<ImportDialog>,
+    install: Option<install::HostInstall>,
     browser: Option<Browser>,
     /// What to copy into a server from a host folder, on the Overview's Manage card.
     files_from: String,
@@ -41,9 +45,33 @@ impl AdminState {
             text: "Open link".to_owned(),
             asked: Instant::now(),
             minutes: 0,
+            warning: None,
             stage: FixStage::Sent,
         });
     }
+}
+
+/// Where the quiet link `later` of a check can be used, as `on_host` says, and what happens where no window has it.
+fn answered_there(on_host: &str, later: &str) -> String {
+    if later == checks::Later::KeepWorld.label() {
+        format!("{on_host} If it has no window, the older backups go after 30 days.")
+    } else {
+        on_host.into()
+    }
+}
+
+/// The page of this app a host's check points at, for the server `id`.
+fn open_page(kind: &str, id: &str) -> Option<checks::Fix> {
+    let id = id.to_owned();
+    Some(match kind {
+        "open_log" => checks::Fix::OpenLog(id, None),
+        "open_backups" => checks::Fix::OpenBackups(id),
+        "open_backup_options" => checks::Fix::OpenBackupOptions(id),
+        "open_mods" => checks::Fix::OpenMods(id),
+        "open_waiting" => checks::Fix::OpenWaiting(id),
+        "open_remote_copies" => checks::Fix::OpenRemoteCopies,
+        _ => return None,
+    })
 }
 
 /// A fix sent to the host, waiting for its answer or for the person to confirm what the host asked.
@@ -55,13 +83,15 @@ struct PendingFix {
     text: String,
     asked: Instant,
     minutes: u32,
+    /// What the host wants said before the person confirms.
+    warning: Option<String>,
     stage: FixStage,
 }
 
 enum FixStage {
     Sent,
     Restart { update: bool },
-    Group { servers: Vec<String> },
+    Group { servers: Vec<String>, update: bool },
 }
 
 /// A destructive request the host previews first: ArkAPI's removal, an import, files copied in.
@@ -183,6 +213,7 @@ impl App {
             return;
         }
         self.client_import_dialog(ctx);
+        self.client_install_frame(ctx);
         self.client_fix_frame(ctx);
         self.client_admin_plan_frame(ctx);
         self.client_folder_browser(ctx);
@@ -244,6 +275,7 @@ impl App {
                 }
             });
             match listing.as_ref().map(|f| &f.result) {
+                None if refusal.is_some() => {}
                 None => busy_line(ui, format!("Asking {host} for its folders")),
                 Some(Err(why)) => {
                     ui.label(RichText::new(format!("{host} didn't list that folder: {why}")).color(BAD));
@@ -409,33 +441,75 @@ impl App {
         if checks.is_empty() {
             return;
         }
-        let why = link.refusal("applyCheckFix");
+        let on_host = format!("Do this on {host} itself.");
+        let keeps = lock(&link.session.view).knows("backupKeepWorld");
         let mut fix = None;
+        let mut open = None;
+        let mut keep = false;
         card(ui, |ui| {
             card_title(ui, &format!("Checks on {host}"));
             for check in &checks {
                 ui.horizontal_wrapped(|ui| {
                     let colour = if check["level"] == "problem" { BAD } else { WARN };
                     ui.label(RichText::new(check["text"].as_str().unwrap_or_default()).color(colour));
+                    let page = open_page(check["fix"]["kind"].as_str().unwrap_or_default(), &id);
                     if let Some(label) = check["fix"]["label"].as_str() {
-                        if explained(ui.add_enabled(why.is_none(), styled(label, Look::Plain)), why.as_deref()).clicked() {
-                            fix = Some((
-                                check["id"].as_str().unwrap_or_default().to_owned(),
-                                check["text"].as_str().unwrap_or_default().to_owned(),
-                            ));
+                        let why = match &page {
+                            // What this app keeps for itself, such as remote copies, opens on the host only.
+                            Some(page) => {
+                                (page.endpoint().is_none() || matches!(page, checks::Fix::OpenWaiting(_))).then(|| on_host.clone())
+                            }
+                            None => link.fix_refusal(&check["fix"], &id),
+                        };
+                        let button = explained(ui.add_enabled(why.is_none(), styled(label, Look::Plain)), why.as_deref());
+                        let button = if page.is_some() || check["fix"]["kind"] == "start" {
+                            spoken(button, &spoken_action(label, &server))
+                        } else {
+                            button
+                        };
+                        if button.clicked() && page.is_some() {
+                            open = page;
+                        } else if button.clicked() {
+                            fix = Some(check);
+                        }
+                    }
+                    let also = open_page(check["also"]["kind"].as_str().unwrap_or_default(), &id);
+                    if let Some((page, label)) = also.zip(check["also"]["label"].as_str()) {
+                        if spoken(ui.add(styled(label, Look::Plain)), &spoken_action(label, &server)).clicked() {
+                            open = Some(page);
+                        }
+                    }
+                    if let Some(later) = check["later"].as_str() {
+                        if keeps && later == checks::Later::KeepWorld.label() {
+                            let why = link.refusal_for("backupKeepWorld", &id);
+                            let choice = explained(link_button(ui, why.is_none(), later), why.as_deref())
+                                .on_hover_text("Use the normal backup limits again");
+                            keep |= spoken(choice, &format!("Keep the new world for {server}")).clicked();
+                        } else {
+                            let link = egui::Button::new(RichText::new(later).size(scale::SMALL)).frame(false);
+                            explained(ui.add_enabled(false, link), Some(&answered_there(&on_host, later)));
                         }
                     }
                 });
             }
         });
-        if let Some((check, text)) = fix {
-            self.client_start_fix(&id, &server, &check, &text);
+        if let Some(open) = open {
+            self.open_place(&open);
+        }
+        if let Some(check) = fix {
+            self.client_start_fix(&id, &server, check);
+        }
+        if keep {
+            self.client_send(Some(index), pages::Built::keep_world(&id, &server));
         }
     }
 
     /// A fix this PC's screens would make, asked of the host instead: the host's own check with the same fix for
     /// that server, as the host lists it.
     pub(in crate::ui) fn client_apply_fix(&mut self, fix: &checks::Fix) {
+        if self.open_place(fix) {
+            return;
+        }
         let Some(link) = self.client.as_ref() else { return };
         let host = link.host_name();
         let (kind, profile) = match fix {
@@ -447,6 +521,15 @@ impl App {
             checks::Fix::RestartNeeded(ids) => ("restart_needed", ids.first().cloned()),
             checks::Fix::SetupSteamCmd => ("setup_steamcmd", None),
             checks::Fix::GetRuntime => ("get_runtime", None),
+            checks::Fix::Start(ids) => ("start", ids.first().cloned()),
+            checks::Fix::UpdateAnyway(ids) => ("update_anyway", ids.first().cloned()),
+            // Opened above.
+            checks::Fix::OpenLog(..)
+            | checks::Fix::OpenBackups(_)
+            | checks::Fix::OpenBackupOptions(_)
+            | checks::Fix::OpenRemoteCopies
+            | checks::Fix::OpenMods(_)
+            | checks::Fix::OpenWaiting(_) => return,
         };
         let profile = profile.or_else(|| match self.view {
             View::Server(i) => self.engine.config().servers.get(i).map(|s| s.endpoint.clone()),
@@ -464,26 +547,25 @@ impl App {
             Some((id.clone(), server, check))
         });
         match found {
-            Some((id, server, check)) => {
-                let (check_id, text) = (
-                    check["id"].as_str().unwrap_or_default().to_owned(),
-                    check["text"].as_str().unwrap_or_default().to_owned(),
-                );
-                self.client_start_fix(&id, &server, &check_id, &text);
+            Some((id, server, check)) => self.client_start_fix(&id, &server, &check),
+            None => {
+                let kept = profile.and_then(|id| lock(&link.session.view).access_refusal("checks", &id));
+                self.engine.toast_error(kept.map_or_else(
+                    || format!("{host} doesn't list that check now, so nothing was sent. Its checks show on the server's Overview."),
+                    str::to_owned,
+                ));
             }
-            None => self.engine.toast_error(format!(
-                "{host} doesn't list that check now, so nothing was sent. Its checks show on the server's Overview."
-            )),
         }
     }
 
-    fn client_start_fix(&mut self, profile: &str, server: &str, check: &str, text: &str) {
+    fn client_start_fix(&mut self, profile: &str, server: &str, check: &Value) {
         let minutes = self.client_minutes;
         let Some(link) = self.client.as_mut() else { return };
-        if let Some(why) = link.refusal("applyCheckFix") {
+        if let Some(why) = link.fix_refusal(&check["fix"], profile) {
             self.engine.toast_error(why);
             return;
         }
+        let [check, text] = ["id", "text"].map(|field| check[field].as_str().unwrap_or_default());
         link.admin.asked += 1;
         let key = format!("fix:{}", link.admin.asked);
         lock(&link.session.view).reads.remove(&key);
@@ -502,6 +584,7 @@ impl App {
             text: text.to_owned(),
             asked: Instant::now(),
             minutes,
+            warning: None,
             stage: FixStage::Sent,
         });
     }
@@ -530,6 +613,7 @@ impl App {
                         self.engine.toast_error(format!("{label}: not done: {why}"));
                     }
                     Ok(body) if body["confirmationRequired"] == "restart" => {
+                        fix.warning = body["warning"].as_str().map(str::to_owned);
                         fix.stage = FixStage::Restart {
                             update: body["update"] == true,
                         };
@@ -551,7 +635,11 @@ impl App {
                                 })
                                 .collect()
                         };
-                        fix.stage = FixStage::Group { servers: names };
+                        fix.warning = body["warning"].as_str().map(str::to_owned);
+                        fix.stage = FixStage::Group {
+                            servers: names,
+                            update: body["update"] == true,
+                        };
                     }
                     Ok(body) => {
                         link.admin.fix = None;
@@ -576,6 +664,7 @@ impl App {
                 let verb = if update { "Update and restart" } else { "Restart" };
                 let title = format!("{verb} {} on {host}?", fix.server);
                 let mut minutes = fix.minutes;
+                let warning = fix.warning.clone();
                 let mut send = None;
                 let answer = modal(ctx, "host-fix-restart", |ui| {
                     ui.set_width((ctx.content_rect().width() - 72.0).clamp(280.0, 480.0));
@@ -586,6 +675,9 @@ impl App {
                     });
                     if minutes == 0 {
                         ui.label(RichText::new("Players get no warning.").color(WARN));
+                    }
+                    if let Some(warning) = warning {
+                        ui.label(RichText::new(warning).color(WARN));
                     }
                     let go = format!("{verb} on {host}");
                     let buttons = button_row(ui, &[("Cancel", Look::Plain), (go.as_str(), Look::Primary)]);
@@ -616,12 +708,14 @@ impl App {
                     link.admin.fix = None;
                 }
             }
-            FixStage::Group { servers } => {
+            FixStage::Group { servers, update } => {
                 let lines = servers.clone();
+                let verb = if *update { "Update" } else { "Restart" };
+                let warning = fix.warning.clone();
                 let mut send = None;
                 let answer = modal(ctx, "host-fix-group", |ui| {
                     ui.set_width(480.0);
-                    let close = closable_title(ui, format!("Restart these servers on {host}?"));
+                    let close = closable_title(ui, format!("{verb} these servers on {host}?"));
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() - 260.0).max(100.0))
                         .show(ui, |ui| {
@@ -629,7 +723,10 @@ impl App {
                                 ui.label(line);
                             }
                         });
-                    let go = format!("Restart them on {host}");
+                    if let Some(warning) = warning {
+                        ui.label(RichText::new(warning).color(WARN));
+                    }
+                    let go = format!("{verb} them on {host}");
                     let buttons = button_row(ui, &[("Cancel", Look::Plain), (go.as_str(), Look::Primary)]);
                     if buttons[1].clicked() {
                         send = Some(true);
@@ -776,7 +873,17 @@ impl App {
         let stopped = self.engine.state_of(index) == Some(State::Stopped);
         let Some(link) = self.client.as_mut() else { return };
         let host = link.host_name();
-        let os = lock(&link.session.view).os.to_ascii_lowercase();
+        let (os, kept) = {
+            let view = lock(&link.session.view);
+            let field_why = |field: &str| view.field_refusal(field, &host);
+            let kept = (
+                view.refuses("serverApiInstall"),
+                field_why("use_server_api"),
+                field_why("auto_update_api"),
+            );
+            (view.os.to_ascii_lowercase(), kept)
+        };
+        let (install_there, load_why, update_why) = kept;
         let linux = os == "linux";
         let key = format!("serverApi:{id}");
         let base = format!("/api/host/1/profiles/{}/server-api", segment(&id));
@@ -828,7 +935,9 @@ impl App {
                 format!("Adds plugin support to {name} on {host}.")
             };
             let mut notes = vec![(MUTED, about.as_str())];
-            notes.extend(install_why.as_deref().or(unread.as_deref()).map(|why| (MUTED, why)));
+            // Said once, by the plugins card below.
+            let install_note = install_why.as_deref().filter(|_| !install_there);
+            notes.extend(install_note.or(unread.as_deref()).map(|why| (MUTED, why)));
             let wait = asking.then_some(about.as_str());
             let controls = if there { 210.0 } else { 150.0 };
             item_head(ui, badge, "ArkAPI", state, &notes, controls, |ui| {
@@ -860,13 +969,19 @@ impl App {
             }
         });
         section(ui, "When the server starts", "", |ui| {
-            option_switch(ui, true, &mut load, LOAD_PLUGINS, &[]);
+            let why = load_why.as_deref();
+            explained(option_switch(ui, why.is_none(), &mut load, LOAD_PLUGINS, &[]), why);
             ui.separator();
             let note = (MUTED, "Checks every 30 minutes. Needs automatic game updates on too.");
-            option_switch(ui, true, &mut update, "Update ArkAPI automatically", &[note]);
+            let why = update_why.as_deref();
+            explained(
+                option_switch(ui, why.is_none(), &mut update, "Update ArkAPI automatically", &[note]),
+                why,
+            );
         });
         section(ui, "Server plugins", "", |ui| {
             ui.label(match os.as_str() {
+                "windows" if install_there => format!("Add, update and remove ArkAPI and plugins on {host} itself."),
                 "windows" => format!("To add or change plugins, open Ark Server Hub on {host}."),
                 "linux" => "The Hub only manages plugins on Windows hosts, so there are none to manage here.".to_owned(),
                 _ => {
@@ -931,6 +1046,7 @@ impl App {
         let host = link.host_name();
         let why = link.refusal("profileImport");
         let create_why = link.refusal("profileCreate");
+        let found = lock(&link.session.view).has_operation(install::FOUND);
         let Some(dialog) = link.admin.import.as_mut() else { return };
         let mut preview = false;
         let mut close = false;
@@ -987,7 +1103,8 @@ impl App {
                         drop(folder_field(ui, &mut dialog.folder, &mut browse));
                     }
                 });
-                if dialog.kind == 0 {
+                // A host that says what it finds is asked first, and the name is settled in the review.
+                if dialog.kind == 0 && !found {
                     field(ui, "Name", "Leave empty to use the folder's name.", |ui| {
                         drop(ui.text_edit_singleline(&mut dialog.name))
                     });
@@ -996,7 +1113,9 @@ impl App {
                     field(ui, "Name", "As this app lists it, and the first session name.", |ui| {
                         drop(ui.text_edit_singleline(&mut dialog.name))
                     });
-                    field(ui, "Map", "", |ui| drop(ui.text_edit_singleline(&mut dialog.map)));
+                    field(ui, "Map", "", |ui| {
+                        drop(super::super::import_review::map_picker(ui, "host-new-map", &mut dialog.map));
+                    });
                 }
             });
             if dialog.kind == 1 {
@@ -1022,6 +1141,9 @@ impl App {
             let dialog = link.admin.import.take().expect("shown above");
             let built = super::pages::Built::profile_create(dialog.name.trim(), dialog.folder.trim(), dialog.map.trim());
             self.client_send(None, built);
+        } else if preview && found && link.admin.import.as_ref().is_some_and(|d| d.kind == 0) {
+            let dialog = link.admin.import.take().expect("shown above");
+            self.client_review_install(dialog.folder.trim().to_owned());
         } else if preview {
             let dialog = link.admin.import.take().expect("shown above");
             let mut body = json!({"kind": if dialog.kind == 0 { "install" } else { "manager" }, "folder": dialog.folder.trim()});
@@ -1051,22 +1173,30 @@ impl App {
     /// App settings' Import tab on a host's screens: another manager's settings and servers on the host.
     pub(in crate::ui) fn client_import_tab(&mut self, ui: &mut Ui) {
         let host = self.client.as_ref().map(ClientLink::host_name).unwrap_or_default();
+        let kept = self.client_why("profileImport");
+        let why = kept.as_deref();
         section(
             ui,
             "Import on the host",
             &format!("Brings servers and settings that are already on {host} into its Hub. Each import is previewed by {host} first."),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("An install folder...").clicked() {
-                        self.client_open_import(0);
-                    }
-                    if ui.button("ArkASM's settings file...").clicked() {
-                        self.client_open_import(1);
-                    }
-                    if ui.button("ASADedicatedManager's folder...").clicked() {
-                        self.client_open_import(2);
+                    for (kind, name) in [
+                        "An install folder...",
+                        "ArkASM's settings file...",
+                        "ASADedicatedManager's folder...",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if explained(ui.add_enabled(why.is_none(), egui::Button::new(name)), why).clicked() {
+                            self.client_open_import(kind);
+                        }
                     }
                 });
+                if let Some(why) = why {
+                    ui.label(RichText::new(why).color(MUTED));
+                }
             },
         );
     }
@@ -1090,13 +1220,18 @@ impl App {
         ui.add_space(6.0);
         ui.label(RichText::new(format!("Copy another install's server files on {host} into {name}")).strong());
         let admin = &mut link.admin;
-        drop(folder_field(ui, &mut admin.files_from, &mut browse));
-        ui.radio_value(&mut admin.copy_worlds, false, "Keep this server’s worlds, map and cluster");
-        ui.radio_value(
-            &mut admin.copy_worlds,
-            true,
-            "Copy worlds and use the source manager’s map and cluster",
-        );
+        ui.add_enabled_ui(refusal.is_none(), |ui| {
+            drop(folder_field(ui, &mut admin.files_from, &mut browse));
+            ui.radio_value(&mut admin.copy_worlds, false, "Keep this server’s worlds, map and cluster");
+            ui.radio_value(
+                &mut admin.copy_worlds,
+                true,
+                "Copy worlds and use the source manager’s map and cluster",
+            );
+        });
+        if let Some(why) = &refusal {
+            ui.label(RichText::new(why).color(MUTED));
+        }
         if let Some(path) = pick_folder_later(ui, ("host-import-files", id.as_str()), browse) {
             admin.files_from = path;
         }
@@ -1333,16 +1468,41 @@ impl App {
         Some((minutes, settings["stop_countdown"].as_bool()?))
     }
 
+    /// Whether the host's app settings are in and the host can be reached, so its own sections can be drawn.
+    pub(in crate::ui) fn client_app_settings_in(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_none_or(|link| link.refusal("appSettings").is_none() && lock(&link.session.view).settings.contains_key(APP_SETTINGS))
+    }
+
+    /// The host's name when it is connected and doesn't let its app settings be read from here.
+    pub(in crate::ui) fn client_app_settings_refused(&self) -> Option<String> {
+        let link = self.client.as_ref()?;
+        let view = lock(&link.session.view);
+        let offline = view.machine.conn.reason(Instant::now(), view.machine.last_ok).is_some();
+        let refused = !offline && !view.has_operation("appSettings");
+        drop(view);
+        refused.then(|| link.host_name())
+    }
+
     /// Above the App settings tabs on a host's screens: reading, saving or saved, and both values of a conflict.
     /// Returns whether the host's settings are in, so the tabs show the host's values and not defaults.
     pub(in crate::ui) fn client_app_settings_card(&mut self, ui: &mut Ui) -> bool {
         let Some(link) = self.client.as_mut() else { return true };
         let host = link.host_name();
+        if lock(&link.session.view).refuses("appSettings") {
+            ui.label(if matches!(self.view, View::AppSettings) {
+                format!("App settings for {host} can only be opened on that PC.")
+            } else {
+                format!("What this page takes from App settings can only be changed on {host} itself.")
+            });
+            return false;
+        }
         if let Err(why) = link.request_app_settings() {
             banner(
                 ui,
                 MUTED,
-                &format!("The host's app-wide settings can't be read from here: {why}"),
+                &format!("The host's app-wide settings can't be read from here. {why}"),
                 None,
             );
             return false;
@@ -1395,13 +1555,12 @@ impl App {
             }
             return false;
         }
-        ui.label(
-            RichText::new(format!(
-                "These are {host}'s own settings and save to it. Text size, the window, the editor and the other display settings are this window's own."
-            ))
-            .small()
-            .color(MUTED),
-        );
+        let mut note = format!("These are {host}'s own settings and save to it.");
+        // Live settings has none of these.
+        if self.page != Page::Live {
+            note.push_str(" Text size, the window, the editor and the other display settings are this window's own.");
+        }
+        ui.label(RichText::new(note).small().color(MUTED));
         true
     }
 }
@@ -1416,6 +1575,16 @@ mod tests {
 
     use super::*;
     use crate::remote_host::{Conn, HostRef, RemoteServer, SavedHost};
+
+    #[test]
+    fn a_host_without_a_window_is_said_to_let_the_older_backups_go_by_itself() {
+        let said = |later: checks::Later| answered_there("Do this on Box itself.", later.label());
+        assert_eq!(said(checks::Later::Dismiss), "Do this on Box itself.");
+        assert_eq!(
+            said(checks::Later::KeepWorld),
+            "Do this on Box itself. If it has no window, the older backups go after 30 days."
+        );
+    }
 
     const OPERATIONS: &[&str] = &[
         "profiles",
@@ -1434,7 +1603,7 @@ mod tests {
     ];
 
     /// A live host named Box with one server whose settings are in.
-    fn host(address: &str) -> (App, mpsc::Receiver<Command>) {
+    pub(super) fn host(address: &str) -> (App, mpsc::Receiver<Command>) {
         // Another test can be making the sealing key at the same moment, which the first try may lose.
         let saved = (0..40)
             .find_map(|_| {
@@ -1468,7 +1637,7 @@ mod tests {
         (App::for_host(session), commands)
     }
 
-    fn view(app: &App) -> std::sync::MutexGuard<'_, remote_host::View> {
+    pub(super) fn view(app: &App) -> std::sync::MutexGuard<'_, remote_host::View> {
         lock(&app.client.as_ref().unwrap().session.view)
     }
 
@@ -1567,7 +1736,7 @@ mod tests {
         assert_eq!((&draft.base, &draft.value), (&json!(1), &json!(2)));
     }
 
-    fn answer(app: &App, key: &str, result: Result<Value, String>) {
+    pub(super) fn answer(app: &App, key: &str, result: Result<Value, String>) {
         view(app).reads.insert(
             key.to_owned(),
             remote_host::Fetched {
@@ -1824,6 +1993,27 @@ mod tests {
     }
 
     #[test]
+    fn a_page_a_hosts_check_points_at_opens_here_and_nothing_is_sent() {
+        let (mut app, commands) = host("https://198.51.100.64:8443");
+        let index = app.server_by_endpoint("one").unwrap();
+        app.current_server = Some(index);
+        for (kind, page, tab) in [
+            ("open_log", Page::Console, 0),
+            ("open_backups", Page::Backups, 0),
+            ("open_backup_options", Page::Backups, 3),
+            ("open_mods", Page::Mods, 0),
+        ] {
+            app.client_apply_fix(&open_page(kind, "one").unwrap());
+            assert!(app.view == View::Server(index) && app.page == page, "{kind}");
+            assert_eq!(app.tab, tab, "{kind}");
+        }
+        assert!(commands
+            .try_iter()
+            .all(|c| !matches!(c, Command::Preview { .. } | Command::Call(_))));
+        assert!(open_page("restart", "one").is_none());
+    }
+
+    #[test]
     fn a_fix_is_asked_of_the_host_and_its_restart_question_names_the_host() {
         let (mut app, commands) = host("https://198.51.100.63:8443");
         answer(
@@ -1860,6 +2050,73 @@ mod tests {
         // A check the host doesn't list is not sent.
         app.client_apply_fix(&checks::Fix::Update("one".into()));
         assert!(!commands.try_iter().any(|c| matches!(c, Command::Preview { .. })));
+    }
+
+    #[test]
+    fn a_fix_this_key_cant_have_done_is_greyed_and_never_sent() {
+        use crate::ui::tests::{draw_headless, TALL};
+        let (mut app, commands) = host("https://198.51.100.65:8443");
+        app.view = View::Server(0);
+        app.sync_mirror();
+        let fix = |id: &str, kind: &str, label: &str, permission: Value| json!({"id": id, "level": "problem", "text": id, "fix": {"kind": kind, "label": label, "permission": permission}});
+        let checks = json!({"checks": [
+            fix("steamcmd", "setup_steamcmd", "Set up now", json!("host")),
+            fix("folder", "install", "Install", json!("host")),
+            fix("stale", "restart", "Restart", json!("operate")),
+            fix("runtime", "get_runtime", "Get it", Value::Null),
+            fix("ports", "new_ports", "Use free ports", json!("configure")),
+            fix("password", "new_password", "New password", json!("configure+credentials")),
+            fix("crash-loop", "open_log", "Open log", Value::Null),
+        ]});
+        answer(&app, "checks:one", Ok(checks));
+        let greyed = |app: &mut App| {
+            let ctx = egui::Context::default();
+            draw_headless(&ctx, TALL, vec![], &mut |ui| app.client_checks(ui, 0));
+            let drawn = draw_headless(&ctx, TALL, vec![], &mut |ui| app.client_checks(ui, 0));
+            assert!(
+                !drawn.named("Open log for The Island").unwrap().2,
+                "a page opens whatever the key may do"
+            );
+            ["Set up now", "Install", "Restart", "Get it", "Use free ports", "New password"].map(|name| drawn.named(name).expect(name).2)
+        };
+        assert_eq!(greyed(&mut app), [false; 6], "a key with every permission");
+        for (refused, expected) in [
+            ("steamcmdSetup", [true, true, false, false, false, false]),
+            ("start", [false, false, true, false, false, false]),
+            ("profileEdit", [false, false, false, false, true, false]),
+            ("settingsCopy", [false, false, false, false, false, true]),
+        ] {
+            view(&app).refused_operations = [refused.to_owned()].into();
+            assert_eq!(greyed(&mut app), expected, "a Linux key refused {refused}");
+        }
+        view(&app).refused_operations.clear();
+        view(&app).tool_controls = true;
+        assert_eq!(greyed(&mut app), [true, true, false, false, false, false], "a Windows key");
+        view(&app).settings.get_mut("one").unwrap()["settings"]["identity_and_network"]["tool_access"] = json!(1);
+        assert_eq!(
+            greyed(&mut app),
+            [true, true, true, false, true, true],
+            "a Windows key on a server that is Watch only"
+        );
+        while commands.try_recv().is_ok() {}
+        for (fix, why) in [
+            (checks::Fix::SetupSteamCmd, "Do this on Box itself."),
+            (checks::Fix::Restart("one".into()), remote_host::NEEDS_CONTROL),
+        ] {
+            app.client_apply_fix(&fix);
+            let toast = crate::engine::lock(&app.engine.toasts).pop_back().map(|toast| toast.text);
+            assert_eq!(toast.as_deref(), Some(why));
+        }
+        assert!(!commands.try_iter().any(|c| matches!(c, Command::Preview { .. })));
+    }
+
+    #[test]
+    fn a_greyed_folder_box_says_why_beside_it() {
+        let (mut app, _commands) = host("https://198.51.100.66:8443");
+        view(&app).refused_operations = ["profileImportFiles".to_owned()].into();
+        let ctx = egui::Context::default();
+        let shown = rendered_text(&ctx, |ui| app.client_import_files(ui, 0, true));
+        assert!(shown.iter().any(|text| text == "Do this on Box itself."), "{shown:?}");
     }
 
     #[test]
@@ -2005,7 +2262,11 @@ mod tests {
         view(&app).operations["serverApiInstall"] = json!(0);
         let refused = draw_headless(&ctx, TALL, vec![], &mut |ui| app.client_server_api(ui, 0));
         assert!(refused.named("Install ArkAPI").unwrap().2);
-        assert!(refused.text.contains("Not supported by this host (Box)."), "{}", refused.text);
+        assert!(
+            refused.text.contains("Box needs a newer Ark Server Hub for this."),
+            "{}",
+            refused.text
+        );
         assert!(view(&app).drafts.is_empty(), "looking changes nothing");
         for (drafts, name, field) in [
             (1, "Load plugins when this server starts", "use_server_api"),

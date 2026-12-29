@@ -468,7 +468,7 @@ mod tests {
         let rows = public_events(&s, today);
         assert_eq!(
             rows,
-            vec![json!({"event":"Winter Wonderland","from":"2026-12-31","until":"2027-01-05"})]
+            vec![json!({"event":"Winter Wonderland","from":"2026-12-31","until":"2027-01-11"})]
         );
         assert_eq!(public_map(&s), Some("TheIsland_WP"));
         s.rcon_password = ["Ice", "Brick"].concat();

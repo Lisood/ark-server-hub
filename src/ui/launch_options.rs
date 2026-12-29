@@ -1,4 +1,5 @@
 //! Network, gameplay and start-up options.
+use super::client::explained;
 use super::dialogs::Dialog;
 use super::theme::*;
 use super::{put_back, App};
@@ -194,47 +195,63 @@ struct ClusterFolderCache {
     matching: Arc<Vec<std::path::PathBuf>>,
 }
 
-/// Keep one source of truth for manually supplied flags, imported profiles and older hosts.
 /// ASA v101.16 introduced the switch and enabled it on official Dragontopia servers.
-fn hexagon_store_option(ui: &mut Ui, extra: &mut String) -> bool {
-    const FLAG: &str = "-DisableHexagonStore";
-    let bare = |arg: &str| {
-        let whole = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
-        whole.map_or(arg, str::trim).eq_ignore_ascii_case(FLAG)
-    };
-    let mut disabled = false;
+fn hexagon_store_option(ui: &mut Ui, extra: &mut String, held: Option<&str>) -> bool {
+    let hover = "On the next start, players cannot open the store or spend hexagons. This updates -DisableHexagonStore in Extra arguments.";
+    flag_option(ui, extra, "-DisableHexagonStore", ["Disable the Hexagon Store", hover], held)
+}
+
+/// The game kicks nobody for idling without this flag, whatever KickIdlePlayersPeriod says:
+/// https://ark.wiki.gg/wiki/Server_configuration
+const IDLE_KICK: &str = "-EnableIdlePlayerKick";
+
+pub(super) fn idle_kick_on(extra: &str) -> bool {
+    launch::argument_tokens(extra).any(|arg| is_flag(arg, IDLE_KICK))
+}
+
+fn is_flag(arg: &str, flag: &str) -> bool {
+    let whole = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    whole.map_or(arg, str::trim).eq_ignore_ascii_case(flag)
+}
+
+fn idle_kick_option(ui: &mut Ui, extra: &mut String, held: Option<&str>) -> bool {
+    let hover = "From the next start, players who don't move or use anything are kicked after 1 hour, or after the Idle time before a kick set in Game settings. This updates -EnableIdlePlayerKick in Extra arguments.";
+    flag_option(ui, extra, IDLE_KICK, ["Kick idle players", hover], held)
+}
+
+/// A switch for a flag in Extra arguments.
+/// Keep one source of truth for manually supplied flags, imported profiles and older hosts.
+fn flag_option(ui: &mut Ui, extra: &mut String, flag: &str, [label, hover]: [&str; 2], held: Option<&str>) -> bool {
+    let mut on = false;
     let mut conflict = false;
     for arg in launch::argument_tokens(extra) {
-        disabled |= bare(arg);
+        on |= is_flag(arg, flag);
         conflict |= arg
             .split_once('=')
-            .is_some_and(|(name, _)| name.trim_matches('"').trim().eq_ignore_ascii_case(FLAG));
+            .is_some_and(|(name, _)| name.trim_matches('"').trim().eq_ignore_ascii_case(flag));
     }
     let warning = if conflict {
-        Some("In Advanced, use -DisableHexagonStore without the equals sign or a value.")
+        Some(format!("In Advanced, use {flag} without the equals sign or a value."))
     } else if !extra.bytes().filter(|&b| b == b'"').count().is_multiple_of(2) {
-        Some("Close the unmatched quote in Extra arguments under Advanced first.")
+        Some("Close the unmatched quote in Extra arguments under Advanced first.".to_owned())
     } else {
         None
     };
-    let switched = tick_if(ui, warning.is_none(), &mut disabled, "Disable the Hexagon Store")
-        .on_hover_text(
-            "On the next start, players cannot open the store or spend hexagons. This updates -DisableHexagonStore in Extra arguments.",
-        )
-        .changed();
+    let free = warning.is_none() && held.is_none();
+    let switched = explained(tick_if(ui, free, &mut on, label).on_hover_text(hover), held).changed();
     if let Some(reason) = warning {
         ui.colored_label(WARN, reason);
     }
     if switched {
-        if disabled {
+        if on {
             if !extra.is_empty() && !extra.ends_with(char::is_whitespace) {
                 extra.push(' ');
             }
-            extra.push_str(FLAG);
+            extra.push_str(flag);
         } else {
             // Remove every spelling of the flag so duplicates cannot turn it back on.
             *extra = launch::argument_tokens(extra)
-                .filter(|arg| !bare(arg))
+                .filter(|arg| !is_flag(arg, flag))
                 .collect::<Vec<_>>()
                 .join(" ");
         }
@@ -242,6 +259,7 @@ fn hexagon_store_option(ui: &mut Ui, extra: &mut String) -> bool {
     switched
 }
 
+/// `cpu_why` is why the cores can't be chosen on this host at all, `held` why this access key can't change any of it.
 fn cpu_section(
     ui: &mut Ui,
     s: &mut Server,
@@ -249,7 +267,7 @@ fn cpu_section(
     running: bool,
     use_cpu: bool,
     on_client: bool,
-    cpu_why: Option<&str>,
+    [cpu_why, held]: [Option<&str>; 2],
 ) -> (bool, Option<(u64, Vec<u32>, u8)>) {
     let mut changed = false;
     let mut apply_cpu = None;
@@ -266,13 +284,19 @@ fn cpu_section(
                 form(ui, "performance", |ui| {
                     field(ui, "Priority", "Higher gives the server more of your PC's attention.", |ui| {
                         let current = PRIORITY_NAMES.get(s.priority as usize).copied().unwrap_or(PRIORITY_NAMES[0]);
-                        egui::ComboBox::from_id_salt("priority").selected_text(current).show_ui(ui, |ui| {
-                            for level in PRIORITY_ORDER {
-                                changed |= ui
-                                    .selectable_value(&mut s.priority, level, PRIORITY_NAMES[level as usize])
-                                    .changed();
-                            }
+                        let picker = ui.add_enabled_ui(held.is_none(), |ui| {
+                            egui::ComboBox::from_id_salt("priority")
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    for level in PRIORITY_ORDER {
+                                        changed |= ui
+                                            .selectable_value(&mut s.priority, level, PRIORITY_NAMES[level as usize])
+                                            .changed();
+                                    }
+                                })
+                                .response
                         });
+                        explained(picker.inner, held);
                     });
                 });
                 if s.priority == 3 {
@@ -297,6 +321,9 @@ fn cpu_section(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.spacing_mut().button_padding.x = 8.0;
+                            if held.is_some() {
+                                ui.disable();
+                            }
                             for (position, tick) in ticks.iter_mut().enumerate() {
                                 let label = cpu_label(position);
                                 if chip(ui, *tick, label.as_ref()) {
@@ -308,16 +335,21 @@ fn cpu_section(
                         let measured = ui.cursor().top() - top;
                         ui.data_mut(|d| d.insert_temp(chips_key, measured));
                     }
+                    // Said in words, as the cores themselves have no room for it.
+                    if let Some(why) = held {
+                        ui.label(RichText::new(why).color(MUTED));
+                    }
                     ui.horizontal(|ui| {
-                        if ui.button("All").on_hover_text("Let the server use every core").clicked() {
+                        let mut button = |text| explained(ui.add_enabled(held.is_none(), egui::Button::new(text)), held);
+                        if button("All").on_hover_text("Let the server use every core").clicked() {
                             ticks.iter_mut().for_each(|tick| *tick = true);
                             edited = true;
                         }
-                        if ui.button("Invert").on_hover_text("Swap the ticked and unticked cores").clicked() {
+                        if button("Invert").on_hover_text("Swap the ticked and unticked cores").clicked() {
                             ticks.iter_mut().for_each(|tick| *tick = !*tick);
                             edited = true;
                         }
-                        if ui.button("Clear").on_hover_text("Untick every core except the first").clicked() {
+                        if button("Clear").on_hover_text("Untick every core except the first").clicked() {
                             ticks.iter_mut().enumerate().for_each(|(position, tick)| *tick = position == 0);
                             edited = true;
                         }
@@ -350,7 +382,9 @@ fn cpu_section(
                 }
                 let can_apply = running && !on_client;
                 let apply = ui.add_enabled(can_apply, egui::Button::new("Apply to the running server now"));
-                let why_apply = if on_client {
+                let why_apply = if let Some(why) = held {
+                    why
+                } else if on_client {
                     "The host applies CPU settings when you save your changes."
                 } else {
                     "Start the server first. Your choices are also applied at every start."
@@ -420,6 +454,8 @@ impl App {
         let locked = self.locked;
         let on_client = self.on_client();
         let cpu_why = self.client_field_why("cpu_mask");
+        let [cpu_held, firewall_held, cluster_held, extra_held] =
+            ["cpu_mask", "firewall_rule", "cluster_dir", "extra_args"].map(|field| self.client_field_refusal(field));
         // Read shared settings without taking a mutable borrow, so scrolling doesn't bump `config_edits`.
         let (use_cpu, hide) = {
             let config = self.engine.config();
@@ -510,7 +546,11 @@ impl App {
                 // A host that can't open game ports itself keeps the stored value and says why instead.
                 match self.client_field_why("firewall_rule") {
                     Some(why) => drop(ui.label(RichText::new(why).color(MUTED))),
-                    None => changed |= tick(ui, &mut s.firewall_rule, "Add a Windows Firewall rule on start").changed(),
+                    None => {
+                        let held = firewall_held.as_deref();
+                        let rule = tick_if(ui, held.is_none(), &mut s.firewall_rule, "Add a Windows Firewall rule on start");
+                        changed |= explained(rule, held).changed();
+                    }
                 }
               });
             });
@@ -567,7 +607,9 @@ impl App {
                     });
                     field(ui, "Shared folder", "Leave empty for the host default. ARK adds clusters and the cluster ID.", |ui| {
                         ui.vertical(|ui| {
-                            changed |= folder_field(ui, &mut s.cluster_dir, &mut browse).changed();
+                            let held = cluster_held.as_deref();
+                            let edit = ui.add_enabled_ui(held.is_none(), |ui| folder_field(ui, &mut s.cluster_dir, &mut browse)).inner;
+                            changed |= explained(edit, held).changed();
                             if s.cluster_dir.trim().is_empty() && !s.inherited_cluster_dir.is_empty() {
                                 ui.label(RichText::new(format!("Using {}", s.inherited_cluster_dir)).color(MUTED));
                             }
@@ -614,7 +656,9 @@ impl App {
                         ui.colored_label(WARN, "Servers with this cluster ID use different folders. Check each member before starting.");
                     } else if let Some(path) = matching.first().filter(|path| !path.as_os_str().is_empty() && path.as_path() != std::path::Path::new(&s.inherited_cluster_dir)) {
                         ui.colored_label(WARN, format!("Other members use {}. Transfers need the same folder.", path.display()));
-                        if ui.button("Use the existing cluster folder").clicked() {
+                        let held = cluster_held.as_deref();
+                        let button = egui::Button::new("Use the existing cluster folder");
+                        if explained(ui.add_enabled(held.is_none(), button), held).clicked() {
                             s.cluster_dir = path.display().to_string();
                             changed = true;
                         }
@@ -625,7 +669,8 @@ impl App {
             section(ui, "Gameplay", "", |ui| {
                 changed |= tick(ui, &mut s.force_respawn_dinos, "Replace all wild dinos on every start").changed();
                 changed |= tick(ui, &mut s.no_wild_babies, "No wild babies").changed();
-                changed |= hexagon_store_option(ui, &mut s.extra_args);
+                changed |= hexagon_store_option(ui, &mut s.extra_args, extra_held.as_deref());
+                changed |= idle_kick_option(ui, &mut s.extra_args, extra_held.as_deref());
                 let mut colours = s.event_colour_chance.is_some();
                 if tick(ui, &mut colours, "Change how often event colours appear on dinos").changed() {
                     s.event_colour_chance = colours.then_some(0.5);
@@ -636,7 +681,8 @@ impl App {
                 }
             });
             anchor(ui, "Performance");
-            let (cpu_changed, cpu_request) = cpu_section(ui, s, &cores, running, use_cpu, on_client, cpu_why);
+            let why = [cpu_why, cpu_held.as_deref()];
+            let (cpu_changed, cpu_request) = cpu_section(ui, s, &cores, running, use_cpu, on_client, why);
             changed |= cpu_changed;
             apply_cpu = cpu_request;
             // Memoize option warnings and the rendered command line so scrolling doesn't rebuild them every frame.
@@ -653,14 +699,17 @@ impl App {
                 let mut extra_changed = false;
                 form(ui, "advanced", |ui| {
                     field(ui, "Extra arguments", "Added to the command line. Each starts with a dash or a question mark. A matching option is replaced.", |ui| {
+                    let held = extra_held.as_deref();
                     if launch::has_password_option(&s.extra_args) {
-                        if ui.button("Remove password arguments").clicked() {
+                        let button = egui::Button::new("Remove password arguments");
+                        if explained(ui.add_enabled(held.is_none(), button), held).clicked() {
                             s.extra_args = launch::clean_extra_args(&s.extra_args);
                             extra_changed = true;
                         }
                     } else {
                         let mut draft = s.extra_args.clone();
-                        let edit = wide_text(ui, &mut draft);
+                        let edit = ui.add_enabled_ui(held.is_none(), |ui| wide_text(ui, &mut draft)).inner;
+                        let edit = explained(spoken(edit, "Extra arguments"), held);
                         if edit.changed() {
                             if launch::has_password_option(&draft) {
                                 ui.memory_mut(|memory| memory.surrender_focus(edit.id));
@@ -919,7 +968,7 @@ impl App {
         let (latest, problem, state, mode, generation, waiting, game_update) = {
             let live = self.engine.live();
             let Some(entry) = live.get(index) else { return };
-            let waiting = if entry.update_available && server.auto_update {
+            let waiting = if entry.update_due(&server) {
                 Some("Finish the pending game update first.")
             } else if entry.after_stop || entry.start_retry.is_some() || entry.restart_wanted.is_some() || entry.bulk_restart.is_some() {
                 Some("Wait for the pending start or restart to finish.")
@@ -1037,7 +1086,7 @@ impl App {
             if update_api && !server.auto_update {
                 notes.push((
                     WARN,
-                    "ArkAPI won't update itself until automatic game updates are on. Turn those on in Updates.",
+                    "ArkAPI won't update itself until automatic game updates are on. Turn those on in Updates and crashes.",
                 ));
             }
             if option_switch(ui, !file_work, &mut update_api, "Update ArkAPI automatically", &notes)
@@ -1126,8 +1175,8 @@ impl App {
         let (checking, last) = self.engine.api_health_status(server);
         const TITLE: &str = "Download check";
         let help = "ArkAPI downloads files made for your exact game version. If it gets stuck, check whether those downloads work.";
-        let why_not = if server.api_version != "2.11" {
-            Some("This check only works with ArkAPI 2.11, and the Hub hasn't confirmed that this server has that version.")
+        let why_not = if !crate::engine::api_health::downloads_cache(&server.api_version) {
+            Some("This check needs ArkAPI 2.11 or later, and the Hub hasn't confirmed that this server has it.")
         } else if busy {
             Some("Waiting for the current file task to finish.")
         } else {
@@ -1293,12 +1342,31 @@ mod tests {
     }
 
     #[test]
+    fn idle_kick_adds_the_flag_the_game_needs_and_leaves_the_store_switch_alone() {
+        let ctx = egui::Context::default();
+        let mut server = crate::config::Server {
+            extra_args: "-DisableHexagonStore".into(),
+            ..Default::default()
+        };
+        for expected in ["-DisableHexagonStore -EnableIdlePlayerKick", "-DisableHexagonStore"] {
+            crate::ui::tests::click_named(&ctx, TALL, "Kick idle players", &mut |ui| {
+                idle_kick_option(ui, &mut server.extra_args, None);
+            });
+            assert_eq!(server.extra_args, expected);
+            assert_eq!(idle_kick_on(&server.extra_args), expected.contains("Idle"));
+            let started = launch::arguments(&server);
+            let kicks = launch::argument_tokens(&started).any(|arg| arg == "-EnableIdlePlayerKick");
+            assert_eq!(kicks, expected.contains("Idle"), "{started}");
+        }
+    }
+
+    #[test]
     fn hexagon_store_leaves_ambiguous_arguments_for_manual_review() {
         let ctx = egui::Context::default();
         for line in ["-DisableHexagonStore=False", "-Title=\"unclosed"] {
             let mut extra = line.to_string();
             let drawn = crate::ui::tests::click_named(&ctx, TALL, "Disable the Hexagon Store", &mut |ui| {
-                assert!(!hexagon_store_option(ui, &mut extra));
+                assert!(!hexagon_store_option(ui, &mut extra, None));
             });
             assert!(drawn.text.contains("Advanced"));
             assert_eq!(extra, line);
@@ -1316,9 +1384,9 @@ mod tests {
         }];
         let said = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.launch_options(ui, 0)).text;
         assert!(said.contains("A port under 1024") && said.contains("80"), "{said}");
-        app.tab = 0;
+        app.open_general_section(&ctx, "Stopping servers");
         let said = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.app_settings(ui)).text;
-        assert!(said.contains("players get no warning"), "{said}");
+        assert!(said.contains("Players get no warning before"), "{said}");
         app.tab = 4;
         let said = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.app_settings(ui)).text;
         assert!(said.contains("Port 0 can't be reached"), "{said}");

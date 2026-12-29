@@ -96,7 +96,7 @@ function showCalendar(id, root) {
     for (const day of days) dates.append(button(day, () => select(day)));
     select();
     content.append(node('h3', 'Seven-day calendar'), node('p', 'Saved host schedules and next known timers. Actual times depend on uptime and pending work.'));
-    if (data.partial) content.append(node('p', 'Too many daily restarts to project. Review the schedule on the host.'));
+    if (data.partial) content.append(node('p', 'Too many daily restarts to project. Review the schedule on the server PC.'));
     content.append(dates, schedule);
 
     const hostTime = cleanText(data.hostTime);

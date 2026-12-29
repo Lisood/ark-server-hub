@@ -2541,14 +2541,15 @@ impl CopyMark {
     }
 }
 
-/// As `copy_folder_replacing`; with `mark`, the install's repair mark covers the copy (see `CopyMark`).
+/// As `copy_folder_replacing`; with `build`, `from` is a whole game build: the install's repair mark covers the
+/// copy (see `CopyMark`), and the files only the build it replaces had are taken out.
 #[allow(clippy::too_many_arguments)]
 fn copy_folder_with(
     from: &Path,
     to: &Path,
     skip: &[PathBuf],
     may_replace: impl Fn(&Path) -> bool,
-    mark: bool,
+    build: bool,
     cancel: &AtomicBool,
     mut progress: impl FnMut(Stage),
 ) -> io::Result<Vec<String>> {
@@ -2568,7 +2569,7 @@ fn copy_folder_with(
     if let Some(link) = plan.links.iter().chain(&records_plan.links).next() {
         return Err(io::Error::other(format!("{} is a junction or link to another folder, which a copy doesn't follow. Move what it leads to out of the install, or remove it, first", link.display())));
     }
-    let (files, steam) = (plan.jobs, records_plan.jobs);
+    let (mut files, steam) = (plan.jobs, records_plan.jobs);
     check_room(to, space_needed(&files).saturating_add(space_needed(&steam)))?;
     if let Some(job) = files.iter().chain(&steam).find(|job| !may_replace(&job.to) && job.to.is_file()) {
         return Err(io::Error::other(format!(
@@ -2586,10 +2587,17 @@ fn copy_folder_with(
             total,
         });
     };
-    let marked = CopyMark::begin(to, mark && !(files.is_empty() && steam.is_empty()))?;
+    let marked = CopyMark::begin(to, build && !(files.is_empty() && steam.is_empty()))?;
+    let lists = if build { take_build_lists(&mut files, to) } else { Vec::new() };
     report(0);
     let mut done = 0;
-    let (mut failed, copied) = copy_jobs_counted(&files, cancel, &mut done, &mut report);
+    let (mut failed, mut copied) = copy_jobs_counted(&files, cancel, &mut done, &mut report);
+    if build && failed.is_empty() && !cancel.load(Ordering::Relaxed) {
+        remove_dropped(from, to);
+        let (lists_failed, lists_copied) = copy_jobs_counted(&lists, cancel, &mut done, &mut report);
+        failed.extend(lists_failed);
+        copied += lists_copied;
+    }
     if cancel.load(Ordering::Relaxed) {
         marked.end(copied);
         return Err(io::Error::other("cancelled"));
@@ -2877,15 +2885,7 @@ pub fn copy_update(cache: &Path, folder: &Path, smart: bool, cancel: &AtomicBool
     let (mut game, steam) = (plan.jobs, records_plan.jobs);
     // Checked first, or every file would fail and Steam would be asked for the whole game instead.
     check_room(folder, space_needed(&game).saturating_add(space_needed(&steam)))?;
-    // The old build's lists stay until what they name and the new build dropped is taken out.
-    let lists: Vec<CopyJob> = game
-        .extract_if(.., |job| {
-            job.to.parent() == Some(folder)
-                && BUILD_LISTS
-                    .iter()
-                    .any(|name| job.to.file_name().is_some_and(|file| file.eq_ignore_ascii_case(name)))
-        })
-        .collect();
+    let lists = take_build_lists(&mut game, folder);
     let total: u64 = game.iter().chain(&lists).chain(&steam).map(|job| job.size).sum();
     let mut report = |done: u64| {
         let percent = if total == 0 { 100.0 } else { done as f32 / total as f32 * 100.0 };
@@ -2922,6 +2922,18 @@ pub fn copy_update(cache: &Path, folder: &Path, smart: bool, cancel: &AtomicBool
     Ok(failed.len())
 }
 
+/// Takes the game's own lists out of a build's copy: the old build's stay until what they name and the new
+/// build doesn't have is taken out, so a copy cut off before that can still tell.
+fn take_build_lists(jobs: &mut Vec<CopyJob>, folder: &Path) -> Vec<CopyJob> {
+    jobs.extract_if(.., |job| {
+        job.to.parent() == Some(folder)
+            && BUILD_LISTS
+                .iter()
+                .any(|name| job.to.file_name().is_some_and(|file| file.eq_ignore_ascii_case(name)))
+    })
+    .collect()
+}
+
 /// The game's own lists of the files a build is made of, one `path<tab>date` to a line. On the live
 /// build they hold every .pak and the loose files, but not a .pak's .ucas and .utoc.
 const BUILD_LISTS: [&str; 2] = ["Manifest_NonUFSFiles_Win64.txt", "Manifest_UFSFiles_Win64.txt"];
@@ -2929,7 +2941,7 @@ const BUILD_LISTS: [&str; 2] = ["Manifest_NonUFSFiles_Win64.txt", "Manifest_UFSF
 const LIST_MOST: u64 = 64 << 20;
 /// Far over the 160 files of the live build.
 const GAME_FILES_MOST: usize = 20_000;
-const SERVER_PROGRAM: &str = "ShooterGame/Binaries/Win64/ArkAscendedServer.exe";
+pub(crate) const SERVER_PROGRAM: &str = "ShooterGame/Binaries/Win64/ArkAscendedServer.exe";
 
 /// The files the server's build has that the one in `cache` dropped: named in the server's lists, not in
 /// the new ones, and not in `cache`. Only plain files inside the install, never its saved data. Empty
@@ -2961,10 +2973,27 @@ fn dropped_files(cache: &Path, folder: &Path) -> Vec<PathBuf> {
         .flat_map(|text| names(text))
         .filter(|(_, lower)| !kept.contains(lower) && seen.insert(lower.clone()))
         .collect::<Vec<_>>();
+    let Ok(root) = folder.canonicalize() else {
+        return Vec::new();
+    };
     // Saved is the server's own, and where the game's programs are, the Server API and plugins put files too.
-    let kept_out = ["saved", "binaries"].map(|part| Path::new("shootergame").join(part));
-    let inside = |path: &Path, lower: &Path| {
-        path.components().all(|part| matches!(part, Component::Normal(_))) && !kept_out.iter().any(|folder| lower.starts_with(folder))
+    let mut kept_out = Vec::new();
+    for part in ["Saved", "Binaries"] {
+        match root.join("ShooterGame").join(part).canonicalize() {
+            Ok(place) => kept_out.push(place),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Vec::new(),
+        }
+    }
+    // Windows takes `Saved.` for `Saved`, and a link can lead there too. So the file found has to be the one the list
+    // names, letter for letter but for case. Any other is left.
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let named = |path: &Path| {
+        path.components().all(|part| matches!(part, Component::Normal(_)))
+            && folder.join(path).canonicalize().is_ok_and(|found| {
+                lower(&found) == lower(&root.join(path.components().collect::<PathBuf>()))
+                    && !kept_out.iter().any(|place| found.starts_with(place))
+            })
     };
     let with_companions = |path: PathBuf| {
         let pack = path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("pak"));
@@ -2977,29 +3006,23 @@ fn dropped_files(cache: &Path, folder: &Path) -> Vec<PathBuf> {
     };
     dropped
         .into_iter()
-        .map(|(name, lower)| (PathBuf::from(name), PathBuf::from(lower)))
-        .filter(|(path, lower)| inside(path, lower))
-        .flat_map(|(path, _)| with_companions(path))
+        .flat_map(|(name, _)| with_companions(PathBuf::from(name)))
         .filter(|path| matches!(cache.join(path).try_exists(), Ok(false)))
+        .filter(|path| named(path))
         .map(|path| folder.join(path))
-        .filter(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) && crate::paths::ensure_inside(path, folder).is_ok()
-        })
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
         .collect()
 }
 
-/// Takes out what the new build dropped, as the game would still load a .pak left behind. One that
+/// Takes out what the build being put in place doesn't have, as the game would still load a .pak left behind. One that
 /// can't go is said in the app log and left.
 fn remove_dropped(cache: &Path, folder: &Path) {
     for path in dropped_files(cache, folder) {
         crate::engine::write_app_log(
             "app",
             &match std::fs::remove_file(&path) {
-                Ok(()) => format!("Removed {}, which the new build no longer has", path.display()),
-                Err(error) => format!(
-                    "The new build no longer has {}, but it couldn't be removed: {error}",
-                    path.display()
-                ),
+                Ok(()) => format!("Removed {}, which this build doesn't have", path.display()),
+                Err(error) => format!("This build doesn't have {}, but it couldn't be removed: {error}", path.display()),
             },
         );
     }
@@ -5235,6 +5258,49 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A rollback puts an older build over a newer one, whose own files would stay and still be loaded.
+    #[test]
+    fn a_rollback_takes_out_the_files_only_the_newer_build_had() {
+        let root = crate::paths::TestDir::new("rollback-dropped");
+        let (depot, server) = (root.join("depot"), root.join("server"));
+        let pak = |name: &str| format!("ShooterGame/Content/Paks/{name}.pak");
+        listed_install(&depot, &[&pak("a")]);
+        listed_install(&server, &[&pak("a"), &pak("new"), "ShooterGame/Binaries/Win64/api.dll"]);
+        for name in [
+            "ShooterGame/Content/Paks/new.ucas",
+            "ShooterGame/Content/Paks/mine.pak",
+            "ShooterGame/Saved/world.ark",
+        ] {
+            let path = server.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "kept").unwrap();
+        }
+        let copy = |cancel: bool| copy_folder_with(&depot, &server, &[], |_| true, true, &AtomicBool::new(cancel), |_| {});
+        // A file that can't be replaced: nothing goes, and the newer build's lists stay for the next try.
+        let blocked = depot.join("Engine/blocked");
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, "file").unwrap();
+        std::fs::create_dir_all(server.join("Engine/blocked/folder")).unwrap();
+        assert_eq!(copy(false).unwrap().len(), 1);
+        assert!(server.join(pak("new")).is_file());
+        std::fs::remove_dir_all(server.join("Engine/blocked")).unwrap();
+        assert!(copy(true).is_err());
+        assert!(server.join(pak("new")).is_file(), "a cancelled rollback removes nothing");
+
+        assert!(copy(false).unwrap().is_empty());
+        assert!(!server.join(pak("new")).exists() && !server.join("ShooterGame/Content/Paks/new.ucas").exists());
+        for name in [
+            "ShooterGame/Content/Paks/a.pak",
+            "ShooterGame/Content/Paks/mine.pak",
+            "ShooterGame/Saved/world.ark",
+            "ShooterGame/Binaries/Win64/api.dll",
+        ] {
+            assert!(server.join(name).is_file(), "{name}");
+        }
+        let list = |root: &Path| std::fs::read_to_string(root.join(BUILD_LISTS[1])).unwrap();
+        assert_eq!(list(&server), list(&depot));
+    }
+
     #[cfg(windows)]
     #[test]
     fn an_update_takes_out_the_files_the_new_build_dropped() {
@@ -6184,6 +6250,47 @@ mod tests {
             found,
             vec![paks.join("OldMap.ucas"), paks.join("OldMap.utoc"), paks.join("OldMap.pak")]
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_list_line_that_leads_to_a_save_or_a_plugin_never_picks_it_for_deletion() {
+        let (root, cache, server) = copy_folders("dropped-links");
+        let game = server.join("ShooterGame");
+        let put = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "keep").unwrap();
+        };
+        for file in [
+            "Saved/SavedArks/world.ark",
+            "Binaries/Win64/plugin.dll",
+            "Content/Paks/Old.pak",
+            "Moved/world.ark",
+        ] {
+            put(game.join(file));
+        }
+        let linked = crate::paths::junction(&game.join("Content").join("Link"), &game.join("Saved"));
+        let moved = crate::paths::junction(&game.join("Content").join("Other"), &game.join("Moved"));
+        assert!(linked && moved || !cfg!(windows), "the links are what this looks at");
+        let lines = [
+            "ShooterGame/Saved./SavedArks/world.ark",
+            "ShooterGame./Saved/SavedArks/world.ark",
+            "ShooterGame/Saved/SavedArks/world.ark",
+            "ShooterGame/SAVED/SavedArks/world.ark.",
+            "ShooterGame/Binaries./Win64/plugin.dll",
+            "ShooterGame/Binaries /Win64/plugin.dll",
+            "ShooterGame/Content/Link/SavedArks/world.ark",
+            "ShooterGame/Content/Other/world.ark",
+            "ShooterGame/Content/../Saved/SavedArks/world.ark",
+            "ShooterGame/Content/Paks/Old.pak",
+        ];
+        std::fs::write(server.join("Manifest_UFSFiles_Win64.txt"), lines.join("\t1\n")).unwrap();
+        std::fs::write(server.join("Manifest_NonUFSFiles_Win64.txt"), "").unwrap();
+        std::fs::write(cache.join("Manifest_UFSFiles_Win64.txt"), "").unwrap();
+        std::fs::write(cache.join("Manifest_NonUFSFiles_Win64.txt"), "").unwrap();
+        assert_eq!(dropped_files(&cache, &server), [server.join("ShooterGame/Content/Paks/Old.pak")]);
+        let _ = std::fs::remove_dir(game.join("Content/Link"));
+        let _ = std::fs::remove_dir(game.join("Content/Other"));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -49,8 +49,10 @@ const MESSAGE_GAP: Duration = Duration::from_millis(1000);
 const MAX_INI_LINES: usize = 40;
 /// How long a server gets to write a new log. Going down before that means it never really started.
 const NEW_LOG_WAIT: Duration = Duration::from_secs(120);
-const EARLY_EXIT: &str = "The server exited straight after starting. Check the server log and crash log for possible causes.";
-const CRASHED: &str = "Server stopped unexpectedly";
+/// How a run nobody asked to end went down. `end_text` has the words for it.
+const EARLY_EXIT: &str = "early exit";
+const CRASHED: &str = "crash";
+const CRASHED_COUNTING: &str = "crash in a countdown";
 #[cfg(target_os = "linux")]
 const LINUX_STOP_NOT_SAVED: &str = "The world was not saved before the game unit stopped";
 const STATS_EVERY: Duration = Duration::from_secs(2);
@@ -87,6 +89,114 @@ fn quick_death_wait(deaths: u32, wait: Duration) -> Duration {
         _ => wait.max(QUICK_DEATH_RETRY),
     }
 }
+
+/// "40 seconds", "12 min" or "3 h 12 min".
+pub(crate) fn time_ran(seconds: u64) -> String {
+    match (seconds / 3600, seconds % 3600 / 60) {
+        (0, 0) if seconds == 1 => "1 second".into(),
+        (0, 0) => format!("{seconds} seconds"),
+        (0, minutes) => format!("{minutes} min"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
+}
+
+pub(crate) const NO_API_BUILD: &str = " ArkAPI doesn't support this game build yet.";
+pub(crate) const WORLD_DAMAGED: &str = " Its log says the world save is damaged. Restore a backup.";
+
+/// Whether `log` ends with the game saying that its world save is damaged, which it does as the last thing before it
+/// closes. Only the end is read, as a log can be gigabytes. A player's chat line, which quotes anything, doesn't count.
+fn ends_with_damaged_world(log: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 8 * 1024;
+    let read = || {
+        let mut file = crate::ini::open_regular(log).ok()?;
+        let len = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+        let mut tail = Vec::new();
+        file.take(TAIL).read_to_end(&mut tail).ok()?;
+        Some(String::from_utf8_lossy(&tail).into_owned())
+    };
+    read().is_some_and(|tail| {
+        tail.lines().any(|line| {
+            // After the date and the frame: `[2026.12.23-12.44.42:980][  5]`. A chat line can have a bracket of its own.
+            let mut said = line;
+            while let Some((_, rest)) = said.strip_prefix('[').and_then(|said| said.split_once(']')) {
+                said = rest.trim_start();
+            }
+            said.starts_with("ERROR!!! FAtlasSaveManager") && said.contains("SQL database is corrupt")
+        })
+    })
+}
+
+/// Why a run that ended at once is down. How long it `ran`, in seconds, is 0 when it isn't known.
+pub(crate) fn closed_early(ran: u64) -> String {
+    if ran == 0 {
+        "The game closed soon after it was started.".into()
+    } else {
+        format!("The game closed {} after it was started.", time_ran(ran))
+    }
+}
+
+fn crashed_after(ran: u64) -> String {
+    if ran == 0 {
+        "Crashed".into()
+    } else {
+        format!("Crashed after {}", time_ran(ran))
+    }
+}
+
+/// What Recent and Discord say of a crash while players were counted down to a stop for `after`.
+fn countdown_end_text(ran: u64, after: Option<After>) -> String {
+    let (what, then) = match after {
+        None | Some(After::Nothing) => ("stop", ""),
+        Some(After::Update | After::UpdateRestart | After::QueueUpdateRestart | After::ApiUpdateRestart) => {
+            ("update", " The update goes ahead.")
+        }
+        Some(_) => ("restart", " The restart goes ahead."),
+    };
+    let comma = if ran == 0 { "" } else { "," };
+    format!("{}{comma} during its {what} countdown.{then}", crashed_after(ran))
+}
+
+/// Which of the repeating ends `text` tells of. One like it soon after is the same news, however long that run lasted.
+pub(crate) fn repeated_end(text: &str) -> Option<&'static str> {
+    if text.starts_with("Didn't start. The game closed ") {
+        return Some(EARLY_EXIT);
+    }
+    let rest = text.strip_prefix("Crashed")?;
+    (!rest.contains(" in a row ") && !rest.contains(" during its ")).then_some(CRASHED)
+}
+
+/// What Recent and Discord say of a run that ended by itself after `ran` seconds. `quick` as in `RunEnd`.
+fn end_text(early: bool, ran: u64, auto_start: bool, quick: Option<(u32, Duration)>, no_api_build: bool, world_damaged: bool) -> String {
+    if world_damaged {
+        return end_text(early, ran, auto_start, quick, false, false) + WORLD_DAMAGED;
+    }
+    let minutes = |wait: Duration| match wait.as_secs().div_ceil(60) {
+        1 => "1 minute".to_owned(),
+        minutes => format!("{minutes} minutes"),
+    };
+    let again = match quick {
+        _ if !auto_start => None,
+        Some((_, wait)) if !wait.is_zero() => Some(format!(" Starting it again in {}.", minutes(wait))),
+        _ => Some(" Starting it again.".to_owned()),
+    };
+    match quick {
+        Some((deaths @ QUICK_DEATHS_MOST.., wait)) => format!(
+            "Crashed {deaths} times in a row soon after starting. The next tries are {} apart.",
+            minutes(wait)
+        ),
+        _ if early => {
+            let cause = if no_api_build { NO_API_BUILD } else { "" };
+            format!("Didn't start. {}{cause}{}", closed_early(ran), again.unwrap_or_default())
+        }
+        _ => match again {
+            Some(again) => format!("{}.{again}", crashed_after(ran)),
+            None => format!("{} and is stopped.", crashed_after(ran)),
+        },
+    }
+}
+
 /// How long before a server program that couldn't be read is tried again for its version.
 const VERSION_RETRY: Duration = Duration::from_secs(10 * 60);
 
@@ -1215,6 +1325,7 @@ impl Engine {
                 self.one_shots_passed_by(&server.endpoint, (pid, created));
             }
             self.adopt_one_shots(index, server);
+            self.note_world(server, true);
         }
     }
 
@@ -1235,9 +1346,10 @@ impl Engine {
         if self.state_of(index) == Some(State::Stopped) && crate::linux::game::adopted_game(server).is_some() {
             self.adopt_running_selected(&Adoption::default(), Some(index));
         }
+        self.settle_down_mark(index, &server.endpoint, Instant::now());
         self.finish_one_shots(index, server);
         self.run_schedules_at(index, server, wall);
-        self.send_messages(index, server);
+        self.send_messages(index, server, wall);
         self.wipe_dinos(index, server);
         self.back_up_settings(index, server);
         self.push_live_settings(index, server, wall);
@@ -1252,6 +1364,7 @@ impl Engine {
         self.auto_start(index, server);
         self.check_version(index, server);
         self.watch_ini(index, server);
+        self.check_world_folder(index, server);
         self.check_listing(index, server);
     }
 
@@ -1634,6 +1747,7 @@ impl Engine {
         // One being backed up for its update lets the next go first, and has its turn once that's done.
         // Take these in removal order. A queued start gets its token before Keep running can see
         // the queue without it, and the token follows the endpoint if an earlier profile is removed.
+        let no_steamcmd = self.steamcmd_on_its_way();
         let (job, endpoint, bound, start, update_auth) = {
             let config = self.config();
             let mut live = self.live();
@@ -1646,7 +1760,10 @@ impl Engine {
             // prepared, its StartOnly entry prevents a second lookahead.
             let mut prepare = !updating && pause.as_ref().is_some_and(|why| why.can_prepare());
             let place = queue.iter().position(|queued| {
-                if queued.waiting_on_backup(&live) {
+                if queued.waiting_on_backup(&live)
+                    || (matches!(queued, Queued::Update(..))
+                        && (no_steamcmd || config.servers.get(queued.index()).is_some_and(|s| self.held_for_first(&s.endpoint))))
+                {
                     return false;
                 }
                 if pause.is_some() && queued.starts_server() {
@@ -1724,6 +1841,7 @@ impl Engine {
                 }
                 let Some((mut plan, server)) = start else { return };
                 plan.done = bound;
+                plan.unasked = matches!(job, Some(Queued::UpdateStart(_, 0)));
                 let engine = self.clone();
                 let busy = ClearWhenDropped(engine.clone(), |e| &e.queue_busy);
                 thread::spawn(move || {
@@ -1949,11 +2067,71 @@ impl Engine {
         });
     }
 
+    /// Once a run is up, looks whether it saved the world of another map in place of its own. That is known minutes
+    /// before the public list tells, and also of a server that isn't listed.
+    fn check_world_folder(self: &Arc<Self>, index: usize, server: &Server) {
+        let found = self.with_profile_live(index, server, |entry| {
+            // The world is written before the game says it is up. A run taken over when it was up never says so here.
+            let up = entry.event_counts[Event::Ready.slot()] > 0 || run_age(entry).is_some_and(|age| age >= UP_FOR_SURE);
+            // A run taken over without its launch line has only a guess at its map.
+            let guessed = entry.run_binds.as_ref().is_none_or(|binds| binds.guessed);
+            if entry.state != State::Running || entry.world_looked == Some(entry.run_generation) || !up {
+                return None;
+            }
+            entry.world_looked = Some(entry.run_generation);
+            let world = entry.run_world.clone().filter(|_| !guessed)?;
+            Some((
+                entry.run_generation,
+                world,
+                std::time::SystemTime::now().checked_sub(run_age(entry)?)?,
+            ))
+        });
+        let Some((run, world, began)) = found.flatten() else { return };
+        let others: Vec<(Server, Option<PathBuf>)> = {
+            let config = self.config();
+            let live = self.live();
+            config
+                .servers
+                .iter()
+                .zip(live.iter())
+                .filter(|(other, _)| other.endpoint != server.endpoint)
+                .map(|(other, entry)| (other.clone(), entry.run_world.clone()))
+                .collect()
+        };
+        let (engine, server) = (self.clone(), server.clone());
+        thread::spawn(move || {
+            // Another server that keeps its worlds there may have written them.
+            if others
+                .iter()
+                .any(|(other, theirs)| shares_worlds(&server, &world, other, theirs.as_deref()))
+            {
+                return;
+            }
+            let Some(map) = other_world_saved(&world, began) else { return };
+            let told = engine.with_profile_live(index, &server, |entry| {
+                if entry.state != State::Running || entry.run_generation != run {
+                    return None;
+                }
+                let launched = launch::file_options(&entry.applied_line)?.0;
+                // Epic may have said it already, and says nothing more once this is sure.
+                let news = !matches!(entry.wrong_map, Some((_, true)));
+                entry.wrong_map = Some((map.to_owned(), true));
+                news.then(|| (loaded_instead(map, &launched), entry.run_event(), run_began(entry)))
+            });
+            if let Some((text, event, began)) = told.flatten() {
+                engine.tell_wrong_map(index, &server, &text, event, began);
+            }
+        });
+    }
+
     /// Looks a running server up in the public list soon after it comes up, then every few
     /// minutes. Whichever server is due asks for all of them, so a long list costs one request.
     fn check_listing(self: &Arc<Self>, index: usize, server: &Server) {
         let due = self.with_profile_live(index, server, |entry| {
             if entry.state != State::Running {
+                if matches!(entry.state, State::Stopped | State::Starting) {
+                    entry.wrong_map = None;
+                }
                 entry.listing = None;
                 entry.next_listing = None;
                 entry.listing_checked = None;
@@ -2069,6 +2247,7 @@ impl Engine {
                         why.unwrap_or_else(|why| eos::Listing {
                             presence: eos::Presence::Unknown(why),
                             others: Vec::new(),
+                            map: None,
                         }),
                     )
                 })
@@ -2078,6 +2257,7 @@ impl Engine {
             for (index, server, run, found) in found {
                 // A server removed meanwhile shifts the rest, and a restart is another run: an answer is only
                 // kept by the run it was asked for.
+                let mut wrong_map = None;
                 let changed = {
                     let config = engine.config();
                     let Some((current_index, current)) = config.servers.iter().enumerate().find(|(_, s)| s.endpoint == server.endpoint)
@@ -2089,10 +2269,22 @@ impl Engine {
                         continue;
                     };
                     entry.listing_checking = false;
-                    (current_index == index && current.folder == server.folder && entry.started == run && entry.state == State::Running)
-                        .then(|| record_listing(entry, found))
-                        .flatten()
+                    if current_index == index && current.folder == server.folder && entry.started == run && entry.state == State::Running {
+                        // A run taken over without its launch line has only a guess at its map.
+                        let guessed = entry.run_binds.as_ref().is_none_or(|binds| binds.guessed);
+                        let launched = launch::file_options(&entry.applied_line).filter(|_| !guessed).map(|(map, _)| map);
+                        let wrong = found.map.as_deref().zip(launched.as_deref());
+                        wrong_map = wrong
+                            .and_then(|(map, launched)| note_map(entry, map, launched))
+                            .map(|text| (text, entry.run_event(), run_began(entry)));
+                        record_listing(entry, found)
+                    } else {
+                        None
+                    }
                 };
+                if let Some((text, event, began)) = wrong_map {
+                    engine.tell_wrong_map(index, &server, &text, event, began);
+                }
                 match changed {
                     Some(eos::Presence::Listed) => engine.profile_note(index, &server, "Epic lobby: this server is listed"),
                     Some(eos::Presence::Missing) => engine.profile_note(index, &server, "Epic lobby: this server isn't listed"),
@@ -2103,6 +2295,20 @@ impl Engine {
                 }
             }
         });
+    }
+
+    /// Tells that the run which `began` then, `event`, loaded another map, unless it was told before this app was
+    /// reopened.
+    fn tell_wrong_map(&self, index: usize, server: &Server, text: &str, event: u64, began: Option<i64>) {
+        let check = crate::checks::wrong_map_notice(event, server);
+        let told = {
+            let notices = lock(&self.notices);
+            notices.is_put_away(&check) || began.is_some_and(|began| notices.told_since(&server.endpoint, text, began))
+        };
+        if !told {
+            self.profile_failure(index, server, text);
+            self.link_notice(&server.endpoint, text, None, true);
+        }
     }
 
     /// Asks Epic what these players are called, one at a time. A failure isn't an answer, so
@@ -2276,8 +2482,7 @@ impl Engine {
         });
     }
 
-    fn send_messages(self: &Arc<Self>, index: usize, server: &Server) {
-        let now = Local::now();
+    fn send_messages(self: &Arc<Self>, index: usize, server: &Server, now: DateTime<Local>) {
         // Held rather than copied every second for every server; config then live is the allowed order.
         let config = self.config();
         let Some(server) = config.servers.get(index).filter(|current| current.endpoint == server.endpoint) else {
@@ -2295,12 +2500,23 @@ impl Engine {
                 return;
             }
             let may_send_at_once = sync_message_timers(entry, config.global_messages_enabled, messages);
+            let keys = entry.message_basis.as_ref().map_or(&[][..], |(_, keys)| keys);
+            entry.messages_sent.retain(|key, _| keys.contains(key));
+            let sent = &mut entry.messages_sent;
             messages
                 .iter()
                 .zip(entry.next_messages.iter_mut())
-                .filter_map(|(message, next)| {
+                .zip(keys)
+                .filter_map(|((message, next), key)| {
                     let fixed = message.fixed_time.then_some(message.time.as_str());
                     let scheduled = || schedule::next_message(now, message.minutes, fixed, message.days);
+                    // One further ahead than its own schedule puts it was set by a clock since put back, unless
+                    // the nearer time is the one it was just sent for.
+                    let nearer = |at: &mut DateTime<Local>| {
+                        let next = scheduled();
+                        *at > next && (fixed.is_none() || sent.get(key) != Some(&next))
+                    };
+                    next.take_if(nearer);
                     let at = *next.get_or_insert_with(|| {
                         if !message.fixed_time && message.send_immediately && may_send_at_once {
                             now
@@ -2312,6 +2528,9 @@ impl Engine {
                         return None;
                     }
                     *next = Some(scheduled());
+                    if fixed.is_some() {
+                        sent.insert(*key, at);
+                    }
                     (!message.paused && schedule::allowed(now.weekday(), message.days)).then(|| {
                         if message.rcon {
                             message.text.clone()
@@ -2418,7 +2637,11 @@ impl Engine {
         let Some((plan, auth)) = self
             .with_profile_live(index, server, |entry| {
                 entry.restart_blocked = false;
-                Some((entry.bulk_restart.take()?, self.peek_restart_auth(&server.endpoint)))
+                let plan = entry.bulk_restart.take()?;
+                if plan.update {
+                    entry.in_line = Some(entry.run_generation);
+                }
+                Some((plan, self.peek_restart_auth(&server.endpoint)))
             })
             .flatten()
         else {
@@ -2756,10 +2979,13 @@ impl Engine {
                 return;
             }
             let available = update_available(installed.as_deref(), latest.as_deref(), &server.rollback_manifest);
+            // Asked for every server, as one that only updates on its scheduled restart waits for it too.
+            let waits_for_first = engine.waits_for_first(index, latest.as_deref());
             let automatic = engine.server(index).is_some_and(|current| {
                 current.endpoint == server.endpoint
                     && current.auto_update
                     && engine.automatic_steam_allowed(&current, &branch, latest.as_deref())
+                    && !waits_for_first
             });
             // An update may have begun while Steam was asked, and its turn in the queue covers this server.
             let busy = engine.update_busy();
@@ -2834,7 +3060,7 @@ impl Engine {
             }
             match state {
                 State::Running => engine.update_running_server(index, &server, latest.as_deref()),
-                State::Stopped => _ = engine.update_as(index, Some(&server.endpoint), false, None),
+                State::Stopped => engine.update_stopped_server(index, &server, latest.as_deref()),
                 _ => {}
             }
         });
@@ -3590,6 +3816,16 @@ impl Engine {
         }
     }
 
+    /// Whether the run that just ended closed over a damaged world save, by the end of its own log.
+    fn world_damaged(&self, index: usize, server: &Server) -> bool {
+        let Some(log) = self.log_to_follow(index, server) else {
+            return false;
+        };
+        // Until its new log is there, the one found is an earlier run's.
+        let awaited = self.live().get(index).and_then(|entry| entry.awaited_log.clone());
+        awaited.is_none_or(|old| is_new_log(launch::first_line(&log), &old)) && ends_with_damaged_world(&log)
+    }
+
     pub(crate) fn watch_process(self: &Arc<Self>, index: usize, server: &Server) {
         let use_cpu = self.config().use_cpu_settings;
         let failed_wait = self.failed_start_wait();
@@ -3622,6 +3858,11 @@ impl Engine {
         let game = ids.and_then(|ids| crate::engine::game_of_loader(ids, server));
         // Asked before the end is looked at, below. Windows ends the servers itself then, which is no crash.
         let session_ending = self.session_ending();
+        #[cfg(feature = "desktop")]
+        let no_api_build = ended && self.api_build_missing(server);
+        #[cfg(not(feature = "desktop"))]
+        let no_api_build = false;
+        let world_damaged = ended && self.world_damaged(index, server);
         #[cfg(target_os = "linux")]
         let auto_start_pause = stop.asked.then(|| self.auto_start_pause());
         // The game, not its loader, is what a later look finds running, so its launch record names the game.
@@ -3639,7 +3880,7 @@ impl Engine {
         // A poll that finds the last one still waiting for its answer is left out and stays due.
         let poll_idle = POLLS.with_borrow(|polls| polls.as_ref().is_none_or(|polls| !polls.busy()));
         let (poll, end, record, sample) = {
-            let config = self.config();
+            let mut config = self.config();
             if config.servers.get(index).is_none_or(|s| s.endpoint != server.endpoint) {
                 return;
             }
@@ -3666,7 +3907,7 @@ impl Engine {
             if exited && stop.asked {
                 entry.exit_asked = true;
             }
-            let end = exited.then(|| {
+            let mut end = exited.then(|| {
                 end_run(
                     entry,
                     server,
@@ -3678,6 +3919,34 @@ impl Engine {
                     auto_start_pause,
                 )
             });
+            if let Some((end, log)) = end.as_mut().and_then(|end| end.log.take().map(|log| (end, log))) {
+                // Another server of this install may have written the newest log, so none is better than a guess.
+                let shared = || config.servers.iter().filter(|s| s.folder == server.folder).count() > 1;
+                let from = if log.file.is_empty() && shared() { log.to } else { log.from };
+                let log = crate::checks::RunLog { from, ..log };
+                end.log = Some(log.clone());
+                end.no_api_build = no_api_build;
+                end.world_damaged = world_damaged;
+                entry.world_damaged = world_damaged;
+                // One that was being stopped was going to be down, or is started again by what it was stopped for.
+                if !server.auto_start && end.failure != Some(CRASHED_COUNTING) {
+                    entry.down = Some(crate::engine::DownRun::here(entry.run_generation));
+                    let mark = crate::config::DownMark {
+                        at: log.to,
+                        early: end.failure == Some(EARLY_EXIT),
+                        ran: end.ran,
+                        no_api_build,
+                        world_damaged,
+                        log: Some(log),
+                        ..Default::default()
+                    };
+                    config.mark_down(&server.endpoint, mark);
+                }
+            }
+            let settled = entry.state == State::Running && entry.started.is_some_and(|at| at.elapsed() >= QUICK_DEATH);
+            if settled {
+                entry.quick_deaths = 0;
+            }
             let sample = take_run_sample(entry);
             // Stamped under this hold, so it is this run's poll that is taken.
             let poll = (poll_idle && take_due_poll(entry)).then(|| launch_of(entry));
@@ -3786,19 +4055,34 @@ impl Engine {
             outside,
             unused,
             quick,
+            ran,
+            counted_for,
+            log,
+            no_api_build,
+            world_damaged,
             #[cfg(target_os = "linux")]
             not_saved,
         } = end;
         #[cfg(not(target_os = "linux"))]
         let not_saved = false;
         // One post for one end: the failure's own, or "stopped" when that one isn't sent.
-        let kind = if matches!(failure, Some(CRASHED | EARLY_EXIT)) {
+        let kind = if matches!(failure, Some(CRASHED | EARLY_EXIT | CRASHED_COUNTING)) {
             crate::history::Kind::UnexpectedExit
         } else {
             crate::history::Kind::Stopped
         };
         self.history.mark(&server.endpoint, kind);
+        if log.is_some() && !server.auto_start {
+            self.save_soon();
+        }
         let told = failure.is_some_and(|failure| {
+            let failure = &if matches!(failure, CRASHED | EARLY_EXIT) {
+                end_text(failure == EARLY_EXIT, ran, server.auto_start, quick, no_api_build, world_damaged)
+            } else if failure == CRASHED_COUNTING {
+                countdown_end_text(ran, counted_for)
+            } else {
+                failure.to_owned()
+            };
             // One that keeps dying was told of when Keep running slowed down.
             if quick.is_some_and(|(deaths, _)| deaths > QUICK_DEATHS_MOST) {
                 self.with_profile_live(index, server, |entry| entry.note(failure));
@@ -3808,6 +4092,14 @@ impl Engine {
             let fresh = self.profile_failure(index, server, failure);
             if !fresh {
                 crate::engine::write_app_log_as(crate::engine::LogLevel::Error, &server.name, failure);
+            }
+            let row = if server.auto_start {
+                quick.is_some_and(|(deaths, _)| deaths == QUICK_DEATHS_MOST)
+            } else {
+                counted_for.is_none()
+            };
+            if log.is_some() {
+                self.link_notice(&server.endpoint, failure, log.clone(), row);
             }
             fresh && crate::webhooks::reaches(server, &self.config().hooks, Alert::Failed)
         });
@@ -3821,8 +4113,14 @@ impl Engine {
             self.end_unseen_one_shots(index, server);
         }
         match quick {
-            Some((deaths @ QUICK_DEATHS_MOST, wait)) => _ = self.profile_failure(index, server, &format!("It went down soon after starting {deaths} times in a row, so Keep running now only tries every {} minutes until it stays up or you start it yourself", wait.as_secs() / 60)),
-            Some((deaths, wait)) if !wait.is_zero() => self.profile_note(index, server, format!("It went down soon after starting {deaths} times in a row, so Keep running waits {} minutes before the next try", wait.as_secs() / 60)),
+            Some((deaths, wait)) if deaths < QUICK_DEATHS_MOST && !wait.is_zero() => self.profile_note(
+                index,
+                server,
+                format!(
+                    "It went down soon after starting {deaths} times in a row, so Keep running waits {} minutes before the next try",
+                    wait.as_secs() / 60
+                ),
+            ),
             _ => {}
         }
         self.forget_rcon(server);
@@ -4274,7 +4572,9 @@ impl Engine {
                 (countdown, After::Scheduled)
             };
             // A turn granted after the scheduled time still gives the players their full warning.
-            let due = deadline.filter(|at| after == After::Scheduled && (!waited || *at > now));
+            // Nor is it waited for past that warning, which a clock put back meanwhile would do.
+            let within = now + TimeDelta::minutes(i64::from(countdown) + 1);
+            let due = deadline.filter(|at| after == After::Scheduled && (!waited || *at > now) && *at <= within);
             let began = self.stop_planned_checked(index, &server.endpoint, minutes, after, due, prepare);
             if began {
                 if timed {
@@ -4292,6 +4592,7 @@ impl Engine {
 }
 
 /// How a run ended, for once nothing is held.
+#[derive(Default)]
 struct RunEnd {
     /// What is told of it, when nobody asked for it.
     failure: Option<&'static str>,
@@ -4301,6 +4602,14 @@ struct RunEnd {
     unused: bool,
     /// How many times in a row it died quickly, and how long Keep running now waits.
     quick: Option<(u32, Duration)>,
+    /// How many seconds it ran, 0 when that can't be told.
+    ran: u64,
+    /// What players were counted down to as it crashed.
+    counted_for: Option<After>,
+    /// Its log, when it went down by itself.
+    log: Option<crate::checks::RunLog>,
+    no_api_build: bool,
+    world_damaged: bool,
     #[cfg(target_os = "linux")]
     not_saved: bool,
 }
@@ -4316,17 +4625,26 @@ fn end_run(
 ) -> RunEnd {
     // Up or coming up with no stop asked for, in or outside this app: it crashed or was ended from outside.
     let unasked = !entry.exit_asked && !session_ending;
+    // The game is told to exit only once its countdown is over, and a crash while it closes is no news.
+    let counting = unasked && entry.state == State::Stopping && entry.in_countdown;
+    // Called off as it crashed, as a plugin change is by the crash itself: nothing follows, and nobody wanted it down.
+    let left_down = counting && (entry.plugin_maintenance || entry.cancel.load(Ordering::Relaxed));
+    if left_down {
+        entry.auto_start_paused_until = None;
+    }
     let crash = if unasked && exited_early(entry.state, entry.started) {
         Some(EARLY_EXIT)
-    } else if unasked && matches!(entry.state, State::Running | State::Starting) {
+    } else if unasked && matches!(entry.state, State::Running | State::Starting) || left_down {
         Some(CRASHED)
     } else {
         None
     };
+    let counted_for = (counting && !left_down).then(|| entry.stop_after.unwrap_or(After::Nothing));
+    let told = crash.or(counted_for.map(|_| CRASHED_COUNTING));
     #[cfg(target_os = "linux")]
-    let failure = if not_saved { Some(LINUX_STOP_NOT_SAVED) } else { crash };
+    let failure = if not_saved { Some(LINUX_STOP_NOT_SAVED) } else { told };
     #[cfg(not(target_os = "linux"))]
-    let failure = crash;
+    let failure = told;
     // Asked to close, but not by a stop or force stop here.
     let asked_outside = entry.exit_asked && !entry.cancel.load(Ordering::Relaxed);
     let outside = failure.is_none() && !session_ending && asked_outside;
@@ -4341,13 +4659,12 @@ fn end_run(
     // Never said to be up, and ended before it can have loaded its world: the longer of what
     // Windows and this app saw of it, as a run taken over began before this app saw it.
     let ready = entry.state == State::Running || entry.event_counts[Event::Ready.slot()] > 0;
-    let lived = entry
-        .process
-        .as_ref()
-        .and_then(Process::age)
-        .max(entry.started.map(|at| at.elapsed()));
+    let age = entry.process.as_ref().map(Process::age);
+    let lived = age.flatten().max(entry.started.map(|at| at.elapsed()));
+    // None by a clock put right since: a run taken over may then be much older than this app saw it.
+    let known = age != Some(None);
     // A loader's own end says nothing of the game it may have started, which can run on unseen.
-    let unused = !ready && entry.game_seen && lived.is_some_and(|lived| lived < NEW_LOG_WAIT);
+    let unused = !ready && entry.game_seen && known && lived.is_some_and(|lived| lived < NEW_LOG_WAIT);
     let mut quick = None;
     let settled = entry.state != State::Starting && entry.started.is_some_and(|at| at.elapsed() >= QUICK_DEATH);
     if settled || !server.auto_start {
@@ -4356,11 +4673,23 @@ fn end_run(
         entry.quick_deaths += 1;
         let deaths = entry.quick_deaths;
         let wait = quick_death_wait(deaths, failed_wait);
+        entry.quick_death_wait = wait;
         if !wait.is_zero() {
             entry.auto_start_paused_until = Some(Instant::now() + wait);
         }
         quick = Some((deaths, wait));
     }
+    let ran = lived.unwrap_or_default().as_secs();
+    let log = failure.filter(|_| failure == told).map(|_| {
+        let to = Local::now().timestamp_millis();
+        // Until its new log is found, the one on record is an earlier run's.
+        let file = entry.log_path.file_stem().filter(|_| entry.awaited_log.is_none());
+        crate::checks::RunLog {
+            from: to - i64::try_from(ran).unwrap_or_default().saturating_mul(1000),
+            to,
+            file: file.unwrap_or_default().to_string_lossy().into_owned(),
+        }
+    });
     entry.process = None;
     entry.on_loader = false;
     entry.state = State::Stopped;
@@ -4382,6 +4711,11 @@ fn end_run(
         outside,
         unused,
         quick,
+        ran: if known { ran.max(1) } else { 0 },
+        counted_for,
+        log,
+        no_api_build: false,
+        world_damaged: false,
         #[cfg(target_os = "linux")]
         not_saved,
     }
@@ -4442,6 +4776,10 @@ impl LogNews {
         }
         match event {
             Some(Event::Ready) => {
+                // After a failed backup it comes up on the old build, which says nothing about the new one.
+                if entry.update_backup_failed.is_none() {
+                    entry.line_stopped = None;
+                }
                 // An RCON reply can have advanced the displayed state before the game log.
                 self.fresh_ready = matches!(entry.state, State::Starting | State::Running) && entry.event_counts[Event::Ready.slot()] == 1;
                 if let Some(stamps) = ready_stamps {
@@ -4588,9 +4926,12 @@ fn plan_restart(
             entry.respawn_next_start = false;
         }
     }
-    if entry.next_restart.is_some() {
+    // One further ahead than the schedule itself puts it was worked out by a clock since put back.
+    let known = entry.next_restart;
+    if known.is_some_and(|known| next_restart(server, now, countdown).is_none_or(|next| known <= next)) {
         return false;
     }
+    let mut skipped = Vec::new();
     // Worked out for the first time, as the app opens or the schedule is switched on or
     // changed: a restart still ahead counts even inside its countdown, which is then shorter.
     // Not one already made or called off, nor one whose run began after its countdown should
@@ -4603,23 +4944,36 @@ fn plan_restart(
     let latest = entry.restart_handled.map(|at| at.timestamp()).filter(soon).max(saved.filter(soon));
     let handled = |due: DateTime<Local>| latest.is_some_and(|latest| due.timestamp() <= latest);
     let fresh = |due: DateTime<Local>| running && began.is_some_and(|began| began > schedule::countdown_start(due, countdown));
+    // One whose countdown should have begun before the clock was put right would leave players less warning than set.
+    let late = |due: DateTime<Local>| running && known.is_some() && schedule::countdown_start(due, countdown) < now;
     let mut next = next_restart(server, now, 0);
-    while let Some(due) = next.filter(|due| handled(*due) || fresh(*due)) {
-        if !handled(due) {
-            said.push(format!(
+    while let Some(due) = next.filter(|due| handled(*due) || fresh(*due) || late(*due)) {
+        if !handled(due) && !fresh(due) {
+            skipped.push(format!(
+                "The restart set for {} was skipped, as this PC's clock was put right too late for its whole countdown",
+                due.format("%H:%M")
+            ));
+        } else if !handled(due) {
+            skipped.push(format!(
                 "The restart set for {} was skipped, as the server was started inside its countdown",
                 due.format("%H:%M")
             ));
         } else if latest != Some(due.timestamp()) && entry.scheduled_restart_due != Some(due) {
-            said.push(format!(
+            skipped.push(format!(
                 "The restart set for {} was skipped, as a later one was already made, called off or is waiting",
                 due.format("%H:%M")
             ));
         }
         next = next_restart(server, due, 0);
     }
+    // Only those it already skipped lie before it, which were said then.
+    if known.is_some_and(|known| next.is_none_or(|next| known <= next)) {
+        return false;
+    }
+    said.append(&mut skipped);
     entry.next_restart = next;
-    true
+    // Less warning than set is only for one whose schedule was just made or changed.
+    known.is_none()
 }
 
 /// Asks for the restart at a time of day once its countdown should begin, or skips one slept through.
@@ -4632,13 +4986,17 @@ fn take_due_restart(
     short_notice: bool,
 ) -> Option<String> {
     if let Some(due) = entry.next_restart.filter(|at| schedule::countdown_start(*at, countdown) <= now) {
-        entry.restart_handled = Some(due);
         entry.next_restart = next_restart(server, now, countdown);
         // A time long past means this PC slept through it or the clock jumped; restarting
         // hours late, with players on, is not what was scheduled. An edited warning, or a restart
         // first seen inside its countdown, can begin now with less notice, as long as the intended
         // restart is still in the future.
-        if running && now - schedule::countdown_start(due, countdown) > MISSED_RESTART && !(short_notice && due > now) {
+        let missed = running && now - schedule::countdown_start(due, countdown) > MISSED_RESTART && !(short_notice && due > now);
+        // One that is over and wasn't made is still to come when it was a wrong clock that passed it.
+        if due > now || running && !missed {
+            entry.restart_handled = Some(due);
+        }
+        if missed {
             return Some(format!(
                 "The restart set for {} was missed while this PC was asleep or its clock changed, so it was skipped",
                 due.format("%H:%M")
@@ -5391,6 +5749,108 @@ fn accept_roster(pending: &mut Option<(String, u8)>, text: &str, complete: bool,
         _ => *pending = Some((text.to_string(), 1)),
     }
     false
+}
+
+/// Takes the map the public list has for a run launched with `launched`. Returns what to tell when a second check in
+/// a row finds another one.
+fn note_map(entry: &mut crate::engine::Live, map: &str, launched: &str) -> Option<String> {
+    let (heard, wanted) = (plain_map(map), plain_map(launched));
+    // A game that can't load its map loads one of its own. A mod map may be listed by another name than it is launched
+    // with, so a name this app doesn't know proves nothing.
+    let known = crate::import::MAPS.iter().any(|own| plain_map(own) == heard);
+    if !known || wanted.is_empty() || heard == wanted {
+        entry.wrong_map = None;
+        return None;
+    }
+    let before = entry
+        .wrong_map
+        .take()
+        .filter(|(seen, _)| plain_map(seen) == heard)
+        .map(|(_, sure)| sure);
+    entry.wrong_map = Some((map.to_owned(), before.is_some()));
+    (before == Some(false)).then(|| loaded_instead(map, launched))
+}
+
+fn loaded_instead(map: &str, launched: &str) -> String {
+    let name = crate::import::shown_map;
+    format!("Loaded {} instead of {}.", name(map), name(launched))
+}
+
+/// How long a game that never said it was up has run when it surely saved its world.
+const UP_FOR_SURE: Duration = Duration::from_secs(600);
+
+/// No game has loaded and saved a world this soon after its start, so a file as new as that is from before a clock that
+/// was put back a little.
+const SOONEST_SAVE: Duration = Duration::from_secs(10);
+
+/// Whether `other` may write into the folder that holds the world folders of `server`, whose world is `world`. `running`
+/// is the world of the run `other` has, as its settings may have changed since it started. Reads the disk.
+fn shares_worlds(server: &Server, world: &Path, other: &Server, running: Option<&Path>) -> bool {
+    let same = crate::paths::host::same_folder;
+    let root = |world: &Path| world.parent().and_then(Path::parent).map(Path::to_path_buf);
+    let beside = |theirs: &Path| root(world).zip(root(theirs)).is_none_or(|(ours, theirs)| same(&ours, &theirs));
+    let shared = beside(&other.saves_dir().join("world")) || running.is_some_and(beside);
+    // The folder of a save option that can't be followed isn't known.
+    shared || !other.safe_map() && same(Path::new(server.folder.trim()), Path::new(other.folder.trim()))
+}
+
+/// The map this app knows whose world was saved since `began` beside the folder of `world`, which the run should save
+/// and which isn't there at all. None whenever anything else could explain it. Reads the disk.
+fn other_world_saved(world: &Path, began: std::time::SystemTime) -> Option<&'static str> {
+    let launched = plain_map(world.file_stem()?.to_str()?);
+    let mut found = None;
+    for folder in std::fs::read_dir(world.parent()?.parent()?).ok()? {
+        let folder = folder.ok()?.path();
+        if !folder.is_dir() {
+            continue;
+        }
+        let known = crate::import::MAPS.into_iter().find(|map| {
+            let usual = Server {
+                map: (*map).into(),
+                custom_map: false,
+                ..Server::default()
+            };
+            folder.file_name() == usual.saves_dir().file_name()
+        });
+        for file in std::fs::read_dir(&folder).ok()? {
+            let path = file.ok()?.path();
+            if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("ark")) {
+                continue;
+            }
+            // A name that can't be read could be its own.
+            let stem = path.file_stem()?.to_str()?;
+            if plain_map(stem) == launched {
+                return None;
+            }
+            // The game's own dated copies lie beside a world and say nothing new.
+            if known.is_some_and(|map| !stem.eq_ignore_ascii_case(map)) {
+                continue;
+            }
+            let saved = std::fs::metadata(&path).and_then(|info| info.modified()).ok()?;
+            // From a clock that was ahead, so no time here can be trusted.
+            if saved > std::time::SystemTime::now() + Duration::from_secs(5) {
+                return None;
+            }
+            if saved < began + SOONEST_SAVE {
+                continue;
+            }
+            // A mod map may save under another name than it is launched with, and two worlds say nothing.
+            if known.is_none() || found.is_some() {
+                return None;
+            }
+            found = known;
+        }
+    }
+    // A remake that carries the name of the map it is made from may save as that one.
+    found.filter(|map| !launched.is_empty() && !launched.contains(&plain_map(map)) && !plain_map(map).contains(&launched))
+}
+
+/// A map's name to compare, as one map can be written in more than one way: `/Game/Maps/My_Map_WP` and `MyMap`.
+fn plain_map(map: &str) -> String {
+    let name = map.trim().rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+    let name = name.split(['.', '?']).next().unwrap_or_default();
+    let name = name.strip_suffix("_wp").unwrap_or(name);
+    name.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 /// Stores one lobby check's result. A check that couldn't tell (Unknown) doesn't clear what an earlier one

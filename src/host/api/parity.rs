@@ -19,33 +19,36 @@ use super::{
     error, invalid_field, profiles, validate_host_path_arg, ApiFailure, Caller, HostApi, Input, Result, ACCEPTED, OK,
 };
 
-/// The operation names these routes advertise.
-pub(super) const OPERATIONS: &[&str] = &[
-    "playerBackups",
-    "playerBackupRestore",
-    "playerBackupDelete",
-    "settingsBackups",
-    "settingsBackupCreate",
-    "settingsBackupRestore",
-    "settingsBackupDelete",
-    "backupFolderMove",
-    "cancelQueued",
-    "cancelQueue",
-    "cancelUpdate",
-    "liveRefresh",
-    "switchToPublic",
-    "steamcmdSetup",
-    "botCommands",
-    "linkTest",
-    "bulkKillAll",
-    "profileCreate",
-    "cache",
-    "cacheValidate",
-    "cacheStop",
-    "cacheDelete",
-    "publicAddressRefresh",
-    "settingsHistory",
-    "settingsHistoryRestore",
+/// The operations these routes advertise, each with the request that does it.
+pub(super) const OPERATIONS: &[super::Operation] = &[
+    ("playerBackups", Some(("GET", "profiles/x/backups/players"))),
+    ("playerBackupRestore", Some(("POST", "profiles/x/backups/players/restore/execute"))),
+    ("playerBackupDelete", Some(("POST", "profiles/x/backups/players/delete/execute"))),
+    ("settingsBackups", Some(("GET", "profiles/x/backups/settings"))),
+    ("settingsBackupCreate", Some(("POST", "profiles/x/backups/settings/create"))),
+    (
+        "settingsBackupRestore",
+        Some(("POST", "profiles/x/backups/settings/restore/execute")),
+    ),
+    ("settingsBackupDelete", Some(("POST", "profiles/x/backups/settings/delete/execute"))),
+    ("backupFolderMove", Some(("POST", "profiles/x/backups/folder/execute"))),
+    ("cancelQueued", Some(("POST", "profiles/x/queue/cancel"))),
+    ("cancelQueue", Some(("POST", "queue/cancel"))),
+    ("cancelUpdate", Some(("POST", "profiles/x/update/cancel"))),
+    ("liveRefresh", Some(("POST", "profiles/x/live/refresh"))),
+    ("switchToPublic", Some(("POST", "profiles/x/branch/public"))),
+    ("steamcmdSetup", Some(("POST", "steamcmd/setup"))),
+    ("botCommands", Some(("POST", "bot/commands"))),
+    ("linkTest", Some(("POST", "settings/links/test"))),
+    ("bulkKillAll", Some(("POST", "bulk/kill-all/execute"))),
+    ("profileCreate", Some(("POST", "profiles/create"))),
+    ("cache", Some(("GET", "cache"))),
+    ("cacheValidate", Some(("POST", "cache/validate"))),
+    ("cacheStop", Some(("POST", "cache/stop"))),
+    ("cacheDelete", Some(("POST", "cache/delete/execute"))),
+    ("publicAddressRefresh", Some(("POST", "public-address/refresh"))),
+    ("settingsHistory", Some(("GET", "settings/history"))),
+    ("settingsHistoryRestore", Some(("POST", "settings/history/restore/execute"))),
 ];
 
 /// Which of a server's side backups a route is about.
@@ -156,6 +159,18 @@ impl<'a> Op<'a> {
         )
     }
 
+    /// Hub history and server settings backups, which may include protected credentials.
+    #[cfg(target_os = "linux")]
+    pub(super) fn restores_settings(&self) -> bool {
+        matches!(
+            self,
+            Self::PreviewHistoryRestore
+                | Self::ExecuteHistoryRestore
+                | Self::PreviewRestore(_, Side::Settings)
+                | Self::ExecuteRestore(_, Side::Settings)
+        )
+    }
+
     /// The permission set an operator key needs.
     #[cfg(target_os = "linux")]
     pub(super) fn permission(&self) -> super::operators::Set {
@@ -184,6 +199,40 @@ impl<'a> Op<'a> {
             | Self::CacheValidate
             | Self::CacheStop
             | Self::PublicAddressRefresh => Set::Operate,
+        }
+    }
+
+    /// As `Route::tool_access`: signing in is enough for these, and `host_wide` ones are refused before.
+    pub(super) fn tool_access(&self) -> Option<(&'a str, super::Access)> {
+        match self {
+            Self::List(..)
+            | Self::PreviewRestore(..)
+            | Self::ExecuteRestore(..)
+            | Self::PreviewDelete(..)
+            | Self::ExecuteDelete(..)
+            | Self::SettingsCreate(_)
+            | Self::PreviewFolder(_)
+            | Self::ExecuteFolder(_)
+            | Self::CancelQueued(_)
+            | Self::CancelUpdate(_)
+            | Self::LiveRefresh(_)
+            | Self::SwitchToPublic(_)
+            | Self::CancelQueue
+            | Self::SteamcmdSetup
+            | Self::BotCommands
+            | Self::LinkTest
+            | Self::PreviewKillAll
+            | Self::ExecuteKillAll
+            | Self::Create
+            | Self::Cache
+            | Self::CacheValidate
+            | Self::CacheStop
+            | Self::PreviewCacheDelete
+            | Self::ExecuteCacheDelete
+            | Self::PublicAddressRefresh
+            | Self::SettingsHistory
+            | Self::PreviewHistoryRestore
+            | Self::ExecuteHistoryRestore => None,
         }
     }
 
@@ -277,16 +326,9 @@ impl HostApi<'_> {
         caller: &Caller,
         unavailable: Option<&HostError>,
     ) -> Result<(u16, Value)> {
-        // Hub history and server settings backups may include protected credentials.
         // Check both phases so a permission change also invalidates an outstanding preview.
         #[cfg(target_os = "linux")]
-        if matches!(
-            op,
-            Op::PreviewHistoryRestore
-                | Op::ExecuteHistoryRestore
-                | Op::PreviewRestore(_, Side::Settings)
-                | Op::ExecuteRestore(_, Side::Settings)
-        ) && !(caller.allows(super::operators::Set::Configure) && caller.allows(super::operators::Set::Credentials))
+        if op.restores_settings() && !(caller.allows(super::operators::Set::Configure) && caller.allows(super::operators::Set::Credentials))
         {
             return Ok((
                 403,

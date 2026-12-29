@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
 };
@@ -69,8 +69,21 @@ fn unseal_intent(endpoint: &str, sealed: &str) -> Option<Intent> {
     (intent.version == 1).then_some(intent)
 }
 
+pub(crate) const CONFLICT: &str = "The file changed after you edited it, so the edit that waits for the next start can't be added to it. Remove that edit under See waiting changes, then make it again.";
+
 fn conflict() -> io::Error {
-    io::Error::other("A queued INI edit conflicts with the current file. Review the waiting changes before starting.")
+    io::Error::other(CONFLICT)
+}
+
+/// The settings file whose waiting edit can't be added to what is on disk now, when that is what `error` says.
+pub(crate) fn conflicting(s: &Server, error: &io::Error) -> Option<&'static str> {
+    let ours = |error: &io::Error| error.get_ref().is_some_and(|inner| inner.to_string() == CONFLICT);
+    if !ours(error) {
+        return None;
+    }
+    crate::settings_file::FILES
+        .into_iter()
+        .find(|file| prepare(s, file).is_err_and(|error| ours(&error)))
 }
 
 pub(crate) fn read(s: &Server, file: &str) -> io::Result<Option<Vec<u8>>> {
@@ -257,7 +270,28 @@ fn scalars(text: &str) -> impl Iterator<Item = Scalar<'_>> {
     })
 }
 
-// Disjoint scalar changes only. Any structural edit or repeated key requires review.
+/// `text` without the lines of the keys in `gone`, every other byte kept. A key with a second line is a conflict.
+fn without(text: &str, gone: &HashSet<(String, String)>) -> io::Result<String> {
+    let mut left = String::with_capacity(text.len());
+    let mut done = 0;
+    let mut seen = HashSet::new();
+    for line in scalars(text).filter(|line| gone.contains(&line.key)) {
+        if !seen.insert(line.key) {
+            return Err(conflict());
+        }
+        left.push_str(&text[done..text[..line.span.start].rfind('\n').map_or(0, |at| at + 1)]);
+        done = text[line.span.end..].find('\n').map_or(text.len(), |at| line.span.end + at + 1);
+    }
+    left.push_str(&text[done..]);
+    Ok(left)
+}
+
+/// Whether `mine`, made from `base`, can still be added once the game has changed other lines of the file.
+pub(crate) fn follows(base: &str, mine: &str) -> bool {
+    rebase(base, mine, &format!("{base}\n;")).is_ok()
+}
+
+// Disjoint scalar changes and single lines taken out. Any other structural edit or repeated key requires review.
 fn rebase(base: &str, mine: &str, disk: &str) -> io::Result<String> {
     if base == disk || mine == disk {
         return Ok(mine.into());
@@ -271,6 +305,16 @@ fn rebase(base: &str, mine: &str, disk: &str) -> io::Result<String> {
     {
         return Err(conflict());
     }
+    // A line taken out has no value left to disagree about, so what the game wrote there meanwhile goes too.
+    let kept: HashSet<_> = scalars(mine).map(|line| line.key).collect();
+    let mut gone = HashSet::new();
+    for line in scalars(base).filter(|line| !kept.contains(&line.key)) {
+        if ini::repeats(&line.key.1, line.value) {
+            return Err(conflict());
+        }
+        gone.insert(line.key);
+    }
+    let (base, disk) = (&*without(base, &gone)?, &*without(disk, &gone)?);
     let mut changes = HashMap::new();
     let (mut a, mut b) = (0, 0);
     let mut right = scalars(mine);
@@ -301,7 +345,7 @@ fn rebase(base: &str, mine: &str, disk: &str) -> io::Result<String> {
     }
     let mut output = String::with_capacity(disk.len());
     let mut done = 0;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for now in scalars(disk) {
         let Some(&(old, new)) = changes.get(&now.key) else { continue };
         if !seen.insert(now.key) || (now.value != old && now.value != new) {
@@ -414,6 +458,213 @@ mod tests {
         assert!(rebase(base, &format!("{mine}\n; comment"), disk).is_err());
         let unicode = "[S]\nRate=\u{2003}2\nOther=9";
         assert_eq!(rebase(base, &mine, unicode).unwrap(), unicode.replace('2', "4"));
+    }
+    #[test]
+    fn a_line_taken_out_stays_out_whatever_the_game_wrote_back() {
+        let base = "[S]\r\nRate=2\r\nOther=1\r\nList=(a)\r\nStat[0]=1\r\nLast=1";
+        let mine = base.replace("Rate=2\r\n", "");
+        for disk in [
+            "[S]\nOther=8\r\nRate=2\nNew=1",
+            "[S]\nRate=9\nOther=8",
+            "; new\n[S]\n  rate = 2 \r\n\r\n[T]\nRate=5\n",
+            "[S]\nOther=8",
+        ] {
+            let left: String = disk
+                .split_inclusive('\n')
+                .scan(false, |other, line| {
+                    *other |= line.starts_with("[T]");
+                    Some(if !*other && line.trim_start().to_ascii_lowercase().starts_with("rate") {
+                        ""
+                    } else {
+                        line
+                    })
+                })
+                .collect();
+            assert_eq!(rebase(base, &mine, disk).unwrap(), left, "{disk}");
+        }
+        // Two lines and a changed value together, the last line of the file among them.
+        let more = mine.replace("Other=1", "Other=4").replace("Last=1", "");
+        assert_eq!(rebase(base, &more, "[S]\nLast=7\nOther=1\nRate=3\n").unwrap(), "[S]\nOther=4\n");
+        assert!(rebase(base, &more, "[S]\nLast=7\nOther=6\nRate=3\n").is_err());
+        // A line that repeats, or a list, still has to be looked at.
+        assert!(rebase(base, &mine, "[S]\nRate=2\nRate=2").is_err());
+        assert!(rebase("[S]\nRate=1\nRate=2\nOther=1", "[S]\nOther=1", "[S]\nOther=2").is_err());
+        assert!(rebase(base, &base.replace("List=(a)\r\n", ""), "[S]\nList=(a)\n").is_err());
+        assert!(rebase(base, &mine.replace("Last", "; note\r\nLast"), "[S]\nRate=2\n").is_err());
+    }
+    /// One line of a made-up settings file, in the pieces an edit works on.
+    #[derive(Clone)]
+    enum Line {
+        Section(&'static str),
+        /// What comes before the value, the value, and the blanks after it.
+        Setting(&'static str, String, String, &'static str),
+        Other(&'static str),
+    }
+    type File = Vec<(Line, &'static str)>;
+    type Id = (&'static str, &'static str);
+
+    /// The same numbers for the same seed, on every PC.
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 11) % sides as u64) as usize
+        }
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.roll(from.len())]
+        }
+        fn line_end(&mut self) -> &'static str {
+            self.pick(&["\r\n", "\r\n", "\n"])
+        }
+        fn setting(&mut self, key: &'static str) -> Line {
+            let written = if self.roll(9) == 0 { key.to_ascii_lowercase() } else { key.into() };
+            let value = if key == "List" { "(A=1,B=2)" } else { self.pick(&VALUES) };
+            let [before, left, right, after] = [0; 4].map(|_| self.pick(&["", "", "", " ", "\t"]));
+            Line::Setting(key, format!("{before}{written}{left}={right}"), value.into(), after)
+        }
+        fn file(&mut self) -> File {
+            let mut file = File::new();
+            for section in &SECTIONS[..1 + self.roll(3)] {
+                file.push((Line::Section(section), self.line_end()));
+                for key in ["Rate", "Other", "bFlag", "Stat[0]", "List"] {
+                    for _ in 0..self.pick(&[0, 0, 0, 1, 1, 1, 1, 2]) {
+                        file.push((self.setting(key), self.line_end()));
+                    }
+                    if self.roll(12) == 0 {
+                        let other = self.pick(&["; note", "#x=1", "", ";Rate=7", "junk"]);
+                        file.push((Line::Other(other), self.line_end()));
+                    }
+                }
+            }
+            if self.roll(4) == 0 {
+                file.last_mut().unwrap().1 = "";
+            }
+            file
+        }
+        /// What the game or another program may do to the file meanwhile.
+        fn change(&mut self, file: &mut File) {
+            let at = self.roll(file.len());
+            match self.roll(6) {
+                0 | 1 => {
+                    if let Line::Setting("Rate" | "Other" | "bFlag", _, value, _) = &mut file[at].0 {
+                        *value = self.pick(&VALUES).into();
+                    }
+                }
+                2 if file.len() > 1 => drop(file.remove(at)),
+                3 => file.insert(at, (self.setting("GameNote"), "\r\n")),
+                4 => file.insert(at, file[at].clone()),
+                _ => {
+                    // The sections in another order.
+                    let next = file.iter().skip(1).position(|(line, _)| matches!(line, Line::Section(_)));
+                    file.rotate_left(next.map_or(0, |at| at + 1));
+                }
+            }
+        }
+    }
+    const SECTIONS: [&str; 3] = ["ServerSettings", "/Script/Foo.Bar", "Else"];
+    const VALUES: [&str; 6] = ["1", "2", "2.500000", "True", "False", "two words"];
+
+    fn text_of(file: &File) -> String {
+        let mut text = String::new();
+        for (line, end) in file {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            match line {
+                Line::Section(name) => text.push_str(&format!("[{name}]")),
+                Line::Setting(_, before, value, after) => text.push_str(&format!("{before}{value}{after}")),
+                Line::Other(other) => text.push_str(other),
+            }
+            text.push_str(end);
+        }
+        text
+    }
+    /// The setting each line holds, if any.
+    fn ids(file: &File) -> Vec<Option<Id>> {
+        let mut section = None;
+        let id = |(line, _): &(Line, _)| match line {
+            Line::Section(name) => {
+                section = Some(*name);
+                None
+            }
+            Line::Setting(key, ..) => Some((section?, *key)),
+            Line::Other(_) => None,
+        };
+        file.iter().map(id).collect()
+    }
+    fn values(file: &File, id: Id) -> Vec<&str> {
+        let held = file.iter().zip(ids(file)).filter(|(_, found)| *found == Some(id));
+        held.filter_map(|((line, _), _)| match line {
+            Line::Setting(_, _, value, _) => Some(value.as_str()),
+            _ => None,
+        })
+        .collect()
+    }
+    /// `file` with each edit made to it: another value, or None for a line taken out.
+    fn edited(file: &File, edits: &HashMap<Id, Option<&str>>) -> File {
+        let mut left = File::new();
+        for ((line, end), id) in file.iter().zip(ids(file)) {
+            let mut line = line.clone();
+            match (id.and_then(|id| edits.get(&id)), &mut line) {
+                (Some(None), _) => continue,
+                (Some(Some(new)), Line::Setting(_, _, value, _)) => *value = (*new).into(),
+                _ => {}
+            }
+            left.push((line, *end));
+        }
+        left
+    }
+
+    #[test]
+    fn a_merge_of_any_two_edits_is_exact_or_refused() {
+        let mut merged = 0;
+        for seed in 1..=5_000u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let base = dice.file();
+            let known: Vec<Id> = ids(&base).into_iter().flatten().collect();
+            let mut edits = HashMap::new();
+            for _ in 0..dice.roll(4).min(known.len()) {
+                let new = if dice.roll(2) == 0 { None } else { Some(dice.pick(&VALUES)) };
+                edits.insert(dice.pick(&known), new);
+            }
+            let mut mine = edited(&base, &edits);
+            let added = dice.roll(8) == 0;
+            if added {
+                mine.insert(1, (Line::Other("; mine"), "\r\n"));
+            }
+            let mut disk = base.clone();
+            for _ in 0..dice.roll(5) {
+                dice.change(&mut disk);
+            }
+
+            let [base_text, mine_text, disk_text] = [&base, &mine, &disk].map(text_of);
+            let result = rebase(&base_text, &mine_text, &disk_text);
+            let what = format!("seed {seed}\nbase {base_text:?}\nmine {mine_text:?}\ndisk {disk_text:?}\nmerged {result:?}");
+            if base_text == disk_text || mine_text == disk_text {
+                assert_eq!(result.unwrap(), mine_text, "{what}");
+                continue;
+            }
+            let Ok(text) = result else { continue };
+            merged += 1;
+            assert!(!added || base_text == mine_text, "an added line was lost\n{what}");
+            // Typing what is there already changes nothing, so what the disk has stays.
+            edits.retain(|id, new| new.is_none_or(|new| values(&base, *id).iter().any(|was| *was != new)));
+            for (&id, new) in &edits {
+                let (was, now) = (values(&base, id), values(&disk, id));
+                assert!(
+                    was.len() == 1 && now.len() < 2 && id.1 != "List",
+                    "{id:?} is not one plain line\n{what}"
+                );
+                if let Some(new) = new {
+                    assert!(now == was || now == [*new], "{id:?} has another value on disk\n{what}");
+                }
+            }
+            assert_eq!(text, text_of(&edited(&disk, &edits)), "{what}");
+        }
+        // Refusing is always safe, so a merge that refused everything would get this far.
+        assert!(merged > 1_000, "only {merged} were merged");
     }
     #[cfg(windows)]
     #[test]

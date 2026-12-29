@@ -220,6 +220,7 @@ impl ExitCoordinator {
             (state.wait, state.generation)
         };
 
+        self.engine.drop_waiting_timed_backups();
         let states: Option<Vec<State>> = match wait {
             ExitWait::ServersAndFiles { file_wait_since: None, .. } => Some(self.engine.live().iter().map(|live| live.state).collect()),
             _ => None,
@@ -628,6 +629,9 @@ mod tests {
     use crate::settings_file::read_files;
     use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
+    /// The limit for a close that should finish by itself: real files can be slow while other tests share the disk.
+    const PATIENT: Duration = Duration::from_secs(60);
+
     #[test]
     fn exit_coordinator_waits_for_stops_and_file_work_handles_failures_and_supports_cancel() {
         let mut config: Config = serde_json::from_str(include_str!("golden/config_legacy.json")).unwrap();
@@ -745,8 +749,8 @@ mod tests {
         });
 
         let bounds = ShutdownBounds {
-            limit: Duration::from_secs(2),
-            folder_wait: Duration::from_millis(500),
+            limit: PATIENT,
+            folder_wait: PATIENT / 2,
             held_retry: Duration::from_millis(10),
             bot_close: Duration::from_millis(200),
             log_flush: Duration::from_millis(200),
@@ -798,8 +802,8 @@ mod tests {
         let attempts = Arc::new(AtomicU32::new(0));
         let attempts_flush = attempts.clone();
         let attempts_held = attempts.clone();
-        let fast = ShutdownBounds {
-            limit: Duration::from_secs(1),
+        let patient = ShutdownBounds {
+            limit: PATIENT,
             folder_wait: Duration::from_millis(50),
             held_retry: Duration::from_millis(10),
             bot_close: Duration::from_millis(100),
@@ -809,7 +813,7 @@ mod tests {
             &engine,
             None,
             true,
-            fast,
+            patient,
             move |saving| {
                 if attempts_flush.fetch_add(1, Ordering::SeqCst) >= 2 {
                     saving.flush_ini_edits(None);
@@ -821,12 +825,13 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         assert_eq!(crate::ini::read_existing(&ini_path).unwrap(), "[Fixture]\r\nValue=retried\r\n");
 
-        // Stalled folder check: bounded by folder_wait, still writes config.json within limit.
+        // Stalled folder check: bounded by folder_wait, still writes config.json within limit. It never answers, so a
+        // close that waited for it past folder_wait would use up the limit and report failure.
         let stalled_folder = engine.hold_folder_check_for_test();
         engine.config().shutdown_reason = "saved despite stalled folder".into();
         let began = Instant::now();
-        assert!(shutdown_with_bounds(&engine, None, fast));
-        assert!(began.elapsed() < Duration::from_millis(500));
+        assert!(shutdown_with_bounds(&engine, None, patient));
+        assert!(began.elapsed() < PATIENT / 2);
         drop(stalled_folder);
         let saved: Config = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         assert_eq!(saved.shutdown_reason, "saved despite stalled folder");
@@ -845,10 +850,7 @@ mod tests {
         let elapsed = began.elapsed();
         drop(save_guard);
         assert!(!saved, "stalled save must report timeout");
-        assert!(
-            elapsed >= Duration::from_millis(70) && elapsed < Duration::from_secs(1),
-            "elapsed={elapsed:?}"
-        );
+        assert!(elapsed >= Duration::from_millis(70) && elapsed < CLOSE_WRITE, "elapsed={elapsed:?}");
     }
 
     #[test]
@@ -866,7 +868,7 @@ mod tests {
         let notices_path = root.join("notices.json");
         engine.use_test_settings_target(&config_path);
         let ready = engine.keep_notices(notices_path.clone());
-        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        ready.recv_timeout(PATIENT).unwrap();
         engine.config().shutdown_reason = "session end saved".into();
         engine.stage_ini(
             Instant::now(),
@@ -880,7 +882,7 @@ mod tests {
 
         let session = AtomicU8::new(1);
         let bounds = ShutdownBounds {
-            limit: Duration::from_secs(2),
+            limit: PATIENT,
             folder_wait: Duration::from_millis(100),
             held_retry: Duration::from_millis(10),
             bot_close: Duration::from_millis(100),

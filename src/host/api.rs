@@ -138,6 +138,29 @@ pub(crate) fn host_path(path: &str) -> bool {
     path == "/api/host" || path.starts_with("/api/host/")
 }
 
+/// What a POST to this path changes, in the route's own words, and the id of the server it is about. None for one
+/// that only reads, previews or carries part of an upload. Ids in the path are left out.
+pub(crate) fn change(path: &str) -> Option<(String, Option<String>)> {
+    let path = path.split('?').next().unwrap_or("");
+    Route::parse("POST", path)?;
+    let parts: Vec<_> = path.strip_prefix("/api/host/1/")?.split('/').collect();
+    let (id, words) = match parts.as_slice() {
+        ["profiles", "import", ..] | ["profiles", "create"] => (None, parts.as_slice()),
+        ["profiles", id, rest @ ..] => (Some(crate::web::decoded(id)), rest),
+        _ => (None, parts.as_slice()),
+    };
+    let words = match words {
+        [.., "preview" | "refresh" | "investigate" | "player-search" | "download" | "chunk"]
+        | ["backups", "test"]
+        | ["transfers"]
+        | ["transfers", _, "cancel"] => return None,
+        ["checks" | "jobs" | "questions" | "transfers" | "operator-keys", _, verb] => vec![words[0], *verb],
+        [words @ .., "execute"] => words.to_vec(),
+        _ => words.to_vec(),
+    };
+    Some((words.join(" "), id))
+}
+
 pub(crate) fn socket_only(path: &str) -> Option<Reply> {
     let path = path.split('?').next().unwrap_or("");
     let restricted = matches!(path, "/api/host/1/identity" | "/api/host/1/operator-keys")
@@ -337,6 +360,9 @@ enum Route<'a> {
     ExecuteWipe(&'a str),
     PreviewPrune(&'a str),
     ExecutePrune(&'a str),
+    CancelBackup(&'a str),
+    PreviewKeepWorld(&'a str),
+    ExecuteKeepWorld(&'a str),
     Players(&'a str),
     PlayerKick(&'a str),
     PlayerBan(&'a str),
@@ -386,6 +412,16 @@ enum Route<'a> {
     ExecuteImportFiles(&'a str),
     /// The routes of `parity.rs`, which parses them.
     Parity(parity::Op<'a>),
+}
+
+/// How far a server's AI and script access must reach before a web password or access key may use a route on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Access {
+    /// Watch only or Control.
+    Visible,
+    Control,
+    /// Control, and risky actions allowed in App settings.
+    Risky,
 }
 
 impl<'a> Route<'a> {
@@ -472,6 +508,9 @@ impl<'a> Route<'a> {
             ("POST", ["profiles", id, "wipe", "execute"]) => Self::ExecuteWipe(id),
             ("POST", ["profiles", id, "backups", "prune", "preview"]) => Self::PreviewPrune(id),
             ("POST", ["profiles", id, "backups", "prune", "execute"]) => Self::ExecutePrune(id),
+            ("POST", ["profiles", id, "backups", "cancel"]) => Self::CancelBackup(id),
+            ("POST", ["profiles", id, "backups", "keep-world", "preview"]) => Self::PreviewKeepWorld(id),
+            ("POST", ["profiles", id, "backups", "keep-world", "execute"]) => Self::ExecuteKeepWorld(id),
             ("GET", ["profiles", id, "players"]) => Self::Players(id),
             ("POST", ["profiles", id, "players", "kick"]) => Self::PlayerKick(id),
             ("POST", ["profiles", id, "players", "ban"]) => Self::PlayerBan(id),
@@ -506,6 +545,151 @@ impl<'a> Route<'a> {
         })
     }
 
+    /// What a web password or access key needs beyond signing in. Both are full dashboard logins: new servers start
+    /// Hidden and a remote caller cannot change that, so asking for more on the everyday routes would lock an owner
+    /// out of their own servers. A route that also names servers in its body checks those with `Caller::access`.
+    fn tool_access(&self) -> Option<(&'a str, Access)> {
+        Some(match *self {
+            Self::Checks(id)
+            | Self::ApplyCheckFix(id, _)
+            | Self::ModCopy(id)
+            | Self::Backups(id)
+            | Self::PlayerSearch(id)
+            | Self::Players(id)
+            | Self::PlayerHistory(id)
+            | Self::ServerStats(id, _)
+            | Self::StandardRead(id)
+            | Self::StandardSave(id)
+            | Self::IniRead(id) => (id, Access::Visible),
+            Self::CreateBackup(id)
+            | Self::TestBackup(id)
+            | Self::PreviewRestore(id)
+            | Self::PreviewUndoRestore(id)
+            | Self::PreviewWipe(id)
+            | Self::PreviewPrune(id)
+            | Self::ExecutePrune(id)
+            | Self::CancelBackup(id)
+            | Self::IniEdit(id) => (id, Access::Control),
+            Self::ExecuteRestore(id)
+            | Self::ExecuteUndoRestore(id)
+            | Self::ExecuteWipe(id)
+            | Self::PreviewKeepWorld(id)
+            | Self::ExecuteKeepWorld(id) => (id, Access::Risky),
+            // Deleting the files as well needs Risky, which only the body and the plan tell.
+            Self::PreviewRemove(_) | Self::ExecuteRemove(_) => return None,
+            // Refused to these callers whatever the server's access, by `dispatch_authenticated` or the route.
+            #[cfg(target_os = "linux")]
+            Self::Identity | Self::ListOperators | Self::MintOperator | Self::RevokeOperator(_) | Self::RotateOperator(_) => return None,
+            Self::DownloadBackup(_)
+            | Self::ModImport(_)
+            | Self::PreviewModDeleteCache(_)
+            | Self::ExecuteModDeleteCache(_)
+            | Self::ProfileFolder(_)
+            | Self::ProfileCopy(_)
+            | Self::PreviewMove(_)
+            | Self::ExecuteMove(_)
+            | Self::Folders
+            | Self::AppSettings
+            | Self::AppSettingsEdit
+            | Self::ServerApiInstall(_)
+            | Self::PreviewServerApiRemove(_)
+            | Self::ExecuteServerApiRemove(_)
+            | Self::PreviewProfileImport
+            | Self::ExecuteProfileImport
+            | Self::PreviewImportFiles(_)
+            | Self::ExecuteImportFiles(_) => return None,
+            // The everyday routes: signing in is enough.
+            Self::Capabilities
+            | Self::Profiles
+            | Self::Profile(_)
+            | Self::ProfileEdit(_)
+            | Self::ProfileRename(_)
+            | Self::Events
+            | Self::Job(_)
+            | Self::Cancel(_)
+            | Self::Questions
+            | Self::Answer(_)
+            | Self::Start(_)
+            | Self::Update(_)
+            | Self::Stop(_, _)
+            | Self::PreviewKill(_)
+            | Self::ExecuteKill(_)
+            | Self::PreviewBulk(_)
+            | Self::ExecuteBulk(_)
+            | Self::Mods(_)
+            | Self::ModAdd(_)
+            | Self::ModRemove(_)
+            | Self::ModUpdate(_)
+            | Self::PreviewModClean(_)
+            | Self::ExecuteModClean(_)
+            | Self::PreviewModReset(_)
+            | Self::ExecuteModReset(_)
+            | Self::PlayerKick(_)
+            | Self::PlayerBan(_)
+            | Self::PlayerUnban(_)
+            | Self::PlayerMessage(_)
+            | Self::PlayerWhitelistGet(_)
+            | Self::PlayerWhitelistEdit(_)
+            | Self::BansGet(_)
+            | Self::BansEdit(_)
+            | Self::AdminsGet(_)
+            | Self::AdminsEdit(_)
+            | Self::Rcon(_)
+            | Self::Logs(_)
+            | Self::ProfileSettingsCopy(_)
+            | Self::TransferList
+            | Self::TransferStart
+            | Self::TransferStatus(_)
+            | Self::TransferChunk(_)
+            | Self::TransferFinalize(_)
+            | Self::TransferCancel(_)
+            | Self::HostFacts
+            | Self::CancelCountdown(_)
+            | Self::SurvivorInvestigate
+            | Self::ServerApi(_) => return None,
+            Self::Parity(ref op) => return op.tool_access(),
+        })
+    }
+
+    /// Windows has no operator keys: its web password keeps what it had, but never the host-wide routes (app-wide
+    /// settings, host folders, ServerAPI, imports, new servers) the Linux host keeps from it too.
+    #[cfg(not(target_os = "linux"))]
+    fn host_wide(&self) -> bool {
+        match self {
+            Self::AppSettings
+            | Self::AppSettingsEdit
+            | Self::Folders
+            | Self::ProfileFolder(_)
+            | Self::ProfileCopy(_)
+            | Self::PreviewMove(_)
+            | Self::ExecuteMove(_)
+            | Self::ModImport(_)
+            | Self::PreviewModDeleteCache(_)
+            | Self::ExecuteModDeleteCache(_)
+            | Self::ServerApiInstall(_)
+            | Self::PreviewServerApiRemove(_)
+            | Self::ExecuteServerApiRemove(_)
+            | Self::PreviewProfileImport
+            | Self::ExecuteProfileImport
+            | Self::PreviewImportFiles(_)
+            | Self::ExecuteImportFiles(_) => true,
+            Self::Parity(op) => op.host_wide(),
+            _ => false,
+        }
+    }
+
+    /// Sets a route needs beside `permission`, whatever the request says.
+    #[cfg(target_os = "linux")]
+    fn also_needs(&self) -> &'static [operators::Set] {
+        use operators::Set;
+        match self {
+            Self::PreviewMove(_) | Self::ExecuteMove(_) | Self::PreviewImportFiles(_) | Self::ExecuteImportFiles(_) => &[Set::Files],
+            Self::ProfileSettingsCopy(_) => &[Set::Credentials],
+            Self::Parity(op) if op.restores_settings() => &[Set::Configure, Set::Credentials],
+            _ => &[],
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn narrower_backup_permission(&self) -> Option<operators::Set> {
         use operators::Set;
@@ -516,7 +700,7 @@ impl<'a> Route<'a> {
                 Set::BackupRestore
             }
             Self::PreviewWipe(_) | Self::ExecuteWipe(_) => Set::BackupWipe,
-            Self::PreviewPrune(_) | Self::ExecutePrune(_) => Set::BackupPrune,
+            Self::PreviewPrune(_) | Self::ExecutePrune(_) | Self::PreviewKeepWorld(_) | Self::ExecuteKeepWorld(_) => Set::BackupPrune,
             _ => return None,
         })
     }
@@ -590,6 +774,9 @@ impl<'a> Route<'a> {
             | Self::ExecuteWipe(_)
             | Self::PreviewPrune(_)
             | Self::ExecutePrune(_)
+            | Self::CancelBackup(_)
+            | Self::PreviewKeepWorld(_)
+            | Self::ExecuteKeepWorld(_)
             | Self::PlayerKick(_)
             | Self::PlayerBan(_)
             | Self::PlayerUnban(_)
@@ -617,6 +804,113 @@ impl<'a> Route<'a> {
             Self::Parity(op) => op.permission(),
         })
     }
+}
+
+/// An operation's name in the capability document, and the request (of profile `x`) that does it. None for a
+/// name that only says how another operation behaves.
+type Operation = (&'static str, Option<(&'static str, &'static str)>);
+
+const OPERATIONS: &[Operation] = &[
+    ("profiles", Some(("GET", "profiles"))),
+    ("profileEdit", Some(("POST", "profiles/x/edit"))),
+    ("profileRename", Some(("POST", "profiles/x/rename"))),
+    ("events", Some(("GET", "events"))),
+    ("jobs", Some(("GET", "jobs/x"))),
+    ("cancelJob", Some(("POST", "jobs/x/cancel"))),
+    ("questions", Some(("GET", "questions"))),
+    ("answerQuestion", Some(("POST", "questions/x/answer"))),
+    ("start", Some(("POST", "profiles/x/start"))),
+    ("stop", Some(("POST", "profiles/x/stop"))),
+    ("restart", Some(("POST", "profiles/x/restart"))),
+    ("restartCountdownMinutes", None),
+    ("update", Some(("POST", "profiles/x/update"))),
+    ("kill", Some(("POST", "profiles/x/kill/execute"))),
+    ("bulkStopAll", Some(("POST", "bulk/stop-all/execute"))),
+    ("bulkRestartAll", Some(("POST", "bulk/restart-all/execute"))),
+    ("bulkUpdateAll", Some(("POST", "bulk/update-all/execute"))),
+    ("applyCheckFix", Some(("POST", "profiles/x/checks/x/fix"))),
+    ("mods", Some(("GET", "profiles/x/mods"))),
+    ("modAdd", Some(("POST", "profiles/x/mods/add"))),
+    ("modRemove", Some(("POST", "profiles/x/mods/remove"))),
+    ("modUpdate", Some(("POST", "profiles/x/mods/update"))),
+    ("modCopy", Some(("POST", "profiles/x/mods/copy"))),
+    ("modCopyRevision", None),
+    ("modImport", Some(("POST", "profiles/x/mods/import"))),
+    ("modClean", Some(("POST", "profiles/x/mods/clean/execute"))),
+    ("modReset", Some(("POST", "profiles/x/mods/reset/execute"))),
+    ("modDeleteCache", Some(("POST", "profiles/x/mods/delete-cache/execute"))),
+    ("backups", Some(("GET", "profiles/x/backups"))),
+    ("backupCreate", Some(("POST", "profiles/x/backups/create"))),
+    ("backupPlayerSearch", Some(("POST", "profiles/x/backups/player-search"))),
+    ("backupTest", Some(("POST", "profiles/x/backups/test"))),
+    ("backupRestore", Some(("POST", "profiles/x/backups/restore/execute"))),
+    ("backupUndoRestore", Some(("POST", "profiles/x/backups/undo-restore/execute"))),
+    ("wipe", Some(("POST", "profiles/x/wipe/execute"))),
+    ("backupPrune", Some(("POST", "profiles/x/backups/prune/execute"))),
+    ("backupCancel", Some(("POST", "profiles/x/backups/cancel"))),
+    ("backupKeepWorld", Some(("POST", "profiles/x/backups/keep-world/execute"))),
+    ("players", Some(("GET", "profiles/x/players"))),
+    ("playerKick", Some(("POST", "profiles/x/players/kick"))),
+    ("playerBan", Some(("POST", "profiles/x/players/ban"))),
+    ("playerUnban", Some(("POST", "profiles/x/players/unban"))),
+    ("playerMessage", Some(("POST", "profiles/x/players/message"))),
+    ("playerWhitelist", Some(("GET", "profiles/x/players/whitelist"))),
+    ("playerWhitelistEdit", Some(("POST", "profiles/x/players/whitelist"))),
+    ("bans", Some(("GET", "profiles/x/bans"))),
+    ("bansEdit", Some(("POST", "profiles/x/bans"))),
+    ("admins", Some(("GET", "profiles/x/admins"))),
+    ("adminsEdit", Some(("POST", "profiles/x/admins"))),
+    ("rcon", Some(("POST", "profiles/x/rcon"))),
+    ("logs", Some(("GET", "profiles/x/logs"))),
+    ("standardRead", Some(("GET", "profiles/x/standard"))),
+    ("standardSave", Some(("POST", "profiles/x/standard"))),
+    ("iniRead", Some(("GET", "profiles/x/ini"))),
+    ("iniEdit", Some(("POST", "profiles/x/ini"))),
+    ("iniLossless", None),
+    ("iniGuardedQueue", None),
+    ("iniHistory", None),
+    ("profileFolder", Some(("POST", "profiles/x/folder"))),
+    ("profileCopy", Some(("POST", "profiles/x/copy"))),
+    ("settingsCopy", Some(("POST", "profiles/x/settings-copy"))),
+    ("profileMove", Some(("POST", "profiles/x/move/execute"))),
+    ("profileRemove", Some(("POST", "profiles/x/remove/execute"))),
+    ("transfers", Some(("POST", "transfers"))),
+    ("folders", Some(("GET", "folders"))),
+    ("hostFacts", Some(("GET", "facts"))),
+    ("appSettings", Some(("GET", "settings"))),
+    ("appSettingsEdit", Some(("POST", "settings/edit"))),
+    ("checks", Some(("GET", "profiles/x/checks"))),
+    ("cancelCountdown", Some(("POST", "profiles/x/countdown/cancel"))),
+    ("playerHistory", Some(("GET", "profiles/x/players/history"))),
+    ("survivorInvestigate", Some(("POST", "players/investigate"))),
+    ("survivorRecovery", None),
+    ("serverStats", Some(("GET", "profiles/x/stats/x"))),
+    ("statsEvents", None),
+    ("holdEmptyMods", None),
+    ("emptyStartOnce", None),
+    ("startupReview", None),
+    ("modReview", None),
+    ("serverApi", Some(("GET", "profiles/x/server-api"))),
+    ("serverApiInstall", Some(("POST", "profiles/x/server-api/install"))),
+    ("serverApiRemove", Some(("POST", "profiles/x/server-api/remove/execute"))),
+    ("profileImport", Some(("POST", "profiles/import/execute"))),
+    ("profileImportFound", None),
+    ("profileImportFiles", Some(("POST", "profiles/x/import-files/execute"))),
+];
+
+#[cfg(target_os = "linux")]
+const PLATFORM_OPERATIONS: &[Operation] = &[
+    ("operatorKeys", Some(("GET", "operator-keys"))),
+    ("operatorKeyCreate", Some(("POST", "operator-keys"))),
+    ("operatorKeyRevoke", Some(("POST", "operator-keys/x/revoke"))),
+    ("operatorKeyRotate", Some(("POST", "operator-keys/x/rotate"))),
+    ("backupDownload", Some(("POST", "profiles/x/backups/download"))),
+];
+#[cfg(not(target_os = "linux"))]
+const PLATFORM_OPERATIONS: &[Operation] = &[];
+
+fn operations() -> impl Iterator<Item = Operation> {
+    [OPERATIONS, parity::OPERATIONS, PLATFORM_OPERATIONS].into_iter().flatten().copied()
 }
 
 enum ApiFailure {
@@ -678,6 +972,9 @@ struct Caller {
     /// A web password or legacy key: it gets the per-server tool controls (Hidden, Watch only, Control) and the
     /// risky-action switch. Operator keys and socket administrators get their permission sets instead.
     tool_controls: bool,
+    /// It is an access key rather than the web password.
+    #[cfg(not(target_os = "linux"))]
+    access_key: bool,
     #[cfg(target_os = "linux")]
     sets: Option<Vec<operators::Set>>,
     #[cfg(target_os = "linux")]
@@ -688,6 +985,44 @@ impl Caller {
     #[cfg(target_os = "linux")]
     fn allows(&self, set: operators::Set) -> bool {
         self.sets.as_ref().is_none_or(|sets| sets.contains(&set))
+    }
+
+    /// The one check of a server's AI and script access. Operator keys and the host's own administrators have
+    /// permission sets instead. `Risky` also needs the app-wide switch, which `require_access` reads.
+    fn access(&self, server: &crate::config::Server, need: Access) -> Result<()> {
+        if !self.tool_controls {
+            return Ok(());
+        }
+        if !crate::ipc::visible(server) {
+            return Err(profiles::hidden_server());
+        }
+        if need >= Access::Control && !crate::ipc::controls(server) {
+            return Err(error(
+                ErrorCode::PermissionRequired,
+                "This needs Control of this server. On the server PC, set it to Control in App settings, CLI and MCP.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// As `access`, for the server with this id. One that is not there is left to the route, which may be asked
+    /// again for the reply to the request that removed it.
+    fn require_access(&self, engine: &Engine, id: &str, need: Access) -> Result<()> {
+        if !self.tool_controls {
+            return Ok(());
+        }
+        let config = engine.config();
+        let Some(server) = config.servers.iter().find(|s| !id.is_empty() && s.endpoint == id) else {
+            return Ok(());
+        };
+        self.access(server, need)?;
+        if need == Access::Risky && !config.cli_allow_risky {
+            return Err(error(
+                ErrorCode::PermissionRequired,
+                "Risky actions are turned off. On the server PC, turn them on in App settings, CLI and MCP.",
+            ));
+        }
+        Ok(())
     }
 
     /// Narrow grants never confer general Read or Operate access.
@@ -709,6 +1044,43 @@ impl Caller {
         #[cfg(not(target_os = "linux"))]
         let authorized = true;
         !self.tool_controls && authorized
+    }
+
+    /// Why `route` is closed to this caller, whatever the request says. The capability document lists what this
+    /// refuses, so a client can tell before it asks.
+    fn refusal(&self, route: &Route<'_>) -> Option<&'static str> {
+        #[cfg(not(target_os = "linux"))]
+        return (self.tool_controls && route.host_wide()).then_some(if self.access_key {
+            "This access key can't change host-wide settings"
+        } else {
+            "This host's web password can't change host-wide settings"
+        });
+        #[cfg(target_os = "linux")]
+        {
+            use operators::Set;
+            let missing = route.permission().is_some_and(|set| !self.allows(set));
+            let incomplete = route.also_needs().iter().any(|set| !self.allows(*set));
+            if self.tool_controls {
+                // The legacy API gave a password or legacy key neither server logs nor admin lists, so neither do these routes.
+                let beyond_legacy = matches!(route, Route::Logs(_) | Route::AdminsGet(_) | Route::AppSettings);
+                return (beyond_legacy || missing || incomplete)
+                    .then_some("Legacy credentials are limited to read and operate permissions");
+            }
+            let narrower = route.narrower_backup_permission().is_some_and(|set| self.allows(set))
+                || matches!(route, Route::Job(_))
+                    && [Set::BackupRestore, Set::BackupWipe, Set::BackupPrune]
+                        .iter()
+                        .any(|set| self.allows(*set));
+            (missing && !narrower || incomplete).then_some("The access key lacks the required permission")
+        }
+    }
+
+    fn refuses(&self, method: &str, path: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        if socket_only(path).is_some() && self.kind != "socket" {
+            return true;
+        }
+        Route::parse(method, path).is_some_and(|route| self.refusal(&route).is_some())
     }
 
     fn allows_check_permission(&self, permission: crate::checks::Permission) -> bool {
@@ -835,51 +1207,13 @@ impl<'a> HostApi<'a> {
             _ => None,
         };
         let tool_controls = matches!(auth, Authentication::Legacy(_));
+        #[cfg(not(target_os = "linux"))]
+        let access_key = matches!(&auth, Authentication::Legacy(header) if crate::web::is_access_key(&engine.config(), header));
         let (id, kind) = match auth {
             Authentication::Legacy(auth) => {
-                // Windows has no operator keys: its web password keeps what it had, but never the host-wide routes
-                // (app-wide settings, host folders, ServerAPI, imports, new servers) the Linux host keeps from it too.
-                #[cfg(not(target_os = "linux"))]
-                if matches!(
-                    route,
-                    Route::AppSettings
-                        | Route::AppSettingsEdit
-                        | Route::Folders
-                        | Route::ProfileFolder(_)
-                        | Route::ProfileCopy(_)
-                        | Route::PreviewMove(_)
-                        | Route::ExecuteMove(_)
-                        | Route::ModImport(_)
-                        | Route::PreviewModDeleteCache(_)
-                        | Route::ExecuteModDeleteCache(_)
-                        | Route::ServerApiInstall(_)
-                        | Route::PreviewServerApiRemove(_)
-                        | Route::ExecuteServerApiRemove(_)
-                        | Route::PreviewProfileImport
-                        | Route::ExecuteProfileImport
-                        | Route::PreviewImportFiles(_)
-                        | Route::ExecuteImportFiles(_)
-                ) || matches!(route, Route::Parity(ref op) if op.host_wide())
-                {
-                    self.record_denied(address);
-                    return (
-                        "403 Forbidden",
-                        json!({"error": "permission_required", "message": "This host's web password can't change host-wide settings", "fields": []}),
-                    );
-                }
                 #[cfg(target_os = "linux")]
                 {
-                    let legacy_sets = vec![operators::Set::Read, operators::Set::Operate];
-                    // The legacy API gave a password or legacy key neither server logs nor admin lists, so neither do these routes.
-                    let beyond_legacy = matches!(route, Route::Logs(_) | Route::AdminsGet(_) | Route::AppSettings);
-                    if beyond_legacy || route.permission().is_some_and(|set| !legacy_sets.contains(&set)) {
-                        self.record_denied(address);
-                        return (
-                            "403 Forbidden",
-                            json!({"error": "permission_required", "message": "Legacy credentials are limited to read and operate permissions", "fields": []}),
-                        );
-                    }
-                    sets = Some(legacy_sets);
+                    sets = Some(vec![operators::Set::Read, operators::Set::Operate]);
                 }
                 (self.caller_id(auth), "authorization")
             }
@@ -898,17 +1232,6 @@ impl<'a> HostApi<'a> {
             }
             #[cfg(target_os = "linux")]
             Authentication::Operator(key) => {
-                if route.permission().is_some_and(|set| !key.allows(set))
-                    && !route.narrower_backup_permission().is_some_and(|set| key.allows(set))
-                    && !matches!(route, Route::Job(_) if [operators::Set::BackupRestore, operators::Set::BackupWipe, operators::Set::BackupPrune]
-                        .iter().any(|set| key.allows(*set)))
-                {
-                    self.record_denied(address);
-                    return (
-                        "403 Forbidden",
-                        json!({"error": "permission_required", "message": "The operator key lacks the required permission", "fields": []}),
-                    );
-                }
                 sets = Some(key.sets().to_vec());
                 (key.id.clone(), "operator_key")
             }
@@ -918,11 +1241,20 @@ impl<'a> HostApi<'a> {
             kind,
             address,
             tool_controls,
+            #[cfg(not(target_os = "linux"))]
+            access_key,
             #[cfg(target_os = "linux")]
             sets,
             #[cfg(target_os = "linux")]
             operator,
         };
+        if let Some(message) = caller.refusal(&route) {
+            self.record_denied(address);
+            return (
+                "403 Forbidden",
+                json!({"error": "permission_required", "message": message, "fields": []}),
+            );
+        }
         let result = if method == "POST" && !query.is_empty() {
             Err(error(ErrorCode::UnknownField, "Send mutation fields in the JSON body"))
         } else {
@@ -968,11 +1300,14 @@ impl<'a> HostApi<'a> {
         }) {
             return Err(why.clone());
         }
+        if let Some((id, need)) = route.tool_access() {
+            caller.require_access(engine, &crate::web::decoded(id), need)?;
+        }
         match route {
             #[cfg(target_os = "linux")]
             Route::Identity => {
-                let pin = crate::tls::spki_sha256().map_err(|why| error(ErrorCode::StateUnavailable, why.to_string()))?;
-                Ok((OK, json!({"spkiSha256": pin})))
+                let identity = crate::tls::identity().map_err(|why| error(ErrorCode::StateUnavailable, why.to_string()))?;
+                Ok((OK, json!({"spkiSha256": identity.connection_fingerprint})))
             }
             #[cfg(target_os = "linux")]
             Route::ListOperators => self.list_operators(),
@@ -982,7 +1317,7 @@ impl<'a> HostApi<'a> {
             Route::RevokeOperator(id) => self.revoke_operator(engine, id, path, body, caller),
             #[cfg(target_os = "linux")]
             Route::RotateOperator(id) => self.rotate_operator(engine, id, path, body, caller),
-            Route::Capabilities => Ok((OK, self.capabilities()?)),
+            Route::Capabilities => Ok((OK, self.capabilities(caller)?)),
             Route::Profiles => {
                 let profiles = self.profile_views(engine);
                 let local = chrono::Local.timestamp_millis_opt(self.clock.now_ms()).single();
@@ -1131,6 +1466,7 @@ impl<'a> HostApi<'a> {
                     let register_auth = auth.as_ref().map(|(guard, _)| guard.clone());
                     self.start_stop(event, policy, precreated_job, request_recorded, auth, || {
                         stops::Run::reserve(engine, index, &id, minutes, reason, after, register_auth.as_ref())
+                            .ok_or_else(|| engine.stop_refusal(index, after))
                     })
                     .map_err(ApiFailure::from)
                 };
@@ -1212,6 +1548,9 @@ impl<'a> HostApi<'a> {
             Route::ExecuteWipe(id) => self.execute_wipe(engine, id, path, body, caller),
             Route::PreviewPrune(id) => self.preview_prune(engine, id, body, caller),
             Route::ExecutePrune(id) => self.execute_prune(engine, id, path, body, caller, unavailable.as_ref()),
+            Route::CancelBackup(id) => self.cancel_backup(engine, id, path, body, caller),
+            Route::PreviewKeepWorld(id) => self.preview_keep_world(engine, id, body, caller),
+            Route::ExecuteKeepWorld(id) => self.execute_keep_world(engine, id, path, body, caller),
             Route::Players(id) => self.list_players(engine, id, query, caller),
             Route::PlayerKick(id) => self.kick_player(engine, id, path, body, caller, unavailable.as_ref()),
             Route::PlayerBan(id) => self.ban_or_unban_player(engine, id, path, body, caller, true, unavailable.as_ref()),
@@ -1366,17 +1705,7 @@ impl<'a> HostApi<'a> {
         Ok((code, result))
     }
 
-    fn capabilities(&self) -> Result<Value> {
-        #[cfg(target_os = "linux")]
-        const PLATFORM_OPS: &[&str] = &[
-            "operatorKeys",
-            "operatorKeyCreate",
-            "operatorKeyRevoke",
-            "operatorKeyRotate",
-            "backupDownload",
-        ];
-        #[cfg(not(target_os = "linux"))]
-        const PLATFORM_OPS: &[&str] = &[];
+    fn capabilities(&self, caller: &Caller) -> Result<Value> {
         let timestamp = chrono::Local
             .timestamp_millis_opt(self.clock.now_ms())
             .single()
@@ -1391,95 +1720,7 @@ impl<'a> HostApi<'a> {
             os: if windows { HostOs::Windows } else { HostOs::Linux },
             zone_name: identity::zone()?,
             utc_offset_seconds: timestamp.offset().local_minus_utc(),
-            operations: [
-                "profiles",
-                "profileEdit",
-                "profileRename",
-                "events",
-                "jobs",
-                "cancelJob",
-                "questions",
-                "answerQuestion",
-                "start",
-                "stop",
-                "restart",
-                "restartCountdownMinutes",
-                "update",
-                "kill",
-                "bulkStopAll",
-                "bulkRestartAll",
-                "bulkUpdateAll",
-                "applyCheckFix",
-                "mods",
-                "modAdd",
-                "modRemove",
-                "modUpdate",
-                "modCopy",
-                "modCopyRevision",
-                "modImport",
-                "modClean",
-                "modReset",
-                "modDeleteCache",
-                "backups",
-                "backupCreate",
-                "backupPlayerSearch",
-                "backupTest",
-                "backupRestore",
-                "backupUndoRestore",
-                "wipe",
-                "backupPrune",
-                "players",
-                "playerKick",
-                "playerBan",
-                "playerUnban",
-                "playerMessage",
-                "playerWhitelist",
-                "playerWhitelistEdit",
-                "bans",
-                "bansEdit",
-                "admins",
-                "adminsEdit",
-                "rcon",
-                "logs",
-                "standardRead",
-                "standardSave",
-                "iniRead",
-                "iniEdit",
-                "iniLossless",
-                "iniGuardedQueue",
-                "iniHistory",
-                "profileFolder",
-                "profileCopy",
-                "settingsCopy",
-                "profileMove",
-                "profileRemove",
-                "transfers",
-                "folders",
-                "hostFacts",
-                "appSettings",
-                "appSettingsEdit",
-                "checks",
-                "cancelCountdown",
-                "playerHistory",
-                "survivorInvestigate",
-                "survivorRecovery",
-                "serverStats",
-                "statsEvents",
-                "holdEmptyMods",
-                "emptyStartOnce",
-                "startupReview",
-                "modReview",
-                "serverApi",
-                "serverApiInstall",
-                "serverApiRemove",
-                "profileImport",
-                "profileImportFiles",
-            ]
-            .into_iter()
-            .chain(parity::OPERATIONS.iter().copied())
-            .chain(PLATFORM_OPS.iter().copied())
-            .map(|op| (op.into(), 1))
-            .collect(),
+            operations: operations().map(|(op, _)| (op.into(), 1)).collect(),
             limits: CapabilityLimits {
                 request_body_bytes: REQUEST_BODY_BYTES,
                 connections: CONNECTIONS,
@@ -1504,7 +1745,18 @@ impl<'a> HostApi<'a> {
                 unattended: cfg!(all(target_os = "linux", feature = "headless")),
             },
         };
-        Ok(json!(document))
+        let refused: Vec<&str> = operations()
+            .filter(|(_, request)| request.is_some_and(|(method, path)| caller.refuses(method, &format!("/api/host/1/{path}"))))
+            .map(|(op, _)| op)
+            .collect();
+        let mut document = json!(document);
+        // Beside the operations, which stay what this host can do. An older client ignores it.
+        document["refused"] = json!({
+            "operations": refused,
+            "profileFields": profile_edit::refused_fields(caller),
+            "byToolAccess": caller.tool_controls,
+        });
+        Ok(document)
     }
 
     /// The list: each server's view, with `countdownSeconds` while a stop or restart counts down, so a client
@@ -1935,25 +2187,25 @@ impl<'a> HostApi<'a> {
         precreated_job: Option<String>,
         request_recorded: bool,
         auth: Option<(crate::engine::RestartAuth, Arc<Mutex<Option<String>>>)>,
-        reserve: impl FnOnce() -> Option<stops::Run>,
+        reserve: impl FnOnce() -> std::result::Result<stops::Run, String>,
     ) -> Result<Value> {
         let mut state = lock(&self.state);
         let (id, unrecorded) = self.start_job(&mut state, event, policy, precreated_job, request_recorded, true)?;
         let clock = self.clock.as_ref();
-        let Some(stop) = reserve() else {
-            if let Some(id) = &event.job_id {
-                let failed = state.transition(id, JobState::Failed, clock);
-                if let Err(why) = failed {
-                    if !safety_state_failure(policy, &event.operation, &why) {
-                        return Err(why);
+        let stop = match reserve() {
+            Ok(stop) => stop,
+            Err(why) => {
+                if let Some(id) = &event.job_id {
+                    let failed = state.transition(id, JobState::Failed, clock);
+                    if let Err(why) = failed {
+                        if !safety_state_failure(policy, &event.operation, &why) {
+                            return Err(why);
+                        }
                     }
                 }
+                state.audit_result(clock, event, AuditOutcome::Failed);
+                return Err(error(ErrorCode::OperationRefused, why));
             }
-            state.audit_result(clock, event, AuditOutcome::Failed);
-            return Err(error(
-                ErrorCode::OperationRefused,
-                "The host could not reserve this server for shutdown or restart",
-            ));
         };
         let tracked = match auth {
             Some((auth, denied)) => stops::TrackedStop::new(stop, event.clone()).with_auth(auth, denied),

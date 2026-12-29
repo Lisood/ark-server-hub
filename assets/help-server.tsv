@@ -3,7 +3,7 @@ IgnoreLimitMaxStructuresInRangeTypeFlag	Lift the local cap on decorative pieces 
 EnableExtraStructurePreventionVolumes	Protect additional resource areas from construction, including mountain regions on The Island.	-	https://ark.wiki.gg/wiki/Server_configuration
 bIgnoreStructuresPreventionVolumes	Allow construction in some normally restricted zones, such as areas around obelisks. Map rules still matter.	-	https://ark.wiki.gg/wiki/Server_configuration
 AllowCaveBuildingPvE	Allow players to build in caves on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
-AllowCaveBuildingPvP	Allow cave construction in PvP. The server reference lists True as the default.	-	https://ark.wiki.gg/wiki/Server_configuration
+AllowCaveBuildingPvP	Allow players to build in caves on PvP servers.	-	https://ark.wiki.gg/wiki/Server_configuration
 ForceAllStructureLocking	Lock structures by default when players place them.	-	https://ark.wiki.gg/wiki/Server_configuration
 AlwaysAllowStructurePickup	Let players pick up eligible structures after the normal pickup window closes.	-	https://ark.wiki.gg/wiki/Server_configuration
 StructurePickupHoldDuration	Set how long to hold the pickup action.	Seconds. Use 0 for instant pickup.	https://ark.wiki.gg/wiki/Server_configuration
@@ -21,7 +21,7 @@ OnlyDecayUnsnappedCoreStructures	Restrict decay to isolated core pieces such as 
 FastDecayUnsnappedCoreStructures	Use FastDecayInterval for isolated core pieces, such as foundations that do not snap to another piece.	-	https://ark.wiki.gg/wiki/Server_configuration
 FastDecayInterval	Set the lifetime of isolated core pieces when fast decay is enabled.	Seconds. 43,200 seconds equals 12 hours.	https://ark.wiki.gg/wiki/Server_configuration
 AutoDestroyStructures	Automatically remove expired structures. The server reference documents the launch flag -AutoDestroyStructures. Verify support for this INI key.	-	https://ark.wiki.gg/wiki/Server_configuration
-AutoDestroyOldStructuresMultiplier	Scale the abandonment period before automatic demolition. The server reference lists 0 as the default.	1× uses the standard claim period.	https://ark.wiki.gg/wiki/Server_configuration
+AutoDestroyOldStructuresMultiplier	Scale the abandonment period before automatic demolition.	0 turns this off. 1× uses the standard claim period.	https://ark.wiki.gg/wiki/Server_configuration
 OnlyAutoDestroyCoreStructures	Target only core pieces for automatic demolition. Anything they support may still collapse.	-	https://ark.wiki.gg/wiki/Server_configuration
 MaxNumberOfPlayersInTribe	Cap the number of players who can belong to a single tribe.	Player count. Use 0 for no cap.	https://ark.wiki.gg/wiki/Server_configuration
 PreventTribeAlliances	Stop tribes from forming alliances.	-	https://ark.wiki.gg/wiki/Server_configuration
@@ -30,8 +30,9 @@ MaxAlliancesPerTribe	Cap the number of alliances a single tribe can join.	Allian
 bDisableFriendlyFire	Prevent friendly damage to tribemates, tribe creatures and structures.	-	https://ark.wiki.gg/wiki/Server_configuration
 bPvEDisableFriendlyFire	Prevent friendly damage within a tribe on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
 bChatShowSteamName	Legacy option for showing Steam names in chat. Its effect on Ascended crossplay is unverified.	-	-
-AllowHideDamageSourceFromLogs	Allow damage sources to be hidden in tribe logs. False keeps sources visible. The server reference lists True as the default.	-	https://ark.wiki.gg/wiki/Server_configuration
+AllowHideDamageSourceFromLogs	Allow damage sources to be hidden in tribe logs. False keeps sources visible.	-	https://ark.wiki.gg/wiki/Server_configuration
 TribeLogDestroyedEnemyStructures	Show structure destruction by enemies in the defending tribe’s log.	-	https://ark.wiki.gg/wiki/Server_configuration
+KickIdlePlayersPeriod	Kick players who haven’t moved or used anything for this long. It does nothing until Kick idle players is on under Gameplay in Launch options.	Seconds. 3600 seconds equals 1 hour.	https://ark.wiki.gg/wiki/Server_configuration
 AdminListURL	Read the administrator list from a remote file. Only use a source you control.	Enter a URL or leave blank to use local administration.	https://ark.wiki.gg/wiki/Server_configuration
 UpdateAllowedCheatersInterval	Set how often the server checks the remote administrator list for changes.	Seconds. 600 seconds equals 10 minutes.	https://ark.wiki.gg/wiki/Server_configuration
 noTributeDownloads	Block incoming CrossARK downloads of survivors, creatures and items together.	-	https://ark.wiki.gg/wiki/Server_configuration
@@ -42,11 +43,19 @@ CrossARKAllowForeignDinoDownloads	Allow transfers of non-native creatures to Abe
 PreventUploadSurvivors	Stop players from uploading their survivors for transfer out of this server.	-	https://ark.wiki.gg/wiki/Server_configuration
 PreventUploadItems	Block item uploads from this server to transfer storage.	-	https://ark.wiki.gg/wiki/Server_configuration
 PreventUploadDinos	Block creature uploads from this server to transfer storage.	-	https://ark.wiki.gg/wiki/Server_configuration
-ElementalIslandShutdownDurationMultiplier	Scale how long the elemental island stays shut down.	1× keeps the normal duration.	https://hypernatrema.com/ark/devkit/patches/101-4
-ElementalIslandShutdownFrequencyMultiplier	Scale how often the elemental island shuts down.	1× keeps the normal schedule.	https://hypernatrema.com/ark/devkit/patches/101-4
+ElementalIslandShutdownDurationMultiplier	Scale how long each elemental island shutdown lasts.	1× keeps the normal length and 2× doubles it. 0 keeps the island charged and dangerous all the time.	https://hypernatrema.com/ark/devkit/patches/101-4
+ElementalIslandShutdownFrequencyMultiplier	Control how often the elemental island shuts down.	0 keeps the island shut down and safe all the time. Left to the game, it shuts down every 3 in-game days since ARK 104.5. It was every 5 before.	https://hypernatrema.com/ark/devkit/patches/101-4
 MaxActiveDTGoldIslands	Limit how many Golden Isles can be active at once.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
 MaxActiveDTDragonNestOutposts	Limit active dragon nest outposts. Trench nests have a separate limit.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
 MaxActiveDTTrenchDragonNestOutposts	Limit active dragon nest outposts in the trench.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
 MaxActiveDTAttackOutposts	Limit the number of attack outposts active at once.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
 MaxActiveDTDefendOutposts	Limit the number of defend outposts active at once.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
 LimitSkyPlatformGeneratorsPerTribe	Limit how many sky platform generators one tribe can place.	The gameplay cap and the effect of zero are unverified.	https://hypernatrema.com/ark/devkit/patches/101-4
+PreventOfflinePvP	Protect a tribe’s survivors, creatures and structures from damage once all its members are offline. Creatures can still starve.	-	https://ark.wiki.gg/wiki/Server_configuration
+PreventOfflinePvPInterval	Set how long after the last member logs off the offline raid protection starts. Needs Protect offline tribes on.	Seconds. 900 is 15 minutes.	https://ark.wiki.gg/wiki/Server_configuration
+LimitGeneratorsNum	Limit how many generators can stand within the range below.	Generators. Official servers use 3.	https://ark.wiki.gg/wiki/Server_configuration
+LimitGeneratorsRange	Set the size of the area the generator limit counts in.	Unreal units, where 100 is one metre. Official servers use 15,000.	https://ark.wiki.gg/wiki/Server_configuration
+bDisableWirelessCrafting	Stop crafting from pulling resources out of nearby Tek Dedicated Storage.	-	https://ark.wiki.gg/wiki/Server_configuration
+WirelessCraftingRangeOverride	Set how far away Tek Dedicated Storage can be and still supply crafting.	Unreal units, where 100 is one metre. ARK uses 3,000.	https://ark.wiki.gg/wiki/Server_configuration
+MaxTributeDinos	Set how many creatures transfer storage can hold.	Creatures. ARK ignores values below 20. Some players report lost uploads above 273, which nobody has confirmed.	https://ark.wiki.gg/wiki/Server_configuration
+MaxTributeItems	Set how many items and resource stacks transfer storage can hold.	Slots. ARK ignores values below 50. Some players report lost uploads above 154, which nobody has confirmed.	https://ark.wiki.gg/wiki/Server_configuration

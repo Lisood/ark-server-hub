@@ -7,6 +7,7 @@
 //! last, and opens the app again. Anything that fails puts the backed-up set back. Whatever point it is stopped at,
 //! the next start of the app finds a whole old or a whole new set (`settle`).
 
+use crate::paths::while_held;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -578,7 +579,7 @@ fn put_back(install: &Path, old: &Path) -> Result<(), String> {
     }
     for (name, backup, target, unchanged) in plan {
         let back = if unchanged {
-            fs::remove_file(&backup)
+            while_held(|| fs::remove_file(&backup))
         } else {
             replace_for_rollback(install, name, &backup, &target)
         };
@@ -604,14 +605,14 @@ fn replace_for_rollback(install: &Path, name: &str, backup: &Path, target: &Path
                 ordinary_file(&aside).map_err(io::Error::other)?;
                 let _ = fs::remove_file(&aside);
             }
-            fs::rename(target, &aside)?;
-            if let Err(put_error) = fs::rename(backup, target) {
+            while_held(|| fs::rename(target, &aside))?;
+            if let Err(put_error) = while_held(|| fs::rename(backup, target)) {
                 let _ = fs::rename(&aside, target);
                 return Err(put_error);
             }
             Ok(())
         }
-        Err(error) => Err(error),
+        Err(_) => while_held(|| fs::rename(backup, target)),
     }
 }
 

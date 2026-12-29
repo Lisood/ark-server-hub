@@ -243,7 +243,7 @@ fn slack_like(url: &str) -> bool {
 
 /// Backslash-escapes what Discord reads as Markdown, so a player's text or name shows as typed and can't make a link.
 /// Inside a bare link `_` and `#` are part of it, and a backslash there would open another address.
-fn escape_markdown(text: &str) -> String {
+pub(crate) fn escape_markdown(text: &str) -> String {
     let mut in_link = false;
     text.char_indices().fold(String::with_capacity(text.len()), |mut out, (at, c)| {
         in_link = (in_link && !c.is_whitespace())
@@ -796,6 +796,12 @@ fn unresolved(server: &str, name: &str) {
             name.trim()
         ),
     );
+}
+
+/// Where `alert` would post, for sending one post to servers that share a link.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn link<'a>(server: &'a Server, hooks: &'a [NamedHook], kind: Alert) -> Option<&'a str> {
+    destination(server, hooks, &rule(server, kind)?.hook)
 }
 
 /// Fires one alert if the server has it switched on. `text` replaces the rule's own message.

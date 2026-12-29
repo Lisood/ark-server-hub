@@ -56,9 +56,7 @@ impl Group {
             .iter()
             .find(|s| s.endpoint == id && !id.is_empty())
             .ok_or_else(profiles::no_server)?;
-        if caller.tool_controls && !crate::ipc::visible(server) {
-            return Err(profiles::no_server());
-        }
+        caller.access(server, Access::Visible)?;
         let (cluster, base) = crate::launch::cluster_place(server);
         if cluster.trim().is_empty() {
             return Err(error(ErrorCode::OperationRefused, "Choose a clustered server to share a standard."));
@@ -73,10 +71,14 @@ impl Group {
             if !name.eq_ignore_ascii_case(&cluster) || crate::paths::Real::of(&folder).map_err(|_| stale())? != root {
                 continue;
             }
-            if caller.tool_controls && !crate::ipc::visible(&s) {
-                return Err(profiles::no_server());
+            if caller.access(&s, Access::Visible).is_err() {
+                return Err(error(
+                    ErrorCode::ServerNotFound,
+                    "Another server in this cluster is hidden from tools, so shared settings are not available here. On the server PC, change that in App settings, CLI and MCP.",
+                )
+                .with_fields(["profileId"]));
             }
-            writable &= !caller.tool_controls || crate::ipc::controls(&s);
+            writable &= caller.access(&s, Access::Control).is_ok();
             let identity = crate::paths::FileId::directory(std::path::Path::new(&s.folder)).map_err(|_| stale())?;
             identities.insert(s.endpoint.clone(), json!([s.map, format!("{identity:?}")]));
             if s.endpoint.is_empty() || members.insert(s.endpoint.clone(), s).is_some() {

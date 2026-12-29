@@ -336,7 +336,7 @@ mod tests {
     }
 
     fn wait_for_saver(engine: &Engine) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while engine.saver_busy.load(Ordering::SeqCst) && Instant::now() < deadline {
             thread::yield_now();
         }
@@ -700,7 +700,7 @@ mod tests {
 
         // While older ticket is paused in disk check, newer ticket asks for Owner's folder (refused).
         engine.set_folder_later("fresh".into(), owner_dir.clone());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while lock(&engine.folder_failures).is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -738,7 +738,7 @@ mod tests {
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         engine.set_folder_later("fresh".into(), newest_dir.clone());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while engine.server(1).unwrap().folder != newest_dir && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }

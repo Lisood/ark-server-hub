@@ -247,6 +247,8 @@ pub(crate) struct Waits {
     /// How long between retries of an unresponsive console.
     pub(crate) console_retry: Duration,
     pub(crate) update_turn_poll: Duration,
+    /// The least time the first installation of Update all gets to be ready for players.
+    pub(crate) first_ready: Duration,
     /// How long a start waits for another task to let go of the server's folders.
     pub(crate) start_claim_wait: Duration,
     /// How long work after a stop waits for other tasks to let go of the server.
@@ -257,6 +259,8 @@ pub(crate) struct Waits {
     pub(crate) busy_wait: Duration,
     pub(crate) start_retry_wait: Duration,
     pub(crate) world_retry_wait: Duration,
+    /// How long players are counted down before a plugin change stops their servers.
+    pub(crate) plugin_countdown: Duration,
     /// The test override for log polling, which usually depends on the renderer.
     pub(crate) log_follow: Option<Duration>,
 }
@@ -269,12 +273,14 @@ const REAL: Waits = Waits {
     console_wait: Duration::from_secs(60),
     console_retry: Duration::from_millis(3000),
     update_turn_poll: Duration::from_millis(1000),
+    first_ready: Duration::from_secs(30 * 60),
     start_claim_wait: Duration::from_secs(30),
     hold_wait: Duration::from_secs(120),
     stopped_wait: Duration::from_secs(120),
     busy_wait: Duration::from_millis(120_000),
     start_retry_wait: Duration::from_millis(20_000),
     world_retry_wait: Duration::from_millis(5000),
+    plugin_countdown: Duration::from_secs(300),
     log_follow: None,
 };
 
@@ -286,12 +292,14 @@ const TEST: Waits = Waits {
     console_wait: Duration::from_secs(2),
     console_retry: Duration::from_millis(100),
     update_turn_poll: Duration::from_millis(100),
+    first_ready: Duration::from_secs(2),
     start_claim_wait: Duration::from_secs(3),
     hold_wait: Duration::from_secs(2),
     stopped_wait: Duration::from_secs(4),
     busy_wait: Duration::from_millis(400),
     start_retry_wait: Duration::from_millis(300),
     world_retry_wait: Duration::from_millis(10),
+    plugin_countdown: Duration::from_secs(1),
     log_follow: Some(Duration::from_millis(30)),
 };
 

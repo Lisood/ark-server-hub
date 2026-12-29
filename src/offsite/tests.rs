@@ -52,6 +52,102 @@ fn a_manual_request_promotes_pending_work_and_keeps_its_id() {
 }
 
 #[test]
+fn a_retry_time_from_a_clock_that_ran_ahead_does_not_hold_a_copy_back() {
+    let mut s = saved();
+    s.enqueue(Item::Disaster, true).unwrap();
+    s.jobs[0].retry_at = 10_000 + 3600;
+    assert!(worker::choose(&s, 3, 10_000).is_err(), "the longest wait there is");
+    s.jobs[0].retry_at = 10_000 + 3601;
+    assert!(worker::choose(&s, 3, 10_000).is_ok());
+}
+
+fn world_copy(endpoint: &str, name: &str) -> Item {
+    Item::World {
+        dir: "backups".into(),
+        map: "TheIsland_WP".into(),
+        endpoint: endpoint.into(),
+        path: Path::new("backups").join(name),
+    }
+}
+
+#[test]
+fn only_the_newest_timed_copy_of_a_world_waits_and_none_asked_for_is_dropped() {
+    let name = |day: u32| format!("TheIsland_WP_{day:02}.11.2026_12.00.00.zip");
+    let manual = "TheIsland_WP_02.11.2026_12.00.00_Manual.zip";
+    let mut s = saved();
+    s.enqueue(world_copy("a", &name(1)), true).unwrap();
+    s.enqueue(world_copy("a", manual), true).unwrap();
+    s.enqueue(world_copy("a", &name(3)), false).unwrap();
+    s.enqueue(world_copy("b", &name(3)), true).unwrap();
+    s.enqueue(world_copy("a", &name(4)), true).unwrap();
+    s.enqueue(world_copy("a", &name(5)), true).unwrap();
+    let active = s.jobs[0].id.clone();
+    let old = s.jobs[4].id.clone();
+    (s.jobs[4].attempts, s.jobs[4].retry_at) = (2, 500);
+    assert!(s.replace_waiting(&world_copy("a", &name(6)), Some(&active), None));
+    let labels = |s: &Saved| s.jobs.iter().map(|job| job.item.label()).collect::<Vec<_>>();
+    assert_eq!(labels(&s), [name(1), manual.into(), name(3), name(3), name(6)]);
+    // A new copy, under its own name, that is as close to being given up as the one it stands in for.
+    assert!(s.jobs[4].id != old && (s.jobs[4].attempts, s.jobs[4].retry_at) == (2, 500) && s.jobs[4].auto);
+
+    // The world shrank on the 7th: the copy from before that is the one worth having.
+    let shrank = crate::backup::stamp_of(Path::new(&name(7)));
+    assert!(!s.replace_waiting(&world_copy("a", &name(7)), Some(&active), shrank));
+    s.enqueue_auto(world_copy("a", &name(7)));
+    assert!(s.replace_waiting(&world_copy("a", &name(8)), Some(&active), shrank));
+    assert_eq!(labels(&s)[4..], [name(6), name(8)]);
+    // One from before it may be dated later, as the clock ran ahead then.
+    s.enqueue(world_copy("a", &name(20)), true).unwrap();
+    assert!(s.replace_waiting(&world_copy("a", &name(9)), Some(&active), shrank));
+    assert_eq!(labels(&s)[4..], [name(6), name(9), name(20)]);
+    s.jobs.pop();
+    // Another map, or something else than a world, has its own place.
+    let other = Item::World {
+        dir: "backups".into(),
+        map: "Ragnarok_WP".into(),
+        endpoint: "a".into(),
+        path: "backups/Ragnarok_WP_09.11.2026_12.00.00.zip".into(),
+    };
+    assert!(!s.replace_waiting(&other, Some(&active), None));
+    assert!(!s.replace_waiting(&Item::Hub("config.json".into()), Some(&active), None));
+}
+
+#[test]
+fn copies_given_up_are_reported_once_a_day_until_one_arrives() {
+    const DAY: i64 = 24 * 60 * 60;
+    let mut s = saved();
+    assert!(s.trouble().is_none() && !s.alert_due(DAY));
+    s.settings.auto_worlds = true;
+    s.latest_upload = Some("2026-11-02 14:02  worlds/id/first.zip".into());
+    s.gave_up(
+        &world_copy("a", "first.zip"),
+        "S3 denied access. Check the keys, bucket permissions, region and computer clock.",
+    );
+    s.gave_up(&world_copy("a", "second.zip"), "S3 request failed: a connection was refused.");
+    let trouble = s.trouble().unwrap();
+    assert_eq!(
+        (trouble.reason.as_str(), trouble.servers.len()),
+        ("The destination can't be reached", 1)
+    );
+    assert!(trouble.headline().contains("since Mon 02 Nov 14:02"), "{}", trouble.headline());
+    assert!(!trouble.headline().contains(&s.settings.remote));
+    assert!(s.alert_due(10 * DAY));
+    assert!(!s.alert_due(10 * DAY + 60) && !s.alert_due(11 * DAY - 1));
+    // Kept with the queue, so opening the app again is no news. An older version leaves it out.
+    let mut again: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    assert!(!again.alert_due(11 * DAY - 1) && again.alert_due(11 * DAY));
+    assert!(again.alert_due(5 * DAY), "the clock ran ahead when it was last reported");
+
+    s.enqueue(world_copy("b", "third.zip"), true).unwrap();
+    let job = s.jobs[0].clone();
+    s.confirm(&job, "worlds/id/third.zip");
+    assert!(s.trouble().is_none() && !s.alert_due(20 * DAY));
+    // Failing again the same day is not said again.
+    s.gave_up(&world_copy("b", "fourth.zip"), "S3 denied access.");
+    assert!(s.trouble().is_some() && !s.alert_due(11 * DAY - 1) && s.alert_due(11 * DAY));
+}
+
+#[test]
 fn a_full_queue_sheds_only_waiting_automatic_jobs_whose_source_was_removed() {
     let root = TestDir::new("offsite-stale");
     fs::create_dir(&root).unwrap();
@@ -518,4 +614,46 @@ fn provider_disconnect_truncation_and_cancelled_recovery_leave_no_partial_files(
     let Ok(browse::Outcome::Listed(mut fresh)) = list() else { panic!() };
     assert!(matches!(fetch_entry(&fresh.items.pop().unwrap()), Ok(browse::Outcome::Saved(_))));
     assert_eq!(fs::read(&saved_to).unwrap(), original);
+}
+
+#[test]
+fn a_copy_that_failed_for_the_last_time_is_reported() {
+    let root = TestDir::new("offsite-gave-up");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("TheIsland_WP_25.11.2026_13.04.00.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    zip.set_comment("ArkServerHub backup v1 owner=a").unwrap();
+    zip.start_file("TheIsland_WP.ark", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"world").unwrap();
+    drop(zip.finish().unwrap());
+    let service = Service::default();
+    {
+        let mut s = service.0.lock();
+        s.saved = saved();
+        s.saved.settings.region.clear();
+        s.saved.settings.auto_worlds = true;
+        s.saved.settings.end_hour = s.saved.settings.start_hour; // At any hour.
+        s.saved.settings.remote = root.join("not there").to_string_lossy().into_owned();
+        let item = Item::World {
+            dir: root.to_path_buf(),
+            map: "TheIsland_WP".into(),
+            endpoint: "a".into(),
+            path,
+        };
+        s.saved.enqueue(item, true).unwrap();
+        s.saved.jobs[0].attempts = 4;
+    }
+    assert!(service.trouble().is_none());
+    let shared = service.0.clone();
+    let worker = std::thread::spawn(move || run(shared));
+    let until = Instant::now() + Duration::from_secs(20);
+    while service.trouble().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let trouble = service.trouble().expect("nobody would hear of it otherwise");
+    assert_eq!(trouble.servers, ["a"]);
+    service.0.lock().closing = true;
+    service.0.wake.notify_all();
+    worker.join().unwrap();
 }

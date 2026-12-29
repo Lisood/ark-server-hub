@@ -1366,6 +1366,33 @@ pub struct SharedProfile {
     pub tuning: String,
 }
 
+/// A server's world as its owner last chose it: when, and its size then, 0 once wiped.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub struct WorldMark {
+    /// Seconds since 1970.
+    pub at: i64,
+    pub size: u64,
+}
+
+/// The size of a world as its server started, 0 when it was missing, kept while it may be a loss: the game fills an empty
+/// map again before the first backup shows anything.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub struct SeenWorld {
+    /// Seconds since 1970.
+    pub at: i64,
+    pub size: u64,
+    /// The size before it, or 0 while it hasn't been compared with the backups.
+    pub was: u64,
+    /// The name of the newest backup from before it. Its place among them mustn't depend on the PC's clock.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub after: String,
+    /// This app had cleared the wild dinos within a day before, which makes a save smaller for a while.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dinos: bool,
+}
+
 /// The run that passed one-time switches, kept on disk so they are switched off exactly once, whenever
 /// this app is closed or crashes.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
@@ -1377,6 +1404,31 @@ pub struct OneShotRun {
     pub flags: Vec<String>,
     /// Already switched off, so one that's on was ticked since.
     pub cleared: bool,
+}
+
+/// Why a stopped server is down, kept on disk so it can be told after this app closed or crashed.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub struct DownMark {
+    /// When it ended or its stop began, in milliseconds since 1970.
+    pub at: i64,
+    /// This app stopped it and was going to start it again. Otherwise it went down by itself.
+    pub planned: bool,
+    /// The plan was an update.
+    pub update: bool,
+    /// Discord was told of the plan that never finished.
+    pub told: bool,
+    /// It closed before it was up.
+    pub early: bool,
+    /// How many seconds it had run.
+    pub ran: u64,
+    /// ArkAPI had no files for the installed build.
+    pub no_api_build: bool,
+    /// Its log ended with the game saying the world save is damaged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_damaged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<crate::checks::RunLog>,
 }
 
 /// Someone who has played on the server.
@@ -1771,7 +1823,7 @@ impl Server {
             .is_some()
     }
 
-    fn game_dir(&self) -> PathBuf {
+    pub(crate) fn game_dir(&self) -> PathBuf {
         PathBuf::from(&self.folder).join("ShooterGame")
     }
 
@@ -2775,9 +2827,24 @@ pub struct Config {
     /// time, so it isn't made again when the app reopens before then. Empty but for those minutes.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub restarts_handled: BTreeMap<String, i64>,
+    /// Per server id and map, the world as the owner last chose it, so a smaller one isn't taken for a loss.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub world_marks: BTreeMap<String, WorldMark>,
+    /// Per server id and map, the worlds that may have been lost, seen as the server started, oldest first.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub lost_worlds: BTreeMap<String, Vec<SeenWorld>>,
+    /// Per server id, when this app last cleared the wild dinos, in seconds since 1970, for a day.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dinos_cleared: BTreeMap<String, i64>,
+    /// When this app first looked for worlds that shrank, in seconds since 1970. Wipes made before left no mark.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worlds_watched_since: Option<i64>,
     /// Per server id, the last start that passed one-time switches.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub one_shot_runs: BTreeMap<String, OneShotRun>,
+    /// Per server id, why it is down. Gone once it runs again.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub down_marks: BTreeMap<String, DownMark>,
     pub auto_start_pause_minutes: u32,
     pub countdown_broadcast: bool,
     pub countdown_chat: bool,
@@ -2873,6 +2940,10 @@ pub struct Config {
     pub mod_page_size: u32,
     /// Shows browser results as one line each instead of cards.
     pub mod_compact: bool,
+    /// The year of the usual event dates these settings were last given, so dates the owner sets afterwards are
+    /// theirs to keep. Zero in settings saved before it was recorded.
+    #[serde(default)]
+    pub event_dates_year: i32,
     /// Set when the settings couldn't be loaded, to tell the user once.
     #[serde(skip)]
     pub load_problem: Option<String>,
@@ -2925,7 +2996,12 @@ impl Default for Config {
             update_retries: 5,
             restart_countdown: 15,
             restarts_handled: BTreeMap::new(),
+            world_marks: BTreeMap::new(),
+            lost_worlds: BTreeMap::new(),
+            dinos_cleared: BTreeMap::new(),
+            worlds_watched_since: None,
             one_shot_runs: BTreeMap::new(),
+            down_marks: BTreeMap::new(),
             auto_start_pause_minutes: 20,
             window_size: None,
             window_maximized: false,
@@ -2993,6 +3069,7 @@ impl Default for Config {
             mod_searches: Vec::new(),
             mod_page_size: MOD_PAGE_SIZES[0],
             mod_compact: false,
+            event_dates_year: events::DATES_YEAR,
             load_problem: None,
             skipped_wipes: Vec::new(),
             countdowns_were_silent: false,
@@ -3372,7 +3449,7 @@ impl SaveOutcome {
         match self {
             Self::Persisted => Ok(()),
             Self::Disabled => Err(io::Error::other(
-                "saving settings is switched off until the settings file is recovered",
+                "Saving settings is switched off until the settings file is recovered",
             )),
         }
     }
@@ -3455,6 +3532,15 @@ fn read_settings_text(file: &Path, limit: Option<u64>) -> io::Result<String> {
 }
 
 impl Config {
+    /// Keeps why the server `endpoint` is down, and lets go of what was kept for removed ones.
+    pub(crate) fn mark_down(&mut self, endpoint: &str, mark: DownMark) {
+        let servers = &self.servers;
+        self.down_marks.retain(|id, _| servers.iter().any(|server| server.endpoint == *id));
+        if !endpoint.is_empty() {
+            self.down_marks.insert(endpoint.to_owned(), mark);
+        }
+    }
+
     pub(crate) fn startup_parallelism(&self) -> u32 {
         if self.one_start_at_a_time && self.start_memory_gib > 0 {
             self.max_parallel_starts.clamp(1, MAX_PARALLEL_STARTS)
@@ -3469,7 +3555,7 @@ impl Config {
         }
         let total = count.saturating_mul(minutes as usize);
         Some(format!(
-            "Each group gets its own countdown. At one server per group, warnings alone can take {total} minutes across {count} servers."
+            "The countdowns don't all run at once, so warning the players of all {count} servers can take up to {total} minutes."
         ))
     }
 
@@ -3677,7 +3763,12 @@ impl Config {
                 };
             }
         };
-        let mut config = Self::opened(&target, now);
+        Self::loaded(&target, now, moved)
+    }
+
+    /// The rest of [`Self::load`], once the install folders are known to be where the settings say.
+    fn loaded(target: &Path, now: chrono::NaiveDateTime, moved: Option<String>) -> Self {
+        let mut config = Self::opened(target, now);
         config.load_problem = config.load_problem.or(moved);
         // Lost secrets are reported through `fail`, which logs it, once there is an engine.
         if let Some(problem) = config.load_problem.as_ref().filter(|_| !config.lost_secrets) {
@@ -3689,15 +3780,16 @@ impl Config {
         }
         identities_changed |= config.take_queued_passwords();
         identities_changed |= config.countdowns_were_silent;
+        identities_changed |= config.refresh_event_dates();
         if identities_changed {
-            if let Err(error) = config.save() {
+            if let Err(error) = config.save_at(target, MAX_SETTINGS) {
                 crate::engine::write_app_log(
                     "app",
                     &format!("The settings couldn't be saved after assigning server and live profile identities: {error}"),
                 );
             }
         }
-        if let Err(error) = keep_copy(&target, now, false) {
+        if let Err(error) = keep_copy(target, now, false) {
             crate::engine::write_app_log("app", &format!("The settings history couldn't keep a copy: {error}"));
         }
         config
@@ -3710,6 +3802,18 @@ impl Config {
         self.countdown_chat |= silent;
         self.countdowns_were_silent |= silent;
         silent
+    }
+
+    /// Moves events that were never edited to the current year's dates, once. Returns whether there is anything to save.
+    fn refresh_event_dates(&mut self) -> bool {
+        if self.event_dates_year >= events::DATES_YEAR {
+            return false;
+        }
+        self.event_dates_year = events::DATES_YEAR;
+        for server in &mut self.servers {
+            events::refresh_dates(&mut server.events);
+        }
+        true
     }
 
     /// The settings as they are when the app opens, with a copy chosen from the history swapped in first, and
@@ -3796,6 +3900,7 @@ impl Config {
         for server in &mut config.servers {
             server.fix_live_settings();
         }
+        config.refresh_event_dates();
         config.load_problem = None;
         config.recovery = None;
         config.no_save = true;
@@ -3853,7 +3958,9 @@ impl Config {
             }
         }
         let access_changed = copy.keep_access(&current.unwrap_or_else(Self::closed_access));
-        if !skipped.is_empty() || access_changed {
+        // They tell of servers as they were then, and are no reason to refuse a copy that can't be written again.
+        let old_marks = !std::mem::take(&mut copy.down_marks).is_empty() && !unreadable;
+        if !skipped.is_empty() || access_changed || old_marks {
             // Written again without the secrets it can't read, it would lose them.
             if unreadable {
                 let (note, kept) = keep_unreadable(&staged, target);
@@ -4824,13 +4931,25 @@ impl Config {
         {
             server.udp_port = Some(free_udp_in(&used, &[server.port, server.rcon_port]));
         }
+        let of_a_server = |port: (bool, u16)| {
+            self.servers.iter().any(|s| {
+                let line = crate::launch::effective(s);
+                crate::checks::same_address(&address, &line.multihome) && crate::checks::effective_ports(&line).contains(&port)
+            })
+        };
         before
             .into_iter()
             .zip([Some(server.port), Some(server.rcon_port), server.udp_port])
             .filter_map(|((what, was), now)| {
-                was.zip(now)
-                    .filter(|(was, now)| was != now)
-                    .map(|(was, now)| format!("{}: {what} port {was} \u{2192} {now}", server.name))
+                let (was, now) = was.zip(now).filter(|(was, now)| was != now)?;
+                let who = if of_a_server((what == "console", was)) {
+                    "Another server"
+                } else if what == "data" {
+                    "Its game port"
+                } else {
+                    "This app's web or live settings page"
+                };
+                Some(format!("{who} already uses {what} port {was}, so {} gets {now}.", server.name))
             })
             .collect()
     }
@@ -6186,6 +6305,19 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_copy_does_not_bring_back_why_servers_were_down() {
+        let (dir, target) = settings_in("staged-marks");
+        fs::write(&target, "{}").unwrap();
+        let old = "{\"dynamic_port\":2222,\"down_marks\":{\"a\":{\"at\":1000,\"planned\":true}}}";
+        fs::write(dir.join(STAGED_FILE), old).unwrap();
+        assert_eq!(Config::parse(&dir.join(STAGED_FILE)).unwrap().down_marks.len(), 1);
+        assert!(Config::take_staged(&target, at(0)).unwrap().starts_with(EARLIER_BACK));
+        let back = Config::parse(&target).unwrap();
+        assert_eq!((back.dynamic_port, back.down_marks.len()), (2222, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_chosen_copy_replaces_the_settings_and_keeps_them() {
         let (dir, target) = settings_in("staged");
         fs::write(&target, "{\"dynamic_port\":1111}").unwrap();
@@ -6491,6 +6623,57 @@ mod tests {
                 (config.countdown_chat, config.countdown_broadcast, config.countdowns_were_silent),
                 (chat || silent, broadcast, silent)
             );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn event_dates_are_refreshed_once_and_later_choices_stay() {
+        let (dir, target) = settings_in("event-dates");
+        let mut saved = serde_json::to_value(Config {
+            servers: vec![Server::default()],
+            ..Config::default()
+        })
+        .unwrap();
+        saved.as_object_mut().unwrap().remove("event_dates_year");
+        saved["servers"][0]["events"][1]["start"] = serde_json::json!([4, 16]);
+        saved["servers"][0]["events"][1]["end"] = serde_json::json!([4, 30]);
+        fs::write(&target, saved.to_string()).unwrap();
+        let mut config = Config::parse(&target).unwrap();
+        assert!(config.refresh_event_dates());
+        assert_eq!(
+            (config.servers[0].events[1].start, config.servers[0].events[1].end),
+            ((4, 1), (4, 15))
+        );
+
+        // The owner picks the old dates on purpose. The next load leaves them.
+        config.servers[0].events[1].start = (4, 16);
+        config.servers[0].events[1].end = (4, 30);
+        fs::write(&target, serde_json::to_string(&config).unwrap()).unwrap();
+        let mut config = Config::parse(&target).unwrap();
+        assert!(!config.refresh_event_dates());
+        assert_eq!(config.servers[0].events[1].start, (4, 16));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opening_last_years_settings_moves_untouched_events_and_keeps_that() {
+        let (dir, target) = settings_in("event-dates-opened");
+        let mut saved = serde_json::to_value(Config {
+            servers: vec![Server::default()],
+            ..Config::default()
+        })
+        .unwrap();
+        saved.as_object_mut().unwrap().remove("event_dates_year");
+        saved["servers"][0]["events"][1]["start"] = serde_json::json!([4, 16]);
+        saved["servers"][0]["events"][1]["end"] = serde_json::json!([4, 30]);
+        fs::write(&target, saved.to_string()).unwrap();
+        let now = chrono::Local::now().naive_local();
+        let config = Config::loaded(&target, now, None);
+        for config in [config, Config::parse(&target).unwrap()] {
+            assert_eq!(config.event_dates_year, events::DATES_YEAR);
+            let event = &config.servers[0].events[1];
+            assert_eq!((event.start, event.end), ((4, 1), (4, 15)));
         }
         let _ = fs::remove_dir_all(dir);
     }
@@ -6890,12 +7073,31 @@ mod tests {
         assert_eq!(
             config.settle_ports(&mut server),
             [
-                "Island: game port 7777 \u{2192} 7778",
-                "Island: console port 27020 \u{2192} 27021",
-                "Island: data port 27015 \u{2192} 27016"
+                "Another server already uses game port 7777, so Island gets 7778.",
+                "Another server already uses console port 27020, so Island gets 27021.",
+                "Another server already uses data port 27015, so Island gets 27016."
             ]
         );
         assert!(config.settle_ports(&mut server).is_empty(), "nothing moves twice");
+        // What is in the way isn't always a server.
+        let mut alone = Server {
+            name: "Bay".into(),
+            port: 7790,
+            rcon_port: 27030,
+            udp_port: Some(7790),
+            ..Server::default()
+        };
+        let config = Config {
+            dynamic_port: 27030,
+            ..Config::default()
+        };
+        assert_eq!(
+            config.settle_ports(&mut alone),
+            [
+                "This app's web or live settings page already uses console port 27030, so Bay gets 27020.",
+                "Its game port already uses data port 7790, so Bay gets 27015."
+            ]
+        );
     }
 
     #[test]

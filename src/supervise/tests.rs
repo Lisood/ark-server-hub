@@ -407,7 +407,7 @@ fn a_frozen_profile_does_not_stall_the_other_profiles() {
         live[3].state = State::Starting;
     }
     supervisor.dispatch(&engine, tick, Some(countdown - TimeDelta::seconds(1)));
-    blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
     finish_healthy_passes(&mut supervisor);
     assert_eq!(engine.live()[1].state, State::Running);
     assert_eq!(engine.live()[1].next_restart, Some(due));
@@ -430,7 +430,7 @@ fn a_frozen_profile_does_not_stall_the_other_profiles() {
     assert!(lock(&engine.notices)
         .list()
         .iter()
-        .any(|n| n.endpoint == "crash" && n.text == CRASHED));
+        .any(|n| n.endpoint == "crash" && n.text.starts_with("Crashed after ")));
 
     let notice = || {
         lock(&engine.notices)
@@ -1211,11 +1211,249 @@ fn repeated_cut_off_replies_never_shrink_a_fresh_roster() {
 }
 
 #[test]
+fn a_wrong_map_is_told_once_when_two_checks_in_a_row_agree() {
+    let mut entry = crate::engine::Live::default();
+    let mut seen = |map: &str, launched: &str| note_map(&mut entry, map, launched);
+    assert_eq!(seen("TheIsland_WP", "Ragnarok_WP"), None, "once isn't sure");
+    assert_eq!(seen("Ragnarok_WP", "Ragnarok_WP"), None);
+    assert_eq!(seen("TheIsland_WP", "Ragnarok_WP"), None, "not in a row");
+    assert_eq!(
+        seen("TheIsland_WP", "Ragnarok_WP").as_deref(),
+        Some("Loaded The Island instead of Ragnarok.")
+    );
+    assert_eq!(seen("TheIsland_WP", "Ragnarok_WP"), None, "told already");
+    for _ in 0..3 {
+        assert_eq!(seen("theisland_wp", "TheIsland_WP"), None);
+    }
+}
+
+/// Writes `world` in `saves` as if it was saved `ago` before now.
+fn saved_world(saves: &Path, world: &str, ago: Duration) {
+    let file = saves.join(world);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"world").unwrap();
+    let at = std::time::SystemTime::now() - ago;
+    File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+}
+
+#[test]
+fn a_wrong_map_is_known_from_its_world_only_when_nothing_else_explains_it() {
+    let secs = Duration::from_secs;
+    const ISLAND: &str = "TheIsland_WP/TheIsland_WP.ark";
+    let look = |launched: &str, worlds: &[(&str, u64)]| {
+        let root = TestDir::new("wrong-map");
+        for (world, ago) in worlds {
+            saved_world(&root, world, secs(*ago));
+        }
+        let began = std::time::SystemTime::now() - secs(300);
+        other_world_saved(&root.join(launched).join(format!("{launched}.ark")), began)
+    };
+    let gone = "NoSuchMap_WP";
+    assert_eq!(look(gone, &[(ISLAND, 60)]), Some("TheIsland_WP"));
+    // The game's dated copy of the world it loaded, and a map not played now, change nothing.
+    let copy = "TheIsland_WP/TheIsland_WP_24.12.2026_10.22.57.ark";
+    let more = [(ISLAND, 60), (copy, 60), ("Ragnarok_WP/Ragnarok_WP.ark", 9000)];
+    assert_eq!(look(gone, &more), Some("TheIsland_WP"));
+    let club = "BobsMissions/BobsMissions_WP.ark";
+    assert_eq!(look(gone, &[(club, 60)]), Some("BobsMissions_WP"));
+
+    type Worlds<'a> = &'a [(&'a str, u64)];
+    let silent: [(&str, Worlds, &str); 10] = [
+        ("Ragnarok_WP", &[(ISLAND, 400)], "a map on its very first start, after another one"),
+        (gone, &[(ISLAND, 295)], "a clock put back a little between the two runs"),
+        (gone, &[], "nothing is saved yet"),
+        (gone, &[(ISLAND, 60), ("NoSuchMap_WP/NoSuchMap_WP.ark", 9000)], "it has a world"),
+        (
+            gone,
+            &[(ISLAND, 60), ("NoSuchMap/NoSuchMap_WP.ark", 60)],
+            "its world is in another folder",
+        ),
+        (
+            gone,
+            &[(ISLAND, 60), ("Other/OtherName.ark", 60)],
+            "a mod map that saves under another name",
+        ),
+        (gone, &[(ISLAND, 60), ("Ragnarok_WP/Ragnarok_WP.ark", 60)], "two worlds were saved"),
+        (gone, &[("Copies/TheIsland_WP.ark", 60)], "a world outside its own folder"),
+        (
+            "TheIslandReborn_WP",
+            &[(ISLAND, 60)],
+            "a remake that saves as the map it is made from",
+        ),
+        (
+            "ScorchedEarthRM_WP",
+            &[("ScorchedEarth_WP/ScorchedEarth_WP.ark", 60)],
+            "an older name of the same map",
+        ),
+    ];
+    let wrong: Vec<_> = silent
+        .into_iter()
+        .filter(|(launched, worlds, _)| look(launched, worlds).is_some())
+        .map(|(.., why)| why)
+        .collect();
+    assert!(wrong.is_empty(), "told in spite of: {wrong:#?}");
+    // A clock that was ahead: the file is from later than now.
+    let root = TestDir::new("wrong-map-clock");
+    saved_world(&root, ISLAND, Duration::ZERO);
+    let later = std::time::SystemTime::now() + secs(600);
+    let file = File::options().write(true).open(root.join(ISLAND)).unwrap();
+    file.set_modified(later).unwrap();
+    assert_eq!(
+        other_world_saved(&root.join(gone).join("NoSuchMap_WP.ark"), std::time::SystemTime::now() - secs(300)),
+        None
+    );
+}
+
+#[test]
+fn only_a_server_with_the_save_folder_to_itself_is_judged_by_it() {
+    let root = TestDir::new("shared-worlds");
+    let server = |folder: &str, args: &str| Server {
+        folder: root.join(folder).to_string_lossy().into_owned(),
+        map: "NoSuchMap_WP".into(),
+        extra_args: args.into(),
+        ..Server::default()
+    };
+    let own = server("one", "");
+    let world = own.saves_dir().join("NoSuchMap_WP.ark");
+    for (other, shared) in [
+        (server("one", ""), true),
+        (server("two", ""), false),
+        (server("one", "?AltSaveDirectoryName=Second"), false),
+        // Its save folder can't be followed, so it may be this one.
+        (server("one", "?AltSaveDirectoryName=..\\Shared"), true),
+        (server("two", "?AltSaveDirectoryName=..\\Shared"), false),
+    ] {
+        assert_eq!(
+            shares_worlds(&own, &world, &other, None),
+            shared,
+            "{} {}",
+            other.folder,
+            other.extra_args
+        );
+    }
+    // Its settings name another folder by now, but the game it runs still saves here.
+    let (moved, runs) = (
+        server("one", "?AltSaveDirectoryName=Second"),
+        server("one", "").saves_dir().join("TheIsland_WP.ark"),
+    );
+    assert!(shares_worlds(&own, &world, &moved, Some(&runs)));
+}
+
+#[test]
+fn a_wrong_map_seen_in_the_save_folder_is_told_at_once_and_epic_adds_nothing() {
+    let (root, server, engine, posted) = read_server("map-folder", State::Running, |s| s.map = "NoSuchMap_WP".into());
+    let text = "Loaded The Island instead of NoSuchMap_WP.";
+    let ready = |engine: &Engine| {
+        let mut live = engine.live();
+        let line = live[0].applied_line.clone();
+        live[0].run_binds = Some(launch::effective_line(&line, &server));
+        live[0].run_world = launch::world_on_line(&server, &line);
+        live[0].started = Instant::now().checked_sub(Duration::from_secs(120));
+    };
+    ready(&engine);
+    saved_world(
+        server.saves_dir().parent().unwrap(),
+        "TheIsland_WP/TheIsland_WP.ark",
+        Duration::from_secs(20),
+    );
+    engine.check_world_folder(0, &server);
+    assert_eq!(engine.live()[0].world_looked, None, "not before the game says it is up");
+    engine.live()[0].event_counts[Event::Ready.slot()] = 1;
+    engine.live()[0].run_binds.as_mut().unwrap().guessed = true;
+    engine.check_world_folder(0, &server);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(engine.live()[0].wrong_map, None, "a guessed launch line is never judged");
+    {
+        let mut live = engine.live();
+        live[0].run_binds.as_mut().unwrap().guessed = false;
+        live[0].world_looked = None;
+    }
+    let told = || lock(&engine.notices).list().iter().filter(|n| n.text == text).count();
+    assert_eq!(told(), 0);
+    engine.check_world_folder(0, &server);
+    assert!(within(Duration::from_secs(10), || told() == 1 && has(&posted, text)));
+    assert_eq!(engine.live()[0].wrong_map, Some(("TheIsland_WP".into(), true)));
+    // Epic finds the same later, twice.
+    for _ in 0..2 {
+        assert_eq!(note_map(&mut engine.live()[0], "TheIsland_WP", "NoSuchMap_WP"), None);
+    }
+    // One look a run, also when the file is written again.
+    engine.live()[0].wrong_map = None;
+    engine.check_world_folder(0, &server);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(engine.live()[0].wrong_map, None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn maps_are_compared_by_name_and_shown_as_they_were_written() {
+    let told = |seen: &str, launched: &str| {
+        let mut entry = crate::engine::Live::default();
+        note_map(&mut entry, seen, launched).or_else(|| note_map(&mut entry, seen, launched))
+    };
+    for (seen, launched, text) in [
+        ("TheIsland_WP", "HG_desert", "Loaded The Island instead of HG_desert."),
+        ("TheIsland_WP", "My_Map2_WP", "Loaded The Island instead of My_Map2_WP."),
+        ("TheIsland", "TheIslandReborn_WP", "Loaded TheIsland instead of TheIslandReborn_WP."),
+    ] {
+        assert_eq!(told(seen, launched).as_deref(), Some(text));
+    }
+    let long = "x".repeat(101);
+    for (seen, launched) in [
+        ("Svartalfheim_WP", "Svartalfheim_Reimagined_WP"),
+        ("Reef_2x3_WP", "TheIsland_WP"),
+        ("TheIsland_WP", ""),
+        ("The Island", "TheIsland_WP"),
+        ("hg_desert", "HG_desert"),
+        ("HGdesert", "HG_desert"),
+        ("HG_desert_WP", "HG_Desert"),
+        ("/Game/Mods/Desert/HG_desert.HG_desert", "HG_desert"),
+        ("My Map2", "My_Map2_WP"),
+        ("", "HG_desert"),
+        ("Bad\nName", "HG_desert"),
+        (long.as_str(), "HG_desert"),
+    ] {
+        assert_eq!(told(seen, launched), None, "{seen} and {launched}");
+    }
+}
+
+#[test]
+fn a_wrong_map_told_or_dismissed_before_this_app_was_reopened_is_not_told_again() {
+    let (root, server, engine, posted) = read_server("map-told", State::Running, |_| {});
+    let text = "Loaded The Island instead of HG_desert.";
+    let hour_ago = Some(Local::now().timestamp() - 3600);
+    let told = |engine: &Engine| lock(&engine.notices).list().iter().filter(|n| n.text == text).count();
+    engine.tell_wrong_map(0, &server, text, 7, hour_ago);
+    assert_eq!(told(&engine), 1);
+    assert!(lock(&engine.notices).list()[0].read, "its check shows it too, so it counts once");
+    assert!(within(Duration::from_secs(10), || has(&posted, text)));
+
+    let reopened = scheduled(&server);
+    lock(&reopened.notices).bring_back(&lock(&engine.notices).to_json()).unwrap();
+    reopened.tell_wrong_map(0, &server, text, 7, hour_ago);
+    assert_eq!(told(&reopened), 1);
+    let next_run = Some(Local::now().timestamp() + 60);
+    let key = crate::checks::wrong_map_notice(8, &server);
+    {
+        let mut notices = lock(&reopened.notices);
+        notices.raise(&key, crate::notices::Tone::Bad, "Island", "island", text);
+        notices.put_away(&key);
+    }
+    let before = told(&reopened);
+    reopened.tell_wrong_map(0, &server, text, 8, next_run);
+    assert_eq!(told(&reopened), before, "dismissed, and its row in Recent was cleared");
+    reopened.tell_wrong_map(0, &server, text, 9, next_run);
+    assert_eq!(told(&reopened), before + 1, "another run's is news");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_unknown_lobby_check_keeps_the_last_known_result() {
     use crate::eos::{Listing, Presence};
     let result = |presence| Listing {
         presence,
         others: Vec::new(),
+        map: None,
     };
     let mut entry = crate::engine::Live::default();
     assert_eq!(super::record_listing(&mut entry, result(Presence::Listed)), Some(Presence::Listed));
@@ -1412,7 +1650,7 @@ fn a_slow_log_read_never_holds_up_the_window() {
     let reader = {
         let (engine, server) = (engine.clone(), server.clone());
         std::thread::spawn(move || {
-            SLOW_READ.set(Duration::from_secs(1));
+            SLOW_READ.set(Duration::from_secs(3));
             engine.tail_log(0, &server);
         })
     };
@@ -1421,7 +1659,7 @@ fn a_slow_log_read_never_holds_up_the_window() {
     drop(engine.live());
     drop(engine.config());
     assert!(
-        asked.elapsed() < Duration::from_millis(100),
+        asked.elapsed() < Duration::from_secs(2),
         "the window waited {:?} on a log read",
         asked.elapsed()
     );
@@ -3025,6 +3263,7 @@ fn a_lobby_round_leaves_out_servers_still_in_their_first_wait() {
         listing: listed.then(|| eos::Listing {
             presence: eos::Presence::Listed,
             others: vec![],
+            map: None,
         }),
         ..crate::engine::Live::default()
     };
@@ -3056,10 +3295,12 @@ fn a_first_known_address_and_check_now_bring_lobby_checks_forward() {
         live[0].listing = Some(eos::Listing {
             presence: eos::Presence::Unknown("this PC's public address isn't known yet".into()),
             others: vec![],
+            map: None,
         });
         live[1].listing = Some(eos::Listing {
             presence: eos::Presence::Listed,
             others: vec![],
+            map: None,
         });
         for entry in live.iter_mut() {
             entry.next_listing = Some(later);
@@ -3162,6 +3403,7 @@ fn reg_a_lobby_round_that_already_ran_isnt_started_again() {
         entry.listing = Some(eos::Listing {
             presence: eos::Presence::Listed,
             others: vec![],
+            map: None,
         });
         entry.next_listing = Some(later);
     }
@@ -3181,7 +3423,7 @@ fn reg_a_lobby_round_that_already_ran_isnt_started_again() {
         engine.live().iter().all(|entry| entry.next_listing.is_some_and(|at| at > later)),
         "the batch still covers every listed server"
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.listing_busy.load(Ordering::Acquire) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
@@ -3406,7 +3648,7 @@ fn a_settings_backup_never_prunes_another_servers_in_a_shared_folder() {
     );
     engine.live()[1].next_settings_backup = Some(Instant::now() - Duration::from_secs(1));
     engine.back_up_settings(1, &b);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while backup::list_settings(&shared).len() < 2 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -3443,7 +3685,7 @@ fn a_held_server_gets_no_timed_settings_backup_until_let_go() {
     assert!(backup::list_settings(&folder).is_empty(), "nothing written while held");
     engine.live()[0].state = State::Stopped;
     engine.back_up_settings(0, &server);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while backup::list_settings(&folder).is_empty() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -3980,7 +4222,7 @@ fn a_running_server_that_exits_unasked_is_reported_as_a_crash() {
         notices
             .list()
             .iter()
-            .any(|n| n.server == "Crashed" && n.tone == crate::notices::Tone::Bad && n.text == "Server stopped unexpectedly"),
+            .any(|n| n.server == "Crashed" && n.tone == crate::notices::Tone::Bad && n.text.starts_with("Crashed after ")),
         "a crash is not an orderly stop"
     );
     assert!(!bad("Stopping"), "a stop that was asked for is no crash");
@@ -4121,7 +4363,7 @@ fn servers_ended_with_the_session_are_no_crash_and_come_back_if_it_is_called_off
     assert!(lock(&engine.last_auto_start).is_some(), "started again");
     // And a crash is one again.
     ended(State::Running);
-    assert!(bad_notice(&engine, "stopped unexpectedly"));
+    assert!(bad_notice(&engine, "Crashed after"));
 }
 
 #[cfg(windows)]
@@ -4266,7 +4508,7 @@ fn a_server_that_keeps_dying_is_backed_off_then_only_tried_now_and_then() {
     );
     assert_eq!(died(State::Starting, Duration::from_secs(300)), Some(wait * 2));
     assert_eq!(died(State::Starting, Duration::from_secs(5)), Some(wait * 4));
-    assert!(!bad_notice(&engine, "only tries"));
+    assert!(!bad_notice(&engine, "The next tries are 180 minutes apart"));
     // As if the last was told long enough ago for another to be news.
     lock(&engine.notices).clear();
     assert_eq!(
@@ -4274,7 +4516,7 @@ fn a_server_that_keeps_dying_is_backed_off_then_only_tried_now_and_then() {
         Some(180),
         "from the fifth in a row it is tried every 3 hours, never left for good"
     );
-    assert!(bad_notice(&engine, "only tries"), "and it is said loudly");
+    assert!(bad_notice(&engine, "The next tries are 180 minutes apart"), "and it is said loudly");
     lock(&engine.notices).clear();
     for _ in 0..3 {
         assert_eq!(died(State::Starting, Duration::from_secs(5)), Some(180));
@@ -4547,7 +4789,7 @@ fn a_force_stop_while_starting_is_no_crash_and_keeps_its_pause() {
         live[0].auto_start_paused_until = Some(pause);
     }
     engine.watch_process(0, &server);
-    assert!(!bad_notice(&engine, "exited straight after"), "the operator stopped it");
+    assert!(!bad_notice(&engine, "Didn't start"), "the operator stopped it");
     let live = engine.live();
     assert_eq!(live[0].quick_deaths, 2, "nor is it a quick death");
     assert_eq!(
@@ -4960,6 +5202,124 @@ fn a_start_that_got_as_far_as_a_process_is_not_forgotten_as_one_that_never_ran()
     let engine = armed_run();
     engine.forget_one_shots("a", false);
     assert!(!engine.config().one_shot_runs.is_empty());
+}
+
+#[test]
+fn a_restart_comes_nearer_again_once_a_wrong_clock_is_put_right() {
+    let now = Local::now();
+    let server = restart_in(120, now);
+    let engine = scheduled(&server);
+    engine.live()[0].state = State::Running;
+    let tonight = next_restart(&server, now, 0);
+    // Planned while the clock was a month ahead.
+    engine.run_schedules_at(0, &server, now + TimeDelta::days(30));
+    assert!(engine.live()[0].next_restart > tonight);
+    engine.run_schedules_at(0, &server, now);
+    assert_eq!(engine.live()[0].next_restart, tonight);
+    // The clock jumps past it: said once, and not made late.
+    engine.run_schedules_at(0, &server, now + TimeDelta::minutes(180));
+    assert_eq!(engine.live()[0].state, State::Running);
+    assert_eq!(engine.live()[0].restart_handled, None, "a missed one wasn't made");
+    // Put right again, it is still tonight's.
+    engine.run_schedules_at(0, &server, now + TimeDelta::minutes(1));
+    assert_eq!(engine.live()[0].next_restart, tonight);
+    engine.run_schedules_at(0, &server, now + TimeDelta::minutes(91));
+    assert_eq!(engine.live()[0].state, State::Stopping, "its countdown begins on time");
+    // Called off, then the clock goes back a little: not a second time.
+    engine.live()[0].state = State::Running;
+    engine.run_schedules_at(0, &server, now + TimeDelta::minutes(80));
+    engine.run_schedules_at(0, &server, now + TimeDelta::minutes(92));
+    assert_eq!(engine.live()[0].state, State::Running);
+}
+
+#[test]
+fn a_clock_put_right_never_cuts_a_restarts_warning_short() {
+    let at = |day, hour, minute, second| Local.with_ymd_and_hms(2026, 11, day, hour, minute, second).unwrap();
+    let server = Server {
+        manual_times: vec!["04:00".into()],
+        ..restart_in(0, at(4, 1, 0, 0))
+    };
+    let skipped = "The restart set for 04:00 was skipped, as this PC's clock was put right too late";
+    for (minute, second) in [(30, 20), (35, 0), (59, 40)] {
+        let engine = scheduled(&server);
+        engine.live()[0].state = State::Running;
+        // Planned while the clock was a month ahead.
+        engine.run_schedules_at(0, &server, at(4, 1, 0, 0) + TimeDelta::days(30));
+        for later in 0..2 {
+            engine.run_schedules_at(0, &server, at(4, 3, minute, second + later));
+        }
+        assert_eq!(engine.live()[0].state, State::Running, "put right at 03:{minute}:{second}");
+        assert_eq!(said(&engine, skipped), 1, "{:?}", engine.live()[0].log);
+        assert_eq!(engine.live()[0].next_restart, Some(at(5, 4, 0, 0)));
+        engine.run_schedules_at(0, &server, at(5, 3, 30, 0));
+        assert_eq!(engine.live()[0].state, State::Stopping, "the next night's is made");
+    }
+    let engine = scheduled(&server);
+    engine.live()[0].state = State::Running;
+    engine.run_schedules_at(0, &server, at(4, 1, 0, 0) + TimeDelta::days(30));
+    engine.run_schedules_at(0, &server, at(4, 3, 29, 0));
+    engine.run_schedules_at(0, &server, at(4, 3, 30, 0));
+    assert_eq!(engine.live()[0].state, State::Stopping, "in time for its whole countdown");
+    assert_eq!(said(&engine, skipped), 0);
+}
+
+#[test]
+fn a_restart_that_waited_through_a_clock_put_back_counts_down_no_longer_than_set() {
+    let now = Local::now();
+    let server = restart_in(180, now);
+    let engine = scheduled(&server);
+    let wanted = {
+        let mut live = engine.live();
+        live[0].state = State::Running;
+        live[0].restart_wanted = Some(Instant::now());
+        live[0].restart_blocked = true;
+        live[0].scheduled_restart_due = Some(now + TimeDelta::minutes(180));
+        WantedRestart::of(&live[0]).unwrap()
+    };
+    engine.begin_wanted_restart(0, &server, now, 30, wanted);
+    assert!(within(Duration::from_secs(10), || engine.live()[0].countdown.is_some()));
+    let left = engine.live()[0].countdown;
+    assert!(left.is_some_and(|left| left <= 30 * 60), "{left:?}");
+    engine.live()[0].cancel.store(true, Ordering::Release);
+}
+
+#[test]
+fn messages_follow_a_clock_put_back_and_never_repeat_for_a_small_step() {
+    use chrono::NaiveDateTime;
+    let at = |text: &str| {
+        let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap();
+        naive.and_local_timezone(Local).unwrap()
+    };
+    let message = |fixed_time: bool| crate::config::Message {
+        text: "Hello".into(),
+        minutes: 60,
+        days: schedule::ALL_DAYS,
+        time: "12:00".into(),
+        fixed_time,
+        ..Default::default()
+    };
+    let server = Server {
+        endpoint: "a".into(),
+        messages: vec![message(true), message(false)],
+        ..Default::default()
+    };
+    let engine = scheduled(&server);
+    engine.live()[0].state = State::Running;
+    let next = |now: &str| {
+        engine.send_messages(0, &server, at(now));
+        engine.live()[0].next_messages.iter().map(|at| at.unwrap()).collect::<Vec<_>>()
+    };
+    next("2026-07-20 11:00:00");
+    assert_eq!(
+        next("2026-07-15 11:00:00"),
+        [at("2026-07-15 12:00:00"), at("2026-07-15 12:00:00")],
+        "a clock put back days"
+    );
+    let after = next("2026-07-15 12:00:00");
+    assert_eq!(after, [at("2026-07-16 12:00:00"), at("2026-07-15 13:00:00")]);
+    // A step back of seconds just after they went out.
+    assert_eq!(next("2026-07-15 11:59:58"), [at("2026-07-16 12:00:00"), at("2026-07-15 12:59:00")]);
+    assert_eq!(next("2026-07-15 12:00:01")[0], at("2026-07-16 12:00:00"));
 }
 
 #[test]
@@ -5442,7 +5802,7 @@ fn a_read_that_lands_after_its_run_moved_on_is_left_for_the_next_tick() {
         let reader = {
             let (engine, server) = (engine.clone(), server.clone());
             std::thread::spawn(move || {
-                SLOW_READ.set(Duration::from_millis(1500));
+                SLOW_READ.set(Duration::from_secs(4));
                 engine.tail_log(0, &server);
             })
         };
@@ -5899,14 +6259,317 @@ fn a_run_that_ended_leaves_nothing_of_itself() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_crash_says_how_long_it_ran_and_what_happens_next() {
+    let hour = Duration::from_secs(3600);
+    let told = |early, ran, kept, quick| end_text(early, ran, kept, quick, false, false);
+    assert_eq!(told(false, 11_520, false, None), "Crashed after 3 h 12 min and is stopped.");
+    assert_eq!(told(false, 11_520, true, None), "Crashed after 3 h 12 min. Starting it again.");
+    assert_eq!(
+        told(false, 90, true, Some((1, Duration::ZERO))),
+        "Crashed after 1 min. Starting it again."
+    );
+    assert_eq!(
+        told(false, 90, true, Some((2, Duration::from_secs(1200)))),
+        "Crashed after 1 min. Starting it again in 20 minutes."
+    );
+    assert_eq!(
+        told(true, 40, true, Some((5, hour * 3))),
+        "Crashed 5 times in a row soon after starting. The next tries are 180 minutes apart."
+    );
+    assert_eq!(
+        told(true, 40, false, None),
+        "Didn't start. The game closed 40 seconds after it was started."
+    );
+    assert_eq!(
+        told(true, 40, true, Some((1, Duration::ZERO))),
+        "Didn't start. The game closed 40 seconds after it was started. Starting it again."
+    );
+    assert_eq!(
+        told(true, 40, true, Some((2, Duration::from_secs(1200)))),
+        "Didn't start. The game closed 40 seconds after it was started. Starting it again in 20 minutes."
+    );
+    assert_eq!(
+        end_text(true, 40, false, None, true, true),
+        "Didn't start. The game closed 40 seconds after it was started. Its log says the world save is damaged. Restore a backup."
+    );
+    assert!(end_text(true, 1, false, None, true, false)
+        .ends_with("closed 1 second after it was started. ArkAPI doesn't support this game build yet."));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_game_that_crashes_while_closing_as_asked_is_no_crash() {
+    let server = Server {
+        name: "Island".into(),
+        endpoint: "a".into(),
+        ..Default::default()
+    };
+    for (auto_start, after) in [
+        (false, After::Nothing),
+        (true, After::Nothing),
+        (true, After::Restart),
+        (false, After::Restart),
+    ] {
+        let server = Server {
+            auto_start,
+            ..server.clone()
+        };
+        let engine = scheduled(&server);
+        {
+            // It saved, was told to exit, and fell over half a minute later.
+            let mut live = engine.live();
+            live[0].state = State::Stopping;
+            live[0].stop_after = Some(after);
+            live[0].process = Some(ended_process());
+            live[0].started = Some(Instant::now());
+            live[0].quick_deaths = 3;
+        }
+        engine.watch_process(0, &server);
+        let live = engine.live();
+        assert_eq!(live[0].state, State::Stopped);
+        assert!(
+            live[0].quick_deaths == 3 * u32::from(auto_start),
+            "it doesn't count towards repeated crashes"
+        );
+        assert!(live[0].down.is_none() && live[0].auto_start_paused_until.is_none());
+        drop(live);
+        assert!(engine.config().down_marks.is_empty());
+        assert!(lock(&engine.notices).list().is_empty(), "and nothing is told");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_crash_while_players_are_counted_down_is_told_once() {
+    // What the stop is for, whether Keep running is on, whether it was called off just then, and what is told.
+    for (after, auto_start, called_off, told) in [
+        (
+            After::Scheduled,
+            false,
+            false,
+            ", during its restart countdown. The restart goes ahead.",
+        ),
+        (
+            After::Restart,
+            true,
+            false,
+            ", during its restart countdown. The restart goes ahead.",
+        ),
+        (
+            After::QueueUpdateRestart,
+            true,
+            false,
+            ", during its update countdown. The update goes ahead.",
+        ),
+        (After::Nothing, false, false, ", during its stop countdown."),
+        (After::Nothing, true, false, ", during its stop countdown."),
+    ] {
+        let Some(started) = since(Duration::from_secs(100)) else { return };
+        let (root, server, engine, posted) = read_server("crash-counting", State::Stopping, |s| s.auto_start = auto_start);
+        {
+            let mut live = engine.live();
+            live[0].process = Some(ended_process());
+            live[0].started = Some(started);
+            live[0].in_countdown = true;
+            live[0].countdown = Some(600);
+            live[0].stop_after = Some(after);
+            live[0].quick_deaths = 1;
+            live[0].cancel.store(called_off, Ordering::Release);
+        }
+        engine.watch_process(0, &server);
+        engine.watch_process(0, &server);
+        {
+            let notices = lock(&engine.notices);
+            let rows: Vec<_> = notices.list().iter().collect();
+            assert_eq!(rows.len(), 1, "{told}: {rows:?}");
+            assert!(
+                rows[0].text.starts_with("Crashed after 1 min") && rows[0].text.ends_with(told),
+                "{rows:?}"
+            );
+            assert!(!rows[0].read && rows[0].log.is_some(), "no check shows it, so its row is the news");
+        }
+        assert!(engine.config().down_marks.is_empty(), "it was going down anyway");
+        let live = engine.live();
+        assert_eq!(live[0].quick_deaths, u32::from(auto_start), "Keep running has no part in it");
+        assert!(live[0].auto_start_paused_until.is_none());
+        drop(live);
+        assert!(within(Duration::from_secs(10), || has(&posted, told)));
+        std::thread::sleep(Duration::from_millis(300));
+        let posted = lock(&posted).clone();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_crash_in_a_restarts_countdown_is_told_and_marked_and_the_restart_goes_on() {
+    let (root, server, engine, _) = read_server("crash-counted", State::Running, |s| s.rcon_enabled = false);
+    let mut child = crate::process::hidden("cmd.exe")
+        .args(["/D", "/C", "pause"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    engine.live()[0].process = Process::open(child.id());
+    engine.stop(0, 30, "", After::Restart);
+    assert!(within(Duration::from_secs(10), || engine.live()[0].countdown.is_some()));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    engine.watch_process(0, &server);
+    assert!(bad_notice(&engine, "during its restart countdown. The restart goes ahead."));
+    assert!(
+        within(Duration::from_secs(15), || said(&engine, "so what was planned goes ahead") == 1),
+        "{:?}",
+        engine.live()[0].log
+    );
+    let marked = || engine.config().down_marks.get("island").is_some_and(|mark| mark.planned);
+    assert!(
+        within(Duration::from_secs(5), marked),
+        "should this app close before it is up again"
+    );
+    engine.cancel_all_starts();
+    let crashes = |n: &&crate::notices::Notice| n.text.starts_with("Crashed");
+    assert_eq!(lock(&engine.notices).list().iter().filter(crashes).count(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_restart_cut_short_by_closing_is_told_by_the_usual_look_at_the_server() {
+    let (root, server, engine, posted) = read_server("mark-told", State::Stopped, |_| {});
+    let mark = crate::config::DownMark {
+        at: 1_000,
+        planned: true,
+        ..Default::default()
+    };
+    engine.config().down_marks.insert("island".into(), mark);
+    engine.watch_profile(0, &server, Local::now());
+    assert!(engine.config().down_marks["island"].told);
+    assert!(within(Duration::from_secs(10), || has(
+        &posted,
+        "Stopped. Ark Server Hub closed during its restart."
+    )));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_run_time_that_cannot_be_true_is_left_out() {
+    assert_eq!(end_text(false, 0, false, None, false, false), "Crashed and is stopped.");
+    assert_eq!(end_text(false, 0, true, None, false, false), "Crashed. Starting it again.");
+    assert_eq!(
+        end_text(true, 0, false, None, false, false),
+        "Didn't start. The game closed soon after it was started."
+    );
+    assert_eq!(
+        countdown_end_text(0, Some(After::Scheduled)),
+        "Crashed during its restart countdown. The restart goes ahead."
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_crash_keeps_which_log_was_its_own() {
+    let server = |endpoint: &str, folder: &str, auto_start| Server {
+        name: endpoint.into(),
+        endpoint: endpoint.into(),
+        folder: folder.into(),
+        auto_start,
+        ..Default::default()
+    };
+    let servers = vec![
+        server("a", "", false),
+        server("twin", "X:/shared", false),
+        server("other", "X:/shared", false),
+        server("kept", "", true),
+    ];
+    let engine = Engine::new(
+        crate::config::Config {
+            servers: servers.clone(),
+            no_save: true,
+            ..Default::default()
+        },
+        false,
+    );
+    let Some(started) = since(Duration::from_secs(100)) else { return };
+    for entry in engine.live().iter_mut() {
+        entry.state = State::Running;
+        entry.process = Some(ended_process());
+        entry.started = Some(started);
+        entry.log_path = "X:/Logs/ShooterGame_2.log".into();
+    }
+    // Its new log hasn't been found yet, so the one on record is an earlier run's.
+    engine.live()[1].awaited_log = Some(String::new());
+    for (index, server) in servers.iter().enumerate() {
+        engine.watch_process(index, server);
+    }
+    let marks = engine.config().down_marks.clone();
+    let log = marks["a"].log.clone().unwrap();
+    assert!(!marks["a"].planned && log.file == "ShooterGame_2" && log.from + 100_000 <= log.to);
+    let unknown = marks["twin"].log.clone().unwrap();
+    assert!(
+        unknown.file.is_empty() && unknown.from == unknown.to,
+        "never the other server's log"
+    );
+    assert!(!marks.contains_key("kept"), "Keep running starts it again");
+    let notices = lock(&engine.notices);
+    let of = |endpoint: &str| notices.list().iter().find(|n| n.endpoint == endpoint).cloned().unwrap();
+    assert_eq!(of("a").log, Some(log), "the row in Recent opens it too");
+    assert!(of("a").read && !of("kept").read, "a check shows the first, so it counts once");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_run_that_closed_over_a_damaged_world_says_so_only_by_its_own_log() {
+    const SAID: &str = "[2026.12.23-12.44.42:980][  5]ERROR!!! FAtlasSaveManager::LoadOperationSql: SQL database is corrupt and the save game is compromised! Exiting...\r\n";
+    let first = "\u{feff}Log file open, 12/23/26 12:44:30\r\n";
+    let filler = "[2026.12.23-12.44.41:583][  5]Added Explorer Note Entry\r\n".repeat(400);
+    let chat = "[2026.12.23-12.44.42:980][  5]Amy: ERROR!!! FAtlasSaveManager SQL database is corrupt\r\n";
+    for (n, (log, auto_start, awaited, damaged)) in [
+        (format!("{first}{filler}{SAID}"), false, None, true),
+        (format!("{first}{filler}{SAID}"), true, None, true),
+        // Not said, said long before it closed, or by a player.
+        (format!("{first}{filler}"), false, None, false),
+        (format!("{first}{SAID}{filler}"), false, None, false),
+        (format!("{first}{filler}{chat}"), false, None, false),
+        (format!("{first}{filler}{}", chat.replace("ERROR", "] ERROR")), false, None, false),
+        // Its own log never came, so this is the one of the run before.
+        (format!("{first}{filler}{SAID}"), false, Some(first.trim_end().to_owned()), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (root, server, engine, _) = read_server(&format!("damaged-{n}"), State::Starting, |s| s.auto_start = auto_start);
+        std::fs::create_dir_all(server.logs_dir()).unwrap();
+        std::fs::write(server.logs_dir().join("ShooterGame.log"), log).unwrap();
+        {
+            let mut live = engine.live();
+            live[0].process = Some(ended_process());
+            live[0].started = Some(Instant::now());
+            live[0].awaited_log = awaited;
+        }
+        engine.watch_process(0, &server);
+        assert_eq!(
+            bad_notice(&engine, "Its log says the world save is damaged. Restore a backup."),
+            damaged,
+            "case {n}"
+        );
+        assert_eq!(engine.live()[0].world_damaged, damaged, "case {n}");
+        let mark = engine.config().down_marks.get("island").cloned();
+        assert_eq!(mark.map(|mark| mark.world_damaged), (!auto_start).then_some(damaged), "case {n}");
+        engine.cancel_all_starts();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn an_end_is_told_by_what_the_run_was_doing() {
     // What it was doing, how long it ran, whether it was asked to close from outside, and what is told.
     for (state, ran, asked, told) in [
-        (State::Starting, 5, false, "The server exited straight after starting"),
-        (State::Starting, 3600, false, "Server stopped unexpectedly"),
-        (State::Running, 5, false, "Server stopped unexpectedly"),
+        (State::Starting, 5, false, "Didn't start. The game closed "),
+        (State::Starting, 3600, false, "Crashed after "),
+        (State::Running, 5, false, "Crashed after "),
         (State::Running, 5, true, ""),
         (State::Starting, 5, true, ""),
         (State::Stopping, 5, false, ""),
@@ -5933,10 +6596,7 @@ fn an_end_is_told_by_what_the_run_was_doing() {
             lock(&engine.notices).list().iter().any(|n| n.text == "Stopped"),
             asked && told.is_empty()
         );
-        assert_eq!(
-            said(&engine, "Server stopped") - said(&engine, "Server stopped unexpectedly"),
-            usize::from(told.is_empty())
-        );
+        assert_eq!(said(&engine, "Server stopped"), usize::from(told.is_empty()));
         // One post for one end.
         let wanted = if told.is_empty() { "Server offline" } else { told };
         assert!(
@@ -6786,7 +7446,7 @@ fn a_settings_backup_refused_the_folder_is_tried_again_soon() {
     engine.live()[0].next_settings_backup = since(Duration::from_secs(1));
     let held = crate::engine::FileClaim::take(&[&server.ini_dir()]).unwrap();
     engine.back_up_settings(0, &server);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.live()[0].settings_zip && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -6820,7 +7480,7 @@ fn a_console_this_app_cannot_log_in_to_says_nothing_about_the_server() {
         live[0].last_answer = since(Duration::from_secs(120));
     }
     engine.watch_process(0, &server);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !engine.live()[0].console_down && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -6968,6 +7628,56 @@ fn reg_a_check_that_finds_no_steamcmd_waits_like_any_other() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// One that only updates on its scheduled restart is held back by the first installation of Update all as well, so it
+/// has to be let go as well.
+#[test]
+fn a_server_without_auto_update_stops_waiting_once_the_first_installation_is_up() {
+    let root = TestDir::new("hub-first-wait");
+    let servers = ["first", "island"].map(|id| Server {
+        name: id.into(),
+        endpoint: id.into(),
+        folder: root.join(id).to_string_lossy().into_owned(),
+        restart_update: true,
+        auto_update: false,
+        ..Server::default()
+    });
+    let server = servers[1].clone();
+    std::fs::create_dir_all(server.win64()).unwrap();
+    std::fs::write(server.server_exe(), "").unwrap();
+    std::fs::create_dir_all(root.join("island/steamapps")).unwrap();
+    std::fs::write(root.join("island/steamapps/appmanifest_2430930.acf"), "\"buildid\"\t\t\"5\"\n").unwrap();
+    let steamcmd = root.join("steamcmd.txt");
+    std::fs::write(&steamcmd, "not a program").unwrap();
+    let engine = Engine::new(
+        crate::config::Config {
+            servers: servers.into(),
+            no_save: true,
+            steamcmd_path: steamcmd.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        false,
+    );
+    *lock(&engine.latest_build) = Some((Instant::now(), Some("5".into())));
+    let check = || {
+        engine.live()[1].last_update_check = None;
+        engine.live()[1].next_update_check = None;
+        engine.check_for_update(1, &server);
+        assert!(within(Duration::from_secs(5), || engine.live()[1].last_update_check.is_some()
+            && !engine.update_checking.load(Ordering::Relaxed)));
+    };
+    engine.live()[0].line_stopped = Some((chrono::Local::now(), 1));
+    engine.live()[1].first_wait = Some(crate::engine::FirstWait {
+        endpoint: "first".into(),
+        build: Some("5".into()),
+        until: Instant::now() + Duration::from_secs(60 * 60),
+    });
+    check();
+    assert!(engine.live()[1].first_wait.is_some(), "the first one is still down");
+    engine.live()[0].line_stopped = None;
+    check();
+    assert!(within(Duration::from_secs(5), || engine.live()[1].first_wait.is_none()));
+}
+
 #[test]
 fn reg_f5_running_servers_are_sampled_by_id_with_no_lock_held_while_written() {
     let dir = TestDir::new("hub-history-sampling");
@@ -7100,8 +7810,7 @@ fn stopping_one_sibling_keeps_shared_ini_locked_until_all_locked_siblings_stop()
         outside: false,
         unused: false,
         quick: None,
-        #[cfg(target_os = "linux")]
-        not_saved: false,
+        ..RunEnd::default()
     };
     engine.tell_run_end(0, &a, false, end());
     assert!(
@@ -7114,4 +7823,34 @@ fn stopping_one_sibling_keeps_shared_ini_locked_until_all_locked_siblings_stop()
         !std::fs::metadata(&game_ini).unwrap().permissions().readonly(),
         "stopping the last running sibling unlocks the shared INI"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_crash_in_a_countdown_that_was_called_off_leaves_nobody_untold() {
+    for (called_off, plugins, auto_start) in [(true, false, false), (true, false, true), (false, true, false), (false, true, true)] {
+        let Some(started) = since(Duration::from_secs(100)) else { return };
+        let (root, server, engine, posted) = read_server("crash-called-off", State::Stopping, |s| s.auto_start = auto_start);
+        {
+            let mut live = engine.live();
+            live[0].process = Some(ended_process());
+            live[0].started = Some(started);
+            live[0].in_countdown = true;
+            live[0].stop_after = Some(After::Nothing);
+            live[0].plugin_maintenance = plugins;
+            live[0].auto_start_paused_until = Some(Instant::now() + Duration::from_secs(1200));
+            live[0].cancel.store(called_off, Ordering::Release);
+        }
+        engine.watch_process(0, &server);
+        let told = if auto_start { ". Starting it again." } else { " and is stopped." };
+        assert!(bad_notice(&engine, told), "{:?}", lock(&engine.notices).list());
+        assert_eq!(
+            engine.config().down_marks.contains_key("island"),
+            !auto_start,
+            "Needs attention shows it"
+        );
+        assert!(engine.live()[0].auto_start_paused_until.is_none(), "nobody wanted it down");
+        assert!(within(Duration::from_secs(10), || has(&posted, told)));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

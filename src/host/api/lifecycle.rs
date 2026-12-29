@@ -27,8 +27,8 @@ use super::{
         jobs::JobState,
         Clock,
     },
-    error, invalid_field, job_reply, lock, profiles, safety_state_failure, stops, ApiFailure, Caller, HostApi, Input, Result, MAX_MINUTES,
-    OK,
+    error, invalid_field, job_reply, lock, profiles, safety_state_failure, stops, Access, ApiFailure, Caller, HostApi, Input, Result,
+    MAX_MINUTES, OK,
 };
 
 #[cfg(target_os = "linux")]
@@ -553,7 +553,7 @@ impl HostApi<'_> {
                 if operator.verify(&dir, &required, now) {
                     Ok(())
                 } else {
-                    Err("Operator key expired, revoked, rotated, or lacks required permission".into())
+                    Err("The access key expired, was revoked or replaced, or lacks the required permission".into())
                 }
             },
             Some(on_denied),
@@ -592,7 +592,7 @@ impl HostApi<'_> {
         let id = crate::web::decoded(id);
         if approval.is_some()
             && (!caller.allows_check_permission(crate::checks::Permission::Configure)
-                || (caller.tool_controls && !crate::ipc::controls(&profiles::snapshot(engine, &id)?.0)))
+                || caller.access(&profiles::snapshot(engine, &id)?.0, Access::Control).is_err())
         {
             return Err(error(
                 ErrorCode::PermissionRequired,
@@ -767,16 +767,16 @@ impl HostApi<'_> {
             )
         };
         if caller.tool_controls && !server_visible {
-            return Err(profiles::no_server());
+            return Err(profiles::hidden_server());
         }
 
-        let fix = find_check_fix(engine, &id, &check_id)
+        let fix = find_check_fix(engine, &id, &check_id, caller.tool_controls)
             .ok_or_else(|| error(ErrorCode::OperationRefused, "No fixable check has that id for this profile").with_fields(["checkId"]))?;
 
         if fix.permission().is_some_and(|perm| !caller.allows_check_permission(perm)) {
             return Ok(forbidden(
                 "permission_required",
-                "The operator key lacks the required permission",
+                "The access key lacks the required permission",
                 &[],
             ));
         }
@@ -784,6 +784,11 @@ impl HostApi<'_> {
         if matches!(fix, Fix::GetRuntime) {
             return Ok((OK, json!({"link": checks::RUNTIME_LINK, "checkId": check_id, "profileId": id})));
         }
+        if fix.opens() {
+            return Err(error(ErrorCode::OperationRefused, checks::OPENS_A_PAGE).with_fields(["checkId"]));
+        }
+        let warning = matches!(fix, Fix::UpdateAnyway(_)).then_some(checks::PLUGINS_MAY_NOT_LOAD);
+        let fix = fix.plain();
 
         if caller.tool_controls && !server_controls {
             return Ok(forbidden("watch_only", "This server is set to Watch only.", &[]));
@@ -802,7 +807,7 @@ impl HostApi<'_> {
                 },
                 None => Confirmation::None,
             },
-            Fix::RestartNeeded(_) if confirm_group == Some(true) => Confirmation::Group,
+            Fix::RestartNeeded(_) | Fix::UpdateAnyway(_) if confirm_group == Some(true) => Confirmation::Group,
             _ => Confirmation::None,
         };
 
@@ -828,13 +833,14 @@ impl HostApi<'_> {
             Fix::Update(_) if minutes.is_none() && server_state == State::Running => {
                 return Ok((
                     OK,
-                    json!({"confirmationRequired": "restart", "profileId": id, "update": true, "checkId": check_id}),
+                    json!({"confirmationRequired": "restart", "profileId": id, "update": true, "warning": warning, "checkId": check_id}),
                 ));
             }
-            Fix::RestartNeeded(endpoints) if confirm_group != Some(true) => {
+            Fix::RestartNeeded(endpoints) | Fix::UpdateAnyway(endpoints) if confirm_group != Some(true) => {
                 return Ok((
                     OK,
-                    json!({"confirmationRequired": "group", "profiles": endpoints, "checkId": check_id}),
+                    json!({"confirmationRequired": "group", "profiles": endpoints, "update": matches!(fix, Fix::UpdateAnyway(_)),
+                        "warning": warning, "checkId": check_id}),
                 ));
             }
             _ => {}
@@ -874,7 +880,8 @@ impl HostApi<'_> {
     pub(super) fn preview_bulk(&self, engine: &Arc<Engine>, op: BulkOp, body: &str, caller: &Caller) -> Result<(u16, Value)> {
         let optional: &[&str] = match op {
             BulkOp::Restart => &["cluster", "minutes", "reason", "update"],
-            BulkOp::Stop | BulkOp::Update => &["cluster", "minutes", "reason"],
+            BulkOp::Update => &["cluster", "minutes", "reason", "oneFirst"],
+            BulkOp::Stop => &["cluster", "minutes", "reason"],
         };
         let input = Input::read(body, &["hostId"], optional)?;
         self.check_host(&input)?;
@@ -902,8 +909,15 @@ impl HostApi<'_> {
             Some(value) => value.as_bool().ok_or_else(|| invalid_field("update", "Expected a boolean"))?,
             None => false,
         };
+        let one_first = match input.0.get("oneFirst") {
+            Some(value) => value.as_bool().ok_or_else(|| invalid_field("oneFirst", "Expected a boolean"))?,
+            None => true,
+        };
 
-        let snapshot = bulk_snapshot(engine, &self.revision_key, op, cluster, minutes, reason, update)?;
+        let mut snapshot = bulk_snapshot(engine, &self.revision_key, op, cluster, minutes, reason, update)?;
+        if let Some(offered) = snapshot.targets_value.get_mut("oneFirst") {
+            *offered = json!(one_first);
+        }
         let plan = lock(&self.plans).preview(
             &caller.id,
             &self.host_id,
@@ -933,8 +947,12 @@ impl HostApi<'_> {
             let minutes = preview.targets["minutes"].as_u64().map(|m| m as u32);
             let reason = preview.targets["reason"].as_str().unwrap_or_default();
             let update = preview.targets["update"].as_bool().unwrap_or(false);
-            let current = bulk_snapshot(engine, &self.revision_key, op, cluster, minutes, reason, update)
+            let one_first = preview.targets["oneFirst"].as_bool();
+            let mut current = bulk_snapshot(engine, &self.revision_key, op, cluster, minutes, reason, update)
                 .map_err(|why| error(ErrorCode::PlanStale, why.message))?;
+            if let (Some(offered), Some(chosen)) = (current.targets_value.get_mut("oneFirst"), one_first) {
+                *offered = json!(chosen);
+            }
             if preview.targets != current.targets_value || preview.revisions != current.revisions {
                 return Err(error(
                     ErrorCode::PlanStale,
@@ -1057,6 +1075,7 @@ impl HostApi<'_> {
                             }
                         }
                     }
+                    engine.mark_in_line(stopped.iter().map(|(index, _)| *index));
                     for (index, id) in &stopped {
                         let (tx, rx) = mpsc::channel();
                         if engine.update_as_authorized(*index, Some(id), false, Some(tx), auth.clone()).is_ok() {
@@ -1076,12 +1095,7 @@ impl HostApi<'_> {
                         .filter(|(_, _, action)| action == "update_restart")
                         .map(|(i, id, _)| (*i, id.clone()))
                         .collect();
-                    for (index, id) in &stopped {
-                        let (tx, rx) = mpsc::channel();
-                        if engine.update_as_authorized(*index, Some(id), false, Some(tx), auth.clone()).is_ok() {
-                            tracked_updates.push((rx, None));
-                        }
-                    }
+                    // The running ones first, so the stopped ones are known to wait before their updates begin.
                     if !running.is_empty() {
                         let initial: Vec<(String, u64, Option<DateTime<Local>>)> = running
                             .iter()
@@ -1090,7 +1104,8 @@ impl HostApi<'_> {
                                 Some((id.clone(), gen, fail))
                             })
                             .collect();
-                        let queued_ids = engine.queue_update_line_host(&running, minutes, auth.clone());
+                        let first = (one_first == Some(true)).then_some(stopped.as_slice());
+                        let queued_ids = engine.queue_update_line_host(&running, minutes, auth.clone(), first);
                         for (id, initial_generation, last_failure) in initial {
                             if queued_ids.contains(&id) {
                                 tracked_restarts.push(QueuedRestartTarget {
@@ -1100,6 +1115,13 @@ impl HostApi<'_> {
                                     outcome: None,
                                 });
                             }
+                        }
+                    }
+                    engine.mark_in_line(stopped.iter().map(|(index, _)| *index));
+                    for (index, id) in &stopped {
+                        let (tx, rx) = mpsc::channel();
+                        if engine.update_as_authorized(*index, Some(id), false, Some(tx), auth.clone()).is_ok() {
+                            tracked_updates.push((rx, None));
                         }
                     }
                 }
@@ -1212,6 +1234,7 @@ fn bulk_snapshot(
     let mut total_players = 0usize;
     let mut any_held = false;
     let mut build_unknown = false;
+    let mut update_folders = Vec::new();
 
     for entry in &entries {
         let id = &entry.server.endpoint;
@@ -1304,6 +1327,9 @@ fn bulk_snapshot(
         };
 
         if let Some(action) = action {
+            if op == BulkOp::Update {
+                update_folders.push(entry.server.folder.clone());
+            }
             if matches!(entry.state, State::Running | State::Starting) {
                 running_targets += 1;
             }
@@ -1343,22 +1369,23 @@ fn bulk_snapshot(
         }
     }
     if minutes == Some(0) && running_targets > 0 {
-        warnings.push("Zero-minute countdown stops running servers without warning players.".into());
+        warnings.push("With 0 minutes, the servers stop without warning the players.".into());
     }
     if total_players > 0 {
-        warnings.push(format!("{total_players} player(s) are currently online across target servers."));
+        let are = if total_players == 1 { "player is" } else { "players are" };
+        warnings.push(format!("{total_players} {are} online on these servers."));
     }
     if any_held {
-        warnings.push("One or more servers have a start hold and will be skipped.".into());
+        warnings.push("Servers that need something from you before they can start are left as they are.".into());
     }
     if build_unknown {
-        warnings.push("Latest Steam build was not cached; running servers will be checked before stopping.".into());
+        warnings.push("The newest game version isn't known yet. It is checked before any server stops.".into());
     }
     if targets.is_empty() {
-        warnings.push("No servers match this operation right now.".into());
+        warnings.push("There is no server to do this on right now.".into());
     }
 
-    let targets_value = json!({
+    let mut targets_value = json!({
         "cluster": cluster,
         "minutes": minutes,
         "reason": reason,
@@ -1366,6 +1393,10 @@ fn bulk_snapshot(
         "targets": targets,
         "skipped": skipped,
     });
+    // Only there when it is a choice: a stopped server that is updated doesn't come up to show it works.
+    if running_targets > 0 && crate::engine::several_installs(&update_folders) {
+        targets_value["oneFirst"] = json!(true);
+    }
 
     Ok(BulkSnapshot {
         targets_value,
@@ -1374,14 +1405,13 @@ fn bulk_snapshot(
     })
 }
 
-fn find_check_fix(engine: &Engine, profile_id: &str, check_id: &str) -> Option<Fix> {
+fn find_check_fix(engine: &Engine, profile_id: &str, check_id: &str, tools: bool) -> Option<Fix> {
     let matches_profile = |fix: &Fix| match fix {
         Fix::GetRuntime | Fix::SetupSteamCmd => true,
-        Fix::RestartNeeded(endpoints) => endpoints.iter().any(|ep| ep == profile_id),
-        other => other.endpoint() == Some(profile_id),
+        other => other.group().iter().any(|ep| ep == profile_id) || other.endpoint() == Some(profile_id),
     };
     let find = |issues: &[checks::Issue]| {
-        issues
+        checks::heard_by(&engine.config(), issues, tools)
             .iter()
             .find(|issue| issue.id == check_id)
             .and_then(|issue| issue.fix.as_ref())
@@ -1953,7 +1983,9 @@ mod tests {
             "200 OK",
         );
         assert!(
-            preview["plan"]["warnings"].to_string().contains("20 minutes across 4 servers"),
+            preview["plan"]["warnings"]
+                .to_string()
+                .contains("all 4 servers can take up to 20 minutes"),
             "{preview}"
         );
         let started = expect(
@@ -2168,6 +2200,63 @@ mod tests {
             expect(call(&api, &engine, &format!("/jobs/{u_job}"), Value::Null), "200 OK")["job"]["state"],
             "succeeded"
         );
+    }
+
+    #[test]
+    fn bulk_update_offers_one_installation_first_only_when_there_is_a_choice() {
+        let root = own_dir("host-lifecycle-one-first");
+        let steamcmd = root.join("steamcmd.sh");
+        std::fs::write(&steamcmd, b"").unwrap();
+        let servers = vec![
+            installed_server(&root, "alpha", "Alpha", "pve"),
+            installed_server(&root, "beta", "Beta", "pve"),
+            installed_server(&root, "gamma", "Gamma", "pvp"),
+        ];
+        let (dir, clock, random, engine) = setup_api(servers, steamcmd.to_string_lossy().into_owned());
+        let api = HostApi::open_with_key(&dir, HOST_ID.into(), b"fixture", &clock, &random, 8).unwrap();
+        engine.live()[0].state = State::Running;
+        engine.live()[2].state = State::Running;
+        let offered = |body: Value| {
+            let reply = expect(call(&api, &engine, "/bulk/update-all/preview", body), "200 OK");
+            (reply["plan"]["targets"]["oneFirst"].clone(), reply["plan"]["id"].clone())
+        };
+        assert_eq!(
+            offered(json!({"hostId": HOST_ID, "cluster": "pvp"})).0,
+            Value::Null,
+            "one installation"
+        );
+        assert_eq!(
+            offered(json!({"hostId": HOST_ID, "cluster": "pve"})).0,
+            json!(true),
+            "on unless it is said"
+        );
+        let (off, plan) = offered(json!({"hostId": HOST_ID, "cluster": "pve", "oneFirst": false}));
+        assert_eq!(off, json!(false));
+        // With an update running elsewhere, everything stays in line.
+        engine.live()[2].state = State::Updating;
+        expect(
+            call(
+                &api,
+                &engine,
+                "/bulk/update-all/execute",
+                json!({"hostId": HOST_ID, "requestId": "all-at-once", "planId": plan}),
+            ),
+            "202 Accepted",
+        );
+        assert!(!engine.held_for_first("beta"));
+        engine.cancel_queue();
+        let (_, plan) = offered(json!({"hostId": HOST_ID, "cluster": "pve"}));
+        expect(
+            call(
+                &api,
+                &engine,
+                "/bulk/update-all/execute",
+                json!({"hostId": HOST_ID, "requestId": "one-first", "planId": plan}),
+            ),
+            "202 Accepted",
+        );
+        assert!(engine.held_for_first("beta"), "the stopped server waits for the running one");
+        engine.cancel_queue();
     }
 
     #[test]

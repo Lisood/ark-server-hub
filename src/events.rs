@@ -33,16 +33,61 @@ fn rule(name: &str, code: &str, is_mod: bool, start: (u32, u32), end: (u32, u32)
     }
 }
 
+/// The year the usual dates were announced for. ARK moves most events a little every year.
+/// Dates: https://ark.wiki.gg/wiki/Event_calendar. Community Crunch 511 has the anniversary's extended end, and
+/// Community Crunch 536 the winter end.
+pub const DATES_YEAR: i32 = 2026;
+
 pub fn defaults() -> Vec<EventRule> {
     vec![
         rule("Love Ascended", "927084", true, (2, 12), (2, 19)),
-        rule("Eggcellent Adventure", "877745", true, (4, 16), (4, 30)),
-        rule("Anniversary Event", "Birthday", false, (6, 5), (6, 17)),
-        rule("Summer Bash", "927091", true, (7, 2), (7, 17)),
-        rule("Fear Ascended", "877752", true, (10, 29), (11, 12)),
-        rule("Turkey Trial", "927083", true, (11, 25), (12, 8)),
-        rule("Winter Wonderland", "927090", true, (12, 19), (1, 5)),
+        rule("Eggcellent Adventure", "877745", true, (4, 1), (4, 15)),
+        rule("Anniversary Event", "Birthday", false, (6, 2), (6, 18)),
+        rule("Summer Bash", "927091", true, (7, 17), (8, 5)),
+        rule("Fear Ascended", "877752", true, (10, 28), (11, 11)),
+        rule("Turkey Trial", "927083", true, (11, 25), (12, 1)),
+        rule("Winter Wonderland", "927090", true, (12, 22), (1, 11)),
     ]
+}
+
+type MonthDay = (u32, u32);
+
+/// The dates versions before Beta 6 filled in, which were those of 2025.
+const EARLIER_DATES: [(&str, MonthDay, MonthDay); 6] = [
+    ("877745", (4, 16), (4, 30)),
+    ("Birthday", (6, 5), (6, 17)),
+    ("927091", (7, 2), (7, 17)),
+    ("877752", (10, 29), (11, 12)),
+    ("927083", (11, 25), (12, 8)),
+    ("927090", (12, 19), (1, 5)),
+];
+
+/// Gives the events still on an earlier version's own dates the current ones. Dates the owner changed stay, and so
+/// does everything else about each event. Returns whether anything changed.
+pub fn refresh_dates(events: &mut [EventRule]) -> bool {
+    let usual = defaults();
+    let mut changed = false;
+    for event in events {
+        let earlier = EARLIER_DATES
+            .iter()
+            .any(|(code, start, end)| event.code.trim() == *code && (event.start, event.end) == (*start, *end));
+        if let Some(now) = usual.iter().find(|now| earlier && now.same_kind(event)) {
+            (event.start, event.end) = (now.start, now.end);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether any event has this version's own dates where those of an earlier version differ. A host that runs an
+/// earlier one has none.
+pub fn has_current_dates(events: &[EventRule]) -> bool {
+    let moved = |code: &str| EARLIER_DATES.iter().any(|(earlier, ..)| *earlier == code);
+    defaults().iter().filter(|now| moved(&now.code)).any(|now| {
+        events
+            .iter()
+            .any(|event| now.same_kind(event) && (event.start, event.end) == (now.start, now.end))
+    })
 }
 
 impl EventRule {
@@ -167,8 +212,56 @@ mod tests {
     #[test]
     fn plain_range_ends_before_the_last_day() {
         let summer = &defaults()[3];
-        assert!(summer.active_on(day(7, 2)));
-        assert!(!summer.active_on(day(7, 17)));
+        assert!(summer.active_on(day(7, 17)));
+        assert!(!summer.active_on(day(8, 5)));
+    }
+
+    #[test]
+    fn only_events_still_on_the_earlier_dates_are_moved() {
+        // As saved by the versions that shipped the 2025 dates.
+        let saved = [
+            ("Love Ascended", "927084", true, (2, 12), (2, 19)),
+            ("Eggcellent Adventure", "877745", true, (4, 16), (4, 30)),
+            ("Anniversary Event", "Birthday", false, (6, 5), (6, 17)),
+            ("Summer Bash", "927091", true, (7, 2), (7, 17)),
+            ("Fear Ascended", "877752", true, (10, 29), (11, 12)),
+            ("Turkey Trial", "927083", true, (11, 25), (12, 8)),
+            ("Winter Wonderland", "927090", true, (12, 19), (1, 5)),
+        ];
+        let mut events: Vec<_> = saved.iter().map(|&(n, c, m, s, e)| rule(n, c, m, s, e)).collect();
+        assert!(refresh_dates(&mut events));
+        assert!(events == defaults());
+        assert!(!refresh_dates(&mut events), "a second pass changes nothing");
+
+        let mut events: Vec<_> = saved.iter().map(|&(n, c, m, s, e)| rule(n, c, m, s, e)).collect();
+        events[1].end = (5, 1);
+        events[3].scheduled = false;
+        events[3].name = "Our summer".into();
+        events[3].profile_ids = vec!["rates".into()];
+        events[6].code = "123".into();
+        assert!(refresh_dates(&mut events));
+        assert_eq!(
+            (events[1].start, events[1].end),
+            ((4, 16), (5, 1)),
+            "an end the owner moved keeps its start"
+        );
+        assert_eq!((events[3].start, events[3].end), ((7, 17), (8, 5)));
+        assert!(!events[3].scheduled && events[3].name == "Our summer" && events[3].profile_ids == ["rates"]);
+        assert_eq!(
+            (events[6].start, events[6].end),
+            ((12, 19), (1, 5)),
+            "another mod's event isn't ours to move"
+        );
+    }
+
+    #[test]
+    fn an_event_running_today_follows_the_current_dates_over_new_year() {
+        let mut winter = vec![rule("Winter Wonderland", "927090", true, (12, 19), (1, 5))];
+        assert!(winter[0].active_on(day(12, 24)) && winter[0].active_on(day(12, 20)));
+        refresh_dates(&mut winter);
+        assert!(winter[0].active_on(day(12, 24)), "an event on now stays on");
+        assert!(!winter[0].active_on(day(12, 20)));
+        assert!(winter[0].active_on(day(1, 10)) && !winter[0].active_on(day(1, 11)));
     }
 
     #[test]
@@ -183,8 +276,8 @@ mod tests {
     fn nothing_runs_until_scheduling_is_on() {
         let mut s = Server::default();
         s.events[3].scheduled = true;
-        assert!(running(&s, day(7, 5)).is_empty());
+        assert!(running(&s, day(7, 20)).is_empty());
         s.schedule_events = true;
-        assert_eq!(running(&s, day(7, 5)).len(), 1);
+        assert_eq!(running(&s, day(7, 20)).len(), 1);
     }
 }

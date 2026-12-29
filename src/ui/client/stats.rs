@@ -117,7 +117,7 @@ pub(in crate::ui) fn refresh_interval(state: State) -> Duration {
 impl App {
     pub(in crate::ui) fn remote_startup_review(&mut self, endpoint: &str) -> Option<Answer<StartupReview>> {
         let link = self.client.as_mut()?;
-        if let Some(reason) = link.refusal("startupReview") {
+        if let Some(reason) = link.read_refusal("startupReview", endpoint) {
             return Some(Err(reason));
         }
         link.stats
@@ -136,7 +136,7 @@ impl App {
 
     pub(in crate::ui) fn remote_stats(&mut self, endpoint: &str, state: State) -> Option<Answer<ServerStats>> {
         let link = self.client.as_mut()?;
-        if let Some(reason) = link.refusal(OPERATION) {
+        if let Some(reason) = link.read_refusal(OPERATION, endpoint) {
             return Some(Err(reason));
         }
         if link.stats.observed.replace(state) != Some(state) {
@@ -150,7 +150,7 @@ impl App {
 
     pub(in crate::ui) fn remote_chart(&mut self, endpoint: &str, range: usize) -> Option<Answer<Chart>> {
         let link = self.client.as_mut()?;
-        if let Some(reason) = link.refusal(OPERATION) {
+        if let Some(reason) = link.read_refusal(OPERATION, endpoint) {
             return Some(Err(reason));
         }
         let Some(&kind) = RANGE_NAMES.get(range) else {

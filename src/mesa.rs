@@ -856,7 +856,7 @@ mod tests {
             "status 404",
         );
         // Nothing is listening: no network, or a firewall.
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let closed = "127.0.0.1:1";
         let (result, left) = fetch_fixture("offline", &format!("http://{closed}/mesa.7z"), size, &hash, &files);
         assert!(result.is_err() && left.is_empty(), "{result:?} {left:?}");
         let error = result.unwrap_err();

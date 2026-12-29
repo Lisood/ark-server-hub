@@ -82,7 +82,12 @@ pub struct Job {
     pub cancellable_now: bool,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Why it failed and what to do next, where the work says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
+
+const COLUMNS: &str = "id, host_id, state, cancellable, created_ms, updated_ms, (SELECT message FROM job_messages WHERE job = jobs.id)";
 
 impl HostState {
     pub fn create_job(&mut self, host_id: &str, clock: &dyn Clock, random: &dyn Random) -> Result<Job, HostError> {
@@ -113,10 +118,7 @@ impl HostState {
     pub(super) fn recent_jobs(&self, host_id: &str, limit: u32) -> Result<Vec<Job>, HostError> {
         let mut statement = self
             .db
-            .prepare(
-                "SELECT id, host_id, state, cancellable, created_ms, updated_ms
-             FROM jobs WHERE host_id=?1 ORDER BY rowid DESC LIMIT ?2",
-            )
+            .prepare(&format!("SELECT {COLUMNS} FROM jobs WHERE host_id=?1 ORDER BY rowid DESC LIMIT ?2"))
             .map_err(state_sql)?;
         let rows = statement.query_map(params![host_id, limit], job_row).map_err(state_sql)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(state_sql)
@@ -143,6 +145,18 @@ impl HostState {
         save_job(&tx, &mut job, clock)?;
         tx.commit().map_err(state_sql)?;
         Ok(job)
+    }
+
+    /// Keeps why job `id` failed, for whoever asks how it ended.
+    pub fn explain_job(&mut self, id: &str, message: &str) -> Result<(), HostError> {
+        self.db
+            .execute(
+                "INSERT INTO job_messages (job, message) SELECT id, ?2 FROM jobs WHERE id=?1
+             ON CONFLICT(job) DO UPDATE SET message=excluded.message",
+                params![id, message],
+            )
+            .map_err(state_sql)?;
+        Ok(())
     }
 
     /// Persist this before crossing the point where cancellation could leave partial data.
@@ -240,18 +254,15 @@ pub(super) fn create_job_in_tx(
         cancellable_now: true,
         created_ms: now,
         updated_ms: now,
+        message: None,
     })
 }
 
 fn load_job(db: &Connection, id: &str) -> Result<Job, HostError> {
-    db.query_row(
-        "SELECT id, host_id, state, cancellable, created_ms, updated_ms FROM jobs WHERE id=?1",
-        [id],
-        job_row,
-    )
-    .optional()
-    .map_err(state_sql)?
-    .ok_or_else(|| HostError::new(ErrorCode::JobNotFound, "No job has that id").with_fields(["job_id"]))
+    db.query_row(&format!("SELECT {COLUMNS} FROM jobs WHERE id=?1"), [id], job_row)
+        .optional()
+        .map_err(state_sql)?
+        .ok_or_else(|| HostError::new(ErrorCode::JobNotFound, "No job has that id").with_fields(["job_id"]))
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
@@ -262,6 +273,7 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         cancellable_now: row.get(3)?,
         created_ms: row.get(4)?,
         updated_ms: row.get(5)?,
+        message: row.get(6)?,
     })
 }
 
@@ -340,6 +352,31 @@ mod tests {
             assert_eq!(outcome.unwrap_err().code, ErrorCode::NotCancellable);
         }
         assert_eq!(state.job(&job.id).unwrap().state, JobState::WaitingForDecision);
+    }
+
+    #[test]
+    fn why_a_job_failed_is_kept_with_it_and_goes_with_it() {
+        let dir = own_dir("host-job-message");
+        let (clock, random) = (TestClock::new(1_000), TestRandom::new(5));
+        let (state, _) = HostState::open(&dir, &clock).unwrap();
+        // As an earlier version left it.
+        state.db.execute_batch("DROP TABLE job_messages").unwrap();
+        drop(state);
+        let (mut state, _) = HostState::open(&dir, &clock).unwrap();
+        let job = state.create_job("host", &clock, &random).unwrap();
+        assert!(!serde_json::to_string(&job).unwrap().contains("message"));
+        state.explain_job(&job.id, "first").unwrap();
+        state.explain_job(&job.id, "Close the programs").unwrap();
+        state.explain_job("no-such-job", "nobody").unwrap();
+        let failed = state.transition_job(&job.id, JobState::Failed, &clock).unwrap();
+        assert_eq!(failed.message.as_deref(), Some("Close the programs"));
+        assert_eq!(state.recent_jobs("host", 5).unwrap(), [failed]);
+        state.db.execute("DELETE FROM jobs", []).unwrap();
+        let kept: i64 = state
+            .db
+            .query_row("SELECT count(*) FROM job_messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 0);
     }
 
     #[test]

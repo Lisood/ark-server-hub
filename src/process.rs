@@ -67,6 +67,7 @@ extern "system" {
 extern "system" {
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    fn GetTickCount64() -> u64;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
     fn TerminateProcess(handle: Handle, code: u32) -> i32;
@@ -547,7 +548,9 @@ impl Process {
     pub fn age(&self) -> Option<std::time::Duration> {
         let (ok, created, ..) = self.times();
         if ok {
-            age_since(created, std::time::SystemTime::now())
+            // SAFETY: takes nothing and can't fail.
+            let up = std::time::Duration::from_millis(unsafe { GetTickCount64() });
+            age_since(created, std::time::SystemTime::now(), up)
         } else {
             None
         }
@@ -632,10 +635,13 @@ pub fn give_back_memory(trim: bool) {
 }
 
 /// Time from a creation time in 100 ns steps since 1601 (as Windows gives it) to `now`.
-fn age_since(created: u64, now: std::time::SystemTime) -> Option<std::time::Duration> {
+/// None when it would be older than the PC, which has been `up` that long: its clock was changed since.
+fn age_since(created: u64, now: std::time::SystemTime, up: std::time::Duration) -> Option<std::time::Duration> {
     const TO_1970: u64 = 11_644_473_600 * 10_000_000;
     let now = u64::try_from(now.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() / 100).ok()? + TO_1970;
-    Some(std::time::Duration::from_nanos(now.checked_sub(created)?.saturating_mul(100)))
+    let age = std::time::Duration::from_nanos(now.checked_sub(created)?.saturating_mul(100));
+    // A clock corrected by a little now and then is no reason to doubt it.
+    (age <= up.saturating_add(std::time::Duration::from_secs(600))).then_some(age)
 }
 
 /// The CPUs this app had before it kept itself to a few, or 0 when it hasn't.
@@ -1900,8 +1906,10 @@ mod tests {
     fn a_process_age_comes_from_its_creation_time() {
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         let created = (11_644_473_600 + 1_000_000 - 7200) * 10_000_000;
-        assert_eq!(age_since(created, now), Some(std::time::Duration::from_secs(7200)));
-        assert_eq!(age_since(created * 2, now), None, "a start in the future gives no age");
+        let hours = |hours: u64| std::time::Duration::from_secs(hours * 3600);
+        assert_eq!(age_since(created, now, hours(3)), Some(hours(2)));
+        assert_eq!(age_since(created * 2, now, hours(3)), None, "a start in the future gives no age");
+        assert_eq!(age_since(created, now, hours(1)), None, "older than the PC has been on");
         let own = Process::open(std::process::id()).and_then(|process| process.age()).unwrap();
         assert!(own < std::time::Duration::from_secs(3600), "{own:?}");
     }

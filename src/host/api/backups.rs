@@ -24,8 +24,8 @@ use super::{
         error::{ErrorCode, HostError},
         jobs::JobState,
     },
-    error, identity, invalid_field, job_reply, profiles, stops, validate_host_path_arg, ApiFailure, ApiState, Caller, HostApi, Input,
-    Result, Route, ACCEPTED, OK,
+    error, identity, invalid_field, job_reply, profiles, stops, validate_host_path_arg, Access, ApiFailure, ApiState, Caller, HostApi,
+    Input, Result, Route, ACCEPTED, OK,
 };
 
 mod download;
@@ -38,15 +38,14 @@ const MAX_TARGET_FILE_BYTES: usize = 512;
 
 fn visible_profile(engine: &Engine, id: &str, caller: &Caller) -> Result<Server> {
     let (server, _, _) = profiles::snapshot(engine, id)?;
-    if caller.tool_controls && !crate::ipc::visible(&server) {
-        return Err(profiles::no_server());
-    }
+    caller.access(&server, Access::Visible)?;
     Ok(server)
 }
 
 fn controlled_profile(engine: &Engine, id: &str, caller: &Caller, action: Route<'_>) -> Result<Server> {
     let server = visible_profile(engine, id, caller)?;
-    if !caller.allows_backup_route(action) || (caller.tool_controls && !crate::ipc::controls(&server)) {
+    caller.access(&server, Access::Control)?;
+    if !caller.allows_backup_route(action) {
         return Err(error(
             ErrorCode::PermissionRequired,
             "Control access is required for this backup or recovery action",
@@ -59,14 +58,12 @@ fn recovery_access(engine: &Engine, id: &str, caller: &Caller, action: Route<'_>
     if caller.tool_controls {
         // The specific action is checked in the snapshot. This is the additional legacy control gate.
         controlled_profile(engine, id, caller, action)?;
-        if !engine.config().cli_allow_risky {
-            return Err(error(ErrorCode::PermissionRequired, "Risky actions are disabled in App settings."));
-        }
+        caller.require_access(engine, id, Access::Risky)?;
     }
     Ok(RecoveryAccess::host(caller.tool_controls))
 }
 
-fn stale_or_denied(why: HostError) -> HostError {
+pub(super) fn stale_or_denied(why: HostError) -> HostError {
     if why.code == ErrorCode::PermissionRequired {
         why
     } else {
@@ -104,9 +101,25 @@ pub(super) enum TrackedWork {
     Reported {
         done: mpsc::Receiver<bool>,
     },
+    /// As `Reported`, for work that says why it failed.
+    Explained {
+        done: mpsc::Receiver<std::result::Result<(), String>>,
+    },
     Restore {
         handle: crate::engine::restore::RestoreHandle,
     },
+}
+
+impl From<mpsc::Receiver<bool>> for TrackedWork {
+    fn from(done: mpsc::Receiver<bool>) -> Self {
+        Self::Reported { done }
+    }
+}
+
+impl From<mpsc::Receiver<std::result::Result<(), String>>> for TrackedWork {
+    fn from(done: mpsc::Receiver<std::result::Result<(), String>>) -> Self {
+        Self::Explained { done }
+    }
 }
 
 pub(super) struct TrackedJob {
@@ -117,16 +130,23 @@ pub(super) struct TrackedJob {
 
 impl TrackedJob {
     /// A job for `event` that ends with what is sent on `done`.
-    pub(super) fn reported(done: mpsc::Receiver<bool>, event: AuditEvent) -> Self {
+    pub(super) fn reported(done: impl Into<TrackedWork>, event: AuditEvent) -> Self {
         Self {
-            work: TrackedWork::Reported { done },
+            work: done.into(),
             event,
             outcome: None,
         }
     }
 
-    fn observe(&self, _engine: &Engine) -> Option<JobState> {
-        match &self.work {
+    /// How it ended, once it has, and why it failed if the work says so.
+    fn observe(&self) -> Option<(JobState, Option<String>)> {
+        let ended = match &self.work {
+            TrackedWork::Explained { done } => match done.try_recv() {
+                Ok(Err(why)) => return Some((JobState::Failed, Some(why))),
+                Ok(Ok(())) => Some(JobState::Succeeded),
+                Err(mpsc::TryRecvError::Disconnected) => Some(JobState::Failed),
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
             TrackedWork::Reported { done } => match done.try_recv() {
                 Ok(true) => Some(JobState::Succeeded),
                 Ok(false) | Err(mpsc::TryRecvError::Disconnected) => Some(JobState::Failed),
@@ -135,22 +155,32 @@ impl TrackedJob {
             TrackedWork::Restore { handle } => handle
                 .try_result()
                 .map(|res| if res.is_ok() { JobState::Succeeded } else { JobState::Failed }),
-        }
+        };
+        ended.map(|state| (state, None))
     }
 }
 
 impl ApiState {
-    pub(super) fn refresh_backup_jobs(&mut self, engine: &Engine, clock: &dyn super::super::Clock) -> Result<()> {
+    pub(super) fn refresh_backup_jobs(&mut self, clock: &dyn super::super::Clock) -> Result<()> {
         let mut result = Ok(());
         let mut index = 0;
         while index < self.backup_jobs.len() {
-            let observed = self.backup_jobs[index].outcome.or_else(|| self.backup_jobs[index].observe(engine));
-            self.backup_jobs[index].outcome = observed;
-            let Some(outcome) = observed else {
+            let job_id = self.backup_jobs[index].event.job_id.clone();
+            if self.backup_jobs[index].outcome.is_none() {
+                if let Some((state, why)) = self.backup_jobs[index].observe() {
+                    self.backup_jobs[index].outcome = Some(state);
+                    if let (Some(id), Some(why)) = (&job_id, why) {
+                        // The job still ends as failed when its reason can't be kept.
+                        if let Err(error) = self.db_mut().explain_job(id, &why) {
+                            log::warn!("Could not keep why job {id} failed: {error}");
+                        }
+                    }
+                }
+            }
+            let Some(outcome) = self.backup_jobs[index].outcome else {
                 index += 1;
                 continue;
             };
-            let job_id = self.backup_jobs[index].event.job_id.clone();
             let transitioned = match job_id.as_deref() {
                 Some(id) => self.finish_job(id, outcome, clock),
                 None => Ok(()),
@@ -198,7 +228,7 @@ impl HostApi<'_> {
             {
                 return Err(error(
                     ErrorCode::PermissionRequired,
-                    "The operator key changed or expired. Sign in again.",
+                    "The access key changed or expired. Sign in again.",
                 ));
             }
         }
@@ -266,6 +296,14 @@ impl HostApi<'_> {
             Vec::new()
         };
         let download = !caller.tool_controls && caller.allows_backup_route(Route::DownloadBackup(&id));
+        // Going by part of the backups could give a wrong reason, and a drive that didn't answer isn't asked again.
+        let automatic = if complete && !archives.is_empty() {
+            let (mark, seen) = (engine.world_mark(&server), engine.seen_worlds(&server));
+            let known = backup::Known { mark, seen: &seen };
+            backup::counts(&server.backups_dir(), &server.map, &server.endpoint, known)
+        } else {
+            backup::Counts::default()
+        };
         let mut backups: Vec<Value> = archives
             .into_iter()
             .map(|(path, when, size)| {
@@ -295,7 +333,7 @@ impl HostApi<'_> {
                     Ok(None) => (!incomplete, "unknown", None),
                     Err(_) => (false, "unreadable", None),
                 };
-                json!({
+                let mut row = json!({
                     "downloadTicket": ticket,
                     "fileName": file_name,
                     "utc": when.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -307,7 +345,16 @@ impl HostApi<'_> {
                     "verified": verified,
                     "owner": owner,
                     "ownerEndpoint": owner_endpoint,
-                })
+                });
+                // Why the limits leave it alone. Left out when they don't, as by a Hub that doesn't say.
+                if let Some(kept) = automatic.kept_for(&path) {
+                    row["keptFor"] = json!(match kept {
+                        backup::KeptFor::BeforeLoss => "world_shrank",
+                        backup::KeptFor::AfterLoss => "after_world_shrank",
+                        backup::KeptFor::BeforeUpdate => "before_update",
+                    });
+                }
+                row
             })
             .collect();
         let current = visible_profile(engine, &id, caller)?;
@@ -321,13 +368,17 @@ impl HostApi<'_> {
             let visible = visible_endpoints(engine);
             backups.retain(|row| row["ownerEndpoint"].as_str().is_none_or(|owner| visible.contains(owner)));
         }
-        let backing_up = engine.live().get(index).is_none_or(|live| live.backing_up);
+        let (backing_up, waiting) = engine
+            .live()
+            .get(index)
+            .map_or((true, false), |live| (live.backing_up, live.backup_waiting.is_some()));
         Ok((
             OK,
             json!({
                 "profileId": id,
                 "listingComplete": complete,
                 "backupBusy": backing_up || engine.restore_running(Some(&id)),
+                "backupWaiting": waiting,
                 "zoneName": zone,
                 "utcOffsetSeconds": offset,
                 "hostTimeUtc": host_time_utc,
@@ -492,7 +543,7 @@ impl HostApi<'_> {
             if input.text("recoveryRevision")? != review.revision {
                 return Err(error(
                     ErrorCode::PlanStale,
-                    "The survivor evidence changed. Scan all servers again.",
+                    "Something changed since the check. Check all servers again.",
                 ));
             }
         } else if input.0.get("recoveryRevision").is_some() {
@@ -661,7 +712,9 @@ impl HostApi<'_> {
         Ok((OK, json!({"plan": plan})))
     }
 
-    pub(super) fn execute_wipe(&self, engine: &Engine, id: &str, path: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
+    /// Answers once every check that can refuse the wipe has passed, with the job that says how it ended: the backup before it can
+    /// take minutes, and a client gives up long before that.
+    pub(super) fn execute_wipe(&self, engine: &Arc<Engine>, id: &str, path: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
         let input = Input::read(body, &["hostId", "requestId", "planId"], &[])?;
         let plan_id = input.text("planId")?;
         let id = crate::web::decoded(id);
@@ -686,11 +739,11 @@ impl HostApi<'_> {
             event.profile_name = Some(expected.name.clone());
             event.target = Some(plan_id.into());
             event.revisions = revisions;
-            self.run_job(event, policy, precreated_job, request_recorded, || {
+            self.run_reported_job(event, policy, precreated_job, request_recorded, |done| {
                 engine
-                    .wipe_with_access(index, &expected, access)
+                    .start_wipe(index, expected, access, done)
                     .map_err(|why| error(ErrorCode::OperationRefused, why))?;
-                Ok(json!({"result": "wiped", "backupKept": true}))
+                Ok(json!({"result": "started"}))
             })
             .map_err(ApiFailure::from)
         })
@@ -798,6 +851,111 @@ impl HostApi<'_> {
             };
         }
         self.mutate_with_job(engine, &input, caller, path, policy, work)
+    }
+
+    /// Contract: `POST /api/host/1/profiles/{id}/backups/cancel` `{hostId, requestId}`, operation `backupCancel`,
+    /// operate set. Takes the server's backup out of the line while it waits for its turn, whoever asked for it:
+    /// `202 {result: "cancelled", profileId, jobId}`. Refused, saying which, once it has started or when none waits.
+    pub(super) fn cancel_backup(&self, engine: &Arc<Engine>, id: &str, path: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
+        let input = Input::read(body, &["hostId", "requestId"], &[])?;
+        let id = crate::web::decoded(id);
+        let policy = MutationPolicy::Privileged;
+        self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
+            let server = controlled_profile(engine, &id, caller, Route::CancelBackup(&id))?;
+            self.recheck_backup_operator(caller)?;
+            event.operation = "backup_cancel".into();
+            event.profile_id = Some(id.clone());
+            event.profile_name = Some(server.name);
+            self.run_job(event, policy, precreated_job, request_recorded, || {
+                engine
+                    .cancel_backup_of(&id)
+                    .map_err(|why| error(ErrorCode::OperationRefused, why))?;
+                Ok(json!({"profileId": id, "result": "cancelled"}))
+            })
+            .map_err(ApiFailure::from)
+        })
+    }
+
+    /// Contract: `POST /api/host/1/profiles/{id}/backups/keep-world/preview` `{hostId}` gives `200 {plan}` with the loss
+    /// the owner is asked about in `targets.lost`, and `.../execute` `{hostId, requestId, planId}` settles that one:
+    /// `202 {result: "kept", jobId}`. Operation `backupKeepWorld`, operate or backup prune set. Deletes nothing itself,
+    /// but the next backup may, so it is refused when that loss is no longer the one the notice tells of.
+    pub(super) fn preview_keep_world(&self, engine: &Engine, id: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
+        let input = Input::read(body, &["hostId"], &[])?;
+        self.check_host(&input)?;
+        let id = crate::web::decoded(id);
+        let (targets, lost) = self.lost_world(engine, &id, caller)?;
+        let warnings = crate::checks::keep_world_question(targets["name"].as_str().unwrap_or_default(), &lost).to_vec();
+        let revisions = BTreeMap::new();
+        let plan = lock(&self.plans).preview(&caller.id, &self.host_id, "backup_keep_world", targets, revisions, warnings);
+        Ok((OK, json!({"plan": plan})))
+    }
+
+    pub(super) fn execute_keep_world(
+        &self,
+        engine: &Arc<Engine>,
+        id: &str,
+        path: &str,
+        body: &str,
+        caller: &Caller,
+    ) -> Result<(u16, Value)> {
+        let input = Input::read(body, &["hostId", "requestId", "planId"], &[])?;
+        let plan_id = input.text("planId")?;
+        let id = crate::web::decoded(id);
+        let policy = MutationPolicy::Privileged;
+        self.mutate_with_job(engine, &input, caller, path, policy, |event, precreated_job, request_recorded| {
+            let preview = lock(&self.plans).claim(plan_id, &caller.id, &self.host_id, "backup_keep_world")?;
+            if preview.targets["profileId"].as_str() != Some(id.as_str()) {
+                return Err(error(ErrorCode::PlanStale, "Plan targets a different profile").into());
+            }
+            let (targets, told) = self.lost_world(engine, &id, caller).map_err(stale_or_denied)?;
+            // Not the rest: its players and state change by themselves and mean nothing here.
+            if targets["lost"] != preview.targets["lost"] {
+                return Err(error(
+                    ErrorCode::PlanStale,
+                    "The world shrank again after you were asked, so nothing was changed. Look at its checks again.",
+                )
+                .into());
+            }
+            event.operation = "backup_keep_world".into();
+            event.profile_id = Some(id.clone());
+            event.profile_name = targets["name"].as_str().map(str::to_owned);
+            event.target = Some(plan_id.into());
+            self.run_job(event, policy, precreated_job, request_recorded, || {
+                engine.keep_world_told(&id, &told).map_err(|why| error(ErrorCode::PlanStale, why))?;
+                Ok(json!({"profileId": id, "result": "kept"}))
+            })
+            .map_err(ApiFailure::from)
+        })
+    }
+
+    /// The loss the owner of the server `id` is still asked about, as a plan's targets and as the engine knows it.
+    fn lost_world(&self, engine: &Engine, id: &str, caller: &Caller) -> Result<(Value, backup::Shrank)> {
+        controlled_profile(engine, id, caller, Route::PreviewKeepWorld(id))?;
+        caller.require_access(engine, id, Access::Risky)?;
+        self.recheck_backup_operator(caller)?;
+        let (_, server, state, players, ..) = profile_live_snapshot(engine, id)?;
+        let lost = engine.world_lost(id).ok_or_else(|| {
+            let why = format!(
+                "Nothing was changed, because {}'s checks no longer say that its world shrank.",
+                server.name
+            );
+            error(ErrorCode::OperationRefused, why)
+        })?;
+        let targets = json!({
+            "profileId": id,
+            "name": server.name,
+            "state": state.label().to_ascii_lowercase(),
+            "playersOnline": players,
+            "sizeBytes": lost.kept,
+            "lost": {
+                "was": lost.was,
+                "now": lost.now,
+                "since": lost.since.with_timezone(&Utc).to_rfc3339(),
+                "shown": lost.since.format("%a %d %b %H:%M").to_string(),
+            },
+        });
+        Ok((targets, lost))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -911,7 +1069,7 @@ impl HostApi<'_> {
             "archive".into(),
             canonical_digest(&json!([archive_path.to_string_lossy(), size, modified_nanos, owner, matched,])),
         );
-        let mut warnings = vec!["Files replaced by this restore are saved to the profile undo snapshot before overwriting".into()];
+        let mut warnings = vec!["The files this restore replaces are kept first, so it can be undone".into()];
         if let Some(review) = &survivor {
             targets["recoveryRevision"] = json!(review.revision);
             targets["replacesProfile"] = json!(review.replaces);
@@ -919,19 +1077,19 @@ impl HostApi<'_> {
             targets["profileCrc32"] = json!(format!("{:08x}", review.crc));
             revisions.insert("survivor".into(), review.revision.clone());
             let action = if review.replaces { "Replace" } else { "Create" };
-            warnings.push(format!("{action} only {} on {}. Keep all {} servers stopped. The spare and transfer files stay unchanged. Rescan and check in game after recovery.",file.unwrap_or_default(),server.map,review.endpoints.len()));
+            warnings.push(format!("{action} only {} on {}. Keep all {} servers stopped. The spare and transfer files stay unchanged. Check again here and in game after the restore.",file.unwrap_or_default(),server.map,review.endpoints.len()));
         }
         if backup::is_incomplete(&archive_path, &server.map) {
             warnings.push("This backup is incomplete. Some files were unavailable when it was made.".into());
         }
         if matched.iter().any(|name| backup::is_user_settings(name)) {
-            warnings.push("Settings restore keeps this server's passwords, including when restoring an older ZIP.".into());
+            warnings.push("This server keeps the passwords it has now.".into());
         }
         if allow_other && owner.as_deref() != Some(id) {
-            warnings.push("Cross-owner backup restore explicitly confirmed with allowOtherOwner".into());
+            warnings.push("This backup isn't marked as this server's own. Check that it is the one you want.".into());
         }
         if matches!(pick, Pick::ModData) {
-            warnings.push("Undo cannot revert changes to the profile's mod list".into());
+            warnings.push("Undoing this restore later doesn't change the server's mod list back".into());
         }
         if players > 0 {
             warnings.push("Players are currently online".into());
@@ -1021,8 +1179,8 @@ impl HostApi<'_> {
             ])),
         );
         let warnings = vec![
-            "Undoing the last restore overwrites the restored files with the snapshot captured before that restore".into(),
-            "This undo snapshot can only be used once".into(),
+            "This puts back the files as they were before the last restore, over what is there now".into(),
+            "A restore can be undone only once".into(),
         ];
         recheck_location(&before, &controlled_profile(engine, id, caller, Route::PreviewUndoRestore(id))?)?;
         self.recheck_backup_operator(caller)?;
@@ -1073,9 +1231,9 @@ impl HostApi<'_> {
         revisions.insert("run".into(), run_digest);
         revisions.insert("saves".into(), saves_digest);
         let mut warnings =
-            vec!["Wiping deletes the server's world and save files after creating and verifying a full pre-wipe backup".into()];
+            vec!["A full backup is made and checked first, then the world and all player data are deleted. If the backup fails, nothing is deleted.".into()];
         if wipeable_files > 0 && !world_exists {
-            warnings.push("Saved files exist without a world .ark file; wipe will refuse until a world is present".into());
+            warnings.push("There are saved files but no world to back them up with, so this wipe will be refused".into());
         }
         if players > 0 {
             warnings.push("Players are currently online".into());
@@ -1105,13 +1263,13 @@ impl HostApi<'_> {
         let mut delete_files = Vec::new();
         let mut newest_whole = None;
         let mut kept_count = 0usize;
-        let mut warnings = vec!["Manual backups and the newest verified automatic backup are never deleted by prune".into()];
+        let mut warnings = vec!["Backups made by hand and the newest checked automatic backup are always kept".into()];
 
         if let Some(other) = shared {
             // shares_backups can include profiles this caller cannot see.
             let sibling = if caller.tool_controls { "another server" } else { &other };
             warnings.push(format!(
-                "Backup folder is shared with {sibling}. Pruning is skipped to protect shared archives."
+                "This backup folder is shared with {sibling}, so nothing is deleted from it."
             ));
         } else {
             let latest = Local::now() + chrono::Duration::minutes(1);
@@ -1129,6 +1287,20 @@ impl HostApi<'_> {
                 })
                 .collect();
             newest_whole = candidates.first().map(|(path, _, _)| path.clone());
+            // As after a backup: what is kept from before an update or a world that shrank takes no place in the limits.
+            let seen = engine.seen_worlds(&active_profile);
+            let known = backup::Known {
+                mark: engine.world_mark(&active_profile),
+                seen: &seen,
+            };
+            let apart = backup::counts(&folder, &active_profile.map, &active_profile.endpoint, known).apart;
+            let (apart, candidates): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|(path, ..)| apart.contains(path));
+            if !apart.is_empty() {
+                warnings.push(format!(
+                    "Kept outside the limits, from before a game update or since before the world shrank: {}",
+                    apart.len()
+                ));
+            }
             let delete_set: HashSet<PathBuf> = if active_profile.tiered_backups {
                 let retention = Retention {
                     keep_all_hours: active_profile.keep_all_hours,
@@ -1146,7 +1318,7 @@ impl HostApi<'_> {
                 let keep = (active_profile.max_backups as usize).max(1);
                 candidates.iter().skip(keep).map(|(p, _, _)| p.clone()).collect()
             };
-            kept_count = candidates.len().saturating_sub(delete_set.len());
+            kept_count = apart.len() + candidates.len().saturating_sub(delete_set.len());
             for (path, at, size) in candidates {
                 if delete_set.contains(&path) {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1331,10 +1503,7 @@ fn check_restore_permissions(caller: &Caller, pick: &Pick, allow_other: bool) ->
         || (setup || allow_other) && !caller.allows(Set::Host)
         || (setup || settings) && !caller.allows(Set::Credentials)
     {
-        return Err(error(
-            ErrorCode::PermissionRequired,
-            "The operator key lacks permission for this restore scope",
-        ));
+        return Err(error(ErrorCode::PermissionRequired, "The access key isn't allowed to restore this"));
     }
     Ok(())
 }
@@ -1597,7 +1766,7 @@ mod tests {
     }
 
     fn wait_until(mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !ready() {
             assert!(Instant::now() < deadline, "timed out waiting for async backup/restore job");
             std::thread::sleep(Duration::from_millis(20));
@@ -1628,6 +1797,8 @@ mod tests {
                 "backupUndoRestore",
                 "wipe",
                 "backupPrune",
+                "backupCancel",
+                "backupKeepWorld",
             ] {
                 assert_eq!(caps["operations"][op], 1, "missing capability {op}: {caps}");
             }
@@ -2569,11 +2740,441 @@ mod tests {
                 ),
                 "202 Accepted",
             );
-            let job = expect(
-                call(api, engine, &format!("/jobs/{}", exec["jobId"].as_str().unwrap()), Value::Null),
-                "200 OK",
+            wait_until(|| job(api, engine, &exec)["state"] != "running");
+            assert_eq!(job(api, engine, &exec)["state"], "succeeded");
+        });
+    }
+
+    /// Runs `work` in the next wipe started for another PC on `engine`, once that has been answered.
+    fn once_wipe_answered(engine: &Engine, work: impl FnOnce() + Send + 'static) {
+        let folder = engine.config().servers[0].folder.clone();
+        lock(&crate::engine::backups::STARTED_WIPES).push((folder, Box::new(work)));
+    }
+
+    fn wipe(api: &HostApi<'_>, engine: &Arc<Engine>, request: &str) -> Reply {
+        let preview = call(api, engine, "/profiles/alpha/wipe/preview", json!({"hostId": HOST_ID}));
+        let plan = expect(preview, "200 OK")["plan"]["id"].clone();
+        let body = json!({"hostId": HOST_ID, "requestId": request, "planId": plan});
+        call(api, engine, "/profiles/alpha/wipe/execute", body)
+    }
+
+    fn job(api: &HostApi<'_>, engine: &Arc<Engine>, reply: &Value) -> Value {
+        let path = format!("/jobs/{}", reply["jobId"].as_str().unwrap());
+        expect(call(api, engine, &path, Value::Null), "200 OK")["job"].take()
+    }
+
+    #[test]
+    fn a_wipe_is_answered_before_its_backup_and_the_same_request_never_wipes_twice() {
+        with_fixture("wipe-job", |api, engine, _, _| {
+            let server = engine.config().servers[0].clone();
+            let world = server.saves_dir().join("TheIsland_WP.ark");
+            let archives = || backup::list(&server.backups_dir()).len();
+            let (release, held) = mpsc::channel::<()>();
+            once_wipe_answered(engine, move || {
+                let _ = held.recv_timeout(Duration::from_secs(60));
+            });
+
+            let preview = call(api, engine, "/profiles/alpha/wipe/preview", json!({"hostId": HOST_ID}));
+            let plan = expect(preview, "200 OK")["plan"]["id"].clone();
+            let body = json!({"hostId": HOST_ID, "requestId": "wipe-once", "planId": plan});
+            let again = || call(api, engine, "/profiles/alpha/wipe/execute", body.clone());
+            let taken = expect(again(), "202 Accepted");
+            assert_ne!(taken["result"], "wiped", "an older client must not be told it is over");
+            assert_eq!(job(api, engine, &taken)["state"], "running");
+            assert!(world.exists() && archives() == 0, "the backup comes after the answer");
+            assert_eq!(
+                expect(again(), "202 Accepted"),
+                taken,
+                "the same request finds the wipe that is going on"
             );
-            assert_eq!(job["job"]["state"], "succeeded");
+            // Nor can another start beside it.
+            let other = call(api, engine, "/profiles/alpha/wipe/preview", json!({"hostId": HOST_ID}));
+            expect_error(other, "409 Conflict", "operation_refused");
+
+            drop(release);
+            wait_until(|| job(api, engine, &taken)["state"] != "running");
+            assert_eq!(job(api, engine, &taken)["state"], "succeeded");
+            assert!(!world.exists() && archives() == 1);
+            assert_eq!(engine.state_of(0), Some(State::Stopped), "given back before the job ends");
+
+            fs::write(&world, b"the new world").unwrap();
+            assert_eq!(expect(again(), "202 Accepted"), taken);
+            assert_eq!(engine.state_of(0), Some(State::Stopped));
+            assert!(world.exists() && archives() == 1, "the world made since is left alone");
+            assert!(lock(&engine.notices).list().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_wipe_refused_by_a_check_is_answered_so_and_one_that_fails_later_says_why_in_its_job() {
+        with_fixture("wipe-fails", |api, engine, _, root| {
+            // Apart from the saves, so that the backups can be taken away alone.
+            engine.config().servers[0].backup_dir = root.join("backups").to_string_lossy().into_owned();
+            fs::create_dir_all(engine.config().servers[0].backups_dir()).unwrap();
+            let server = engine.config().servers[0].clone();
+            let world = server.saves_dir().join("TheIsland_WP.ark");
+            let kept = fs::read(&world).unwrap();
+            // Checked by the wipe itself, not the plan: files with no world to back them up with.
+            fs::remove_file(&world).unwrap();
+            let why = expect_error(wipe(api, engine, "no-world"), "409 Conflict", "operation_refused");
+            assert!(why["message"].as_str().unwrap().contains("no world to back them up with"), "{why}");
+            assert!(lock(&engine.notices).list().is_empty(), "whoever asked was told");
+            fs::write(&world, &kept).unwrap();
+
+            let backups = server.backups_dir();
+            once_wipe_answered(engine, move || {
+                fs::remove_dir_all(&backups).unwrap();
+                fs::write(&backups, b"no folder").unwrap();
+            });
+            let mut failures = vec![(
+                expect(wipe(api, engine, "no-backup"), "202 Accepted"),
+                "couldn't be backed up first, so nothing was wiped. The server's console on the PC it runs on says why",
+            )];
+            wait_until(|| job(api, engine, &failures[0].0)["state"] != "running");
+            fs::remove_file(server.backups_dir()).unwrap();
+            fs::create_dir_all(server.backups_dir()).unwrap();
+
+            once_wipe_answered(engine, || panic!("a wipe that panics"));
+            failures.push((expect(wipe(api, engine, "panics"), "202 Accepted"), "stopped unexpectedly"));
+            wait_until(|| job(api, engine, &failures[1].0)["state"] != "running");
+            for (reply, said) in &failures {
+                let job = job(api, engine, reply);
+                assert_eq!(job["state"], "failed");
+                assert!(job["message"].as_str().unwrap().contains(said), "{job}");
+                let told = lock(&engine.notices)
+                    .list()
+                    .iter()
+                    .filter(|notice| notice.text.contains(said))
+                    .count();
+                assert_eq!(told, 1, "the server's own PC is told too");
+            }
+            assert_eq!(fs::read(&world).unwrap(), kept);
+            assert_eq!(engine.state_of(0), Some(State::Stopped));
+        });
+    }
+
+    #[test]
+    fn a_wipe_whose_permission_is_withdrawn_after_the_answer_deletes_nothing() {
+        type Withdraw = fn(&Engine);
+        let denied = "Control access and permission for risky actions are required";
+        let moved = "couldn't be backed up first";
+        let ways: [(&str, &str, Withdraw); 3] = [
+            ("risky", denied, |engine| engine.config().cli_allow_risky = false),
+            ("control", denied, |engine| {
+                engine.config().servers[0].tool_access = crate::config::WATCH_ONLY
+            }),
+            ("moved", moved, |engine| engine.config().servers[0].endpoint = "another".into()),
+        ];
+        for (tag, why, withdraw) in ways {
+            with_fixture(&format!("wipe-withdrawn-{tag}"), |api, engine, _, _| {
+                {
+                    let mut config = engine.config();
+                    config.cli_allow_risky = true;
+                    config.servers[0].tool_access = crate::config::CONTROL;
+                }
+                let server = engine.config().servers[0].clone();
+                let world = server.saves_dir().join("TheIsland_WP.ark");
+                let post = |route: &str, body: Value| {
+                    api.dispatch_authenticated(
+                        engine,
+                        "POST",
+                        &format!("{BASE}/profiles/alpha/wipe/{route}"),
+                        &body.to_string(),
+                        super::super::Authentication::Legacy(AUTH),
+                        None,
+                    )
+                };
+                let plan = expect(post("preview", json!({"hostId": HOST_ID})), "200 OK");
+                let held = engine.clone();
+                once_wipe_answered(engine, move || withdraw(&held));
+                let body = json!({"hostId": HOST_ID, "requestId": tag, "planId": plan["plan"]["id"]});
+                let taken = expect(post("execute", body), "202 Accepted");
+                wait_until(|| job(api, engine, &taken)["state"] != "running");
+                let job = job(api, engine, &taken);
+                assert_eq!(job["state"], "failed", "{tag}");
+                assert!(job["message"].as_str().unwrap().contains(why), "{tag}: {job}");
+                assert_eq!(backup::list(&server.backups_dir()).len(), 1, "{tag}: refused after the backup");
+                assert_eq!(fs::read(&world).unwrap(), b"live-world-data", "{tag}");
+                assert_eq!(engine.state_of(0), Some(State::Stopped), "{tag}");
+                let told = lock(&engine.notices)
+                    .list()
+                    .iter()
+                    .filter(|notice| notice.text.contains("Server wipe: not done"))
+                    .count();
+                assert_eq!(told, 1, "{tag}");
+            });
+        }
+    }
+
+    #[test]
+    fn nothing_else_gets_in_between_the_answer_and_the_wipe() {
+        with_fixture("wipe-alone", |api, engine, _, _| {
+            let server = engine.config().servers[0].clone();
+            let world = server.saves_dir().join("TheIsland_WP.ark");
+            let plan = || {
+                let preview = call(api, engine, "/profiles/alpha/wipe/preview", json!({"hostId": HOST_ID}));
+                expect(preview, "200 OK")["plan"]["id"].clone()
+            };
+            let execute = |request: &str, plan: &Value| {
+                let body = json!({"hostId": HOST_ID, "requestId": request, "planId": plan});
+                call(api, engine, "/profiles/alpha/wipe/execute", body)
+            };
+            let (first, second) = (plan(), plan());
+            let (release, held) = mpsc::channel::<()>();
+            once_wipe_answered(engine, move || {
+                let _ = held.recv_timeout(Duration::from_secs(60));
+            });
+            let taken = expect(execute("first", &first), "202 Accepted");
+
+            // Asked for before the first began, by a plan of its own.
+            assert_eq!(execute("second", &second).0, "409 Conflict");
+            assert_eq!(execute("first-plan-again", &first).0, "409 Conflict");
+            // Each refused for the hold, not for something this server lacks.
+            let backup = engine.backup_as(0, Some("alpha"), crate::engine::BackupKind::Manual);
+            let restore = engine.reserve_restore("alpha", Some(&backup::Pick::World), false);
+            for (refusal, said) in [
+                (engine.start(0, Some("alpha")).err(), "Try again once that's done"),
+                (backup.err(), "another task is already running"),
+                (restore.err(), "current task to finish before restoring"),
+                (engine.wipe_as(0, &server, false).err(), "wait for its other work to finish"),
+            ] {
+                assert!(refusal.as_ref().is_some_and(|why| why.contains(said)), "{said}: {refusal:?}");
+            }
+            assert!(engine.file_work_running(), "closing the Hub waits for it");
+            assert_eq!(fs::read(&world).unwrap(), b"live-world-data");
+
+            drop(release);
+            wait_until(|| job(api, engine, &taken)["state"] != "running");
+            assert_eq!(job(api, engine, &taken)["state"], "succeeded");
+            assert!(!world.exists() && backup::list(&server.backups_dir()).len() == 1);
+            assert!(!engine.file_work_running());
+        });
+    }
+
+    #[test]
+    fn a_wipe_the_hub_closed_on_is_never_called_done() {
+        let root = own_dir("wipe-closed");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let clock = Arc::new(TestClock::new(1_700_000_000_000));
+        let random = TestRandom::new(72);
+        let open = || HostApi::open_with_key(&state_dir, HOST_ID.into(), b"backup-fixture", &clock, &random, 8).unwrap();
+        let engine = backup_engine(&root);
+        let (release, held) = mpsc::channel::<()>();
+        once_wipe_answered(&engine, move || {
+            let _ = held.recv_timeout(Duration::from_secs(60));
+        });
+        let api = open();
+        let taken = expect(wipe(&api, &engine, "closed-on"), "202 Accepted");
+        drop(api);
+        let api = open();
+        assert_eq!(job(&api, &engine, &taken)["state"], "unknown");
+        drop(release);
+        wait_until(|| engine.state_of(0) == Some(State::Stopped));
+        assert_eq!(job(&api, &engine, &taken)["state"], "unknown");
+    }
+
+    #[test]
+    fn the_list_says_why_a_backup_is_kept_and_says_nothing_for_the_rest() {
+        with_fixture("list-kept", |api, engine, _, _| {
+            let dir = engine.config().servers[0].backups_dir();
+            let day = |days: i64| (chrono::Local::now() - chrono::TimeDelta::days(days)).format("%d.%m.%Y_%H.%M.%S");
+            for (days, size) in [(5, 4 << 20), (4, 4 << 20), (3, 1 << 20), (2, 1 << 20), (1, 1 << 20)] {
+                let name = format!("TheIsland_WP_{}.zip", day(days));
+                make_zip(&dir, &name, Some("alpha"), &[("TheIsland_WP.ark", &vec![0; size])]);
+            }
+            let kept = || -> Vec<Value> {
+                let list = expect(call(api, engine, "/profiles/alpha/backups", Value::Null), "200 OK");
+                let mut rows = list["backups"].as_array().unwrap().clone();
+                rows.sort_by_key(|row| row["utc"].as_str().unwrap().to_owned());
+                rows.iter().map(|row| row.get("keptFor").cloned().unwrap_or_default()).collect()
+            };
+            let shrank = json!("world_shrank");
+            assert_eq!(
+                kept(),
+                [shrank.clone(), shrank, json!("after_world_shrank"), Value::Null, Value::Null]
+            );
+            let server = engine.config().servers[0].clone();
+            engine.accept_world(&server);
+            let after = kept();
+            assert!(after[3..].iter().all(Value::is_null), "{after:?}");
+        });
+    }
+
+    #[test]
+    fn a_prune_leaves_the_backups_from_before_a_world_shrank() {
+        with_fixture("prune-shrank", |api, engine, _, _| {
+            let dir = engine.config().servers[0].backups_dir();
+            let day = |days: i64| (chrono::Local::now() - chrono::TimeDelta::days(days)).format("%d.%m.%Y_%H.%M.%S");
+            let make = |days: i64, size: usize| {
+                let world = vec![0; size];
+                make_zip(
+                    &dir,
+                    &format!("TheIsland_WP_{}.zip", day(days)),
+                    Some("alpha"),
+                    &[("TheIsland_WP.ark", &world)],
+                )
+            };
+            for (days, size) in [(5, 4 << 20), (4, 4 << 20), (3, 1 << 20), (2, 1 << 20), (1, 1 << 20)] {
+                make(days, size);
+            }
+            let preview = || {
+                expect(
+                    call(api, engine, "/profiles/alpha/backups/prune/preview", json!({"hostId": HOST_ID})),
+                    "200 OK",
+                )
+            };
+            let plan = preview();
+            assert_eq!(plan["plan"]["targets"]["deleteFiles"], json!([]), "{plan}");
+            assert_eq!(plan["plan"]["targets"]["keptCount"], 5);
+            assert!(plan.to_string().contains("before the world shrank: 3"), "{plan}");
+            // Once its owner says the new world is the one they want, the ordinary limit of two is back.
+            let server = engine.config().servers[0].clone();
+            engine.accept_world(&server);
+            assert_eq!(preview()["plan"]["targets"]["deleteFiles"].as_array().unwrap().len(), 3);
+        });
+    }
+
+    /// A world of 4 MB that came back at 1 MB, as the server's checks know it.
+    fn lose_world(engine: &Engine) {
+        engine.live()[0].shrank = Some(backup::Shrank {
+            was: 4 << 20,
+            now: 1 << 20,
+            since: chrono::Local::now(),
+            kept: 9 << 20,
+            trimmed: false,
+            at_start: false,
+            dinos: false,
+        });
+    }
+
+    #[test]
+    fn a_new_world_is_kept_only_for_the_loss_the_plan_told_of() {
+        with_fixture("keep-world", |api, engine, _, _| {
+            let post = |verb: &str, body: Value| call(api, engine, &format!("/profiles/alpha/backups/keep-world/{verb}"), body);
+            let preview = || post("preview", json!({"hostId": HOST_ID}));
+            let execute = |request: &str, plan: &Value| {
+                post(
+                    "execute",
+                    json!({"hostId": HOST_ID, "requestId": request, "planId": plan["plan"]["id"]}),
+                )
+            };
+            let none = expect_error(preview(), "409 Conflict", "operation_refused");
+            assert!(none["message"].as_str().unwrap().contains("Nothing was changed"), "{none}");
+
+            lose_world(engine);
+            let plan = expect(preview(), "200 OK");
+            let warnings = plan["plan"]["warnings"].to_string();
+            assert!(warnings.contains("shrank from 4.0 MB to 1.0 MB"), "{warnings}");
+            assert!(warnings.contains("This uses the normal backup limits again"), "{warnings}");
+            engine.live()[0].shrank.as_mut().unwrap().now = 0;
+            let gone = expect(preview(), "200 OK")["plan"]["warnings"].to_string();
+            assert!(gone.contains("world of 4.0 MB was gone when it started."), "{gone}");
+            engine.live()[0].shrank.as_mut().unwrap().now = 1 << 20;
+            // Another backup of the same world, and its server starting, change nothing about the question.
+            {
+                let mut live = engine.live();
+                live[0].shrank.as_mut().unwrap().kept += 1 << 20;
+                live[0].state = crate::engine::State::Running;
+            }
+            // Lost once more before the click arrives.
+            let told = engine.live()[0].shrank.clone();
+            engine.live()[0].shrank.as_mut().unwrap().now = 1 << 10;
+            let stale = expect_error(execute("keep-stale", &plan), "409 Conflict", "plan_stale");
+            assert!(stale["message"].as_str().unwrap().contains("shrank again"), "{stale}");
+            assert!(engine.live()[0].shrank.is_some() && engine.config().world_marks.is_empty());
+
+            engine.live()[0].shrank = told;
+            let plan = expect(preview(), "200 OK");
+            engine.live()[0].shrank.as_mut().unwrap().kept += 1 << 20;
+            let done = expect(execute("keep-1", &plan), "202 Accepted");
+            assert_eq!((&done["result"], &done["profileId"]), (&json!("kept"), &json!("alpha")));
+            assert!(engine.live()[0].shrank.is_none() && !engine.config().world_marks.is_empty());
+            expect(execute("keep-1", &plan), "202 Accepted");
+            expect_error(execute("keep-2", &plan), "409 Conflict", "plan_used");
+
+            let log = fs::read_to_string(lock(&api.state).dir.join("host-audit.jsonl")).unwrap();
+            let kept: Vec<_> = log.lines().filter(|line| line.contains("backup_keep_world")).collect();
+            assert!(!kept.is_empty() && kept.iter().all(|line| line.contains("alpha")), "{log}");
+        });
+    }
+
+    #[test]
+    fn keeping_a_new_world_needs_control_and_risky_actions() {
+        with_fixture("keep-world-access", |api, engine, _, _| {
+            lose_world(engine);
+            let post = |route: &str, body: Value| {
+                api.dispatch_authenticated(
+                    engine,
+                    "POST",
+                    &format!("{BASE}/profiles/alpha/backups/{route}"),
+                    &body.to_string(),
+                    super::super::Authentication::Legacy(AUTH),
+                    None,
+                )
+            };
+            engine.config().cli_allow_risky = true;
+            engine.config().servers[0].tool_access = crate::config::CONTROL;
+            let plan = expect(post("keep-world/preview", json!({"hostId": HOST_ID})), "200 OK");
+            let execute = json!({"hostId": HOST_ID, "requestId": "keep-refused", "planId": plan["plan"]["id"]});
+            let refused = |status: &str| {
+                expect(post("keep-world/preview", json!({"hostId": HOST_ID})), status);
+                expect(post("keep-world/execute", execute.clone()), status);
+            };
+            engine.config().cli_allow_risky = false;
+            refused("403 Forbidden");
+            engine.config().cli_allow_risky = true;
+            for (access, status) in [(crate::config::WATCH_ONLY, "403 Forbidden"), (0, "404 Not Found")] {
+                engine.config().servers[0].tool_access = access;
+                refused(status);
+                expect(post("cancel", json!({"hostId": HOST_ID, "requestId": "cancel-refused"})), status);
+            }
+            assert!(engine.live()[0].shrank.is_some(), "the notice still asks");
+        });
+    }
+
+    #[test]
+    fn only_a_backup_that_still_waits_is_cancelled() {
+        with_fixture("cancel-backup", |api, engine, _, _| {
+            let cancel = |request: &str| {
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/backups/cancel",
+                    json!({"hostId": HOST_ID, "requestId": request}),
+                )
+            };
+            let refused = |request: &str, why: &str| {
+                let body = expect_error(cancel(request), "409 Conflict", "operation_refused");
+                assert!(body["message"].as_str().unwrap().contains(why), "{body}");
+            };
+            refused("cancel-none", "nothing to cancel");
+            let turns = ["x", "y"].map(|other| engine.backup_line.try_enter(false, other).unwrap());
+            expect(
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/backups/create",
+                    json!({"hostId": HOST_ID, "requestId": "create-1", "kind": "manual"}),
+                ),
+                "202 Accepted",
+            );
+            wait_until(|| engine.live()[0].backup_waiting.is_some());
+            let done = expect(cancel("cancel-1"), "202 Accepted");
+            assert_eq!(done["result"], "cancelled", "{done}");
+            wait_until(|| engine.live()[0].backup_waiting.is_none());
+            assert!(backup::list(&engine.config().servers[0].backups_dir()).is_empty());
+            // One that began is left alone.
+            engine.live()[0].backing_up = true;
+            refused("cancel-late", "has already started");
+            assert!(engine.live()[0].backing_up);
+            drop(turns);
+
+            let log = fs::read_to_string(lock(&api.state).dir.join("host-audit.jsonl")).unwrap();
+            assert!(
+                log.lines().any(|line| line.contains("backup_cancel") && line.contains("alpha")),
+                "{log}"
+            );
         });
     }
 

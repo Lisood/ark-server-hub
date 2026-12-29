@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 
 use crate::{
     config::Server,
-    engine::{lock, Engine, ManagerImport, State},
+    engine::{lock, Engine, Inspected, InstallReview, ManagerImport, State},
+    import::Install,
 };
 
 use super::{
@@ -24,6 +25,9 @@ use super::operators;
 
 /// What an import would bring in, worked out the same way at preview and at execute.
 struct ImportSnapshot {
+    /// What an install's own files say, for the desktop to show. Never compared, as a running server saves its world
+    /// again and again: what the import would do with it is in `targets`.
+    found: Option<Value>,
     targets: Value,
     revisions: BTreeMap<String, String>,
     warnings: Vec<String>,
@@ -60,6 +64,9 @@ struct ImportRequest {
     kind: String,
     folder: PathBuf,
     name: Option<String>,
+    map: Option<String>,
+    /// Another folder in Saved to take the map's world from.
+    save_folder: Option<String>,
     manager: Option<String>,
     servers: bool,
 }
@@ -71,6 +78,21 @@ impl ImportRequest {
         let name = input.0.get("name").map(|_| input.text("name").map(str::to_owned)).transpose()?;
         if name.as_deref().is_some_and(|n| n.contains(['\0', '\r', '\n'])) {
             return Err(invalid_field("name", "Profile name must not contain NUL or newline characters"));
+        }
+        let map = input.0.get("map").map(|_| input.text("map").map(str::to_owned)).transpose()?;
+        if map
+            .as_deref()
+            .is_some_and(|map| kind != "install" || !crate::import::plain_map(map))
+        {
+            return Err(invalid_field("map", "That map name can't be used"));
+        }
+        let save_folder = input
+            .0
+            .get("saveFolder")
+            .map(|_| input.text("saveFolder").map(str::to_owned))
+            .transpose()?;
+        if save_folder.is_some() && map.is_none() {
+            return Err(invalid_field("saveFolder", "Send the map of the world in that save folder too"));
         }
         let manager = input
             .0
@@ -89,6 +111,8 @@ impl ImportRequest {
             kind,
             folder,
             name,
+            map,
+            save_folder,
             manager,
             servers,
         })
@@ -96,12 +120,33 @@ impl ImportRequest {
 
     fn to_json(&self) -> Value {
         json!({"kind": self.kind, "folder": self.folder.to_string_lossy(), "name": self.name,
-            "manager": self.manager, "servers": self.servers})
+            "map": self.map, "saveFolder": self.save_folder, "manager": self.manager, "servers": self.servers})
     }
 }
 
 fn source_revision(secret: &ring::hmac::Key, hash: &[u8; 32]) -> String {
     crate::host::hex(ring::hmac::sign(secret, hash).as_ref())
+}
+
+/// The install at `folder`, and the choice there is when it holds several. A desktop that shows the choice asks again
+/// with the folder chosen. Older ones, which can't, get the first install that is free.
+fn found_install(engine: &Engine, folder: &Path) -> Result<(InstallReview, Vec<Install>)> {
+    let taken = |name: &str| refused(format!("{name} already uses that folder."));
+    match engine.inspect_install(folder).map_err(refused)? {
+        Inspected::Review(review) => Ok((*review, Vec::new())),
+        Inspected::Taken { name, .. } => Err(taken(&name)),
+        Inspected::Several(installs) => {
+            let Some(first) = installs.iter().find(|install| !install.taken) else {
+                return Err(refused("Every server in that folder is in the Hub already.".into()));
+            };
+            match engine.inspect_install(Path::new(&first.folder)) {
+                Ok(Inspected::Review(review)) => Ok((*review, installs)),
+                Ok(Inspected::Taken { name, .. }) => Err(taken(&name)),
+                Ok(Inspected::Several(_)) => Err(refused("That folder changed. Preview it again.".into())),
+                Err(why) => Err(refused(format!("{}: {why}", first.name))),
+            }
+        }
+    }
 }
 
 fn import_snapshot(secret: &ring::hmac::Key, engine: &Engine, request: &ImportRequest) -> Result<ImportSnapshot> {
@@ -111,26 +156,22 @@ fn import_snapshot(secret: &ring::hmac::Key, engine: &Engine, request: &ImportRe
     let profile_names: Vec<String> = engine.config().servers.iter().map(|s| s.name.clone()).collect();
     match request.kind.as_str() {
         "install" => {
-            let name = request
-                .name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .or_else(|| request.folder.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| "Server".into());
-            let name = name.trim().to_owned();
-            if profile_names.iter().any(|taken| taken.trim().eq_ignore_ascii_case(&name)) {
+            let name = request.name.as_deref().map(str::trim).filter(|name| !name.is_empty());
+            if name.is_some_and(|name| profile_names.iter().any(|taken| taken.trim().eq_ignore_ascii_case(name))) {
                 return Err(invalid_field("name", "Another server already has that name"));
             }
-            let (port, rcon_port) = engine.config().free_ports();
-            let wanted = Server {
-                name: name.clone(),
-                session_name: name.clone(),
-                folder: request.folder.to_string_lossy().into_owned(),
-                port,
-                rcon_port,
-                ..Server::default()
-            };
-            let (found, digest, notes) = engine.review_install(wanted).map_err(refused)?;
+            let (review, installs) = found_install(engine, &request.folder)?;
+            let InstallReview {
+                fingerprint: digest,
+                notes,
+                facts,
+                ..
+            } = &review;
+            let map = request.map.as_deref().or(facts.map.as_deref()).unwrap_or(&review.server.map);
+            let save = request.save_folder.as_deref();
+            let found = review
+                .settled(name.unwrap_or(&review.server.name), map, save)
+                .map_err(|why| invalid_field("saveFolder", &why))?;
             let targets = json!({
                 "kind": "install",
                 "profiles": [{
@@ -145,16 +186,47 @@ fn import_snapshot(secret: &ring::hmac::Key, engine: &Engine, request: &ImportRe
                 "settings": null,
             });
             let mut warnings = vec![crate::import::summary(&found, true)];
-            warnings.extend(notes);
+            warnings.extend(notes.iter().cloned());
+            let unsettled = facts.map.is_none() && request.map.is_none();
+            if unsettled {
+                warnings.push("No manager map found. Check the selected map before starting.".into());
+            }
+            let held: Vec<String> = facts
+                .worlds
+                .iter()
+                .map(|world| match &world.save_folder {
+                    Some(folder) => format!("{} in the save folder {folder}", world.map),
+                    None => world.map.clone(),
+                })
+                .collect();
+            let held = held.join(", ");
+            match facts.world(map, save) {
+                Some(crate::import::World {
+                    wanted: Some(wanted),
+                    folder,
+                    ..
+                }) => warnings.push(format!(
+                    "The {map} world is in the folder {folder}, where the game doesn't look, so this server would start a new one. Move it to {wanted} first."
+                )),
+                Some(_) if unsettled => warnings.push(format!(
+                    "The folder holds more than one world: {held}. This server would play the one named {map}."
+                )),
+                Some(_) => {}
+                None if held.is_empty() => warnings.push("No world was found, so this server would start a new one.".into()),
+                None => warnings.push(format!(
+                    "No {map} world was found, so this server would start a new one. The folder holds {held}."
+                )),
+            }
             let revisions = BTreeMap::from([(
                 "import".to_owned(),
-                canonical_digest(&json!([targets, profile_names, source_revision(secret, &digest)])),
+                canonical_digest(&json!([targets, profile_names, source_revision(secret, digest)])),
             )]);
             Ok(ImportSnapshot {
+                found: Some(json!({"facts": facts, "notes": notes, "installs": installs})),
                 targets,
                 revisions,
                 warnings,
-                start: ImportStart::Install(Box::new(found), digest),
+                start: ImportStart::Install(Box::new(found), *digest),
             })
         }
         _ => {
@@ -189,6 +261,7 @@ fn import_snapshot(secret: &ring::hmac::Key, engine: &Engine, request: &ImportRe
                 canonical_digest(&json!([targets, profile_names, source_revision(secret, &preview.fingerprint)])),
             )]);
             Ok(ImportSnapshot {
+                found: None,
                 targets,
                 revisions,
                 warnings,
@@ -251,17 +324,28 @@ fn files_snapshot(secret: &ring::hmac::Key, engine: &Engine, id: &str, source: &
 
 impl HostApi<'_> {
     /// Contract: `POST /api/host/1/profiles/import/preview` `{hostId, kind: "install" | "manager", folder: <host
-    /// path>, name?, manager?: "arkasm" | "asadm", servers?: bool}` → `200 {plan}` whose targets list what would be
-    /// created (`profiles: [{name, folder, map, maxPlayers, port, rconPort}]`), the manager settings taken, and
-    /// `unmapped`, each foreign path left out until mapped. `.../import/execute` `{hostId, requestId, planId}` →
+    /// path>, name?, map?, saveFolder?, manager?: "arkasm" | "asadm", servers?: bool}` → `200 {plan}` whose targets list what would
+    /// be created (`profiles: [{name, folder, map, maxPlayers, port, rconPort}]`), the manager settings taken, and
+    /// `unmapped`, each foreign path left out until mapped. An install also gives `found: {facts, notes, installs}`:
+    /// what its files say (no `map` when that is still to be chosen), and every install in a folder that holds several,
+    /// of which the plan adds the first free one. `saveFolder` takes the world of `map` from another save folder the
+    /// facts list, and sets the launch option for it. Send `map` and `saveFolder` only to a host that gives `found`,
+    /// as an older one refuses them. `.../import/execute` `{hostId, requestId, planId}` →
     /// `202 {jobId, result: "importing"}`; the job ends with the import. Operation `profileImport`, host set.
     pub(super) fn preview_profile_import(&self, engine: &Engine, body: &str, caller: &Caller) -> Result<(u16, Value)> {
-        let input = Input::read(body, &["hostId", "kind", "folder"], &["name", "manager", "servers"])?;
+        let input = Input::read(
+            body,
+            &["hostId", "kind", "folder"],
+            &["name", "map", "saveFolder", "manager", "servers"],
+        )?;
         self.check_host(&input)?;
         let request = ImportRequest::read(&input)?;
         let snapshot = import_snapshot(&self.revision_key, engine, &request)?;
         let mut targets = snapshot.targets;
         targets["request"] = request.to_json();
+        if let Some(found) = snapshot.found {
+            targets["found"] = found;
+        }
         let plan = lock(&self.plans).preview(
             &caller.id,
             &self.host_id,
@@ -284,12 +368,17 @@ impl HostApi<'_> {
                 kind: asked["kind"].as_str().unwrap_or_default().to_owned(),
                 folder: PathBuf::from(asked["folder"].as_str().unwrap_or_default()),
                 name: asked["name"].as_str().map(str::to_owned),
+                map: asked["map"].as_str().map(str::to_owned),
+                save_folder: asked["saveFolder"].as_str().map(str::to_owned),
                 manager: asked["manager"].as_str().map(str::to_owned),
                 servers: asked["servers"].as_bool().unwrap_or(false),
             };
             let snapshot = import_snapshot(&self.revision_key, engine, &request).map_err(|why| error(ErrorCode::PlanStale, why.message))?;
             let mut targets = snapshot.targets;
             targets["request"] = request.to_json();
+            if let Some(found) = preview.targets.get("found") {
+                targets["found"] = found.clone();
+            }
             if targets != preview.targets || snapshot.revisions != preview.revisions {
                 return Err(error(
                     ErrorCode::PlanStale,

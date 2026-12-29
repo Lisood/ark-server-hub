@@ -1,5 +1,5 @@
 //! The start page: every server at a glance, and anything that needs attention.
-use super::client::Act;
+use super::client::{explained, Act};
 use super::dialogs::Dialog;
 use super::theme::*;
 use super::{wizard, App};
@@ -21,6 +21,8 @@ pub enum Bulk {
     Restart,
     /// Only the running servers whose changes wait for a restart.
     RestartNeeded(Vec<String>),
+    /// The servers whose automatic update waits for ArkAPI.
+    UpdateAnyway(Vec<String>),
     UpdateRestart,
     UpdateStopped,
 }
@@ -153,6 +155,7 @@ impl Bulk {
         match self {
             Bulk::Restart => "Restart all servers?",
             Bulk::RestartNeeded(_) => "Restart the servers that need it?",
+            Bulk::UpdateAnyway(_) => "Update these servers now?",
             Bulk::UpdateRestart => "Reinstall and restart all servers?",
             Bulk::UpdateStopped => "Update all stopped servers?",
         }
@@ -165,9 +168,9 @@ impl Bulk {
         } else if !config.one_start_at_a_time {
             "Startup management is off. All selected running servers can go offline together."
         } else if matches!(self, Bulk::UpdateRestart) {
-            "The host restarts installations in groups. Maps sharing an installation must go offline together."
+            "They restart in groups. Servers that share an installation go offline together."
         } else {
-            "With managed startup, later servers stay online until the host has room to restart them."
+            "The later ones stay online until there is room to restart them."
         };
         let minutes = config.restart_countdown;
         let warning = if !config.stop_countdown || minutes == 0 {
@@ -194,6 +197,23 @@ impl Bulk {
                 "{} with changes waiting will restart. {warning} {order} The others are left alone.",
                 plural(restarting, "running server")
             ),
+            Bulk::UpdateAnyway(_) if restarting + updating == 0 => "None of these servers can update right now.".to_string(),
+            Bulk::UpdateAnyway(_) => {
+                let mut text = String::new();
+                if restarting > 0 {
+                    text.push_str(&format!(
+                        "{} will stop, update and start again. {warning} {order} ",
+                        plural(restarting, "running server")
+                    ));
+                }
+                if updating > 0 {
+                    text.push_str(&format!(
+                        "{} will be updated and stay stopped. ",
+                        plural(updating, "stopped server")
+                    ));
+                }
+                text + checks::PLUGINS_MAY_NOT_LOAD
+            }
             Bulk::UpdateRestart if restarting + updating == 0 => "No server is installed yet, so there is nothing to update.".to_string(),
             Bulk::UpdateRestart => {
                 let mut text = String::new();
@@ -220,7 +240,7 @@ impl Bulk {
         match self {
             Bulk::Restart | Bulk::RestartNeeded(_) => format!("Restart {}", plural(restarting, "server")),
             Bulk::UpdateRestart => format!("Reinstall {}", plural(restarting + updating, "server")),
-            Bulk::UpdateStopped => format!("Update {}", plural(updating, "server")),
+            Bulk::UpdateStopped | Bulk::UpdateAnyway(_) => format!("Update {}", plural(restarting + updating, "server")),
         }
     }
 }
@@ -787,11 +807,7 @@ impl App {
                     cell(ui, ONLINE_COLUMN, height, Align::Max, |ui| {
                         drop(ui.label(figure(format!("{} / {}", row.online, row.max), up)))
                     });
-                    let (cpu, memory) = if up {
-                        (cpu_text(row.cpu), process::format_bytes(row.memory))
-                    } else {
-                        ("-".to_string(), "-".to_string())
-                    };
+                    let [cpu, memory] = load_texts(row.cpu, if up { row.memory } else { 0 });
                     cell(ui, CPU_COLUMN, height, Align::Max, |ui| drop(ui.label(figure(cpu, up))));
                     cell(ui, MEMORY_COLUMN, height, Align::Max, |ui| drop(ui.label(figure(memory, up))));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -827,22 +843,28 @@ impl App {
                                 }
                             }
                             State::Stopped => {
-                                if ui
-                                    .add_enabled(row.installed.is_some(), styled("Start", Look::Primary))
-                                    .on_disabled_hover_text(super::overview::LOOKING)
-                                    .clicked()
-                                {
+                                let why = self
+                                    .host_refusal("start", row.index)
+                                    .or_else(|| row.installed.is_none().then(|| super::overview::LOOKING.to_owned()));
+                                let start = ui.add_enabled(why.is_none(), styled("Start", Look::Primary));
+                                if explained(start, why.as_deref()).clicked() {
                                     self.request_start_server(row.index);
                                 }
                             }
                             State::Running => {
-                                if ui.button("Stop").clicked() {
+                                let why = self.host_refusal("stop", row.index);
+                                let stop = ui.add_enabled(why.is_none(), egui::Button::new("Stop"));
+                                if explained(stop, why.as_deref()).clicked() {
                                     self.dialog = Some(Dialog::stop(Some(row.index), false));
                                 }
                                 if waiting.is_some() {
                                     self.cancel_waiting_button(ui, row.index, &row.name);
-                                } else if ui.button("Restart").clicked() {
-                                    self.dialog = Some(Dialog::stop(Some(row.index), true));
+                                } else {
+                                    let why = self.host_refusal("restart", row.index);
+                                    let restart = ui.add_enabled(why.is_none(), egui::Button::new("Restart"));
+                                    if explained(restart, why.as_deref()).clicked() {
+                                        self.dialog = Some(Dialog::stop(Some(row.index), true));
+                                    }
                                 }
                             }
                             State::Updating | State::Installing => {
@@ -855,7 +877,8 @@ impl App {
                                 }
                             }
                             State::Starting => {
-                                if danger(ui, "Force stop").clicked() {
+                                let why = self.host_refusal("kill", row.index);
+                                if explained(danger_if(ui, why.is_none(), "Force stop"), why.as_deref()).clicked() {
                                     self.dialog = Some(Dialog::Kill(row.index));
                                 }
                                 busy(ui);
@@ -903,6 +926,15 @@ impl App {
         }
     }
 
+    /// Why the host of the server at `index` can't be asked for `operation` now, or None. Always None on this PC.
+    pub(super) fn host_refusal(&self, operation: &str, index: usize) -> Option<String> {
+        if !self.on_client() {
+            return None;
+        }
+        let id = self.engine.config().servers.get(index)?.endpoint.clone();
+        self.client_why_for(operation, &id)
+    }
+
     fn cluster_heading(&mut self, ui: &mut Ui, cluster: &str, members: &[&Row]) {
         ui.horizontal(|ui| {
             ui.label(
@@ -914,12 +946,16 @@ impl App {
             // Greyed out when pressing would change nothing, as with the buttons for every server.
             let idle = members.iter().any(|r| r.state == State::Stopped && r.installed != Some(false));
             let active = members.iter().any(|r| matches!(r.state, State::Running | State::Starting));
+            let why = self.client_why("start");
+            let ready = why.is_none() && members.iter().any(|r| r.can_start_in_group());
             if ui
-                .add_enabled(members.iter().any(|r| r.can_start_in_group()), egui::Button::new("Start"))
-                .on_disabled_hover_text(if members.iter().any(|row| row.installed.is_none()) {
-                    super::overview::LOOKING
+                .add_enabled(ready, egui::Button::new("Start"))
+                .on_disabled_hover_text(if let Some(why) = why {
+                    why
+                } else if members.iter().any(|row| row.installed.is_none()) {
+                    super::overview::LOOKING.into()
                 } else {
-                    "No server in this cluster is ready to start"
+                    "No server in this cluster is ready to start".into()
                 })
                 .clicked()
                 && !self.client_start_all(Some(cluster))
@@ -927,16 +963,18 @@ impl App {
                 self.engine
                     .start_all_known(Some(cluster), &self.home_facts.identities, &self.home_facts.installed);
             }
+            let why = self.client_why("bulkStopAll");
             if ui
-                .add_enabled(active, egui::Button::new("Stop"))
-                .on_disabled_hover_text("No server in this cluster is running")
+                .add_enabled(active && why.is_none(), egui::Button::new("Stop"))
+                .on_disabled_hover_text(why.as_deref().unwrap_or("No server in this cluster is running"))
                 .clicked()
             {
                 self.dialog = Some(Dialog::stop_cluster(cluster));
             }
+            let why = self.client_why("bulkUpdateAll");
             if ui
-                .add_enabled(idle || active, egui::Button::new("Update"))
-                .on_disabled_hover_text("No server in this cluster is installed yet")
+                .add_enabled((idle || active) && why.is_none(), egui::Button::new("Update"))
+                .on_disabled_hover_text(why.as_deref().unwrap_or("No server in this cluster is installed yet"))
                 .clicked()
             {
                 self.ask_update_all(Some(cluster));
@@ -951,7 +989,8 @@ impl App {
                     }
                 }
                 menu_line(ui);
-                if menu_danger(ui, true, "Force stop cluster", "") {
+                let why = self.client_why("bulkKillAll");
+                if menu_danger(ui, why.is_none(), "Force stop cluster", why.as_deref().unwrap_or_default()) {
                     self.dialog = Some(Dialog::KillCluster(cluster.to_string()));
                 }
             });
@@ -1232,6 +1271,22 @@ impl App {
         match kind {
             Bulk::Restart => (restarting, 0),
             Bulk::RestartNeeded(endpoints) => (self.engine.check_restart_count(endpoints), 0),
+            Bulk::UpdateAnyway(endpoints) => {
+                let states: Vec<_> = {
+                    let config = self.engine.config();
+                    let live = self.engine.live();
+                    let asked = |server: &Server| endpoints.contains(&server.endpoint);
+                    config
+                        .servers
+                        .iter()
+                        .zip(live.iter())
+                        .filter(|(server, _)| asked(server))
+                        .map(|(_, entry)| entry.state)
+                        .collect()
+                };
+                let count = |state| states.iter().filter(|at| **at == state).count();
+                (count(State::Running), count(State::Stopped))
+            }
             Bulk::UpdateRestart => (restarting, self.stopped_installed_count(cluster)),
             Bulk::UpdateStopped => (0, self.stopped_installed_count(cluster)),
         }
@@ -1281,12 +1336,13 @@ impl App {
             if danger_if(ui, restarting + updating > 0, &kind.button(restarting, updating)).clicked() {
                 match kind {
                     Bulk::Restart => self.engine.restart_all(cluster, false),
-                    Bulk::RestartNeeded(endpoints) => {
-                        if let Err(error) = self.engine.apply_check_fix(
-                            &checks::Fix::RestartNeeded(endpoints.clone()),
-                            |_| true,
-                            crate::engine::CheckConfirmation::Group,
-                        ) {
+                    Bulk::RestartNeeded(endpoints) | Bulk::UpdateAnyway(endpoints) => {
+                        let fix = if matches!(kind, Bulk::UpdateAnyway(_)) {
+                            checks::Fix::UpdateAnyway(endpoints.clone())
+                        } else {
+                            checks::Fix::RestartNeeded(endpoints.clone())
+                        };
+                        if let Err(error) = self.engine.apply_check_fix(&fix, |_| true, crate::engine::CheckConfirmation::Group) {
                             self.engine.toast(error);
                         }
                     }
@@ -1306,6 +1362,7 @@ impl App {
             None,
             Act::UpdateAll {
                 cluster: cluster.map(str::to_owned),
+                at_once: false,
             },
         ) {
             return;
@@ -1314,11 +1371,12 @@ impl App {
             return;
         }
         match self.engine.running_to_update(cluster) {
-            0 => self.engine.update_all(cluster),
+            0 => self.engine.update_all_as(cluster, true),
             running => {
                 self.dialog = Some(Dialog::UpdateAll {
                     cluster: cluster.map(str::to_string),
                     running,
+                    one_first: self.engine.updates_several_installs(cluster).then_some(true),
                 })
             }
         }
@@ -1400,6 +1458,14 @@ impl App {
                     let art = if remote { Art::RemoteHost } else { Art::FirstServer };
                     art.beside(ui, 96.0);
                 }
+                // Beside a button that can't be pressed, being asked to add one here leads nowhere.
+                if remote && self.client_why("profileImport").is_some() {
+                    let host = self.client.as_ref().map(|link| link.host_name()).unwrap_or_default();
+                    card_title(ui, &format!("{host} has no servers yet"));
+                    let help = format!("Open Ark Server Hub on {host} and choose Add server there. The server then shows up here.");
+                    ui.label(RichText::new(help).color(MUTED));
+                    return;
+                }
                 card_title(
                     ui,
                     if remote {
@@ -1447,12 +1513,15 @@ impl App {
             // Start before Stop, as on each server, and the menu of the rest last.
             let idle = rows.iter().any(|r| r.state == State::Stopped && r.installed != Some(false));
             let active = rows.iter().any(|r| matches!(r.state, State::Running | State::Starting));
-            if action(ui, rows.iter().any(Row::can_start_in_group), start)
+            let why = self.client_why("start");
+            if action(ui, why.is_none() && rows.iter().any(Row::can_start_in_group), start)
                 .on_hover_text("Queue stopped servers in tab order. The host controls startup pacing in App settings.")
-                .on_disabled_hover_text(if rows.iter().any(|row| row.installed.is_none()) {
-                    super::overview::LOOKING
+                .on_disabled_hover_text(if let Some(why) = why {
+                    why
+                } else if rows.iter().any(|row| row.installed.is_none()) {
+                    super::overview::LOOKING.into()
                 } else {
-                    "No server is ready to start"
+                    "No server is ready to start".into()
                 })
                 .clicked()
                 && !self.client_start_all(None)
@@ -1460,12 +1529,17 @@ impl App {
                 self.engine
                     .start_all_known(None, &self.home_facts.identities, &self.home_facts.installed);
             }
-            if action(ui, active, stop).on_disabled_hover_text("No server is running").clicked() {
+            let why = self.client_why("bulkStopAll");
+            if action(ui, active && why.is_none(), stop)
+                .on_disabled_hover_text(why.as_deref().unwrap_or("No server is running"))
+                .clicked()
+            {
                 self.dialog = Some(Dialog::stop(None, false));
             }
-            if action(ui, active, restart)
+            let why = self.client_why("bulkRestartAll");
+            if action(ui, active && why.is_none(), restart)
                 .on_hover_text("Restart the running servers using your countdown and startup settings")
-                .on_disabled_hover_text("No server is running")
+                .on_disabled_hover_text(why.as_deref().unwrap_or("No server is running"))
                 .clicked()
             {
                 self.dialog = Some(Dialog::Bulk {
@@ -1473,13 +1547,14 @@ impl App {
                     cluster: None,
                 });
             }
-            if action(ui, idle || active, update)
+            let why = self.client_why("bulkUpdateAll");
+            if action(ui, (idle || active) && why.is_none(), update)
                 .on_hover_text(if self.engine.config().shared_cache {
                     "Downloads the update once and copies it to each outdated installation."
                 } else {
                     "Updates outdated installations and restarts affected running servers."
                 })
-                .on_disabled_hover_text("No server is installed yet")
+                .on_disabled_hover_text(why.as_deref().unwrap_or("No server is installed yet"))
                 .clicked()
             {
                 self.ask_update_all(None);
@@ -1505,7 +1580,7 @@ impl App {
         if let Some(reason) = self.start_wait_reason() {
             let action = self.startup_settings_supported().then_some("Startup settings");
             if banner(ui, LINK, &reason, action) {
-                self.open_startup_settings(ui.ctx());
+                self.open_general_section(ui.ctx(), "Starting servers");
             }
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1553,7 +1628,9 @@ impl App {
     }
 
     fn add_server_button(&mut self, ui: &mut Ui) {
-        if icon_button(ui, icon::ADD, "Add server", Look::Primary).clicked() {
+        let why = self.client_why("profileImport");
+        let add = icon_button_if(ui, why.is_none(), icon::ADD, "Add server", Look::Primary);
+        if explained(add, why.as_deref()).clicked() {
             if self.on_client() {
                 self.client_open_import(3);
             } else {
@@ -1783,7 +1860,7 @@ mod tests {
         let restart = Bulk::Restart.text(3, 0, &settings);
         assert!(restart.starts_with("3 running servers will restart."), "{restart}");
         assert!(restart.contains("15 minutes") && restart.contains("one after another, each waiting"));
-        assert!(restart.contains("45 minutes across 3 servers"));
+        assert!(restart.contains("all 3 servers can take up to 45 minutes"));
         settings.one_restart_at_a_time = false;
         settings.one_start_at_a_time = false;
         settings.stop_countdown = false;
@@ -1798,11 +1875,11 @@ mod tests {
         settings.skip_countdown_if_empty = true;
         let alone = Bulk::Restart.text(1, 0, &settings);
         assert!(
-            alone.contains("1 minute.") && alone.contains("managed startup") && alone.contains("can skip"),
+            alone.contains("1 minute.") && alone.contains("until there is room") && alone.contains("can skip"),
             "{alone}"
         );
         let both = Bulk::UpdateRestart.text(2, 1, &settings);
-        assert!(both.contains("sharing an installation"));
+        assert!(both.contains("share an installation"));
         assert!(
             both.contains("2 running servers will stop") && both.contains("1 stopped server will be updated and stay stopped"),
             "{both}"
