@@ -635,7 +635,7 @@ struct Unanswered {
     since: DateTime<Local>,
     /// The last automatic backup of it.
     last: PathBuf,
-    /// The world has been about as big again since.
+    /// The world has been about as big again since, or a backup dated since says so: one made while the clock ran ahead does.
     back: bool,
     /// Seen as the server started, so its size since is no answer.
     at_start: bool,
@@ -650,7 +650,7 @@ struct Kept {
 
 /// One server's backups over `steps` of a clock of its own, through the functions a backup calls, checked after each.
 /// Gives how many worlds were lost and how many backups deleted.
-fn random_run(seed: u64, steps: usize) -> (usize, usize) {
+fn random_run(seed: u64, steps: usize, start: DateTime<Local>) -> (usize, usize) {
     let dir = TestDir::new(&format!("random-{seed}"));
     let (saves, out, what) = (saves(&dir, 10), dir.join("out"), only_world("Map"));
     fs::create_dir_all(&out).unwrap();
@@ -667,7 +667,7 @@ fn random_run(seed: u64, steps: usize) -> (usize, usize) {
         ),
         _ => Limit::Newest(dice.within(1, 6) as usize),
     };
-    let mut clock = at(24 * 400);
+    let mut clock = start;
     let mut world = dice.within(5, 100) << 20;
     let mut mark: Option<WorldMark> = None;
     let mut made: Vec<Kept> = Vec::new();
@@ -803,7 +803,8 @@ fn random_run(seed: u64, steps: usize) -> (usize, usize) {
                 None => mark.map_or(0, |mark| mark.size),
             };
             for loss in &mut losses {
-                loss.back |= world >= loss.was / 4 * 3;
+                let as_big = |size: u64| size >= loss.was / 4 * 3;
+                loss.back |= as_big(world) || there.iter().any(|kept| kept.at > loss.since && as_big(kept.world));
             }
             if was >= WORLD_FLOOR && world < was / 2 {
                 worlds += 1;
@@ -855,9 +856,11 @@ fn random_run(seed: u64, steps: usize) -> (usize, usize) {
 #[test]
 fn no_run_of_events_deletes_the_last_backup_of_a_lost_world_within_a_month_unanswered() {
     let seeds = [11, 50, 51, 52, 54, 60, 61, 62, 63, 64, 65, 66];
+    // The same start for every run, as the limits go by the time of day.
+    let start = DateTime::from_timestamp(1_763_926_120, 0).unwrap().with_timezone(&Local);
     // Side by side, as most of the time goes on small files.
     let (lost, deleted) = std::thread::scope(|scope| {
-        let runs = seeds.map(|seed| scope.spawn(move || random_run(seed, 150)));
+        let runs = seeds.map(|seed| scope.spawn(move || random_run(seed, 150, start)));
         let each = runs.map(|run| run.join().unwrap());
         each.iter().fold((0, 0), |sum, run| (sum.0 + run.0, sum.1 + run.1))
     });
