@@ -1,0 +1,102 @@
+name: Linux install test
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - .github/workflows/linux-install.yml
+      - packaging/linux/**
+      # What the job runs.
+      - tools/linux-evidence/package/**
+      - tools/linux-platform/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-install-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Named, so that a failure on the left of a pipe fails the step too.
+    shell: bash
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.96.1"
+      - name: Check that the cases below catch what they should
+        run: python3 -B tools/linux-platform/test_native.py
+      - name: Show the kernel and AppArmor as this machine came
+        run: |
+          grep PRETTY_NAME /etc/os-release
+          uname -r
+          echo "AppArmor enabled: $(cat /sys/module/apparmor/parameters/enabled)"
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns
+          sudo grep -E 'bwrap|unprivileged_userns' /sys/kernel/security/apparmor/profiles || echo "No bwrap profile is loaded yet"
+          # Ubuntu's own default. With it off the sandbox test would prove nothing.
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=1
+      - name: Build two versions and sign them with a throwaway key
+        timeout-minutes: 65
+        env:
+          ROLES: headless
+        run: |
+          python3 -I tools/minisign_lite.py keygen "$RUNNER_TEMP/test.key" "$RUNNER_TEMP/test.pub" --comment "throwaway key of one CI run"
+          # The programs trust only the keys built into them. This commit stays on this machine.
+          cp "$RUNNER_TEMP/test.pub" packaging/release-keys/ark-server-hub-TEST-ONLY.pub
+          git -c user.name=ci -c user.email=ci@localhost commit --quiet --all --message "CI only: trust this run's throwaway key"
+          # The packager writes the licence notices from crates that are already downloaded.
+          cargo fetch --locked
+          revision=$(git rev-parse HEAD)
+          bash tools/linux-evidence/package/build.sh "$PWD" "$revision" "$revision" "$RUNNER_TEMP/built" "$RUNNER_TEMP/build"
+          python3 -I tools/linux-evidence/package/make_artifacts.py "$RUNNER_TEMP/built" "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/test.key" "$PWD"
+          rm "$RUNNER_TEMP/test.key"
+      - name: Install the packages the installer asks for
+        run: |
+          sudo useradd --create-home other
+          sudo apt-get update
+          sudo python3 -B tools/linux-platform/native.py "$RUNNER_TEMP/artifacts" native-packages
+      - name: Install the Hub and start its service
+        run: sudo python3 -B tools/linux-platform/native.py "$RUNNER_TEMP/artifacts" release-first-install-of-the-preceding-build
+      - name: Run doctor
+        run: sudo python3 -B tools/linux-platform/native.py "$RUNNER_TEMP/artifacts" native-doctor
+      - name: Test the sandbox under AppArmor's user namespace restriction
+        run: sudo python3 -B tools/linux-platform/native.py "$RUNNER_TEMP/artifacts" native-sandbox
+      - name: Upgrade, then refuse bad downloads and a version that doesn't start
+        run: >-
+          sudo python3 -B tools/linux-platform/native.py "$RUNNER_TEMP/artifacts"
+          native-upgrade release-bad-downloads-are-refused release-failed-migration-rolls-back
+      - name: Roll back
+        run: sudo python3 -B tools/linux-platform/native.py "$RUNNER_TEMP/artifacts" release-rollback-to-the-preceding-build
+      - name: Uninstall, leaving user data and nothing else
+        run: sudo python3 -B tools/linux-platform/native.py "$RUNNER_TEMP/artifacts" native-uninstall
+      - name: Collect logs
+        if: failure()
+        run: |
+          mkdir "$RUNNER_TEMP/logs"
+          cd "$RUNNER_TEMP/logs"
+          sudo journalctl --boot --no-pager --unit 'ark-*' >hub.log 2>&1 || true
+          sudo journalctl --boot --no-pager --dmesg --grep apparmor >apparmor.log 2>&1 || true
+          sudo cat /sys/kernel/security/apparmor/profiles >profiles.txt 2>&1 || true
+          systemctl status --no-pager --full 'ark-*' >units.txt 2>&1 || true
+          sudo ls -lA /opt/ark-server-hub /run/ark-server-hub /var/lib/ark-server-hub /srv/ark-server-hub /etc/apparmor.d >folders.txt 2>&1 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-${{ matrix.os }}
+          path: ${{ runner.temp }}/logs
+          retention-days: 14

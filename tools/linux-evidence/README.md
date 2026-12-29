@@ -64,3 +64,7 @@ folders. Never supply a production key. The test covers installation, reboot, up
 a daemon startup failure, rollback and uninstall. The checked-in service unit already sets
 `RestrictSUIDSGID=no`, so the historical `--until-n0` workaround is unnecessary for that unit.
 Container results cannot qualify a native release.
+
+The [install workflow](../../.github/workflows/linux-install.yml) runs the same scripts with a throwaway key on
+GitHub's Ubuntu 24.04 and 26.04 machines, by hand, weekly and on installer changes. `tools/linux-platform/native.py`
+adds `doctor`, the AppArmor sandbox and a check for files left after uninstall. It covers no reboot and no real game.

@@ -13,6 +13,7 @@ import time
 
 STATE = pathlib.Path("/var/lib/ark-server-hub/games")
 HUB_STATE = STATE.parent / "test-hub"
+HIDDEN = pathlib.Path("/run/ark-server-hub"), pathlib.Path("/run/dbus")  # empty inside the game unit
 
 
 def event(name, what):
@@ -21,25 +22,30 @@ def event(name, what):
         file.write(f"{time.time():.3f} {what}\n")
 
 
+def check_isolation(hub_pid, secret):
+    """From inside the game unit: the Hub's state, SECRET in it, its socket and the system bus are out of reach."""
+    assert grp.getgrnam("ark-server-hub").gr_gid not in {os.getegid(), *os.getgroups()}
+    assert set(STATE.parent.iterdir()) == {STATE}, "game could see the Hub's private state"
+    # A separate mount namespace alone doesn't block /proc/<pid>/root.
+    root = pathlib.Path(f"/proc/{hub_pid}/root")
+    try:
+        (root / secret.relative_to("/")).read_bytes()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("game could read the Hub's private state through procfs")
+    for folder in HIDDEN:
+        assert not list(folder.iterdir()), f"game could reach {folder}"
+    denied = subprocess.run(["systemctl", "--no-ask-password", "--no-block", "start", "ark-hub-weight-normal@a.service"],
+                            capture_output=True, text=True, timeout=15)
+    assert denied.returncode, "game inherited the Hub's grant"
+
+
 def game(name):
     folder = STATE / name
     launch = json.loads((folder / "launch.json").read_text())
     if launch.get("check_isolation"):
-        assert grp.getgrnam("ark-server-hub").gr_gid not in {os.getegid(), *os.getgroups()}
-        assert set(STATE.parent.iterdir()) == {STATE}
-        # A separate mount namespace alone doesn't block /proc/<pid>/root.
-        root = pathlib.Path(f"/proc/{launch['hub_pid']}/root")
-        try:
-            (root / HUB_STATE.relative_to("/") / "polkit").read_bytes()
-        except PermissionError:
-            pass
-        else:
-            raise AssertionError("game could read the Hub's private state through procfs")
-        assert not list(pathlib.Path("/run/ark-server-hub").iterdir())
-        assert not list(pathlib.Path("/run/dbus").iterdir())
-        denied = subprocess.run(["systemctl", "--no-ask-password", "--no-block", "start", "ark-hub-weight-normal@a.service"],
-                                capture_output=True, text=True, timeout=15)
-        assert denied.returncode, "game inherited the Hub's grant"
+        check_isolation(launch["hub_pid"], HUB_STATE / "polkit")
         (folder / "isolation").write_text("ok")
     if launch.get("ignore_term"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
