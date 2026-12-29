@@ -318,12 +318,6 @@ impl App {
         }
     }
 
-    pub(super) fn open_startup_settings(&mut self, ctx: &egui::Context) {
-        self.view = super::View::AppSettings;
-        self.tab = 0;
-        ctx.data_mut(|data| data.insert_temp(screen_id("help-section"), SectionJump("Starting servers")));
-    }
-
     fn general_tab(&mut self, ui: &mut Ui, jump: SectionJump) {
         let mut changed = false;
         let mut clear_connection = None;
@@ -352,153 +346,80 @@ impl App {
         let parallel_supported = self.parallel_starts_supported();
         let countdown_supported = host.is_none() || self.update_countdown_settings().is_some();
         let settings_read_only = self.client_why("appSettingsEdit");
-        let scale_before;
+        // Something to act on comes before anything else.
+        let unreadable = self.engine.config().has_unreadable();
+        if unreadable {
+            section(ui, "Unreadable secrets", "Some saved keys, links or passwords of this app couldn't be read. They are kept as they were and tried again at each start, until you set them again.", |ui| {
+                if second_click(ui, "forget-unreadable", "Forget unreadable secrets", "Yes, forget them for good") {
+                    self.engine.config().forget_unreadable();
+                    changed = true;
+                }
+            });
+        }
+        self.display_card(ui, jump);
         {
             let mut c = self.engine.config();
-            scale_before = c.ui_scale;
+            jump.to(ui, "Starting with Windows");
+            section(ui, "Starting with Windows", "", |ui| {
+                if host.is_some() {
+                    ui.label(RichText::new("Change sign-in options on the Windows PC that runs the app.").color(MUTED));
+                    return;
+                }
+                let mut on = at_login || c.login_task;
+                if ui
+                    .add_enabled_ui(login_free, |ui| tick(ui, &mut on, "Open this app when I sign in to Windows"))
+                    .inner
+                    .changed()
+                {
+                    login_change = Some((on, on && c.login_task));
+                }
+                if at_login || c.login_task {
+                    let mut high = c.login_task;
+                    let high_tick = ui
+                        .add_enabled_ui(admin && login_free, |ui| {
+                            tick(ui, &mut high, "Open it as administrator with no prompt")
+                        })
+                        .inner;
+                    let high_tick = high_tick
+                        .on_hover_text("Uses a scheduled task, so Windows doesn't ask at every sign-in")
+                        .on_disabled_hover_text("Open this app as administrator to change this");
+                    if high_tick.changed() {
+                        login_change = Some((true, high));
+                    }
+                }
+            });
             jump.to(ui, "Server files");
             section(ui, "Server files", "", |ui| {
                 if settings_read_only.is_some() {
                     ui.disable();
                 }
                 form(ui, "paths", |ui| {
-                    field(ui, "SteamCMD program", "The tool that downloads servers from Steam.", |ui| {
-                        ui.horizontal(|ui| {
-                            let room = (ui.available_width() - 90.0).clamp(120.0, 420.0);
-                            let path = ui.add(
-                                egui::TextEdit::singleline(&mut c.steamcmd_path)
-                                    .hint_text("Choose the SteamCMD executable")
-                                    .desired_width(room),
-                            );
-                            changed |= spoken(path, "SteamCMD program").changed();
-                            browse_steamcmd = ui.button("Browse").clicked();
-                        });
-                    });
                     field(ui, "New servers go in", "Leave empty for the default location.", |ui| {
                         let folder = folder_field(ui, &mut c.servers_folder, &mut browse_servers);
                         changed |= spoken(folder, "New servers go in").changed();
                     });
                 });
                 if host.is_none() && known_on_disk(ui, &c.steamcmd_path, Entry::File) == Some(false) {
-                    setup = primary(ui, "Set up SteamCMD for me").clicked();
-                }
-            });
-            jump.to(ui, "Server updates");
-            let update_help = "For automatic updates, select a server and open Updates under Automation.";
-            section(ui, "Server updates", update_help, |ui| {
-                if settings_read_only.is_some() {
-                    ui.disable();
-                }
-                changed |= tick(ui, &mut c.always_validate, "Check all files on every update (slower)").changed();
-                changed |= tick(ui, &mut c.redownload_mods_after_update, "Download mods again after a server update").changed();
-                changed |= tick(ui, &mut c.shared_cache, "Download updates to a cache, then copy them to each server")
-                    .on_hover_text("Each new build downloads once, ahead of time, so servers only need a copy. Uses about one extra server's worth of disk space. Turn this off to update each server straight from Steam.")
-                    .changed();
-                let cached = c.shared_cache;
-                changed |= tick_if(ui, cached, &mut c.smart_copy, "Use Smart Copy").changed();
-                ui.label(
-                    RichText::new("Only files that changed in the update cache are copied to the server. Needs the cache above.")
-                        .color(MUTED),
-                );
-                changed |= tick(
-                    ui,
-                    &mut c.update_on_start_all,
-                    "Update servers set to auto update when using Start all",
-                )
-                .changed();
-                changed |= tick(ui, &mut c.allow_mod_dev, "Allow dev mode on individual mods")
-                    .on_hover_text("For mod makers testing their own mods")
-                    .changed();
-                ui.horizontal(|ui| {
-                    ui.label("Tries before an update gives up");
-                    changed |= number(ui, amount(&mut c.update_retries).range(1..=20)).changed();
-                });
-            });
-            drop(c);
-            if !self.on_client() {
-                jump.to(ui, "Storage locations");
-                self.storage_settings(ui);
-            }
-            let mut c = self.engine.config();
-            jump.to(ui, "Stopping servers");
-            section(ui, "Stopping servers", "What players see and how servers shut down.", |ui| {
-                if let Some(why) = &settings_read_only {
-                    ui.label(RichText::new(why).color(MUTED));
-                    ui.disable();
-                }
-                form(ui, "stopping", |ui| {
-                    field(ui, "Default reason", "Shown to players in the countdown.", |ui| {
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut c.shutdown_reason)
-                                    .hint_text("Optional")
-                                    .desired_width(300.0),
-                            )
-                            .changed();
+                    let busy = self.engine.steamcmd_setup.load(std::sync::atomic::Ordering::Relaxed);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("SteamCMD, Steam's own tool that downloads the server files, isn't set up yet.");
+                        setup = ui
+                            .add_enabled(!busy, styled("Set up SteamCMD for me", Look::Primary))
+                            .on_disabled_hover_text("SteamCMD is being set up")
+                            .clicked();
                     });
-                    if countdown_supported {
-                        field(
-                            ui,
-                            "Countdown for automatic restarts and updates",
-                            "How long players get before a scheduled restart or update.",
-                            |ui| {
-                                ui.add_enabled_ui(settings_read_only.is_none(), |ui| {
-                                    changed |= super::dialogs::countdown_minutes(ui, &mut c.restart_countdown);
-                                });
-                            },
-                        );
-                    }
-                });
-                changed |= tick(ui, &mut c.skip_countdown_if_empty, "Skip the countdown when nobody is online").changed();
-                changed |= tick(
-                    ui,
-                    &mut c.skip_messages_if_empty,
-                    "Stay quiet during countdowns when nobody is online",
-                )
-                .changed();
-                changed |= tick(
-                    ui,
-                    &mut c.allow_force_kill,
-                    "Force stop with players online if the console can't connect",
-                )
-                .changed();
-                if host.is_some() {
-                    if countdown_supported {
-                        changed |= tick_if(
-                            ui,
-                            settings_read_only.is_none(),
-                            &mut c.stop_countdown,
-                            "Use countdowns for stops and game updates on all servers",
-                        )
-                        .on_disabled_hover_text(settings_read_only.as_deref().unwrap_or_default())
-                        .changed();
-                    } else {
-                        ui.label(RichText::new("Countdown settings are unavailable on this host.").color(MUTED));
-                    }
-                } else if ui.button("Countdown and stop options...").clicked() {
-                    self.dialog = Some(super::dialogs::Dialog::stop_options());
                 }
             });
-            jump.to(ui, "Restarting servers");
-            section(ui, "Restarting servers", "When servers restart on their own.", |ui| {
-                if let Some(why) = &settings_read_only {
-                    ui.label(RichText::new(why).color(MUTED));
-                    ui.disable();
-                }
-                changed |= tick(ui, &mut c.one_restart_at_a_time, "Restart one server at a time").changed();
-                ui.label(RichText::new("Enable this to space out scheduled and memory restarts by up to 4 hours and make Update all wait for each installation to restart.").color(MUTED));
-                changed |= tick(ui, &mut c.restart_after_ip_change, "Restart servers when my public address changes").changed();
-                form(ui, "restarting", |ui| {
-                    field(
-                        ui,
-                        "Wait after a manual stop",
-                        "How long before a server set to keep running starts again. 0 waits until you next start it or reopen this app.",
-                        |ui| {
-                            changed |= number(ui, amount(&mut c.auto_start_pause_minutes).range(0..=1440).suffix(" min")).changed();
-                        },
-                    );
+            if host.is_none() {
+                jump.to(ui, "App updates");
+                section(ui, "App updates", "", |ui| {
+                    changed |= self.app_updates(ui, &mut c, &mut update_action);
                 });
-            });
+            }
+        }
+        self.apply_update_action(ui.ctx(), update_action);
+        if self.advanced_line(ui, jump) {
+            let mut c = self.engine.config();
             jump.to(ui, "Starting servers");
             section(
                 ui,
@@ -569,25 +490,95 @@ impl App {
                     }
                 },
             );
-            jump.to(ui, "Server windows and CPU");
-            section(ui, "Server windows and CPU", "", |ui| {
-                if settings_read_only.is_some() {
+            jump.to(ui, "Stopping servers");
+            let stop_help = if host.is_some() {
+                "What players see and how servers shut down."
+            } else {
+                ""
+            };
+            section(ui, "Stopping servers", stop_help, |ui| {
+                if let Some(why) = &settings_read_only {
+                    ui.label(RichText::new(why).color(MUTED));
                     ui.disable();
                 }
-                changed |= tick(ui, &mut c.show_console_on_start, "Show the console when I start a server").changed();
-                changed |= tick(ui, &mut c.use_cpu_settings, "Use each server's CPU and priority settings").changed();
-                ui.label(RichText::new("Off leaves them to Windows. Each server's choices are kept.").color(MUTED));
-                form(ui, "launch", |ui| {
-                    field(ui, "Server window", "How server windows appear when they start.", |ui| {
-                        let current = crate::process::WINDOW_STATES[c.window_state as usize % 3].0;
-                        egui::ComboBox::from_id_salt("window-state")
-                            .selected_text(current)
-                            .show_ui(ui, |ui| {
-                                for (i, (name, _)) in crate::process::WINDOW_STATES.iter().enumerate() {
-                                    changed |= ui.selectable_value(&mut c.window_state, i as u8, *name).changed();
-                                }
-                            });
+                // This PC's own countdown settings are in Stop options, which a host's screens can't open.
+                if host.is_some() {
+                    form(ui, "stopping", |ui| {
+                        field(ui, "Default reason", "Shown to players in the countdown.", |ui| {
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut c.shutdown_reason)
+                                        .hint_text("Optional")
+                                        .desired_width(300.0),
+                                )
+                                .changed();
+                        });
+                        if countdown_supported {
+                            field(
+                                ui,
+                                "Countdown for automatic restarts and updates",
+                                "How long players get before a scheduled restart or update.",
+                                |ui| {
+                                    ui.add_enabled_ui(settings_read_only.is_none(), |ui| {
+                                        changed |= super::dialogs::countdown_minutes(ui, &mut c.restart_countdown);
+                                    });
+                                },
+                            );
+                        }
                     });
+                    letters_note(ui, &[c.shutdown_reason.as_str()]);
+                    changed |= tick(ui, &mut c.skip_countdown_if_empty, "Skip the countdown when nobody is online").changed();
+                    changed |= tick(
+                        ui,
+                        &mut c.skip_messages_if_empty,
+                        "Stay quiet during countdowns when nobody is online",
+                    )
+                    .changed();
+                } else {
+                    ui.label(automatic_warning(&c));
+                    if ui.button("Countdown and stop options...").clicked() {
+                        self.dialog = Some(super::dialogs::Dialog::stop_options());
+                    }
+                }
+                changed |= tick(
+                    ui,
+                    &mut c.allow_force_kill,
+                    "Force stop with players online if the console can't connect",
+                )
+                .changed();
+                if host.is_some() {
+                    if countdown_supported {
+                        changed |= tick_if(
+                            ui,
+                            settings_read_only.is_none(),
+                            &mut c.stop_countdown,
+                            "Use countdowns for stops and game updates on all servers",
+                        )
+                        .on_disabled_hover_text(settings_read_only.as_deref().unwrap_or_default())
+                        .changed();
+                    } else {
+                        ui.label(RichText::new("Countdown settings are unavailable on this host.").color(MUTED));
+                    }
+                }
+            });
+            jump.to(ui, "Restarting servers");
+            section(ui, "Restarting servers", "When servers restart on their own.", |ui| {
+                if let Some(why) = &settings_read_only {
+                    ui.label(RichText::new(why).color(MUTED));
+                    ui.disable();
+                }
+                changed |= tick(ui, &mut c.one_restart_at_a_time, "Restart one server at a time").changed();
+                ui.label(RichText::new("Enable this to space out scheduled and memory restarts by up to 4 hours and make Update all wait for each installation to restart.").color(MUTED));
+                changed |= tick(ui, &mut c.restart_after_ip_change, "Restart servers when my public address changes").changed();
+                form(ui, "restarting", |ui| {
+                    field(
+                        ui,
+                        "Wait after a manual stop",
+                        "How long before a server set to keep running starts again. 0 waits until you next start it or reopen this app.",
+                        |ui| {
+                            changed |= number(ui, amount(&mut c.auto_start_pause_minutes).range(0..=1440).suffix(" min")).changed();
+                        },
+                    );
                 });
             });
             jump.to(ui, "Watching servers");
@@ -617,34 +608,83 @@ impl App {
                 });
                 changed |= tick(ui, &mut c.lock_while_running, "Lock setting pages while a server runs").on_hover_text("Values on game settings, launch options and mods can't be changed until you unlock them. Scrolling, tabs and search still work.").changed();
             });
-            jump.to(ui, "Starting with Windows");
-            section(ui, "Starting with Windows", "", |ui| {
-                if host.is_some() {
-                    ui.label(RichText::new("Change sign-in options on the Windows PC that runs the app.").color(MUTED));
-                    return;
+            jump.to(ui, "Server updates");
+            let update_help = "For automatic updates, select a server and open Updates and crashes under Automation.";
+            section(ui, "Server updates", update_help, |ui| {
+                if settings_read_only.is_some() {
+                    ui.disable();
                 }
-                let mut on = at_login || c.login_task;
-                if ui
-                    .add_enabled_ui(login_free, |ui| tick(ui, &mut on, "Open this app when I sign in to Windows"))
-                    .inner
-                    .changed()
-                {
-                    login_change = Some((on, on && c.login_task));
+                changed |= tick(ui, &mut c.always_validate, "Check all files on every update (slower)").changed();
+                changed |= tick(ui, &mut c.redownload_mods_after_update, "Download mods again after a server update").changed();
+                changed |= tick(ui, &mut c.shared_cache, "Download updates to a cache, then copy them to each server")
+                    .on_hover_text("Each new build downloads once, ahead of time, so servers only need a copy. Uses about one extra server's worth of disk space. Turn this off to update each server straight from Steam.")
+                    .changed();
+                let cached = c.shared_cache;
+                changed |= tick_if(ui, cached, &mut c.smart_copy, "Use Smart Copy").changed();
+                ui.label(
+                    RichText::new("Only files that changed in the update cache are copied to the server. Needs the cache above.")
+                        .color(MUTED),
+                );
+                changed |= tick(
+                    ui,
+                    &mut c.update_on_start_all,
+                    "Update servers set to auto update when using Start all",
+                )
+                .changed();
+                changed |= tick(ui, &mut c.allow_mod_dev, "Allow dev mode on individual mods")
+                    .on_hover_text("For mod makers testing their own mods")
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Tries before an update gives up");
+                    changed |= number(ui, amount(&mut c.update_retries).range(1..=20)).changed();
+                });
+            });
+            drop(c);
+            if !self.on_client() {
+                jump.to(ui, "Storage locations");
+                self.storage_settings(ui);
+            }
+            let mut c = self.engine.config();
+            jump.to(ui, "Server windows and CPU");
+            section(ui, "Server windows and CPU", "", |ui| {
+                if settings_read_only.is_some() {
+                    ui.disable();
                 }
-                if at_login || c.login_task {
-                    let mut high = c.login_task;
-                    let high_tick = ui
-                        .add_enabled_ui(admin && login_free, |ui| {
-                            tick(ui, &mut high, "Open it as administrator with no prompt")
-                        })
-                        .inner;
-                    let high_tick = high_tick
-                        .on_hover_text("Uses a scheduled task, so Windows doesn't ask at every sign-in")
-                        .on_disabled_hover_text("Open this app as administrator to change this");
-                    if high_tick.changed() {
-                        login_change = Some((true, high));
-                    }
+                changed |= tick(ui, &mut c.show_console_on_start, "Show the console when I start a server").changed();
+                changed |= tick(ui, &mut c.use_cpu_settings, "Use each server's CPU and priority settings").changed();
+                ui.label(RichText::new("Off leaves them to Windows. Each server's choices are kept.").color(MUTED));
+                form(ui, "launch", |ui| {
+                    field(ui, "Server window", "How server windows appear when they start.", |ui| {
+                        let current = crate::process::WINDOW_STATES[c.window_state as usize % 3].0;
+                        egui::ComboBox::from_id_salt("window-state")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for (i, (name, _)) in crate::process::WINDOW_STATES.iter().enumerate() {
+                                    changed |= ui.selectable_value(&mut c.window_state, i as u8, *name).changed();
+                                }
+                            });
+                    });
+                });
+            });
+            jump.to(ui, "SteamCMD");
+            section(ui, "SteamCMD", "", |ui| {
+                if settings_read_only.is_some() {
+                    ui.disable();
                 }
+                form(ui, "steamcmd", |ui| {
+                    field(ui, "SteamCMD program", "The tool that downloads servers from Steam.", |ui| {
+                        ui.horizontal(|ui| {
+                            let room = (ui.available_width() - 90.0).clamp(120.0, 420.0);
+                            let path = ui.add(
+                                egui::TextEdit::singleline(&mut c.steamcmd_path)
+                                    .hint_text("Choose the SteamCMD executable")
+                                    .desired_width(room),
+                            );
+                            changed |= spoken(path, "SteamCMD program").changed();
+                            browse_steamcmd = ui.button("Browse").clicked();
+                        });
+                    });
+                });
             });
             jump.to(ui, "Administrator and certificates");
             section(ui, "Administrator and certificates", "", |ui| {
@@ -655,6 +695,20 @@ impl App {
                     .on_hover_text("Needed to add firewall rules and certificates")
                     .changed();
                 changed |= tick(ui, &mut c.check_certificates, "Check for certificates the game needs").changed();
+            });
+            changed |= self.lookup_cards(ui, &mut c, jump, settings_read_only.is_none(), &mut clear_connection);
+            jump.to(ui, "Server list and title bar");
+            section(ui, "Server list and title bar", "", |ui| {
+                changed |= tick(ui, &mut c.tabs_locked, "Lock the server order on the left").changed();
+                form(ui, "names", |ui| {
+                    field(ui, "Server tabs show", "", |ui| {
+                        changed |= style_picker(ui, "tab-style", &mut c.tab_style)
+                    });
+                    field(ui, "Title bar shows", "", |ui| {
+                        changed |= style_picker(ui, "title-style", &mut c.title_style)
+                    });
+                });
+                ui.label(RichText::new("To keep this window on top of others, use the pin in the title bar.").color(MUTED));
             });
             jump.to(ui, "Editor");
             section(ui, "Editor", "Used when you open a settings file from a server page.", |ui| {
@@ -680,28 +734,9 @@ impl App {
                     }
                 });
             });
-            if c.has_unreadable() {
-                section(ui, "Unreadable secrets", "Some saved keys, links or passwords of this app couldn't be read. They are kept as they were and tried again at each start, until you set them again.", |ui| {
-                    if second_click(ui, "forget-unreadable", "Forget unreadable secrets", "Yes, forget them for good") {
-                        c.forget_unreadable();
-                        changed = true;
-                    }
-                });
-            }
-            if host.is_none() {
-                jump.to(ui, "App updates");
-                section(ui, "App updates", "", |ui| {
-                    changed |= self.app_updates(ui, &mut c, &mut update_action);
-                });
-            }
-            changed |= self.app_services_and_display(ui, &mut c, jump, settings_read_only.is_none(), &mut clear_connection);
-        }
-        self.apply_update_action(ui.ctx(), update_action);
-        jump.to(ui, "Creature and item lists");
-        self.name_lists_section(ui);
-        let scale = self.engine.config().ui_scale;
-        if (scale - scale_before).abs() > f32::EPSILON {
-            ui.ctx().set_zoom_factor(scale);
+            drop(c);
+            jump.to(ui, "Creature and item lists");
+            self.name_lists_section(ui);
         }
         if setup && self.on_client() {
             self.client_send(None, super::client::pages::Built::steamcmd_setup());
@@ -971,7 +1006,7 @@ impl App {
         });
     }
 
-    fn app_services_and_display(
+    fn lookup_cards(
         &self,
         ui: &mut Ui,
         c: &mut Config,
@@ -1079,8 +1114,35 @@ impl App {
                 }
             });
         });
+        changed
+    }
+
+    /// From where the address shows to the switch that hides it.
+    pub(super) fn address_switch_button(&mut self, ui: &mut Ui) {
+        let button = ui.button("Hide or show my address");
+        if button.on_hover_text("Opens Display on the General tab").clicked() {
+            self.open_general_section(ui.ctx(), "Display");
+        }
+    }
+
+    /// These are this window's own, so a host's screens show them whatever the host answers.
+    fn display_card(&mut self, ui: &mut Ui, jump: SectionJump) {
+        let mut changed = false;
+        let (title, hidden) = if self.on_client() {
+            (
+                "Display on this PC",
+                "Hides public addresses across all hosts viewed on this PC. Address lookups continue on the host.",
+            )
+        } else {
+            (
+                "Display",
+                "Shows stars in the app and in copied join addresses. The Hub still checks your public IP with external services every 10 minutes.",
+            )
+        };
+        let mut c = self.engine.config();
+        let scale_before = c.ui_scale;
         jump.to(ui, "Display");
-        section(ui, "Display", "", |ui| {
+        section(ui, title, "", |ui| {
             // The size is only taken when the handle is let go, as the window rescales with it and the handle would move under the pointer.
             let (id, mut size) = (ui.make_persistent_id("text-size-drag"), c.ui_scale);
             if let Some(held) = ui.data(|d| d.get_temp::<f32>(id)) {
@@ -1088,7 +1150,21 @@ impl App {
             }
             let slider = ui
                 .horizontal_wrapped(|ui| {
-                    let slider = ui.add(egui::Slider::new(&mut size, 0.75..=1.75).text("Text size").step_by(0.05));
+                    let slider = ui.add(
+                        egui::Slider::new(&mut size, 0.75..=1.75)
+                            .text("Text size")
+                            .step_by(0.05)
+                            .custom_formatter(|size, _| format!("{:.0}%", size * 100.0))
+                            .custom_parser(|typed| {
+                                typed
+                                    .trim()
+                                    .trim_end_matches('%')
+                                    .trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .map(|percent| percent / 100.0)
+                            }),
+                    );
                     if ui
                         .add_enabled((size - 1.0).abs() > f32::EPSILON, egui::Button::new("Reset text size"))
                         .clicked()
@@ -1110,26 +1186,53 @@ impl App {
             if ui.ctx().zoom_factor() < c.ui_scale - 0.01 {
                 ui.label(RichText::new("The window is too small for this size. Make it bigger to see the text grow.").color(MUTED));
             }
-            // Wayland leaves stacking to the compositor, so there the setting is hidden and kept as it is.
-            if crate::desktop::window_system().keeps_on_top()
-                && tick(ui, &mut c.always_on_top, "Keep this window on top of other windows")
-                    .on_hover_text("Also on the pin in the title bar")
-                    .changed()
-            {
-                changed = true;
-                ui.ctx().request_repaint();
-            }
-            changed |= tick(ui, &mut c.tabs_locked, "Lock the server order on the left").changed();
-            form(ui, "names", |ui| {
-                field(ui, "Server tabs show", "", |ui| {
-                    changed |= style_picker(ui, "tab-style", &mut c.tab_style)
-                });
-                field(ui, "Title bar shows", "", |ui| {
-                    changed |= style_picker(ui, "title-style", &mut c.title_style)
-                });
+            changed |= tick(ui, &mut c.hide_public_ip, "Hide my public address")
+                .on_hover_text(hidden)
+                .changed();
+        });
+        let scale = c.ui_scale;
+        drop(c);
+        if (scale - scale_before).abs() > f32::EPSILON {
+            ui.ctx().set_zoom_factor(scale);
+        }
+        if changed {
+            self.app_touched();
+        }
+    }
+
+    /// The line that what is set once and left alone sits behind, with the way to each of its sections.
+    /// Returns whether it is open.
+    fn advanced_line(&self, ui: &mut Ui, jump: SectionJump) -> bool {
+        let id = screen_id("general-advanced");
+        let was = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_default();
+        let mut open = was;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let title = RichText::new("Advanced").family(semibold()).size(scale::LEAD);
+            let line = egui::CollapsingHeader::new(title).id_salt(id).open(Some(was)).show(ui, |_| {});
+            open ^= spoken(line.header_response, "Advanced settings").clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let picked = SectionJump::picker(ui, !self.on_client());
+                ui.label(RichText::new("Jump to").color(MUTED));
+                if !picked.0.is_empty() {
+                    // From the next frame, as the list takes the keyboard with it when it closes.
+                    ui.data_mut(|d| d.insert_temp(screen_id("help-section"), picked));
+                    ui.ctx().request_repaint();
+                }
             });
         });
-        changed
+        let what = if self.on_client() {
+            "Starting, stopping, updates, CPU, lookups and editors."
+        } else {
+            "Starting, stopping, updates, storage, CPU, lookups and editors."
+        };
+        ui.label(RichText::new(what).color(MUTED));
+        open |= SECTIONS.iter().any(|s| s.advanced && s.name == jump.0);
+        if open != was {
+            ui.data_mut(|d| d.insert_temp(id, open));
+            ui.ctx().request_repaint();
+        }
+        open
     }
 
     fn bot_tab(&mut self, ui: &mut Ui) {
@@ -1413,6 +1516,10 @@ impl App {
         let running = self.engine.running_ports();
         // Tried on this PC: a host's port is the host's to check.
         let on_host = self.client.as_ref().map(super::client::ClientLink::host_name);
+        let host_is_linux = self.client_host_os().is_some_and(|os| os.eq_ignore_ascii_case("linux"));
+        // Trouble the first card already explains, so the other Hub's block leaves it at that.
+        let mut said_above = false;
+        let mut open_tools = false;
         let port_taken = on_host.is_none() && web_port_taken(ui, port, lan, page_on);
         let mut c = self.engine.config();
         section(
@@ -1526,6 +1633,7 @@ impl App {
                     );
                 }
                 let conflict = console_on_page(&c, crate::checks::Page::Web);
+                said_above = blocked || port_taken || conflict.is_some() || password_problem.is_some();
                 if let Some(warning) = &conflict {
                     banner(ui, WARN, warning, None);
                 } else if port_taken {
@@ -1573,7 +1681,7 @@ impl App {
                     } else if c.web_lan {
                         match crate::tls::fingerprint() {
                             Some(fingerprint) => {
-                                ui.label(RichText::new("The page uses its own certificate, so browsers warn the first time. Before going on, check that the certificate's SHA-256 fingerprint is:").color(MUTED));
+                                ui.label(RichText::new("Browsers warn the first time because the page uses its own certificate. Check that the browser's SHA-256 fingerprint is:").color(MUTED));
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&fingerprint).monospace());
                                     if spoken(icon_button(ui, icon::COPY, "Copy", Look::Plain), "Copy certificate fingerprint").clicked() {
@@ -1606,7 +1714,11 @@ impl App {
         );
         section(ui, "Access keys", "Give each tool or person their own key, so you can cut one off without changing the password. Keys work while the web page is on, and are sent in the Authorization header as Bearer and the key.", |ui| {
             if let Some(host) = &on_host {
-                ui.label(RichText::new(format!("Keys are made and shown once on {host} itself, or with ark-server-hubctl key create.")).color(MUTED));
+                ui.label(RichText::new(if host_is_linux {
+                    format!("Make keys on {host} with ark-server-hubctl key create.")
+                } else {
+                    format!("Make keys on {host} itself, in App settings under Web page.")
+                }).color(MUTED));
                 return;
             }
             let (name_id, new_id, ask_id) = (egui::Id::unique("api-key-name"), egui::Id::unique("api-key-new"), egui::Id::unique("api-key-revoke"));
@@ -1652,7 +1764,13 @@ impl App {
                 d.insert_temp(name_id, name);
                 d.insert_temp(level_id, level);
             });
-            ui.label(RichText::new("Watch only: can read status, players and settings, with passwords left out. Control: can also start, stop, update, change settings and wipe, and is needed to connect another Hub to this one.").color(MUTED));
+            for line in [
+                "Watch only: can read status, players and settings, with passwords left out.",
+                "Control: can also start, stop, update and change settings, and is needed to connect another Hub.",
+                "A connected Hub can run and set up your servers. App settings, adding servers, SteamCMD and ArkAPI stay on this PC.",
+            ] {
+                ui.label(RichText::new(line).color(MUTED));
+            }
             let when = |seconds: i64| match chrono::DateTime::from_timestamp(seconds, 0).filter(|_| seconds > 0) {
                 Some(time) => time.with_timezone(&chrono::Local).format("%-d %b %Y, %H:%M").to_string(),
                 None => "Never".to_string(),
@@ -1695,6 +1813,9 @@ impl App {
                     }
                 });
             }
+            if !said_above {
+                open_tools = connect_another_hub(ui, &c);
+            }
             // Applied to the settings the page reads, so the key's next request already has this level.
             if let Some((i, access)) = set_level.filter(|(i, _)| *i < c.api_keys.len()) {
                 c.api_keys[i].access = access;
@@ -1727,6 +1848,9 @@ impl App {
         drop(c);
         if changed {
             self.app_touched();
+        }
+        if open_tools {
+            self.open_cli_tab();
         }
     }
 
@@ -2031,7 +2155,7 @@ impl App {
             },
         );
         section(ui, "Network", "", |ui| {
-            let mut hide = self.engine.config().hide_public_ip;
+            let hide = self.engine.config().hide_public_ip;
             let address = self.engine.public_ip_shown();
             let ip = address.as_ref().map_or_else(
                 || "Not known yet".to_string(),
@@ -2058,14 +2182,8 @@ impl App {
                         }
                     }
                 }
+                self.address_switch_button(ui);
             });
-            if tick(ui, &mut hide, "Hide my public address")
-                .on_hover_text("Shows stars in the app and in copied join addresses. The Hub still checks your public IP with external services every 10 minutes.")
-                .changed()
-            {
-                self.engine.config().hide_public_ip = hide;
-                self.touched();
-            }
         });
         section(
             ui,
@@ -2610,6 +2728,7 @@ impl App {
                     }
                 });
                 drop(c);
+                letters_note(ui, &[self.remote.command.as_str()]);
                 if self.remote.output.is_empty() {
                     ui.label(
                         RichText::new("Replies show here. Pick a server, type a command such as ListPlayers and press Enter.").color(MUTED),
@@ -2634,33 +2753,23 @@ impl App {
         }
     }
 
-    pub(super) fn open_general_section(&mut self, ui: &mut Ui, section: &'static str) {
+    pub(super) fn open_general_section(&mut self, ctx: &egui::Context, section: &'static str) {
         self.view = super::View::AppSettings;
         self.tab = 0;
-        ui.data_mut(|d| d.insert_temp(screen_id("help-section"), SectionJump(section)));
+        ctx.data_mut(|d| d.insert_temp(screen_id("help-section"), SectionJump(section)));
     }
 
     pub(super) fn app_settings(&mut self, ui: &mut Ui) {
         let help_jump = screen_id("help-section");
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("App settings").heading().strong());
-            if self.tab == 0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let jump = SectionJump::picker(ui, !self.on_client());
-                    ui.label(RichText::new("Jump to").color(MUTED));
-                    if !jump.0.is_empty() {
-                        ui.data_mut(|d| d.insert_temp(help_jump, jump));
-                    }
-                });
-            }
-        });
+        ui.label(RichText::new("App settings").heading().strong());
         let hint = match self.tab {
-            0 if !self.on_client() => "Changes save automatically. Review and apply storage changes separately.",
             super::log_viewer::LOG_TAB if self.on_client() => "Log files and filtering are available on the host computer.",
             super::log_viewer::LOG_TAB => "Filter the log by text, level or source. Scroll sideways to read long lines.",
             HELP_TAB => "Find a task, setting or symptom. Open a guide for steps and shortcuts.",
             REMOTE_TAB if self.on_client() => "Connections run from this PC. Profiles and commands here last for this host session.",
             IMPORT_TAB | 5 if self.on_client() => "These actions run on the connected host.",
+            // The page itself says that they are being read, or that they can't be.
+            _ if !self.client_app_settings_in() => "",
             _ if self.on_client() && self.client_why("appSettingsEdit").is_some() => "Host settings are read-only.",
             _ if self.on_client() => "Save changes to the connected host when you’re ready.",
             IMPORT_TAB => "Choose a manager to import from, or add one existing installation below.",
@@ -2669,7 +2778,9 @@ impl App {
             REMOTE_TAB => "Connect to a server outside this app or save commands for your server consoles.",
             _ => "Changes save automatically.",
         };
-        ui.label(RichText::new(hint).color(MUTED));
+        if !hint.is_empty() {
+            ui.label(RichText::new(hint).color(MUTED));
+        }
         ui.add_space(6.0);
         marked_tabs(ui, &mut self.tab, &TABS, &TAB_ICONS);
         // The log scrolls by itself, and only the lines in view are drawn.
@@ -2684,10 +2795,7 @@ impl App {
                 match target {
                     Target::Tab(tab) => self.tab = tab,
                     Target::Server(page, tab) => self.open_guide_task(page, tab, target.name()),
-                    Target::General(name) => {
-                        ui.data_mut(|d| d.insert_temp(help_jump, SectionJump(name)));
-                        self.tab = 0;
-                    }
+                    Target::General(name) => self.open_general_section(ui.ctx(), name),
                 }
                 ui.ctx().request_repaint();
             }
@@ -2698,14 +2806,29 @@ impl App {
             self.tools_tab(ui);
             return;
         }
+        let area = egui::ScrollArea::vertical()
+            .id_salt(("settings-page", self.tab, self.tab == 5 && self.offsite.tools_open))
+            .auto_shrink(false);
         let host_settings = self.on_client() && !matches!(self.tab, REMOTE_TAB | 5 | IMPORT_TAB);
+        if host_settings && self.tab == 0 && !self.client_app_settings_in() {
+            area.show(ui, |ui| {
+                // The other sections are the host's, so a jump to one waits for its settings.
+                let jump = SectionJump::take(ui, help_jump, |name| name == "Display");
+                self.display_card(ui, jump);
+                match self.client_app_settings_refused() {
+                    Some(host) => {
+                        let why = format!("App settings for {host} can only be opened on that PC.");
+                        ui.label(RichText::new(why).color(MUTED));
+                    }
+                    None => drop(self.client_app_settings_card(ui)),
+                }
+            });
+            return;
+        }
         if host_settings && !self.client_app_settings_card(ui) {
             return;
         }
         let read_only = host_settings && self.tab != 0 && self.client_why("appSettingsEdit").is_some();
-        let area = egui::ScrollArea::vertical()
-            .id_salt(("settings-page", self.tab, self.tab == 5 && self.offsite.tools_open))
-            .auto_shrink(false);
         area.show(ui, |ui| {
             if read_only {
                 ui.disable();
@@ -2713,7 +2836,7 @@ impl App {
             match self.tab {
                 0 => {
                     // Loading or retrying the host settings can take several frames.
-                    let jump = ui.data_mut(|d| d.remove_temp::<SectionJump>(help_jump)).unwrap_or_default();
+                    let jump = SectionJump::take(ui, help_jump, |_| true);
                     self.general_tab(ui, jump);
                 }
                 BOT_TAB => self.bot_tab(ui),
@@ -2765,41 +2888,122 @@ pub(super) const IMPORT_TAB: usize = 6;
 pub(super) const HELP_TAB: usize = 9;
 const HELP_WIDTH: f32 = 720.0;
 
+/// A section of the General tab. Help and quick search open one by its name.
+pub(super) struct GeneralSection {
+    pub(super) name: &'static str,
+    /// What else quick search finds it by.
+    pub(super) keywords: &'static str,
+    /// Under the Advanced line, not on the first screen.
+    advanced: bool,
+}
+
+const fn general_section(advanced: bool, name: &'static str, keywords: &'static str) -> GeneralSection {
+    GeneralSection { name, keywords, advanced }
+}
+
+/// In the order they are drawn.
+pub(super) const SECTIONS: [GeneralSection; 18] = [
+    general_section(false, "Display", "text size zoom font bigger smaller hide my public ip address"),
+    general_section(
+        false,
+        "Starting with Windows",
+        "autostart startup sign in login boot open administrator",
+    ),
+    general_section(
+        false,
+        "Server files",
+        "install folder steamcmd new servers go in default location path",
+    ),
+    general_section(false, "App updates", "beta version check test releases"),
+    general_section(
+        true,
+        "Starting servers",
+        "memory ram queue parallel one at a time startup load maximum maps start all",
+    ),
+    general_section(
+        true,
+        "Stopping servers",
+        "countdown reason force stop warn warning players shutdown",
+    ),
+    general_section(
+        true,
+        "Restarting servers",
+        "one at a time my public ip address changes keep running wait manual",
+    ),
+    general_section(
+        true,
+        "Watching servers",
+        "not answering lock pages ini same session name warn changed file",
+    ),
+    general_section(
+        true,
+        "Server updates",
+        "download cache smart copy check all files validate tries retries mods dev mode start all",
+    ),
+    general_section(true, "Storage locations", "drive steam cache cluster folder transfers"),
+    general_section(true, "Server windows and CPU", "priority show console window minimized"),
+    general_section(true, "SteamCMD", "steam program path folder"),
+    general_section(true, "Administrator and certificates", "admin elevated always open as check"),
+    general_section(true, "Mod search", "curseforge api key"),
+    general_section(true, "Epic online lookups", "eos epic lobby custom connection client id secret"),
+    general_section(
+        true,
+        "Server list and title bar",
+        "tab names order lock keep window always on top pin",
+    ),
+    general_section(true, "Editor", "notepad ini program open settings files with"),
+    general_section(true, "Creature and item lists", "csv names import a list manage"),
+];
+
+/// How long players are warned before what this app does on its own, as Stop options has it.
+fn automatic_warning(config: &Config) -> String {
+    match config.restart_countdown {
+        _ if !config.stop_countdown => "Countdowns are off for stops and game updates.".into(),
+        0 => "Players get no warning before automatic restarts and updates.".into(),
+        minutes => format!(
+            "Players get {} of warning before automatic restarts and updates.",
+            plural(crate::schedule::round_countdown(minutes) as usize, "minute")
+        ),
+    }
+}
+
 /// Resolve a one-shot jump while laying out the cards. Their heights change with
 /// text size, storage drafts and platform, so cached offsets would go stale.
 #[derive(Clone, Copy, Default)]
 struct SectionJump(&'static str);
 
 impl SectionJump {
+    /// The section asked for, once, if this page has it now. A pop-up keeps the keyboard from what is under it, and
+    /// quick search still counts as one for a frame after it closes, so the jump waits until it is gone.
+    fn take(ui: &Ui, id: egui::Id, here: impl FnOnce(&str) -> bool) -> Self {
+        let asked = ui.data(|d| d.get_temp::<Self>(id)).unwrap_or_default();
+        if asked.0.is_empty() || !here(asked.0) {
+            return Self::default();
+        }
+        if ui.memory(|m| m.top_modal_layer().is_some()) {
+            ui.ctx().request_repaint_after(no_faster(std::time::Duration::from_millis(100)));
+            return Self::default();
+        }
+        // What has the keyboard gives it up first, as egui passes over it when it is also what the jump is to reach.
+        if let Some(held) = ui.memory(|m| m.focused()) {
+            ui.memory_mut(|m| m.surrender_focus(held));
+            ui.ctx().request_repaint();
+            return Self::default();
+        }
+        ui.data_mut(|d| d.remove::<Self>(id));
+        asked
+    }
+
+    /// Lists what is under Advanced. The rest is in view already.
     fn picker(ui: &mut Ui, local: bool) -> Self {
         let mut selected = Self::default();
         let picker = egui::ComboBox::from_id_salt("general-section")
             .selected_text("Jump to section")
             .width(202.0)
             .show_ui(ui, |ui| {
-                for name in [
-                    "Server files",
-                    "Server updates",
-                    "Storage locations",
-                    "Stopping servers",
-                    "Restarting servers",
-                    "Starting servers",
-                    "Server windows and CPU",
-                    "Watching servers",
-                    "Starting with Windows",
-                    "Administrator and certificates",
-                    "Editor",
-                    "App updates",
-                    "Mod search",
-                    "Epic online lookups",
-                    "Display",
-                    "Creature and item lists",
-                ] {
-                    if !local && matches!(name, "Storage locations" | "App updates") {
-                        continue;
-                    }
-                    if ui.selectable_label(false, name).clicked() {
-                        selected = Self(name);
+                for section in SECTIONS.iter().filter(|s| s.advanced) {
+                    if super::help::Target::General(section.name).available(local) && ui.selectable_label(false, section.name).clicked() {
+                        selected = Self(section.name);
                     }
                 }
             });
@@ -2807,10 +3011,20 @@ impl SectionJump {
         selected
     }
 
+    /// Before a section is drawn: scrolls to it and gives its first control the keyboard when it is the one asked for.
     fn to(self, ui: &mut Ui, name: &str) {
-        if self.0 == name {
-            ui.scroll_to_cursor(Some(egui::Align::Min));
+        if self.0 != name {
+            return;
         }
+        ui.scroll_to_cursor(Some(egui::Align::Min));
+        let here = egui::Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO);
+        let before = ui.scope_id().with("jumped-here");
+        ui.memory_mut(|m| {
+            m.request_focus(before);
+            m.move_focus(egui::FocusDirection::Next);
+        });
+        // Passes the keyboard on to whatever is drawn next, and is gone from the next frame.
+        ui.interact(here, before, egui::Sense::focusable_noninteractive());
     }
 }
 
@@ -2925,9 +3139,211 @@ fn arkasm_picker() -> rfd::FileDialog {
     }
 }
 
+/// The address and connection fingerprint another PC's Hub asks for, or the one thing to do before there are any.
+/// Says whether the person asked for the tab that opens servers to it.
+fn connect_another_hub(ui: &mut Ui, c: &Config) -> bool {
+    ui.add_space(8.0);
+    card_title(ui, "Connect another Hub");
+    let first = if !c.web_enabled {
+        Some("Turn on the web page above to connect another Hub.".to_owned())
+    } else if !c.web_lan {
+        Some("Turn on Let other devices on my network connect to connect another Hub.".to_owned())
+    } else if c.web_password.chars().count() < crate::web::MIN_LAN_PASSWORD {
+        Some(format!(
+            "Set a password of at least {} characters above first.",
+            crate::web::MIN_LAN_PASSWORD
+        ))
+    } else {
+        None
+    };
+    if let Some(first) = first {
+        ui.label(RichText::new(first).color(MUTED));
+        return false;
+    }
+    let Some(fingerprint) = crate::tls::connection_fingerprint() else {
+        ui.label(RichText::new("The fingerprint shows here once the page is open.").color(MUTED));
+        return false;
+    };
+    let kept = c.servers.iter().filter(|server| !crate::ipc::controls(server)).count();
+    let open_tools = kept > 0
+        && banner(
+            ui,
+            WARN,
+            &format!(
+                "{kept} of {} can't be fully managed from another Hub yet. In CLI and MCP, set each server you want to manage there to Control.",
+                plural(c.servers.len(), "server")
+            ),
+            Some("Open CLI and MCP"),
+        );
+    // Finding them can wait on the network.
+    let addresses = asked_later(ui, "own-addresses", std::time::Duration::from_secs(60), || {
+        crate::net::server_addresses
+    });
+    let addresses = addresses.map(|found| private_addresses(&found, c.web_port));
+    form(ui, "connect-another-hub", |ui| {
+        field(ui, "Address", "", |ui| {
+            ui.vertical(|ui| match addresses.as_deref() {
+                None => drop(ui.label(RichText::new("Looking for this PC's network address").color(MUTED))),
+                Some([]) => drop(ui.label(format!("Use this PC's network address and port {}.", c.web_port))),
+                Some(addresses) => {
+                    for address in addresses {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(address).monospace());
+                            let name = if addresses.len() == 1 {
+                                "Copy address for another Hub".to_owned()
+                            } else {
+                                format!("Copy address {address} for another Hub")
+                            };
+                            if spoken(icon_button(ui, icon::COPY, "Copy", Look::Plain), &name).clicked() {
+                                ui.ctx().copy_text(address.clone());
+                            }
+                        });
+                    }
+                }
+            });
+        });
+        field(ui, "Connection fingerprint", "", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(super::hosts::fingerprint_text(&fingerprint));
+                if spoken(icon_button(ui, icon::COPY, "Copy", Look::Plain), "Copy connection fingerprint").clicked() {
+                    ui.ctx().copy_text(fingerprint.clone());
+                }
+            });
+        });
+    });
+    for line in [
+        "The other PC shows this fingerprint once, before it sends the key. It must match exactly.",
+        "If the other PC can't reach this address, open Windows Security, Firewall & network protection, then Allow an app through firewall. Choose Change settings and tick Ark Server Hub under Private.",
+        "Then open Windows Settings, Network & internet, and choose Wi-Fi or Ethernet. Under Network profile type, choose Private network if you trust the devices on it.",
+    ] {
+        ui.label(RichText::new(line).color(MUTED));
+    }
+    open_tools
+}
+
+/// The web page's address on each of this PC's home or office networks. Never a public one.
+fn private_addresses(found: &[String], port: u16) -> Vec<String> {
+    found
+        .iter()
+        .filter(|address| address.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private()))
+        .take(3)
+        .map(|address| format!("https://{address}:{port}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connecting_another_hub_names_the_one_thing_still_to_do() {
+        use crate::ui::tests::{draw_headless, TALL};
+        let ready = Config {
+            web_enabled: true,
+            web_lan: true,
+            web_password: "correct horse battery".into(),
+            ..Config::default()
+        };
+        let said = |c: &Config| {
+            draw_headless(&egui::Context::default(), TALL, vec![], &mut |ui| {
+                connect_another_hub(ui, c);
+            })
+            .text
+        };
+        for (config, text) in [
+            (
+                Config {
+                    web_enabled: false,
+                    ..ready.clone()
+                },
+                "Turn on the web page above to connect another Hub.",
+            ),
+            (
+                Config {
+                    web_lan: false,
+                    ..ready.clone()
+                },
+                "Turn on Let other devices on my network connect to connect another Hub.",
+            ),
+            (
+                Config {
+                    web_password: "short".into(),
+                    ..ready.clone()
+                },
+                "Set a password of at least 12 characters above first.",
+            ),
+        ] {
+            let text_shown = said(&config);
+            assert!(
+                text_shown.contains(text) && !text_shown.contains("Connection fingerprint"),
+                "{text_shown}"
+            );
+        }
+        let _ = crate::tls::identity().unwrap();
+        let text = said(&ready);
+        let fingerprint = crate::tls::connection_fingerprint().unwrap();
+        assert!(text.replace(['\n', ' '], "").contains(&fingerprint), "{text}");
+        assert!(!text.contains("SPKI") && !text.contains("SHA-256"), "{text}");
+    }
+
+    #[test]
+    fn connecting_another_hub_counts_the_servers_it_cant_manage_yet_and_opens_where_that_is_set() {
+        use crate::ui::tests::{click_named, draw_headless, TALL};
+        let server = |tool_access| crate::config::Server {
+            tool_access,
+            ..Default::default()
+        };
+        let mut config = Config {
+            web_enabled: true,
+            web_lan: true,
+            web_password: "correct horse battery".into(),
+            servers: vec![server(0), server(crate::config::WATCH_ONLY), server(crate::config::CONTROL)],
+            ..Config::default()
+        };
+        let _ = crate::tls::identity().unwrap();
+        let ctx = egui::Context::default();
+        let mut opened = false;
+        let mut draw = |ui: &mut Ui| opened |= connect_another_hub(ui, &config);
+        let text = draw_headless(&ctx, TALL, vec![], &mut draw).text;
+        assert!(text.contains("2 of 3 servers can't be fully managed"), "{text}");
+        for part in [
+            "Allow an app through firewall",
+            "tick Ark Server Hub under Private",
+            "Network profile type",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        click_named(&ctx, TALL, "Open CLI and MCP", &mut draw);
+        assert!(opened);
+        assert_eq!(config.servers[0].tool_access, 0, "the owner chooses");
+        for left in [vec![], vec![server(crate::config::CONTROL)]] {
+            config.servers = left;
+            let text = draw_headless(&ctx, TALL, vec![], &mut |ui| {
+                connect_another_hub(ui, &config);
+            })
+            .text;
+            assert!(!text.contains("fully managed"), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_home_and_office_addresses_are_offered_to_another_hub() {
+        let found = [
+            "8.8.8.8",
+            "192.168.1.20",
+            "fe80::1",
+            "169.254.3.4",
+            "10.0.0.5",
+            "172.16.0.9",
+            "192.168.2.2",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            private_addresses(&found, 8766),
+            ["https://192.168.1.20:8766", "https://10.0.0.5:8766", "https://172.16.0.9:8766"]
+        );
+        assert!(private_addresses(&found[..1], 8766).is_empty());
+    }
 
     #[test]
     fn app_update_controls_distinguish_a_one_time_check_from_automatic_checks() {
@@ -3103,6 +3519,7 @@ mod tests {
         let ctx = egui::Context::default();
         super::super::theme::apply(&ctx);
         let mut app = crate::ui::tests::test_app(&ctx);
+        app.open_general_section(&ctx, "SteamCMD");
         let frame = settings_page(&mut app, 0, &ctx, Vec::new());
         for name in ["SteamCMD program", "New servers go in"] {
             assert!(
@@ -3396,7 +3813,7 @@ mod tests {
             set_screen_salt(Some(salt));
             crate::ui::tests::draw_headless(&ctx, egui::vec2(1100.0, 800.0), vec![], &mut |ui| {
                 if start {
-                    app.open_general_section(ui, "Stopping servers");
+                    app.open_general_section(ui.ctx(), "Stopping servers");
                 }
                 app.app_settings(ui);
             });

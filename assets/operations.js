@@ -18,6 +18,7 @@ function operationDetails(id) {
   const title = document.createElement('summary');
   title.textContent = 'Server tools';
   const buttons = document.createElement('div');
+  buttons.className = 'ranges';
   const output = document.createElement('div');
   box.append(title, buttons, output);
   const mine = epoch;
@@ -51,7 +52,7 @@ function operationDetails(id) {
       if (r.status === 401) { signOut('Access refused. Connect again.'); throw Error('Session ended.'); }
       if (r.status === 409 && path.endsWith('/backups/download')) throw Error('The archive changed or the selection expired. Refresh and choose it again.');
       if (r.status === 409) throw Error(path.includes('/backups/restore/')
-        ? 'Recovery evidence changed. Test the archive and scan again.'
+        ? 'Something changed since the check. Test the backup and check again.'
         : 'Settings changed. Refresh and review again before applying.');
       if (!r.ok) throw Object.assign(Error(r.status === 403 ? 'This action requires additional host permissions.' : 'The host refused this request. Refresh and check the server state.'), {status:r.status});
       const data = await r.json();
@@ -400,6 +401,7 @@ function operationDetails(id) {
     root.append(result);
   }
 
+  const local = utc => Number.isFinite(Date.parse(utc)) ? new Date(utc).toLocaleString() : utc;
   function reviewSurvivor(root, copy, hostId, eos, incident, changed, rescan) {
     const endpoint = copy.profileId, target = cards.get(endpoint);
     const valid = () => !watchOnly && !changed() && cards.get(endpoint) === target &&
@@ -408,8 +410,8 @@ function operationDetails(id) {
         copy.entryName?.toLowerCase() !== eos + '.arkprofile' || !/^[0-9a-f]{8}$/.test(copy.profileCrc32)) return;
     const panel = add(root, 'div', '');
     const path = 'profiles/' + encodeURIComponent(endpoint) + '/backups/restore/';
-    button(panel, 'Review recovery on host', async () => {
-      if (!valid()) throw Error('Server state changed. Scan again.');
+    button(panel, 'Review and restore', async () => {
+      if (!valid()) throw Error('Server state changed. Check again.');
       const reply = await read(panel, path + 'preview', {hostId, scope:'survivor', backupFileName:copy.archiveName,
         file:copy.entryName, recoveryRevision:copy.recoveryRevision}, true);
       const plan = reply.plan, t = plan?.targets;
@@ -418,41 +420,57 @@ function operationDetails(id) {
           t.map !== copy.map || t.ownerEndpoint !== endpoint || t.backupFileName !== copy.archiveName ||
           t.file !== copy.entryName || t.profileCrc32 !== copy.profileCrc32 || t.recoveryRevision !== copy.recoveryRevision ||
           t.allowOtherOwner !== false || t.matchedFiles?.length !== 1 || t.matchedFiles[0] !== copy.entryName ||
-          typeof t.replacesProfile !== 'boolean') throw Error('Recovery details changed. Scan again.');
+          typeof t.replacesProfile !== 'boolean') throw Error('Recovery details changed. Check again.');
       panel.replaceChildren();
-      const summary = (t.replacesProfile ? 'Replace ' : 'Create ') + t.file + ' on ' + target.serverName + ' · ' + t.map;
-      add(panel, 'strong', summary);
-      add(panel, 'p', t.backupFileName + ' · CRC32 ' + t.profileCrc32 + (incident ? ' · Transfer ' + incident : ''));
-      for (const warning of plan.warnings) add(panel, 'p', warning);
-      button(panel, 'Cancel review', () => root.replaceChildren());
-      button(panel, 'Restore this survivor', async () => {
-        if (!valid()) throw Error('Server state changed. Scan again.');
-        if (!confirm(summary + '?\nOnly this profile will change. Keep affected maps stopped. Undo requires an unchanged survivor.')) return;
+      const question = 'Restore this player on ' + target.serverName + '?';
+      add(panel, 'strong', question);
+      const from = copy.timestampUtc ? 'Backup from ' + local(copy.timestampUtc) + '. ' : '';
+      add(panel, 'p', from + 'Anything the player did after that backup is not in it.');
+      if (incident) add(panel, 'p', 'Transfer at ' + local(incident));
+      add(panel, 'p', t.replacesProfile ? 'The character this player has on this server now is replaced.' :
+        'This player has no character on this server now. The one in the backup is put back.');
+      add(panel, 'p', "You can undo this restore afterwards. An earlier restore on this server can't be undone any more.");
+      add(panel, 'p', 'Other players, tribes and transfers stay as they are. Keep every server in this cluster stopped until it is done.');
+      const details = document.createElement('details');
+      add(details, 'summary', 'Details');
+      add(details, 'p', 'Backup file ' + t.backupFileName);
+      add(details, 'p', 'Player file ' + t.file + ', checksum ' + t.profileCrc32);
+      // The lines above already say what this one says with file names.
+      for (const warning of plan.warnings) add(/^(Replace|Create) only /.test(warning) ? details : panel, 'p', warning);
+      panel.append(details);
+      button(panel, 'Cancel', () => root.replaceChildren());
+      button(panel, 'Restore this player', async () => {
+        if (!valid()) throw Error('Server state changed. Check again.');
+        if (!confirm(question)) return;
         const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
         root.replaceChildren();
-        const status = add(root, 'p', 'Submitting recovery. Check the host job before retrying.');
+        const status = add(root, 'p', 'Asking the server PC to restore the player…');
         try {
           const job = await read(status, path + 'execute', {hostId, requestId, planId:plan.id}, true);
           if (job.hostId !== hostId || !job.jobId || changed()) throw Error('Host or server changed.');
-          status.textContent = 'Recovery submitted. Checking job ' + job.jobId + ' on the host.';
+          status.textContent = 'The server PC is restoring the player. How it ended will show here.';
           for (let i = 0; i < 60; ++i) {
             if (i) await new Promise(resolve => setTimeout(resolve, 2000));
             if (!selected(status) || watchOnly || changed()) return;
             const result = await read(status, 'jobs/' + encodeURIComponent(job.jobId), undefined, true);
             const current = result.job;
             if (changed() || result.hostId !== hostId || current?.hostId !== hostId || current.id !== job.jobId)
-              throw Error('Recovery job changed.');
+              throw Error('The server PC answered about something else.');
             if (current.state === 'succeeded') {
-              status.textContent = 'Recovery completed. Checking survivor records again…';
+              status.textContent = 'The player was restored. Checking again…';
               await rescan();
+              return;
+            }
+            if (current.state === 'failed' || current.state === 'cancelled') {
+              status.textContent = 'The player was not restored. Look at this server in the Hub to see why.';
               return;
             }
             if (current.state !== 'accepted' && current.state !== 'running') break;
           }
-          status.textContent = 'Recovery was not confirmed. Check job ' + job.jobId + ' on the host before retrying.';
+          status.textContent = 'It is not known whether the player was restored. Look at this server in the Hub before trying again.';
         } catch (e) {
-          if (selected(status)) status.textContent = (e instanceof Error ? e.message : 'No confirmation received.') +
-            ' Check the original host before retrying.';
+          if (selected(status)) status.textContent = (e instanceof Error ? e.message : 'The server PC did not answer.') +
+            ' Look at this server in the Hub before trying again.';
         }
       });
     });
@@ -464,7 +482,7 @@ function operationDetails(id) {
     search.setAttribute('aria-label', 'Find a player across servers');
     const result = document.createElement('div');
     search.oninput = () => result.replaceChildren();
-    button(root, 'Search players', async () => {
+    button(root, 'Search', async () => {
       const term = search.value.trim().toLowerCase();
       if (!term) return;
       const list = document.createElement('div');
@@ -512,6 +530,7 @@ function operationDetails(id) {
       if (!selected(list)) return;
       const matches = [...accounts.values()].filter(a => a.rank < 4).sort((a,b) => a.rank-b.rank);
       const page = add(list, 'div', '');
+      const servers = n => n === 1 ? '1 server' : n + ' servers';
       function render(start) {
         if (scope.length !== cards.size || scope.some(([key, entry]) => cards.get(key) !== entry)) {
           list.replaceChildren();
@@ -519,15 +538,17 @@ function operationDetails(id) {
         }
         const end = Math.min(matches.length, start + 50);
         status.textContent = 'Showing ' + (end ? start + 1 : 0) + ' to ' + end + ' of ' + matches.length +
-          ' · ' + skipped + ' histories unavailable · ' + incomplete + ' incomplete live rosters.';
+          '.' + (skipped ? ' The player history of ' + servers(skipped) + ' could not be read.' : '') +
+          (incomplete ? ' Who is online is not fully known on ' + servers(incomplete) + '.' : '');
         page.replaceChildren();
         for (const {id, sightings} of matches.slice(start,end)) {
           const row = add(page, 'div', '');
           const online = sightings.some(s => s.live && !s.uncertain);
-          add(row, 'strong', (valid(id) ? id : 'Unverified identity') + ' · ' +
-            (online ? 'Online' : incomplete ? 'Status unconfirmed' : 'No live sighting'));
+          add(row, 'strong', (valid(id) ? id : 'ID not known') + ' · ' +
+            (online ? 'Online' : incomplete ? 'Not known if online' : 'Not online'));
           for (const {entry,p,live,uncertain} of sightings)
-            add(row, 'p', [entry.serverName, p.name, p.profile, uncertain ? 'Incomplete roster' : live ? 'Live roster' : p.lastSeen].filter(Boolean).join(' · '));
+            add(row, 'p', [entry.serverName, p.name, p.profile, uncertain ? 'Player list incomplete' : live ? 'Online now' :
+              p.lastSeen && 'Last seen ' + local(p.lastSeen)].filter(Boolean).join(' · '));
           if (valid(id)) {
             const report = document.createElement('div');
             const options = add(row, 'details', '');
@@ -548,8 +569,8 @@ function operationDetails(id) {
                 select.value = initial;
                 return select;
               }
-              source = serverChoice('Expected source', sightings[0].endpoint);
-              destination = serverChoice('Expected destination', '');
+              source = serverChoice('Came from', sightings[0].endpoint);
+              destination = serverChoice('Went to', '');
               incident = field('Transfer time on this device', 'input', 'datetime-local');
               cluster = field('Search the selected cluster when available', 'input', 'checkbox');
             };
@@ -561,14 +582,14 @@ function operationDetails(id) {
               const from = source ? source.value : sightings[0].endpoint;
               if (from) request.sourceProfileId = from;
               if (destination?.value) request.destinationProfileId = destination.value;
-              if (cluster?.checked && !from && !destination.value) throw Error('Select a source or destination to identify the cluster.');
+              if (cluster?.checked && !from && !destination.value) throw Error('Choose Came from or Went to first, so the cluster is known.');
               if (incident?.validity?.badInput) throw Error('Enter a valid local transfer time.');
               if (incident?.value) {
                 const time = new Date(incident.value);
                 if (!Number.isFinite(time.getTime())) throw Error('Enter a valid local transfer time.');
                 request.incidentTimeUtc = time.toISOString();
               }
-              const pending = add(report, 'p', 'Checking survivor records…');
+              const pending = add(report, 'p', 'Checking saves, cluster transfers and backups…');
               let response;
               try { response = await read(pending, 'players/investigate', request, true); }
               catch (error) {
@@ -579,17 +600,17 @@ function operationDetails(id) {
               report.replaceChildren();
               if (changed()) throw Error('Server list changed. Search again.');
               if (response.hostId !== hostId || response.eosId.toLowerCase() !== id) throw Error('Identity changed.');
-              if (afterRestore) add(report, 'p', 'Recovery completed. Review this new scan, then verify the survivor and ownership in game.');
-              add(report, 'strong', 'Read-only investigation · ' + response.profilesChecked + ' servers · ' + response.archivesInspected + ' archives');
+              if (afterRestore) add(report, 'p', 'The player was restored. Look over this new check, then check the player in game before you open the cluster.');
+              add(report, 'strong', 'Checked ' + response.profilesChecked + ' servers · ' + response.archivesInspected + ' backups. No files were changed.');
               if (response.truncated || response.timedOut || response.unreadableArchives)
-                add(report, 'p', 'Results are incomplete. Resolve the issues and rescan before recovery.');
+                add(report, 'p', 'Results are incomplete. Fix what is listed and check again before restoring.');
               if (response.readiness.blocked && !response.readiness.blockers.length)
-                add(report, 'p', 'Recovery blocked. Review in the Hub.');
+                add(report, 'p', 'Not ready to restore. See why in the Hub.');
               for (const blocker of response.readiness.blockers) add(report, 'p', typeof blocker === 'string' ? blocker :
-                [blocker.title,blocker.detail].filter(Boolean).join(' · ') || 'Recovery blocked. Review in the Hub.');
+                [blocker.title,blocker.detail].filter(Boolean).join(' · ') || 'Not ready to restore. See why in the Hub.');
               for (const issue of response.issues || []) add(report, 'p', [issue.scope,issue.detail].filter(Boolean).join(' · '));
               for (const copy of response.candidates || []) {
-                add(report, 'p', [copy.serverName,copy.archiveName,copy.timestampUtc,
+                add(report, 'p', [copy.serverName,copy.archiveName,local(copy.timestampUtc),
                   copy.selectionReason,copy.progressNote].filter(Boolean).join(' · '));
                 if (response.readiness.blocked === false && !response.readiness.blockers.length &&
                     !response.truncated && !response.timedOut && !response.unreadableArchives &&
@@ -598,20 +619,20 @@ function operationDetails(id) {
                   if (copy.recoveryRevision) reviewSurvivor(report, copy, hostId, id, request.incidentTimeUtc, changed, async () => {
                     try { await scan(true); }
                     catch {
-                      if (selected(report)) add(report, 'p', 'Recovery completed but the follow-up scan failed. Search again before making any changes.');
+                      if (selected(report)) add(report, 'p', 'The player was restored but the check after it failed. Search again before making any changes.');
                     }
                   });
-                  else if ('recoveryRevision' in copy) add(report, 'p', 'For guided recovery, stop the cluster, clear transfer blockers, test this ZIP on the host and rescan within five minutes. You need recovery access on every affected map.');
+                  else if ('recoveryRevision' in copy) add(report, 'p', 'To restore from here, stop the cluster, clear transfer blockers, test this backup on the server PC and check again within five minutes. You need recovery access on every affected map.');
                 }
               }
               if (response.uncertainLeads?.length) {
                 const leads = add(report, 'details', '');
                 add(leads, 'summary', 'Unverified leads (' + response.uncertainLeads.length + ')');
-                for (const item of response.uncertainLeads) add(leads, 'p', [item.serverName,item.archiveName,item.timestampUtc,item.reason].filter(Boolean).join(' · '));
+                for (const item of response.uncertainLeads) add(leads, 'p', [item.serverName,item.archiveName,local(item.timestampUtc),item.reason].filter(Boolean).join(' · '));
               }
-              for (const event of response.timeline) add(report, 'p', [event.timestampUtc, event.serverName, event.summary, event.detail].filter(Boolean).join(' · '));
+              for (const event of response.timeline) add(report, 'p', [local(event.timestampUtc), event.serverName, event.summary, event.detail].filter(Boolean).join(' · '));
             }
-            button(row, 'Find survivor', () => scan());
+            button(row, 'Check and restore', () => scan());
             row.append(report);
           }
         }
@@ -622,7 +643,7 @@ function operationDetails(id) {
     });
     root.append(result);
   }
-  for (const [label, show] of [['Startup and mods', startup], ['Compare', compare], ['Find player', players],
+  for (const [label, show] of [['Startup and mods', startup], ['Compare', compare], ['Find a player', players],
     ['Test backup', showRecovery], ['Calendar and guide', showCalendar], ['Breeding', showBreeding]]) {
     button(buttons, label, async () => {
       const root = document.createElement('div');

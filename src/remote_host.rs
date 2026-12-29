@@ -42,7 +42,7 @@ pub const APP_SETTINGS: &str = "@app";
 // ---------------------------------------------------------------------------------------------------------------
 // Saved hosts
 
-/// One saved remote host. The operator key is kept sealed by the OS (DPAPI on Windows), never in plain text.
+/// One saved remote host. Its access key is kept sealed by the OS (DPAPI on Windows), never in plain text.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedHost {
@@ -233,14 +233,28 @@ pub enum Conn {
     NotRunning {
         next_try: Instant,
     },
+    /// The host takes no more tries for a while after several wrong keys.
+    LockedOut {
+        next_try: Instant,
+    },
+    /// The host doesn't know the access key: mistyped, revoked or expired.
     Denied(String),
+    /// This account can't open the saved access key.
+    KeyUnreadable,
+    /// The access key may only read, which the host's screens need more than.
+    WatchOnly,
+    /// The host refused this window for another reason.
+    Refused(String),
     CertificateChanged(String),
     /// A different Hub answered at the saved address.
     HostChanged(String),
     /// This account may not use the local Hub's socket. The text names the group to join.
     NoPermission(String),
+    /// The host is too old to be controlled from here, or doesn't answer as a Hub.
     Incompatible(String),
-    /// First contact: the person compares this key fingerprint with the host's before anything is sent.
+    /// The host is too new for this app.
+    HostNewer,
+    /// First contact: the person compares this fingerprint with the host's before anything is sent.
     NeedsTrust {
         fingerprint: String,
     },
@@ -251,37 +265,133 @@ impl Conn {
         *self == Conn::Live
     }
 
-    /// Words for the state, as the title bar and the page header show them.
-    pub fn words(&self, now: Instant, last_ok: Option<Instant>) -> String {
-        let age = last_ok.map(|at| format!(", values from {} ago", ago(now.saturating_duration_since(at))));
+    /// Nothing is read or sent until the person acts, so what came from this host no longer counts.
+    pub fn ended(&self) -> bool {
+        !matches!(
+            self,
+            Conn::Connecting
+                | Conn::Live
+                | Conn::Stale { .. }
+                | Conn::Reconnecting { .. }
+                | Conn::NotRunning { .. }
+                | Conn::LockedOut { .. }
+        )
+    }
+
+    /// How old what is shown is, once the host has stopped answering. `words` says it for a stale host.
+    pub fn values_age(&self, now: Instant, last_ok: Option<Instant>) -> Option<String> {
+        last_ok
+            .filter(|_| matches!(self, Conn::Reconnecting { .. } | Conn::NotRunning { .. } | Conn::LockedOut { .. }))
+            .map(|at| format!("values from {} ago", ago(now.saturating_duration_since(at))))
+    }
+
+    /// The state in a few words, for the title bar. The banner on the host's screens says what to do about it.
+    pub fn short(&self) -> &'static str {
         match self {
-            Conn::Connecting => "Connecting".into(),
-            Conn::Live => "Live".into(),
-            Conn::Stale { since } => format!("Stale, values from {} ago", ago(now.saturating_duration_since(*since))),
-            Conn::Reconnecting { next_try, why } => format!(
-                "Reconnecting, next try in {}{} ({why})",
-                ago(next_try.saturating_duration_since(now)),
-                age.unwrap_or_default()
-            ),
-            Conn::NotRunning { next_try } => format!(
-                "Service not running at that address, next try in {}{}",
-                ago(next_try.saturating_duration_since(now)),
-                age.unwrap_or_default()
-            ),
-            Conn::Denied(why) => format!("Denied: {why}"),
-            Conn::CertificateChanged(why) => format!("Certificate changed: {why}"),
-            Conn::HostChanged(why) => format!("A different Hub answered: {why}"),
-            Conn::NoPermission(why) => format!("No permission for the local Hub: {why}"),
-            Conn::Incompatible(why) => format!("Incompatible version: {why}"),
-            Conn::NeedsTrust { .. } => "Waiting for you to confirm the host's key".into(),
+            Conn::Connecting => "Connecting",
+            Conn::Live => "Live",
+            Conn::Stale { .. } => "No answer",
+            Conn::Reconnecting { .. } => "Not reached",
+            Conn::NotRunning { .. } => "Not answering",
+            Conn::LockedOut { .. } => "Too many wrong keys",
+            Conn::Denied(_) => "Key not accepted",
+            Conn::KeyUnreadable => "Key can't be read",
+            Conn::WatchOnly => "Key can only watch",
+            Conn::Refused(_) => "Refused",
+            Conn::CertificateChanged(_) => "Fingerprint changed",
+            Conn::HostChanged(_) => "Different Hub",
+            Conn::NoPermission(_) => "No permission",
+            Conn::Incompatible(_) | Conn::HostNewer => "Can't be controlled",
+            Conn::NeedsTrust { .. } => "Compare the fingerprint",
+        }
+    }
+
+    /// As `short`, with the next try or how old the values are.
+    pub fn words(&self, now: Instant) -> String {
+        match self {
+            Conn::Stale { since } => format!("No answer, values from {} ago", ago(now.saturating_duration_since(*since))),
+            Conn::Reconnecting { next_try, .. } | Conn::NotRunning { next_try } | Conn::LockedOut { next_try } => {
+                let left = next_try.saturating_duration_since(now);
+                if left < Duration::from_secs(1) {
+                    return format!("{}, trying again now", self.short());
+                }
+                format!("{}, next try in {}", self.short(), ago(left))
+            }
+            _ => self.short().into(),
         }
     }
 
     /// Why a changing control is off, for its tooltip and accessible description. None while live.
     pub fn reason(&self, now: Instant, last_ok: Option<Instant>) -> Option<String> {
-        (!self.is_live()).then(|| format!("Not available. Host state: {}.", self.words(now, last_ok)))
+        let age = self.values_age(now, last_ok).map(|age| format!(", {age}")).unwrap_or_default();
+        match self {
+            Conn::Live => None,
+            Conn::WatchOnly => Some(WATCH_ONLY.into()),
+            Conn::Stale { since } => {
+                let age = ago(now.saturating_duration_since(*since));
+                Some(format!("Not available. The host stopped answering {age} ago."))
+            }
+            _ => Some(format!("Not available. Host state: {}{age}.", self.words(now))),
+        }
+    }
+
+    /// What the host or the connection said, for the app log. The screens use their own words.
+    fn detail(&self) -> &str {
+        match self {
+            Conn::Denied(why)
+            | Conn::Refused(why)
+            | Conn::CertificateChanged(why)
+            | Conn::HostChanged(why)
+            | Conn::NoPermission(why)
+            | Conn::Incompatible(why)
+            | Conn::Reconnecting { why, .. } => why,
+            _ => self.short(),
+        }
     }
 }
+
+/// Said of every control while the access key is one that can only read.
+pub const WATCH_ONLY: &str = "This access key can only watch.";
+
+/// Why a server's tool access keeps something from an access key, in the host's own words.
+pub(crate) const HIDDEN_SERVER: &str =
+    "This server is hidden from tools, so this is not available here. On the server PC, change that in App settings, CLI and MCP.";
+pub(crate) const NEEDS_CONTROL: &str =
+    "This needs Control of this server. On the server PC, set it to Control in App settings, CLI and MCP.";
+pub(crate) const RISKY_OFF: &str = "Risky actions are turned off. On the server PC, turn them on in App settings, CLI and MCP.";
+
+/// The operations a host takes from an access key only for a server whose tool access is at least Watch only, and
+/// those that need Control. It takes every other one whatever the server's access.
+pub(crate) const NEED_WATCH: &[&str] = &[
+    "applyCheckFix",
+    "backupPlayerSearch",
+    "backups",
+    "checks",
+    "iniHistory",
+    "iniRead",
+    "modCopy",
+    "modReview",
+    "playerHistory",
+    "players",
+    "serverStats",
+    "standardRead",
+    "standardSave",
+    "startupReview",
+    "statsEvents",
+];
+pub(crate) const NEED_CONTROL: &[&str] = &[
+    "backupCancel",
+    "backupCreate",
+    "backupKeepWorld",
+    "backupPrune",
+    "backupRestore",
+    "backupTest",
+    "backupUndoRestore",
+    "emptyStartOnce",
+    "holdEmptyMods",
+    "iniEdit",
+    "wipe",
+];
 
 /// How long ago, or how long until, in the words the screens use.
 pub fn ago(duration: Duration) -> String {
@@ -314,9 +424,7 @@ enum Failure {
 fn classify_request(error: &host_client::Error) -> Failure {
     let message = error.body["message"].as_str().unwrap_or("The host refused it").to_owned();
     match classify(error) {
-        Failure::Final(Conn::Denied(_)) if error.body["error"] != "unauthorized" && error.body["error"] != "socket_unsafe" => {
-            Failure::Answered(message)
-        }
+        Failure::Final(Conn::Refused(_)) if error.body["error"] != "socket_unsafe" => Failure::Answered(message),
         Failure::Final(Conn::Incompatible(_)) if error.body["error"] == "unsupported" => Failure::Answered(message),
         other => other,
     }
@@ -333,16 +441,25 @@ fn classify(error: &host_client::Error) -> Failure {
         }),
         Some("remote_protocol" | "unsupported") => Failure::Final(Conn::Incompatible(message)),
         Some("socket_denied") => Failure::Final(Conn::NoPermission(message)),
-        Some("socket_unsafe") => Failure::Final(Conn::Denied(message)),
+        Some("socket_unsafe") => Failure::Final(Conn::Refused(message)),
         Some("remote_connection") if body["refused"] == true => Failure::Refused,
-        _ if error.exit == 4 => Failure::Final(Conn::Denied(message)),
+        Some("unauthorized") => Failure::Final(Conn::Denied(message)),
+        Some("watch_only") => Failure::Final(Conn::WatchOnly),
+        _ if error.exit == 4 => Failure::Final(Conn::Refused(message)),
         _ if error.exit == 7 => {
             let wait = body["retryAfter"]
                 .as_str()
                 .and_then(|text| text.trim().parse::<u64>().ok())
                 .unwrap_or(60);
             // A malformed Retry-After must neither spin the worker nor overflow Instant.
-            Failure::RateLimited(Duration::from_secs(wait.clamp(1, 86_400)))
+            let wait = Duration::from_secs(wait.clamp(1, 86_400));
+            // The host's words for its login lockout. A full connection pool answers 429 too.
+            if body["error"].as_str().is_some_and(|error| error.starts_with("too many wrong")) {
+                return Failure::Final(Conn::LockedOut {
+                    next_try: Instant::now() + wait,
+                });
+            }
+            Failure::RateLimited(wait)
         }
         _ => Failure::NoAnswer(message),
     }
@@ -412,7 +529,7 @@ impl Machine {
             Conn::Connecting => Some(now),
             Conn::Live if self.quiet >= QUIET_POLLS => Some(now + IDLE_POLL),
             Conn::Live | Conn::Stale { .. } => Some(now + POLL),
-            Conn::Reconnecting { next_try, .. } | Conn::NotRunning { next_try } => Some(*next_try),
+            Conn::Reconnecting { next_try, .. } | Conn::NotRunning { next_try } | Conn::LockedOut { next_try } => Some(*next_try),
             _ => None,
         }
     }
@@ -447,6 +564,8 @@ pub struct CommandRecord {
     pub request_id: String,
     pub label: String,
     pub outcome: Outcome,
+    /// How an accepted removal or wipe ended on the host, once it has, or why it did not and what to do.
+    pub ended: Option<Result<(), String>>,
     pub profile: String,
     operation: &'static str,
     path: String,
@@ -472,6 +591,15 @@ impl CommandRecord {
         self.operation
     }
 
+    /// The host's job to read until it ends. A removed server is gone from the list, so nothing else here would
+    /// say that its files are still on the host. Nor would anything say that a wipe has failed.
+    pub(crate) fn followed_job(&self) -> Option<&str> {
+        match &self.outcome {
+            Outcome::Accepted { job } if matches!(self.operation, "profileRemove" | "wipe") && self.ended.is_none() => job.as_deref(),
+            _ => None,
+        }
+    }
+
     /// A command the host took as job `job`, as the screens' tests find one.
     #[cfg(test)]
     pub(crate) fn accepted_for_test(profile: &str, operation: &'static str, job: &str) -> Self {
@@ -479,6 +607,7 @@ impl CommandRecord {
             request_id: request_id(),
             label: format!("{operation} {profile}"),
             outcome: Outcome::Accepted { job: Some(job.to_owned()) },
+            ended: None,
             profile: profile.to_owned(),
             operation,
             path: String::new(),
@@ -576,6 +705,12 @@ pub struct View {
     /// The capability document's `features` and `operations`.
     pub features: Value,
     pub operations: Value,
+    /// What the host has but refuses this access key: operations, and fields of a server's settings. An older
+    /// host doesn't say, so its refusals are only known once it answers.
+    pub(crate) refused_operations: std::collections::BTreeSet<String>,
+    pub(crate) refused_fields: std::collections::BTreeSet<String>,
+    /// This access key obeys the access each server gives tools, rather than permissions of its own.
+    pub(crate) tool_controls: bool,
     pub servers: Vec<RemoteServer>,
     pub(crate) schedule: ScheduleFeed,
     /// Each loaded profile with its settings and revisions, by profile id.
@@ -604,8 +739,24 @@ pub struct View {
     pub(crate) waiting: BTreeMap<String, crate::engine::Waiting>,
     /// Host-wide startup pause, absent on older hosts.
     pub start_wait_reason: Option<String>,
+    /// The running server whose settings this window has unlocked. Its files are saved past the host's own lock
+    /// and wait there for the next start.
+    pub(crate) unlocked: Option<String>,
+    /// Console commands the host answered, as lines for that server's console: the server's id, when the answer came,
+    /// then the command and its answer. The console takes them once it is open.
+    pub(crate) answers: Vec<(String, chrono::DateTime<chrono::Local>, [String; 2])>,
     /// Moves on whenever the servers, their settings or the drafts change, so the screens copy them again.
     pub generation: u64,
+}
+
+/// A console command and what the server said to it, as the host tells it.
+fn console_answer(command: &str, reply: &Value) -> [String; 2] {
+    let answer = match reply["response"].as_str() {
+        Some(text) if reply["responseComplete"] == false => format!("{text} [incomplete reply]"),
+        Some(text) => text.to_owned(),
+        None => reply["warning"].as_str().unwrap_or_default().to_owned(),
+    };
+    [format!("> {command}"), answer]
 }
 
 impl View {
@@ -620,13 +771,13 @@ impl View {
     pub(crate) fn ini_storage(&self, profile: &str, file: &str) -> Option<&'static str> {
         let draft = self.ini_draft(profile, file)?;
         Some(if !kept_on_disk(draft) {
-            "Memory only · contains private values"
+            "Not saved on this PC, because it holds passwords or other private values. Closing the Hub loses it."
         } else if self.draft_write_failed || self.draft_read_failed {
-            "Memory only · draft recovery failed"
+            "Couldn't be saved on this PC. Closing the Hub loses it."
         } else if self.pending_ini_disk.contains(&(profile.into(), file.into())) {
-            "Saving draft on this PC"
+            "Saving your unsaved changes on this PC"
         } else {
-            "Draft kept on this PC"
+            "Your unsaved changes are kept on this PC"
         })
     }
 
@@ -698,8 +849,98 @@ impl View {
         recovered
     }
 
+    /// The host has the operation and lets this access key use it.
     pub fn has_operation(&self, operation: &str) -> bool {
-        self.operations[operation].as_u64() == Some(1)
+        self.operations[operation].as_u64() == Some(1) && !self.refused_operations.contains(operation)
+    }
+
+    /// The host has the operation and keeps it from this access key.
+    pub fn refuses(&self, operation: &str) -> bool {
+        self.refused_operations.contains(operation)
+    }
+
+    /// The host has the operation, whether or not this access key may use it. An older host doesn't.
+    pub fn knows(&self, operation: &str) -> bool {
+        self.has_operation(operation) || self.refuses(operation)
+    }
+
+    /// Why `operation` isn't offered on the host named `host`, or None when it is.
+    pub fn operation_refusal(&self, operation: &str, host: &str) -> Option<String> {
+        if self.has_operation(operation) {
+            None
+        } else if self.refuses("stop") && self.refuses("profileEdit") {
+            Some(WATCH_ONLY.into())
+        } else if self.refuses(operation) {
+            Some(do_it_there(host))
+        } else {
+            Some(format!("{host} needs a newer Ark Server Hub for this."))
+        }
+    }
+
+    /// The tool access of a server this access key has to obey, once its settings are read. None when the key has
+    /// permissions of its own, or the host doesn't say.
+    pub(crate) fn tool_access(&self, profile: &str) -> Option<u64> {
+        let settings = self.settings.get(profile).filter(|_| self.tool_controls)?;
+        settings["settings"]["identity_and_network"]["tool_access"].as_u64()
+    }
+
+    /// Why the server `profile` isn't open to this access key at all, or not for changes that need `control`.
+    pub(crate) fn server_refusal(&self, profile: &str, control: bool) -> Option<&'static str> {
+        let access = self.tool_access(profile)?;
+        if access < u64::from(crate::config::WATCH_ONLY) {
+            return Some(HIDDEN_SERVER);
+        }
+        (control && access < u64::from(crate::config::CONTROL)).then_some(NEEDS_CONTROL)
+    }
+
+    /// Why the server `profile` isn't open to `operation`, or None.
+    pub(crate) fn access_refusal(&self, operation: &str, profile: &str) -> Option<&'static str> {
+        let control = NEED_CONTROL.contains(&operation);
+        (control || NEED_WATCH.contains(&operation))
+            .then(|| self.server_refusal(profile, control))
+            .flatten()
+    }
+
+    /// As `access_refusal`, for the server a request's `path` is about.
+    pub(crate) fn path_refusal(&self, operation: &str, path: &str) -> Option<&'static str> {
+        let id = path.strip_prefix("/api/host/1/profiles/")?.split(['/', '?']).next()?;
+        self.access_refusal(operation, &crate::web::decoded(id))
+    }
+
+    /// Why a check's `fix` on the server `profile` isn't open to this access key, or None. A fix for the whole host
+    /// goes with the other host-wide changes, and one that only opens a page needs nothing more.
+    pub(crate) fn fix_refusal(&self, fix: &Value, host: &str, profile: &str) -> Option<String> {
+        // An operation the host keeps from a key that lacks what the fix needs.
+        let same_need = match fix["permission"].as_str() {
+            Some("host") if self.tool_controls => return Some(do_it_there(host)),
+            Some("host") => "steamcmdSetup",
+            Some("operate") => "start",
+            Some("configure") => "profileEdit",
+            Some("configure+credentials") => "settingsCopy",
+            _ => "applyCheckFix",
+        };
+        if self.refuses(same_need) {
+            return self.operation_refusal(same_need, host);
+        }
+        self.operation_refusal("applyCheckFix", host)
+            .or_else(|| self.server_refusal(profile, fix["kind"] != "get_runtime").map(str::to_owned))
+    }
+
+    /// Why the host named `host` keeps a field of a server's settings from this access key. The field keeps its
+    /// stored value, and a save never sends it.
+    pub fn field_refusal(&self, field: &str, host: &str) -> Option<String> {
+        self.refused_fields.contains(field).then(|| do_it_there(host))
+    }
+
+    /// Drafts of `profile` the host won't take from here, such as ones kept from before it said so.
+    pub fn refused_drafts<'a>(&'a self, profile: &'a str) -> impl Iterator<Item = &'a Draft> {
+        self.drafts.iter().filter(move |d| d.profile_id == profile && self.draft_refused(d))
+    }
+
+    pub(crate) fn draft_refused(&self, draft: &Draft) -> bool {
+        draft.profile_id != APP_SETTINGS
+            && draft.group != INI_GROUP
+            && (self.refused_fields.contains(&draft.field) || field_unsupported(&draft.field, &self.features).is_some())
     }
 
     /// Records or updates the person's value for a field. A password is write-only: its draft has no base, lives
@@ -750,14 +991,18 @@ impl View {
     /// Capture the user's selection now. A save can wait behind network requests
     /// while the same editor is still accepting input.
     pub(crate) fn save_command(&self, profile: &str, file: Option<&str>) -> Command {
-        Command::Save(
-            self.drafts
-                .iter()
-                .filter(|d| d.profile_id == profile && d.conflict.is_none())
-                .filter(|d| file.is_none_or(|name| d.group == INI_GROUP && d.field == name))
-                .cloned()
-                .collect(),
-        )
+        let drafts = self
+            .drafts
+            .iter()
+            .filter(|d| d.profile_id == profile && d.conflict.is_none())
+            .filter(|d| file.is_none_or(|name| d.group == INI_GROUP && d.field == name))
+            .cloned()
+            .collect();
+        if self.unlocked.as_deref() == Some(profile) {
+            Command::SaveUnlocked(drafts)
+        } else {
+            Command::Save(drafts)
+        }
     }
 
     fn still_pending(&self, draft: &Draft) -> bool {
@@ -789,7 +1034,9 @@ impl View {
             .filter(|d| d.profile_id == profile && d.group != INI_GROUP)
             .collect();
         // Don't send half a settings change if the user edited or discarded part of it.
-        settings.iter().all(|d| self.still_pending(d)).then_some(settings)
+        let unchanged = settings.iter().all(|d| self.still_pending(d));
+        // One refused field has the host refuse the whole save, so it stays here and the rest goes.
+        unchanged.then(|| settings.into_iter().filter(|d| !self.draft_refused(d)).collect())
     }
 
     /// Keep mine: the next save sends this value against the host's current one. Nothing is sent now.
@@ -885,9 +1132,15 @@ impl View {
             _ => self.servers.iter().find(|s| s.id == id).map_or(id.to_owned(), |s| s.name.clone()),
         };
         let mut lines = Vec::new();
-        let mut edited: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        let mut edited: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for draft in &self.drafts {
-            edited.entry(name(&draft.profile_id)).or_default().push(&draft.field);
+            // A file keeps its own name. A setting's is a wire name, such as max_players.
+            let field = if draft.group == INI_GROUP {
+                draft.field.clone()
+            } else {
+                draft.field.replace('_', " ")
+            };
+            edited.entry(name(&draft.profile_id)).or_default().push(field);
         }
         for (server, fields) in edited {
             lines.push(format!("Unsaved edits to {server}: {}", fields.join(", ")));
@@ -900,7 +1153,7 @@ impl View {
         for command in &self.commands {
             match command.outcome {
                 Outcome::Sending => lines.push(format!("{} has no answer yet", command.label)),
-                Outcome::Unknown => lines.push(format!("{}: outcome unknown", command.label)),
+                Outcome::Unknown => lines.push(format!("{}: not known whether it was done", command.label)),
                 _ => {}
             }
         }
@@ -908,8 +1161,11 @@ impl View {
     }
 }
 
-/// Why a field can't be changed on this host, from what the host reports it has, not from this PC's system.
-/// The field keeps its stored value, and a save never sends it.
+fn do_it_there(host: &str) -> String {
+    format!("Do this on {host} itself.")
+}
+
+/// Why a host can't take a field at all, from what it reports it has, not from this PC's system.
 pub fn field_unsupported(field: &str, features: &Value) -> Option<&'static str> {
     match field {
         "cpu_mask" | "cpu_extra" if features["cpuPinning"] == false => {
@@ -1055,6 +1311,8 @@ pub enum Command {
     Load(String),
     /// The settings or INI drafts explicitly selected at the time of the click.
     Save(Vec<Draft>),
+    /// The same for a server whose settings were unlocked while it runs.
+    SaveUnlocked(Vec<Draft>),
     /// Only the schedule field confirmed by a dashboard bulk action, never INI files.
     SaveSwitch(Box<DashboardSwitch>),
     /// Ask the host what became of a request that had no answer, by sending the same request id.
@@ -1121,6 +1379,7 @@ impl Session {
             view: view.clone(),
             wake,
             link: None,
+            recheck: false,
             trust: None,
             socket,
         };
@@ -1224,6 +1483,14 @@ impl Link {
         body: &Value,
         wait: Duration,
     ) -> Result<host_client::Reply, host_client::Error> {
+        let caps = match self {
+            Link::Tls { peer, .. } => peer.capabilities(),
+            #[cfg(target_os = "linux")]
+            Link::Socket { caps, .. } => Some(caps),
+        };
+        if caps.is_some_and(|caps| names(&caps["refused"]["operations"]).contains(operation)) {
+            return Err(host_client::Error::new(4, "permission_required", do_it_there("the host")));
+        }
         match self {
             Link::Tls { client, peer } => client.exchange_host(peer, operation, method, path, body, wait),
             #[cfg(target_os = "linux")]
@@ -1253,6 +1520,12 @@ impl Link {
             }
         }
     }
+}
+
+/// A list of names in the capability document.
+fn names(list: &Value) -> std::collections::BTreeSet<String> {
+    let list = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    list.iter().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
 /// A partial list must not look like servers were removed, or reassign their cached settings.
@@ -1329,6 +1602,9 @@ struct Worker {
     view: Arc<Mutex<View>>,
     wake: Wake,
     link: Option<Link>,
+    /// The host may offer something else now (it restarted, or refused what it had offered), so its
+    /// capabilities are read again before its servers are.
+    recheck: bool,
     trust: Option<String>,
     /// Where this machine's Hub listens, for `HostRef::LocalSocket`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1356,7 +1632,19 @@ fn reply_message(reply: &host_client::Reply) -> String {
     reply.body["message"]
         .as_str()
         .or_else(|| reply.body["error"].as_str())
-        .map_or_else(|| format!("The host answered HTTP {}", reply.status), str::to_owned)
+        .map_or_else(|| format!("The host answered HTTP {}", reply.status), plain_refusal)
+}
+
+/// What a person is told when the host keeps a running server's settings locked. The host's own words are for tools.
+pub(crate) const LOCKED_THERE: &str =
+    "This server, or another on its install, is running and its settings are locked. Unlock them, or stop the server first.";
+
+fn plain_refusal(why: &str) -> String {
+    if why == crate::settings_file::RUNNING_LOCK || why.contains("pass force: true") {
+        LOCKED_THERE.into()
+    } else {
+        why.to_owned()
+    }
 }
 
 impl Worker {
@@ -1365,12 +1653,8 @@ impl Worker {
         let mut draft_due: Option<Instant> = None;
         loop {
             if draft_due.is_some_and(|at| Instant::now() >= at) {
-                let failed = lock(&self.view).draft_write_failed;
-                self.persist_drafts();
-                if lock(&self.view).draft_write_failed != failed {
-                    (self.wake)();
-                }
                 draft_due = None;
+                self.persist_typed();
             }
             let received = match due.into_iter().chain(draft_due).min() {
                 Some(at) => commands.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -1380,13 +1664,13 @@ impl Worker {
             // Background reads must neither wake a quiet profile list nor postpone its next poll.
             let passive_read = received.as_ref().is_ok_and(Command::is_passive_read);
             let mut changed = true;
+            // Anything else can wait seconds for the host, and the app may close before it answers.
+            let typing = matches!(received, Ok(Command::PersistDrafts | Command::DiscardDrafts));
+            if !typing && draft_due.take().is_some() {
+                self.persist_typed();
+            }
             match received {
-                Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if draft_due.is_some() {
-                        self.persist_drafts()
-                    }
-                    return;
-                }
+                Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Ok(Command::Retry) => {
                     self.poll();
                 }
@@ -1409,13 +1693,17 @@ impl Worker {
                     let _ = reply.send(response);
                 }
                 Ok(Command::Load(profile)) => changed = self.load(&profile),
-                Ok(Command::Save(confirmed)) => {
+                Ok(command @ (Command::Save(_) | Command::SaveUnlocked(_))) => {
+                    let unlocked = matches!(command, Command::SaveUnlocked(_));
+                    let (Command::Save(confirmed) | Command::SaveUnlocked(confirmed)) = command else {
+                        unreachable!("matched above")
+                    };
                     if let Some(first) = confirmed.first() {
                         self.save(&first.profile_id, None, &confirmed);
                         for draft in confirmed.iter().filter(|d| d.group == INI_GROUP) {
                             // A settings save or a different file may have taken seconds.
                             if lock(&self.view).still_pending(draft) {
-                                self.save_ini(&draft.profile_id, draft);
+                                self.save_ini(&draft.profile_id, draft, unlocked);
                             }
                         }
                     }
@@ -1465,11 +1753,7 @@ impl Worker {
     fn open_link(&self) -> Result<(Link, Value), Failure> {
         match &self.host {
             HostRef::Saved(host) => {
-                let key = host.key().ok_or_else(|| {
-                    Failure::Final(Conn::Denied(
-                        "the saved operator key can't be read on this account. Remove the host and add it again.".into(),
-                    ))
-                })?;
+                let key = host.key().ok_or(Failure::Final(Conn::KeyUnreadable))?;
                 let fail = |error: host_client::Error| classify(&error);
                 let client = Client::new(&host.address, self.trust.as_deref())
                     .and_then(|client| client.with_token(&key))
@@ -1502,11 +1786,15 @@ impl Worker {
 
     fn connect(&mut self) -> Result<(), Failure> {
         let (link, caps) = self.open_link()?;
-        if caps["protocolMajor"].as_u64() != Some(1) {
-            return Err(Failure::Final(Conn::Incompatible(format!(
-                "the host speaks host protocol {} and this app speaks 1. Update the older one.",
-                caps["protocolMajor"]
-            ))));
+        match caps["protocolMajor"].as_u64() {
+            Some(1) => {}
+            Some(2..) => return Err(Failure::Final(Conn::HostNewer)),
+            _ => {
+                return Err(Failure::Final(Conn::Incompatible(format!(
+                    "the host speaks host protocol {} and this app speaks 1.",
+                    caps["protocolMajor"]
+                ))))
+            }
         }
         if caps["operations"]["profiles"].as_u64() != Some(1) {
             return Err(Failure::Final(Conn::Incompatible(
@@ -1538,9 +1826,14 @@ impl Worker {
             view.app_version = caps["appVersion"].as_str().unwrap_or_default().to_owned();
             view.features = caps["features"].clone();
             view.operations = caps["operations"].clone();
+            view.refused_operations = names(&caps["refused"]["operations"]);
+            view.refused_fields = names(&caps["refused"]["profileFields"]);
+            // Every key of a Windows host does, including one from before it said so.
+            view.tool_controls = caps["refused"]["byToolAccess"].as_bool().unwrap_or(view.os == "windows");
             view.generation += 1;
         }
         self.link = Some(link);
+        self.recheck = false;
         Ok(())
     }
 
@@ -1626,7 +1919,13 @@ impl Worker {
                     if matches!(failure, Failure::Final(_) | Failure::RateLimited(_)) {
                         self.link = None;
                     }
+                    self.recheck = true;
+                    let before = view.machine.conn.short();
                     view.machine.failed(failure, now);
+                    let conn = &view.machine.conn;
+                    if conn.short() != before {
+                        crate::engine::write_app_log("app", &format!("Connection to {}: {}", self.host.name(), conn.detail()));
+                    }
                     Vec::new()
                 }
             }
@@ -1635,16 +1934,65 @@ impl Worker {
         for profile in stale {
             loaded_changed |= self.load(&profile);
         }
+        let ended = self.follow_jobs();
         let mut view = lock(&self.view);
-        let changed = shown(&view) != before || loaded_changed || calendar_changed;
-        let busy = !view.countdowns.is_empty() || !view.waiting.is_empty();
+        let changed = shown(&view) != before || loaded_changed || calendar_changed || ended;
+        let following = view.commands.iter().any(|command| command.followed_job().is_some());
+        let busy = !view.countdowns.is_empty() || !view.waiting.is_empty() || following;
         view.machine.quiet = if changed || busy { 0 } else { view.machine.quiet.saturating_add(1) };
         changed
     }
 
+    /// Reads whether the removals and wipes this host accepted have ended, and says whether any did. A read that
+    /// fails is tried again with the next poll.
+    fn follow_jobs(&self) -> bool {
+        let Some(link) = self.link.as_ref() else { return false };
+        let followed: Vec<(usize, String, bool)> = {
+            let view = lock(&self.view);
+            let jobs = view.commands.iter().enumerate();
+            jobs.filter_map(|(at, command)| Some((at, command.followed_job()?.to_owned(), command.operation == "wipe")))
+                .collect()
+        };
+        let mut any = false;
+        for (at, id, wipe) in followed {
+            let unsure = || {
+                Err(if wipe {
+                    "The host can't tell whether the wipe finished. On the server PC, check the server's save folder and backups before trying again."
+                } else {
+                    "The host can't tell whether the files were deleted. On the server PC, check the server's folder and any folder beside it with .deleting- in its name."
+                }
+                .to_owned())
+            };
+            let path = format!("/api/host/1/jobs/{}", segment(&id));
+            let ended = match link.exchange("jobs", "GET", &path, &Value::Null, WAIT) {
+                Ok(reply) if reply.status == 200 && reply.body["job"]["id"] == id.as_str() => {
+                    let job = &reply.body["job"];
+                    match job["state"].as_str() {
+                        Some("succeeded") => Ok(()),
+                        Some("failed") => Err(job["message"]
+                            .as_str()
+                            .unwrap_or(if wipe {
+                                "The wipe failed. The server's console on the server PC says why."
+                            } else {
+                                "Some files may not be deleted. On the server PC, close the programs using the server's folder and delete it by hand."
+                            })
+                            .to_owned()),
+                        Some("cancelled" | "unknown") => unsure(),
+                        _ => continue,
+                    }
+                }
+                Err(error) if error.body["error"] == "job_not_found" => unsure(),
+                _ => continue,
+            };
+            lock(&self.view).commands[at].ended = Some(ended);
+            any = true;
+        }
+        any
+    }
+
     /// Each listed server with the revisions the list gave, which say when its settings changed.
     fn read_servers(&mut self) -> Result<Listing, Failure> {
-        if self.link.is_none() {
+        if self.link.is_none() || self.recheck {
             self.connect()?;
         }
         let link = self.link.as_ref().expect("connected above");
@@ -1705,9 +2053,20 @@ impl Worker {
         let mut view = lock(&self.view);
         let mut conflict = None;
         let outcome = match result {
-            Ok(reply) if matches!(reply.status, 200 | 202) => Outcome::Accepted {
-                job: reply.body["jobId"].as_str().map(str::to_owned),
-            },
+            Ok(reply) if matches!(reply.status, 200 | 202) => {
+                if let Some(command) = body["command"].as_str().filter(|_| operation == "rcon") {
+                    let profile = view.commands[at].profile.clone();
+                    view.answers
+                        .push((profile, chrono::Local::now(), console_answer(command, &reply.body)));
+                }
+                // An older host answers a wipe once it is over.
+                if operation == "wipe" && reply.body["result"] == "wiped" {
+                    view.commands[at].ended = Some(Ok(()));
+                }
+                Outcome::Accepted {
+                    job: reply.body["jobId"].as_str().map(str::to_owned),
+                }
+            }
             Ok(reply) if reply.status == 409 && reply.body["error"] == "revision_conflict" => {
                 conflict = Some(reply.body);
                 let message = if let Some(file) = body["file"].as_str() {
@@ -1717,7 +2076,17 @@ impl Worker {
                 };
                 Outcome::Failed(message)
             }
-            Ok(reply) => Outcome::Failed(reply_message(&reply)),
+            // The host checks access before it looks the request up, so this says nothing about the first try.
+            Ok(reply) if checking && reply.status == 403 && reply.body["error"] == "permission_required" => {
+                self.recheck = true;
+                Outcome::Unknown
+            }
+            // The first try is still at work there, or its result was lost: not a refusal of it.
+            Ok(reply) if checking && reply.body["error"] == "request_in_progress" => Outcome::Unknown,
+            Ok(reply) => {
+                self.recheck |= reply.status == 403;
+                Outcome::Failed(reply_message(&reply))
+            }
             Err(error) => {
                 let failure = classify_request(&error);
                 let outcome = match &failure {
@@ -1725,7 +2094,7 @@ impl Worker {
                     _ if checking => Outcome::Unknown,
                     Failure::Refused => Outcome::Failed("Not sent: nothing answers at the host's address.".into()),
                     Failure::NoAnswer(_) => Outcome::Unknown,
-                    _ => Outcome::Failed(error.body["message"].as_str().unwrap_or("The host refused it").to_owned()),
+                    _ => Outcome::Failed(plain_refusal(error.body["message"].as_str().unwrap_or("The host refused it"))),
                 };
                 if matches!(failure, Failure::Final(_) | Failure::RateLimited(_)) {
                     self.link = None;
@@ -1743,7 +2112,7 @@ impl Worker {
 
     fn record(&self, profile: &str, label: String, operation: &'static str, path: String, mut body: Value) -> Option<usize> {
         let mut view = lock(&self.view);
-        if !view.machine.conn.is_live() || !view.has_operation(operation) {
+        if !view.machine.conn.is_live() || !view.has_operation(operation) || view.access_refusal(operation, profile).is_some() {
             return None;
         }
         let id = request_id();
@@ -1756,6 +2125,7 @@ impl Worker {
             request_id: id,
             label,
             outcome: Outcome::Sending,
+            ended: None,
             restore_plan: restore_plan_id(operation, &body),
             profile: profile.to_owned(),
             operation,
@@ -1787,16 +2157,13 @@ impl Worker {
             None => {
                 // Shown like any other outcome, so a click never silently does nothing.
                 let mut view = lock(&self.view);
-                let why = if view.has_operation(operation) {
-                    "Not sent: the host isn't live."
-                } else {
-                    "Not supported by this host."
-                };
+                let why = self.not_sent(&view, operation, profile.as_deref().unwrap_or_default());
                 view.commands.push(CommandRecord {
                     // Never sent, so never looked up; the id only tells this record apart.
                     request_id: format!("local-{}", request_id()),
                     label,
-                    outcome: Outcome::Failed(why.into()),
+                    outcome: Outcome::Failed(why),
+                    ended: None,
                     restore_plan,
                     profile: profile.unwrap_or_default(),
                     operation,
@@ -1807,11 +2174,20 @@ impl Worker {
         }
     }
 
+    /// Why `record` took nothing.
+    fn not_sent(&self, view: &View, operation: &str, profile: &str) -> String {
+        view.operation_refusal(operation, &self.host.name())
+            .or_else(|| view.access_refusal(operation, profile).map(str::to_owned))
+            .unwrap_or_else(|| "Not sent: the host isn't live.".into())
+    }
+
     fn read(&mut self, key: String, operation: &'static str, path: &str) -> bool {
         let mut conn_changed = false;
         let mut interrupted = false;
+        let kept = lock(&self.view).path_refusal(operation, path);
         let result = match self.link.as_ref() {
             None => Err("The host isn't connected.".to_owned()),
+            Some(_) if kept.is_some() => Err(kept.unwrap_or_default().to_owned()),
             Some(link) => match link.exchange(operation, "GET", path, &Value::Null, WAIT) {
                 Ok(reply) if reply.status == 200 => checked_page_read(&key, operation, reply.body),
                 Ok(reply) => {
@@ -1843,8 +2219,10 @@ impl Worker {
 
     fn preview_result(&mut self, operation: &'static str, path: &str, mut body: Value) -> Result<Value, String> {
         let pinned = matches!(operation, "backupTest" | "standardSave" | "backupDownload");
+        let kept = lock(&self.view).path_refusal(operation, path);
         match self.link.as_ref() {
             None => Err("The host isn't connected.".to_owned()),
+            Some(_) if kept.is_some() => Err(kept.unwrap_or_default().to_owned()),
             // These can act on the first request. Never retarget them to a new host.
             Some(_) if (pinned || operation == "applyCheckFix") && !lock(&self.view).machine.conn.is_live() => {
                 Err("Not sent: the host isn't live.".to_owned())
@@ -2073,14 +2451,20 @@ impl Worker {
         }
     }
 
-    fn save_ini(&mut self, profile: &str, draft: &Draft) {
+    fn save_ini(&mut self, profile: &str, draft: &Draft, unlocked: bool) {
         let label = {
             let view = lock(&self.view);
             let name = view.servers.iter().find(|s| s.id == profile).map_or(profile, |s| s.name.as_str());
             format!("Save {} for {name}", draft.field)
         };
-        let edit_body = ini_edit_body(draft);
-        let use_transfer = edit_body.to_string().len() > INI_INLINE_BODY_LIMIT
+        let mut edit_body = ini_edit_body(draft);
+        if unlocked {
+            edit_body["force"] = json!(true);
+        }
+        // One the server isn't open to goes the short way, which says so.
+        let kept = lock(&self.view).access_refusal("iniEdit", profile).is_some();
+        let use_transfer = !kept
+            && edit_body.to_string().len() > INI_INLINE_BODY_LIMIT
             && draft.value.is_string()
             && matches!(draft.field.as_str(), "Game.ini" | "GameUserSettings.ini")
             && lock(&self.view).has_operation("transfers");
@@ -2092,8 +2476,8 @@ impl Worker {
         let recorded = self.record(profile, label, "iniEdit", path, edit_body);
         let Some(at) = recorded else {
             let mut view = lock(&self.view);
-            view.saves
-                .insert(profile.to_owned(), SaveState::NotSaved("Not sent: the host isn't live.".into()));
+            let why = self.not_sent(&view, "iniEdit", profile);
+            view.saves.insert(profile.to_owned(), SaveState::NotSaved(why));
             return;
         };
         self.mark_ini_saving(profile, &draft.field);
@@ -2235,7 +2619,11 @@ impl Worker {
 
         let finalize_path = format!("/api/host/1/transfers/{}/finalize", segment(&transfer_id));
         let finalize_req = request_id();
-        let finalize_body = json!({"hostId": host_id, "requestId": finalize_req});
+        let mut finalize_body = json!({"hostId": host_id, "requestId": finalize_req});
+        let unlocked = sent_body["force"] == true;
+        if unlocked {
+            finalize_body["force"] = json!(true);
+        }
         {
             let mut view = lock(&self.view);
             view.commands[at].request_id = finalize_req;
@@ -2243,7 +2631,17 @@ impl Worker {
             view.commands[at].body = finalize_body;
         }
         let (_, conflict) = self.send_recorded(at, false);
-        let outcome = lock(&self.view).commands[at].outcome.clone();
+        let outcome = {
+            let mut view = lock(&self.view);
+            let outcome = &mut view.commands[at].outcome;
+            // Beta 5 takes the override with an edit, but not with an upload.
+            if matches!(outcome, Outcome::Failed(why) if unlocked && why.contains("unknown fields")) {
+                *outcome = Outcome::Failed(
+                    "The Hub there can't take a change this large while the server runs. Stop the server first, or update that Hub.".into(),
+                );
+            }
+            outcome.clone()
+        };
         self.finish_ini_save(profile, &sent_body, outcome, conflict);
     }
 
@@ -2256,7 +2654,7 @@ impl Worker {
             let outcome = match &failure {
                 Failure::Refused => Outcome::Failed("Not sent: nothing answers at the host's address.".into()),
                 Failure::NoAnswer(_) => Outcome::Failed("No answer from the host during file upload.".into()),
-                _ => Outcome::Failed(error.body["message"].as_str().unwrap_or("The host refused it").to_owned()),
+                _ => Outcome::Failed(plain_refusal(error.body["message"].as_str().unwrap_or("The host refused it"))),
             };
             if matches!(failure, Failure::Final(_) | Failure::RateLimited(_)) {
                 self.link = None;
@@ -2293,6 +2691,7 @@ impl Worker {
                     if let Some(fields) = body.as_object_mut() {
                         fields.remove("hostId");
                         fields.remove("requestId");
+                        fields.remove("force");
                     }
                     body
                 };
@@ -2318,6 +2717,15 @@ impl Worker {
         let path = format!("/api/host/1/profiles/{}/ini", segment(profile));
         if lock(&self.view).has_operation("iniRead") {
             let _ = self.read(ini_key(profile), "iniRead", &path);
+        }
+    }
+
+    /// Writes what was typed, waking the window when that starts or stops failing.
+    fn persist_typed(&self) {
+        let failed = lock(&self.view).draft_write_failed;
+        self.persist_drafts();
+        if lock(&self.view).draft_write_failed != failed {
+            (self.wake)();
         }
     }
 

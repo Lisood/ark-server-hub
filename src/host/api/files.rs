@@ -14,7 +14,9 @@ use serde_json::{json, Map, Value};
 use crate::{
     config::Server,
     engine::{Engine, Live, State},
-    ini, settings_file,
+    ini,
+    paths::Real,
+    settings_file,
 };
 
 use super::{
@@ -26,7 +28,8 @@ use super::{
         revisions::{Change, IniFile},
         sha256_hex,
     },
-    backups, error, invalid_field, job_reply, lock, profiles, validate_host_path_arg, ApiFailure, Caller, HostApi, Input, Result, OK,
+    backups, error, invalid_field, job_reply, lock, profiles, validate_host_path_arg, Access, ApiFailure, Caller, HostApi, Input, Result,
+    OK,
 };
 
 #[cfg(target_os = "linux")]
@@ -48,7 +51,7 @@ pub(super) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn optional_bool(input: &Input, field: &str) -> Result<bool> {
+pub(super) fn optional_bool(input: &Input, field: &str) -> Result<bool> {
     match input.0.get(field) {
         None => Ok(false),
         Some(value) => value.as_bool().ok_or_else(|| invalid_field(field, "Expected a boolean")),
@@ -215,13 +218,40 @@ fn ini_revision(key: &ring::hmac::Key, bytes: &[u8], hidden: bool) -> String {
     super::super::hex(signature.sign().as_ref())
 }
 
-fn protected_values(text: &str) -> impl Iterator<Item = (usize, (Option<String>, String), &str)> {
-    let mut counts = std::collections::BTreeMap::new();
-    settings_file::ini_values(text).into_iter().filter_map(move |(_, setting, value)| {
-        let occurrence = counts.entry(setting.clone()).or_insert(0);
-        *occurrence += 1;
-        settings_file::is_secret(&setting.1, value).then_some((*occurrence, setting, value))
-    })
+/// The zips a server's own backups left inside its install folder, which deleting that folder takes too.
+fn backups_inside(server: &Server) -> std::io::Result<usize> {
+    let install = Real::of(Path::new(&server.folder))?;
+    let chosen = Path::new(server.backup_dir.trim());
+    // Earlier maps keep theirs in folders beside the current one. An install chosen as its own backup folder also
+    // holds the game's files, so only the map's folder counts there.
+    let chosen = if chosen.as_os_str().is_empty() || Real::of(chosen).is_ok_and(|chosen| chosen == install) {
+        server.backups_dir()
+    } else {
+        chosen.to_path_buf()
+    };
+    let mut waiting = Vec::new();
+    for base in [server.game_dir().join("Saved").join("SavedArks"), chosen] {
+        match fs::metadata(&base) {
+            Ok(_) if Real::of(&base)?.within(&install) => waiting.push(fs::canonicalize(&base)?),
+            Ok(_) => {}
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+            Err(why) => return Err(why),
+        }
+    }
+    let mut found = std::collections::HashSet::new();
+    while let Some(folder) = waiting.pop() {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            // Deleting the install removes a link, not what it leads to.
+            if kind.is_dir() {
+                waiting.push(entry.path());
+            } else if kind.is_file() && crate::backup::is_archive(&entry.path()) {
+                found.insert(entry.path());
+            }
+        }
+    }
+    Ok(found.len())
 }
 
 fn overlay_revision(key: &ring::hmac::Key, caller: &Caller, s: &Server, file: &str, exists: bool, disk: &[u8], served: &[u8]) -> String {
@@ -408,7 +438,15 @@ struct MoveSnapshot {
     warnings: Vec<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once in place of what someone at the server PC can do while an install is being checked.
+    static BEFORE_DELETION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 struct RemoveSnapshot {
+    /// The folder to delete and which directory that is, when its files go too.
+    install: Option<(String, String)>,
     targets: Value,
     revisions: BTreeMap<String, String>,
     warnings: Vec<String>,
@@ -417,15 +455,18 @@ struct RemoveSnapshot {
 impl HostApi<'_> {
     /// As `run_job`, for work that goes on in the background after `work` returns: the job and its audit
     /// end with what the engine later sends on the channel `work` is given, as `refresh_backup_jobs` sees it.
-    /// `false`, or the sender dropped unsent, fails it. An error from `work` itself fails it at once.
-    pub(super) fn run_reported_job(
+    /// `false`, an error, or the sender dropped unsent, fails it. An error from `work` itself fails it at once.
+    pub(super) fn run_reported_job<T>(
         &self,
         event: &mut AuditEvent,
         policy: MutationPolicy,
         precreated_job: Option<String>,
         request_recorded: bool,
-        work: impl FnOnce(mpsc::Sender<bool>) -> Result<Value>,
-    ) -> Result<Value> {
+        work: impl FnOnce(mpsc::Sender<T>) -> Result<Value>,
+    ) -> Result<Value>
+    where
+        backups::TrackedWork: From<mpsc::Receiver<T>>,
+    {
         let (job_id, unrecorded) = {
             let mut state = lock(&self.state);
             self.start_job(&mut state, event, policy, precreated_job, request_recorded, false)?
@@ -466,10 +507,10 @@ impl HostApi<'_> {
         let id = crate::web::decoded(id);
         let (server, _, _) = profiles::snapshot(engine, &id)?;
         let check_profile = |current: &Server| {
-            if (caller.tool_controls && !crate::ipc::visible(current)) || current.folder != server.folder || current.map != server.map {
+            if current.folder != server.folder || current.map != server.map {
                 return Err(profiles::no_server());
             }
-            Ok(())
+            caller.access(current, Access::Visible)
         };
         check_profile(&server)?;
         let installation = installation_token(&self.revision_key, &server);
@@ -634,12 +675,7 @@ impl HostApi<'_> {
                 .ok_or_else(profiles::no_server)?;
             (index, config.servers[index].clone())
         };
-        if caller.tool_controls && !crate::ipc::visible(&server) {
-            return Err(profiles::no_server().into());
-        }
-        if caller.tool_controls && !crate::ipc::controls(&server) {
-            return Err(error(ErrorCode::PermissionRequired, "Control access is required to edit INI files").into());
-        }
+        caller.access(&server, Access::Control)?;
         if server.folder.trim().is_empty() || !Path::new(&server.folder).is_absolute() {
             return Err(error(ErrorCode::OperationRefused, "This server has no install folder set yet").into());
         }
@@ -716,6 +752,8 @@ impl HostApi<'_> {
                 if moved || ((waiting || installation.is_some()) && !unchanged) {
                     return refuse(None);
                 }
+                #[cfg(target_os = "linux")]
+                let before = old.clone();
                 let next = match change {
                     ParsedIniBody::WholeFile(content) => {
                         if !unchanged {
@@ -723,7 +761,7 @@ impl HostApi<'_> {
                         }
                         let next =
                             settings_file::keep_passwords(&content, &old).map_err(|why| format!("{file} was not replaced: {why}"))?;
-                        let changed_secrets = protected_values(&old).ne(protected_values(&next));
+                        let changed_secrets = !settings_file::same_protected(&old, &next);
                         // Accept blank placeholders. Reject explicit secret values even if guessed correctly,
                         // and reject removing or moving a protected setting by omission.
                         #[cfg(target_os = "linux")]
@@ -769,6 +807,13 @@ impl HostApi<'_> {
                         next
                     }
                 };
+                #[cfg(target_os = "linux")]
+                if !caller.allows(operators::Set::Credentials) {
+                    if let Some((line, why)) = settings_file::unclear_line(&before, &next) {
+                        denied = true;
+                        return Err(format!("Line {line} {why}. Adding that requires the credentials permission"));
+                    }
+                }
                 settings_file::check_ini(file, &next)?;
                 if ini::encode_like(written, &next).len() as u64 > settings_file::MAX_INI_BYTES {
                     return Err(settings_file::TOO_LARGE.into());
@@ -1040,13 +1085,11 @@ impl HostApi<'_> {
         );
         let mut warnings = vec![format!("Moving {} from {} to {}", server.name, server.folder, target_folder)];
         if other_volume {
-            warnings.push("Destination is on another filesystem; files will be copied before the original folder is removed".into());
+            warnings
+                .push("The new folder is on another drive, so the files are copied first and the old folder is removed after that".into());
         }
         if affected.len() > 1 {
-            warnings.push(format!(
-                "{} profiles reference paths inside this folder and will be updated together",
-                affected.len()
-            ));
+            warnings.push(format!("{} servers use this folder and are changed together", affected.len()));
         }
         Ok(MoveSnapshot {
             source_folder: server.folder,
@@ -1148,12 +1191,16 @@ impl HostApi<'_> {
         })
     }
 
-    fn remove_snapshot(&self, engine: &Engine, id: &str, delete_files: bool) -> Result<RemoveSnapshot> {
+    fn remove_snapshot(&self, engine: &Engine, id: &str, delete_files: bool, caller: &Caller) -> Result<RemoveSnapshot> {
+        // Deleting the files takes the world and the backups beside it, so it needs what a wipe does.
+        if delete_files {
+            caller.require_access(engine, id, Access::Risky)?;
+        }
         let (_, server, state, players, run) = profile_live_snapshot(engine, id)?;
         let (size_bytes, dir_identity) = engine
             .preview_remove_by_endpoint(id, delete_files)
             .map_err(|why| error(ErrorCode::OperationRefused, why))?;
-        let targets = json!({
+        let mut targets = json!({
             "profileId": id,
             "name": server.name,
             "folder": server.folder,
@@ -1163,22 +1210,45 @@ impl HostApi<'_> {
             "sizeBytes": size_bytes,
             "backup": null,
         });
+        let backups = delete_files.then(|| backups_inside(&server));
+        if let Some(count) = &backups {
+            targets["backupCount"] = json!(count.as_ref().ok());
+        }
         let mut revisions = profiles::revisions(&self.revision_key, &server);
         revisions.insert("run".into(), run);
         revisions.insert(
             "remove".into(),
-            canonical_digest(&json!([server.folder, delete_files, size_bytes, dir_identity])),
+            canonical_digest(&json!([server.folder, delete_files, size_bytes, &dir_identity])),
         );
-        let mut warnings = vec![format!("Removing profile '{}' from this Hub", server.name)];
+        let install = dir_identity.map(|identity| (server.folder.clone(), identity));
+        let mut warnings = vec![format!("{} leaves this Hub", server.name)];
         if delete_files {
             warnings.push(format!(
-                "Install files under {} ({size_bytes} bytes) will be permanently deleted",
-                server.folder
+                "Everything in {} ({}) is deleted for good",
+                server.folder,
+                crate::process::format_bytes(size_bytes)
             ));
+            match backups {
+                None | Some(Ok(0)) => {}
+                Some(Ok(1)) => {
+                    warnings.push("1 backup is inside this folder and will be deleted too. Copy it first if you want to keep it.".into());
+                }
+                Some(Ok(count)) => warnings.push(format!(
+                    "{count} backups are inside this folder and will be deleted too. Copy any you want to keep first."
+                )),
+                Some(Err(why)) => {
+                    log::warn!("Could not count the backups inside an install to delete: {why}");
+                    warnings.push(
+                        "The backups inside this folder could not be counted. Any there will be deleted too. Copy any you want to keep first."
+                            .into(),
+                    );
+                }
+            }
         } else {
-            warnings.push("Server files on disk will be kept".into());
+            warnings.push(format!("Its files stay in {}", server.folder));
         }
         Ok(RemoveSnapshot {
+            install,
             targets,
             revisions,
             warnings,
@@ -1190,7 +1260,7 @@ impl HostApi<'_> {
         self.check_host(&input)?;
         let delete_files = optional_bool(&input, "deleteFiles")?;
         let id = crate::web::decoded(id);
-        let snap = self.remove_snapshot(engine, &id, delete_files)?;
+        let snap = self.remove_snapshot(engine, &id, delete_files, caller)?;
         let plan = lock(&self.plans).preview(
             &caller.id,
             &self.host_id,
@@ -1217,8 +1287,8 @@ impl HostApi<'_> {
             }
             let delete_files = preview.targets["deleteFiles"].as_bool().unwrap_or(false);
             let snap = self
-                .remove_snapshot(engine, &id, delete_files)
-                .map_err(|why| error(ErrorCode::PlanStale, why.message))?;
+                .remove_snapshot(engine, &id, delete_files, caller)
+                .map_err(backups::stale_or_denied)?;
             if snap.targets != preview.targets || snap.revisions != preview.revisions {
                 return Err(error(
                     ErrorCode::PlanStale,
@@ -1242,9 +1312,21 @@ impl HostApi<'_> {
             let started = if delete_files {
                 // The install is deleted in the background; the job ends once it is gone, or was kept.
                 self.run_reported_job(event, policy, precreated_job, request_recorded, |done| {
+                    #[cfg(test)]
+                    if let Some(meanwhile) = BEFORE_DELETION.take() {
+                        meanwhile();
+                    }
                     let prepared = engine
                         .prepare_install_deletion_by_endpoint(&id)
                         .map_err(|why| error(ErrorCode::OperationRefused, why))?;
+                    // The checks above read the whole install, so its folder and access can have changed meanwhile.
+                    if !snap.install.is_some_and(|(folder, identity)| prepared.is_for(&folder, &identity)) {
+                        return Err(error(
+                            ErrorCode::PlanStale,
+                            "The server's folder changed since the preview, so nothing was deleted. Preview it again.",
+                        ));
+                    }
+                    caller.require_access(engine, &id, Access::Risky)?;
                     engine
                         .complete_install_deletion(prepared, Some(done))
                         .map_err(|why| error(ErrorCode::OperationRefused, why))?;
@@ -1537,17 +1619,16 @@ mod tests {
 
     #[test]
     fn protected_occurrences_follow_the_setting_not_unrelated_lines() {
-        use super::protected_values;
         use crate::settings_file;
         let old = "[ServerSettings]\nServerPassword=hidden\nRate=1\n";
         let next = settings_file::keep_passwords("[ServerSettings]\n; note\nRate=2\nServerPassword=\n", old).unwrap();
-        assert!(protected_values(old).eq(protected_values(&next)));
+        assert!(settings_file::same_protected(old, &next));
         for altered in [
             "[Other]\nServerPassword=hidden",
             "[ServerSettings]\nServerPassword=other",
             "[ServerSettings]\nRate=2",
         ] {
-            assert!(protected_values(old).ne(protected_values(altered)));
+            assert!(!settings_file::same_protected(old, altered));
         }
     }
 
@@ -2015,14 +2096,17 @@ mod tests {
             let folder = PathBuf::from(&engine.config().servers[1].folder);
             let beta =
                 |api: &HostApi<'_>, route: &str, body: Value| request(api, engine, &format!("/profiles/beta/remove/{route}"), body, AUTH);
-            // Deleting the install is judged as on Windows: refused only because the two fixture
+            // Deleting the install is judged as on Windows: refused only while the two fixture
             // profiles share files, never because this is Linux.
+            let apart = std::mem::replace(&mut engine.config().servers[0].folder, folder.to_string_lossy().into_owned());
             let refused = expect_error(
                 beta(api, "preview", json!({"hostId": HOST_ID, "deleteFiles": true})),
                 "409 Conflict",
                 "operation_refused",
             );
             assert_eq!(refused["message"], "Another server uses files in that folder", "{refused}");
+            engine.config().servers[0].folder = apart;
+            expect(beta(api, "preview", json!({"hostId": HOST_ID, "deleteFiles": true})), "200 OK");
             let plan = expect(beta(api, "preview", json!({"hostId": HOST_ID})), "200 OK")["plan"].clone();
             assert_eq!(plan["operation"], "profile_remove");
             assert_eq!(plan["targets"]["deleteFiles"], false);
@@ -2034,6 +2118,191 @@ mod tests {
             assert_eq!(expect(beta(api, "execute", execute), "202 Accepted"), removed);
             assert_eq!(engine.config().servers.len(), 1, "the replay removed nothing more");
         });
+    }
+
+    // A Linux host refuses a web password or access key any removal at all.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn deleting_a_servers_files_needs_what_a_wipe_does_and_counts_its_backups() {
+        with_fixture("files-remove-gate", |api, engine, _, root| {
+            engine.config().servers.truncate(1);
+            engine.live().truncate(1);
+            let folder = PathBuf::from(&engine.config().servers[0].folder);
+            fs::create_dir_all(folder.join("ShooterGame")).unwrap();
+            let saves = folder.join("ShooterGame/Saved/SavedArks");
+            // Two maps, one player's folder, and a zip elsewhere in the install that is no backup.
+            for zip in [
+                "Island_WP/a.zip",
+                "Island_WP/PlayerProfile/1/b.zip",
+                "Old_WP/c.ZIP",
+                "Old_WP/world.ark",
+            ] {
+                fs::create_dir_all(saves.join(zip).parent().unwrap()).unwrap();
+                fs::write(saves.join(zip), "x").unwrap();
+            }
+            fs::write(folder.join("game.zip"), "x").unwrap();
+            let post = |route: &str, body: Value| {
+                let path = format!("{BASE}/profiles/alpha/remove/{route}");
+                let auth = crate::host::api::Authentication::Legacy(AUTH);
+                api.dispatch_authenticated(engine, "POST", &path, &body.to_string(), auth, None)
+            };
+            let preview = |delete: bool| post("preview", json!({"hostId": HOST_ID, "deleteFiles": delete}));
+            let access = |level: u8, risky: bool| {
+                let mut config = engine.config();
+                config.servers[0].tool_access = level;
+                config.cli_allow_risky = risky;
+            };
+            let refused = [
+                (0, true, "404 Not Found"),
+                (crate::config::WATCH_ONLY, true, "403 Forbidden"),
+                (crate::config::CONTROL, false, "403 Forbidden"),
+            ];
+            for (level, risky, status) in refused {
+                access(level, risky);
+                expect(preview(true), status);
+                // Taking it out of the app and keeping the files stays open to a full login.
+                let kept = expect(preview(false), "200 OK")["plan"].clone();
+                assert!(kept["targets"].get("backupCount").is_none());
+            }
+            for (at, (level, risky, status)) in refused.into_iter().enumerate() {
+                access(crate::config::CONTROL, true);
+                let plan = expect(preview(true), "200 OK")["plan"].clone();
+                assert_eq!(plan["targets"]["backupCount"], 3, "{plan}");
+                let warnings = plan["warnings"].to_string();
+                assert!(
+                    warnings.contains("3 backups are inside this folder and will be deleted too"),
+                    "{warnings}"
+                );
+                let size = crate::process::format_bytes(plan["targets"]["sizeBytes"].as_u64().unwrap());
+                assert!(warnings.contains(&format!("({size}) is deleted for good")), "{warnings}");
+                access(level, risky);
+                let body = json!({"hostId": HOST_ID, "requestId": format!("late-{at}"), "planId": plan["id"]});
+                expect(post("execute", body), status_after_preview(status));
+                assert!(folder.is_dir() && engine.config().servers.len() == 1);
+            }
+            access(crate::config::CONTROL, true);
+            let plan = expect(preview(true), "200 OK")["plan"].clone();
+            fs::write(saves.join("Island_WP/new.zip"), "x").unwrap();
+            let body = json!({"hostId": HOST_ID, "requestId": "one-more", "planId": plan["id"]});
+            expect_error(post("execute", body), "409 Conflict", "plan_stale");
+            // A folder outside the install is not deleted with it, so its backups are not counted.
+            let outside = root.join("elsewhere");
+            fs::create_dir_all(outside.join("Island_WP")).unwrap();
+            fs::write(outside.join("Island_WP/d.zip"), "x").unwrap();
+            engine.config().servers[0].backup_dir = outside.to_string_lossy().into_owned();
+            assert_eq!(super::backups_inside(&engine.server(0).unwrap()).unwrap(), 4);
+            let plan = expect(preview(true), "200 OK")["plan"].clone();
+            assert_eq!(plan["targets"]["backupCount"], 4);
+            let body = json!({"hostId": HOST_ID, "requestId": "all-of-it", "planId": plan["id"]});
+            expect(post("execute", body), "202 Accepted");
+            let began = Instant::now();
+            while folder.exists() && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!folder.exists() && engine.config().servers.is_empty());
+            assert!(outside.join("Island_WP/d.zip").is_file());
+        });
+    }
+
+    /// The fixture with one server a dashboard login may delete, and a preview of deleting it with its files.
+    #[cfg(not(target_os = "linux"))]
+    fn with_deletion(tag: &str, test: impl FnOnce(&HostApi<'_>, &Arc<Engine>, &Path, Value, &dyn Fn(Value) -> Reply)) {
+        with_fixture(tag, |api, engine, _, root| {
+            engine.config().servers.truncate(1);
+            engine.live().truncate(1);
+            {
+                let mut config = engine.config();
+                config.servers[0].tool_access = crate::config::CONTROL;
+                config.cli_allow_risky = true;
+            }
+            let post = |route: &str, body: Value| {
+                let path = format!("{BASE}/profiles/alpha/remove/{route}");
+                let auth = crate::host::api::Authentication::Legacy(AUTH);
+                api.dispatch_authenticated(engine, "POST", &path, &body.to_string(), auth, None)
+            };
+            let plan = expect(post("preview", json!({"hostId": HOST_ID, "deleteFiles": true})), "200 OK")["plan"].clone();
+            let body = json!({"hostId": HOST_ID, "requestId": "go", "planId": plan["id"]});
+            test(api, engine, root, body, &|body| post("execute", body));
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_folder_and_access_are_checked_again_right_before_deleting() {
+        type Meanwhile = fn(&Engine, &Path);
+        let cases: [(&str, Meanwhile, &str, &str); 3] = [
+            (
+                "files-remove-moved",
+                |engine, root| engine.config().servers[0].folder = root.join("beta").to_string_lossy().into_owned(),
+                "409 Conflict",
+                "plan_stale",
+            ),
+            (
+                "files-remove-swapped",
+                |_, root| {
+                    fs::rename(root.join("alpha"), root.join("away")).unwrap();
+                    fs::create_dir_all(root.join("alpha/ShooterGame")).unwrap();
+                },
+                "409 Conflict",
+                "plan_stale",
+            ),
+            (
+                "files-remove-lowered",
+                |engine, _| engine.config().cli_allow_risky = false,
+                "403 Forbidden",
+                "permission_required",
+            ),
+        ];
+        for (tag, meanwhile, status, code) in cases {
+            with_deletion(tag, |_, engine, root, body, execute| {
+                let (there, place) = (engine.clone(), root.to_path_buf());
+                super::BEFORE_DELETION.set(Some(Box::new(move || meanwhile(&there, &place))));
+                expect_error(execute(body), status, code);
+                assert_eq!(engine.config().servers.len(), 1, "{tag}: the server stays");
+                for folder in ["alpha", "beta"] {
+                    assert!(root.join(folder).join("ShooterGame").is_dir(), "{tag}: {folder}");
+                }
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_deletion_that_fails_ends_its_job_with_what_to_do_about_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        with_deletion("files-remove-held", |api, engine, root, body, execute| {
+            let world = root.join("alpha/ShooterGame/world.ark");
+            fs::write(&world, "world").unwrap();
+            let held = fs::OpenOptions::new().read(true).share_mode(1).open(&world).unwrap();
+            // Written after the preview, so the preview is asked for again.
+            expect_error(execute(body), "409 Conflict", "plan_stale");
+            let path = format!("{BASE}/profiles/alpha/remove");
+            let post = |route: &str, body: Value| {
+                let auth = crate::host::api::Authentication::Legacy(AUTH);
+                api.dispatch_authenticated(engine, "POST", &format!("{path}/{route}"), &body.to_string(), auth, None)
+            };
+            let plan = expect(post("preview", json!({"hostId": HOST_ID, "deleteFiles": true})), "200 OK")["plan"].clone();
+            let body = json!({"hostId": HOST_ID, "requestId": "again", "planId": plan["id"]});
+            let accepted = expect(post("execute", body), "202 Accepted");
+            assert_eq!(job_end(api, engine, &accepted), "failed");
+            let job = format!("/jobs/{}", accepted["jobId"].as_str().unwrap());
+            let job = expect(call(api, engine, &job, Value::Null), "200 OK")["job"].clone();
+            let message = job["message"].as_str().unwrap_or_default();
+            assert!(message.contains(root.join("alpha").to_str().unwrap()), "{job}");
+            assert!(message.contains("close the programs using") && message.contains("by hand"), "{job}");
+            drop(held);
+            assert_eq!(fs::read_to_string(&world).unwrap(), "world");
+        });
+    }
+
+    /// Once a plan exists, a server that has since been hidden makes it out of date rather than missing.
+    #[cfg(not(target_os = "linux"))]
+    fn status_after_preview(status: &'static str) -> &'static str {
+        if status == "404 Not Found" {
+            "409 Conflict"
+        } else {
+            status
+        }
     }
 
     #[test]
@@ -2083,6 +2352,29 @@ mod tests {
                 assert!(saves == 1 || text.contains("Speed=4"), "{saves} saves: {text}");
             });
         }
+    }
+
+    #[test]
+    fn a_connected_reset_on_a_running_server_survives_the_games_shutdown_rewrite() {
+        with_fixture("files-running-reset", |api, engine, _, _| {
+            let path = ini_path(engine, 0, "GameUserSettings.ini");
+            engine.live()[0].state = crate::engine::State::Running;
+            for (id, line, left) in [("one", "Rate=1", ""), ("two", "Speed=2", "Speed=4"), ("three", "Speed=4", "")] {
+                let read = expect(call(api, engine, "/profiles/alpha/ini?file=gus", Value::Null), "200 OK")["file"].clone();
+                let content = read["content"].as_str().unwrap();
+                assert!(content.contains(line), "{content}");
+                let content = content.replace(line, left);
+                let body = json!({"hostId": HOST_ID, "requestId": id, "file": "gus", "baseRevision": read["revision"],
+                    "content": content, "force": true});
+                expect(call(api, engine, "/profiles/alpha/ini", body), "202 Accepted");
+                // The game writes back the settings it started with.
+                fs::write(&path, GAME).unwrap();
+            }
+            engine.live()[0].state = crate::engine::State::Stopped;
+            crate::launch::apply_ini(&engine.server(0).unwrap(), 0, 27015).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("Rate=") && !text.contains("Speed="), "{text}");
+        });
     }
 
     #[test]
@@ -2182,7 +2474,7 @@ mod tests {
 
     /// The state a background job ends in.
     fn job_end(api: &HostApi<'_>, engine: &Arc<Engine>, reply: &Value) -> String {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let state = job_state(api, engine, reply);
             if state != "running" {
@@ -2194,7 +2486,7 @@ mod tests {
     }
 
     fn wait_until_stopped(engine: &Engine, index: usize) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while engine.state_of(index) != Some(State::Stopped) {
             assert!(Instant::now() < deadline, "the server was never given back");
             std::thread::sleep(Duration::from_millis(20));

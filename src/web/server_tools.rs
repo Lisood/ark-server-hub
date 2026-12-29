@@ -44,6 +44,9 @@ pub(super) fn route(
     })
 }
 
+/// The POST actions of `route`, which the activity record names.
+pub(super) const CHANGES: [&str; 7] = ["chat", "broadcast", "whitelist", "mods", "settings", "schedule", "wipe"];
+
 fn from_body<T: serde::de::DeserializeOwned>(target: Target, action: &str, body: &str) -> Result<T, Refusal> {
     serde_json::from_str(body).map_err(|_| {
         target.refuse(
@@ -112,17 +115,11 @@ fn server_checks(engine: &Engine, target: Target, pipe: bool) -> Reply {
         let facts: Vec<_> = engine.live().iter().map(|l| checks::CheckLive::new(l, now)).collect();
         (config.clone(), facts)
     };
-    let checks: Vec<_> = checks::issues_for_engine(engine, &snapshot, &facts)
+    let mut found = checks::issues_for_engine(engine, &snapshot, &facts);
+    engine.drop_put_away(&mut found);
+    let checks: Vec<_> = checks::heard_by(&snapshot, &found, pipe)
         .into_iter()
-        .filter(|issue| {
-            issue.servers.contains(&target.index)
-                && (!pipe
-                    || issue
-                        .servers
-                        .iter()
-                        .chain(&issue.peers)
-                        .all(|&i| snapshot.servers.get(i).is_some_and(ipc::visible)))
-        })
+        .filter(|issue| issue.servers.contains(&target.index))
         .map(|issue| {
             let level = if issue.level == checks::Level::Problem {
                 "problem"

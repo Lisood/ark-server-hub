@@ -14,6 +14,14 @@ const BAD_RESPONSE: &str = "S3 did not confirm the upload. Check the bucket befo
 const UNCONFIRMED: &str = "S3 may have saved the backup but did not confirm it. Check the bucket before trying again.";
 const CONFLICT: &str = "S3 reported a conflicting or existing object. Check the bucket before trying again.";
 
+/// A file sent in one request, whose answer was lost. Its name is the job's own and is never overwritten, so sending it
+/// again is safe.
+const UNANSWERED: &str = "S3 didn't confirm the upload, so the backup may or may not be there.";
+
+pub(super) fn may_be_saved(error: &str) -> bool {
+    error.starts_with(UNANSWERED) || check_bucket(error)
+}
+
 pub(super) fn check_bucket(error: &str) -> bool {
     error.starts_with(UNCONFIRMED) || error.starts_with(CONFLICT)
 }
@@ -116,11 +124,17 @@ type Response = http::Response<ureq::Body>;
 struct Failure {
     message: String,
     transient: bool,
+    /// The name is in use already.
+    taken: bool,
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self { message, transient: false }
+        Self {
+            message,
+            transient: false,
+            taken: false,
+        }
     }
 }
 
@@ -131,7 +145,15 @@ impl From<&str> for Failure {
 }
 
 fn transport_failed(error: ureq::Error, publishing: bool) -> Failure {
-    if publishing {
+    // Nothing was sent, so nothing can have been saved.
+    let unsent = match &error {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
+        ureq::Error::Io(e) => e.kind() == io::ErrorKind::ConnectionRefused,
+        _ => false,
+    };
+    if publishing && !unsent {
         return UNCONFIRMED.into();
     }
     let transient = match &error {
@@ -150,6 +172,7 @@ fn transport_failed(error: ureq::Error, publishing: bool) -> Failure {
     Failure {
         message: format!("S3 request failed: {}.", crate::net::plain_error(&error)),
         transient,
+        taken: false,
     }
 }
 
@@ -314,11 +337,16 @@ impl<'a> Target<'a> {
             301..=399 => Err("S3 requested a redirect. Check the region and endpoint.".into()),
             401 | 403 => Err("S3 denied access. Check the keys, bucket permissions, region and computer clock.".into()),
             404 => Err("S3 could not find the bucket or upload. Check its name and region.".into()),
-            409 | 412 => Err(CONFLICT.into()),
+            code @ (409 | 412) => Err(Failure {
+                message: CONFLICT.into(),
+                transient: false,
+                taken: code == 412,
+            }),
             200..=299 | 408 | 500..=599 if create => Err(UNCONFIRMED.into()),
             code => Err(Failure {
                 message: format!("S3 did not confirm the request (HTTP {code}). Check the destination."),
                 transient: matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
+                taken: false,
             }),
         }
     }
@@ -430,6 +458,11 @@ fn etag(response: &Response) -> Result<&str, String> {
         .ok_or_else(|| BAD_RESPONSE.into())
 }
 
+fn length(response: &Response) -> Option<u64> {
+    let length = response.headers().get("content-length")?;
+    length.to_str().ok()?.parse().ok()
+}
+
 fn part_size(size: u64) -> Result<u64, String> {
     // S3 accepts up to 10,000 parts. Round up in MiB and bound staging memory.
     let bytes = size.div_ceil(10_000).div_ceil(MIB).max(8) * MIB;
@@ -471,8 +504,20 @@ fn send_backup(target: &Target<'_>, size: u64, reader: &mut dyn Read, control: &
     let mut buffer = vec![0; limit as usize];
     read_part(reader, &mut buffer, size == limit, control)?;
     if size == limit {
-        etag(&control.request(|| target.request("PUT", "", &buffer, Some(control), true))?).map_err(|_| UNCONFIRMED)?;
-        return Ok(());
+        let mut taken = false;
+        let sent = control.request(|| {
+            target.attempt("PUT", "", &buffer, Some(control), true).map_err(|failure| {
+                taken = failure.taken;
+                failure.message
+            })
+        });
+        // The name holds this job's random id, so what is there already is this file, from a try whose answer was lost.
+        if taken {
+            let there = target.request("HEAD", "", &[], None, false).map_err(|_| UNANSWERED)?;
+            return (length(&there) == Some(size)).then_some(()).ok_or_else(|| CONFLICT.into());
+        }
+        let confirmed = sent.and_then(|response| etag(&response).map(drop).map_err(|_| UNCONFIRMED.into()));
+        return confirmed.map_err(|why| if why == UNCONFIRMED { UNANSWERED.into() } else { why });
     }
     let created = target.request("POST", "uploads=", &[], None, false)?;
     let id = xml_field(created, b"InitiateMultipartUploadResult", b"UploadId")?;
@@ -529,12 +574,7 @@ fn probe_target(target: &Target<'_>, control: &Control) -> Result<(), String> {
     let head = target
         .request("HEAD", "", &[], None, false)
         .map_err(|e| format!("The test file was written but could not be verified. Check read permission. {e}"))?;
-    let len = head
-        .headers()
-        .get("content-length")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok());
-    if len != Some(MARKER.len()) || etag(&head)? != etag(&put)? {
+    if length(&head) != Some(MARKER.len() as u64) || etag(&head)? != etag(&put)? {
         return Err("S3 returned different details for the test file. Check the bucket.".into());
     }
     Ok(())
@@ -1259,6 +1299,105 @@ mod tests {
         let error = fixture(Case::Conflict).unwrap_err();
         assert_eq!(error, CONFLICT);
         assert!(check_bucket(&error));
+    }
+
+    #[test]
+    fn a_request_that_was_never_sent_may_be_tried_again_and_a_lost_answer_is_not_known() {
+        let lost = |error: ureq::Error| transport_failed(error, true).message;
+        let io = |kind: io::ErrorKind| ureq::Error::Io(kind.into());
+        for error in [
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+            io(io::ErrorKind::ConnectionRefused),
+            ureq::Error::Timeout(ureq::Timeout::Resolve),
+            ureq::Error::Timeout(ureq::Timeout::Connect),
+        ] {
+            let said = lost(error);
+            assert!(said.starts_with("S3 request failed") && !may_be_saved(&said), "{said}");
+        }
+        for error in [
+            io(io::ErrorKind::ConnectionReset),
+            ureq::Error::Timeout(ureq::Timeout::RecvResponse),
+        ] {
+            assert_eq!(lost(error), UNCONFIRMED);
+        }
+    }
+
+    /// Sends a small file to a server that answers with `status`, and then says that a file of `there` bytes is there.
+    fn small_beside(status: &'static str, there: Option<u64>) -> Result<(), String> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut socket = listener.accept().unwrap().0;
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut stream = BufReader::new(&mut socket);
+            let (mut create, mut length) = (false, 0);
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                let line = line.trim_end().to_ascii_lowercase();
+                create |= line == "if-none-match: *";
+                if let Some(value) = line.strip_prefix("content-length: ") {
+                    length = value.parse().unwrap();
+                }
+                if line.is_empty() {
+                    break;
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nETag: \"one\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            assert!(create, "an upload never replaces what is there");
+            drop(socket);
+            if let Some(there) = there {
+                let mut socket = listener.accept().unwrap().0;
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut stream = BufReader::new(&mut socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                assert!(line.starts_with("HEAD /bucket/a.zip"), "{line}");
+                while line.trim_end() != "" {
+                    line.clear();
+                    stream.read_line(&mut line).unwrap();
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nETag: \"one\"\r\nContent-Length: {there}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let (settings, secrets) = (settings(), credentials());
+        let mut target = Target::new(&settings, &secrets, "a.zip").unwrap();
+        target.loopback = true;
+        target.host = address.to_string();
+        target.path = "/bucket/a.zip".into();
+        target.agent = Agent::config_builder().proxy(None).http_status_as_error(false).build().into();
+        let result = send_backup(&target, 13, &mut io::repeat(7).take(13), &Control::for_test());
+        server.join().unwrap();
+        result
+    }
+
+    fn small(status: &'static str) -> Result<(), String> {
+        small_beside(status, None)
+    }
+
+    #[test]
+    fn a_small_file_whose_answer_was_lost_is_sent_again_and_found_there() {
+        small("200 OK").unwrap();
+        for status in ["503 Service Unavailable", "408 Request Timeout"] {
+            let error = small(status).unwrap_err();
+            assert!(may_be_saved(&error) && !check_bucket(&error), "the worker tries it again: {error}");
+        }
+        // The first try did arrive, so its name is taken by this very file.
+        small_beside("412 Precondition Failed", Some(13)).unwrap();
+        // Another size is no copy of it.
+        assert_eq!(small_beside("412 Precondition Failed", Some(12)).unwrap_err(), CONFLICT);
+        assert_eq!(small("409 Conflict").unwrap_err(), CONFLICT);
     }
 
     #[test]

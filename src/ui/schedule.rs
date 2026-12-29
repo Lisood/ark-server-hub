@@ -22,6 +22,9 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 pub(super) const RESTART_SCHEDULE: &str = "Restart schedule";
 pub(super) const WIPE_SCHEDULE: &str = "Wipe schedule";
 
+/// Said for a connected PC whose app settings aren't in, or can't be read from here.
+const COUNTDOWNS_THERE: &str = "The countdowns can't be shown here. Find them in App settings on that PC.";
+
 fn copy_wipe_schedule(source: &Server, target: &mut Server) {
     target.wipe_day = source.wipe_day;
     target.wipe_weeks = source.wipe_weeks;
@@ -481,6 +484,16 @@ fn update_warning(ui: &mut Ui, s: &mut Server, index: usize, countdown: Option<u
     changed
 }
 
+/// The same warning in a sentence, where it is only shown.
+fn update_warning_text(warning: Option<u32>, restarts: Option<u32>) -> String {
+    match (warning, restarts) {
+        (None, None) => "same as restarts".into(),
+        (None, Some(minutes)) => format!("same as restarts ({} min)", schedule::round_countdown(minutes)),
+        (Some(0), _) => "no warning".into(),
+        (Some(minutes), _) => format!("{} min", schedule::round_countdown(minutes)),
+    }
+}
+
 fn automatic_updates(ui: &mut Ui, s: &mut Server, index: usize, countdown: Option<u32>) -> bool {
     let mut changed = false;
     section(
@@ -509,20 +522,63 @@ fn automatic_updates(ui: &mut Ui, s: &mut Server, index: usize, countdown: Optio
                 }
                 changed |= update_warning(ui, s, index, countdown);
             });
-            ui.label(RichText::new("The warning also applies to manual game updates and restarts triggered by mod updates.").color(MUTED));
+            ui.label(RichText::new("The warning also applies to manual updates and restarts for mod updates.").color(MUTED));
         },
     );
     changed
 }
 
-fn staying_up(ui: &mut Ui, s: &mut Server, index: usize, pause_minutes: Option<u32>) -> (bool, bool) {
-    let mut changed = false;
-    let mut pause_ended = false;
+/// What a mod update does to this server, read from settings that are changed under Mods.
+fn mod_updates_text(server: &Server, fetches: bool, checked: bool, holds: bool) -> String {
+    if server.mods.iter().all(|id| server.disabled_mods.contains(id)) {
+        return "No mods are selected.".into();
+    }
+    if !fetches {
+        return "Mod downloads are off, so mods aren't updated.".into();
+    }
+    let mut text = match (server.restart_on_mod_update, checked) {
+        (true, true) => "Restarts when a mod updates.",
+        (true, false) => "Would restart when a mod updates, but mod checks are paused.",
+        (false, _) => "Doesn't restart when a mod updates. New versions load at the next start.",
+    }
+    .to_owned();
+    if holds {
+        text.push_str(" Checks for missing mods before a start.");
+    }
+    text
+}
+
+/// Where the Overview shortcut to Crash recovery leaves its request.
+fn crash_jump() -> egui::Id {
+    screen_id("show-crash-recovery")
+}
+
+#[derive(Default)]
+struct CrashEdits {
+    changed: bool,
+    /// Keep running was turned on, which ends the wait after a manual stop.
+    pause_ended: bool,
+    /// The wait for every server was asked for.
+    open_wait: bool,
+}
+
+/// `read_only` is true where the wait can't be changed from here. `shown` puts the first control in focus.
+fn staying_up(ui: &mut Ui, s: &mut Server, index: usize, pause_minutes: Option<u32>, read_only: bool, shown: bool) -> CrashEdits {
+    let mut done = CrashEdits::default();
+    let CrashEdits {
+        changed,
+        pause_ended,
+        open_wait,
+    } = &mut done;
     section(ui, "Crash recovery", "", |ui| {
-        if tick(ui, &mut s.auto_start, "Keep this server running").changed() {
-            changed = true;
+        let keep = tick(ui, &mut s.auto_start, "Keep this server running");
+        if shown {
+            keep.request_focus();
+        }
+        if keep.changed() {
+            *changed = true;
             if s.auto_start {
-                pause_ended = true;
+                *pause_ended = true;
             }
         }
         let wait = match pause_minutes {
@@ -540,60 +596,82 @@ fn staying_up(ui: &mut Ui, s: &mut Server, index: usize, pause_minutes: Option<u
                 let timeout_text = |minutes| if minutes == 0 { "Off".into() } else { format!("After {minutes} min") };
                 let timeout = egui::ComboBox::from_id_salt(("startup-timeout", index)).selected_text(timeout_text(s.startup_timeout_minutes)).show_ui(ui, |ui| {
                     for minutes in std::iter::once(0).chain(STARTUP_TIMEOUT_CHOICES) {
-                        changed |= ui.selectable_value(&mut s.startup_timeout_minutes, minutes, timeout_text(minutes)).changed();
+                        *changed |= ui.selectable_value(&mut s.startup_timeout_minutes, minutes, timeout_text(minutes)).changed();
                     }
                 });
                 spoken(timeout.response, "Restart a stuck start");
             });
         });
-    });
-    (changed, pause_ended)
-}
-
-impl App {
-    pub(super) fn recovery_page(&mut self, ui: &mut Ui, index: usize) {
-        let Some((base, mut server)) = self.edit_copy(index) else { return };
-        let pause_minutes = self.saved_start_pause();
-        let (changed, pause_ended) = egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                let result = staying_up(ui, &mut server, index, pause_minutes);
-                let link = if self.client_why("appSettingsEdit").is_some() {
+        if pause_minutes.is_some() {
+            *open_wait = ui
+                .link(if read_only {
                     "View the manual stop wait for all servers"
                 } else {
                     "Change the manual stop wait for all servers"
-                };
-                if pause_minutes.is_some() && ui.link(link).clicked() {
-                    self.open_general_section(ui, "Restarting servers");
-                }
-                result
-            })
-            .inner;
-        let resume = (pause_ended && !self.on_client()).then(|| base.endpoint.clone());
-        self.keep_edits(index, base, server, changed, |before, after, stored| {
-            put_back!(before, after => stored; auto_start, startup_timeout_minutes);
-        });
-        // A remote host ends its own pause when it receives the edit.
-        if let Some(endpoint) = resume {
-            self.engine.end_auto_start_pause_as(&endpoint);
+                })
+                .clicked();
         }
+    });
+    done
+}
+
+impl App {
+    /// Opens Updates and crashes at Crash recovery.
+    pub(super) fn open_crash_recovery(&mut self, ui: &Ui) {
+        self.open_page(Page::Updates);
+        ui.data_mut(|d| d.insert_temp(crash_jump(), true));
+    }
+
+    /// The mod options have one home, under Mods. This says how they stand and leads there.
+    fn mod_updates(&mut self, ui: &mut Ui, index: usize) {
+        let Some(server) = self.view_of(index) else { return };
+        if self.host_leaves_out(&server.endpoint, "mods", "restart_on_mod_update") {
+            return;
+        }
+        let holds = server.hold_empty_mods && self.client.as_ref().is_none_or(|link| link.refusal("holdEmptyMods").is_none());
+        let checked = self.mod_checks_available() != Some(false);
+        let text = mod_updates_text(&server, self.mods.fetches(&server), checked, holds);
+        section(ui, "Mod updates", "", |ui| {
+            ui.label(text);
+            if spoken(ui.button("Open Mods"), "Open Mods for mod updates").clicked() {
+                self.open_page(Page::Mods);
+                self.mods.show_updates();
+            }
+        });
     }
 
     fn open_stop_options(&mut self, ui: &mut Ui) {
         if self.on_client() {
-            self.open_general_section(ui, "Stopping servers");
+            self.open_general_section(ui.ctx(), "Stopping servers");
         } else {
             self.dialog = Some(Dialog::stop_options());
         }
     }
 
-    pub(super) fn warnings_page(&mut self, ui: &mut Ui, index: usize) {
+    pub(super) fn messages_page(&mut self, ui: &mut Ui, index: usize) {
+        self.tab = self.tab.min(1);
+        marked_tabs(
+            ui,
+            &mut self.tab,
+            &["Warnings", "Scheduled messages"],
+            &[icon::WARNING, icon::MESSAGES],
+        );
+        self.messages_tab = self.tab;
+        if self.tab == 0 {
+            self.warnings_tab(ui, index);
+        } else {
+            self.scheduled_messages_tab(ui, index);
+        }
+    }
+
+    fn warnings_tab(&mut self, ui: &mut Ui, index: usize) {
         let Some((base, mut server)) = self.edit_copy(index) else { return };
         let defaults = self.update_countdown_settings();
         let mut changed = false;
         let s = &mut server;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            section(ui, "Shared countdowns", "These defaults apply to all servers.", |ui| {
+        let scroll = egui::ScrollArea::vertical().id_salt("player-warnings").auto_shrink(false);
+        scroll.show(ui, |ui| {
+            section(ui, "Countdowns for all servers", "", |ui| {
                 if let Some((minutes, enabled)) = defaults {
                     ui.label(format!(
                         "Scheduled and high-memory restarts: {} min",
@@ -614,36 +692,38 @@ impl App {
                         self.open_stop_options(ui);
                     }
                 } else {
-                    ui.label(RichText::new("Host countdown settings are unavailable.").color(MUTED));
+                    ui.label(RichText::new(COUNTDOWNS_THERE).color(MUTED));
                 }
             });
-            section(
-                ui,
-                "This server",
-                "The update warning covers game updates and restarts triggered by mod updates.",
-                |ui| {
-                    form(ui, "update-warning", |ui| {
-                        changed |= update_warning(ui, s, index, defaults.map(|(minutes, _)| minutes));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Scheduled restart warnings (minutes left)");
-                        let steps = ui.add(
-                            egui::TextEdit::singleline(&mut s.warning_times)
-                                .hint_text("Standard steps")
-                                .desired_width(160.0),
-                        );
-                        changed |= spoken(steps, "Scheduled restart warnings in minutes")
-                            .on_hover_text("Separate minutes with commas, semicolons or spaces. Leave empty for the standard steps.")
-                            .changed();
-                    });
-                    if s.warning_times.trim().is_empty() {
-                        ui.label(RichText::new("Leave blank for standard warnings, or enter minutes such as 10, 5, 1.").color(MUTED));
-                    } else {
-                        let (preview, colour) = scheduled_warning_preview(&s.warning_times, defaults.map(|(minutes, _)| minutes));
-                        ui.label(RichText::new(preview).color(colour));
+            section(ui, "This server", "", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let restarts = defaults.map(|(minutes, _)| minutes);
+                    ui.label(format!(
+                        "Before an update: {}",
+                        update_warning_text(s.update_warn_minutes, restarts)
+                    ));
+                    if spoken(ui.link("Change"), "Change the warning before updates").clicked() {
+                        self.open_page(Page::Updates);
                     }
-                },
-            );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Scheduled restart warnings (minutes left)");
+                    let steps = ui.add(
+                        egui::TextEdit::singleline(&mut s.warning_times)
+                            .hint_text("Standard steps")
+                            .desired_width(160.0),
+                    );
+                    changed |= spoken(steps, "Scheduled restart warnings in minutes")
+                        .on_hover_text("Separate minutes with commas, semicolons or spaces. Leave empty for the standard steps.")
+                        .changed();
+                });
+                if s.warning_times.trim().is_empty() {
+                    ui.label(RichText::new("Leave blank for standard warnings, or enter minutes such as 10, 5, 1.").color(MUTED));
+                } else {
+                    let (preview, colour) = scheduled_warning_preview(&s.warning_times, defaults.map(|(minutes, _)| minutes));
+                    ui.label(RichText::new(preview).color(colour));
+                }
+            });
             section(
                 ui,
                 "Chat notices",
@@ -660,51 +740,15 @@ impl App {
             );
         });
         self.keep_edits(index, base, server, changed, |before, after, stored| {
-            put_back!(before, after => stored; update_warn_minutes, warning_times, advanced_messages);
+            put_back!(before, after => stored; warning_times, advanced_messages);
         });
     }
 
     pub(super) fn updates_page(&mut self, ui: &mut Ui, index: usize) {
-        marked_tabs(ui, &mut self.tab, &["Game updates", "Mod updates"], &[icon::UPDATE, icon::MODS]);
-        if self.tab == 1 {
-            let Some(server) = self.view_of(index) else { return };
-            let fetches = self.mods.fetches(&server);
-            egui::ScrollArea::vertical()
-                .id_salt("mod-updates")
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    section(
-                        ui,
-                        "Mod updates",
-                        "These are the same settings as in Mods. Restart warnings follow the game update countdown.",
-                        |ui| {
-                            if self.settings_locked(index)
-                                && banner(ui, WARN, "Mod settings are locked while the server is running.", Some("Open Mods"))
-                            {
-                                self.open_page(Page::Mods);
-                            }
-                            if !fetches
-                                && banner(
-                                    ui,
-                                    WARN,
-                                    "Mod downloads are off. Enable them before turning on these options.",
-                                    Some("Launch options"),
-                                )
-                            {
-                                self.open_page(Page::Launch);
-                            }
-                            self.mod_startup_options(ui, index, &server, fetches);
-                        },
-                    );
-                    if ui.link("Edit player warnings").clicked() {
-                        self.open_page(Page::Warnings);
-                    }
-                });
-            return;
-        }
         let Some((base, mut server)) = self.edit_copy(index) else { return };
         let defaults = self.update_countdown_settings();
-        let changed = egui::ScrollArea::vertical()
+        let pause_minutes = self.saved_start_pause();
+        let (changed, pause_ended) = egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 if !server.rollback_manifest.is_empty() {
@@ -715,7 +759,6 @@ impl App {
                         None,
                     );
                 }
-                let changed = automatic_updates(ui, &mut server, index, defaults.map(|(minutes, _)| minutes));
                 if self
                     .installed_build(ui, &server)
                     .is_some_and(|(_, branch)| super::overview::branch_needs_approval(&server, &branch))
@@ -729,7 +772,7 @@ impl App {
                     self.open_page(Page::Overview);
                 }
                 if defaults.is_none() {
-                    ui.label(RichText::new("Host countdown settings are unavailable.").color(MUTED));
+                    ui.label(RichText::new(COUNTDOWNS_THERE).color(MUTED));
                 } else if matches!(defaults, Some((_, false)))
                     && banner(
                         ui,
@@ -740,6 +783,20 @@ impl App {
                 {
                     self.open_stop_options(ui);
                 }
+                let mut changed = automatic_updates(ui, &mut server, index, defaults.map(|(minutes, _)| minutes));
+                self.mod_updates(ui, index);
+                let shown = ui.data_mut(|d| d.remove_temp::<bool>(crash_jump())).is_some();
+                let top = ui.cursor().min;
+                let read_only = self.client_why("appSettingsEdit").is_some();
+                let crash = staying_up(ui, &mut server, index, pause_minutes, read_only, shown);
+                changed |= crash.changed;
+                if crash.open_wait {
+                    self.open_general_section(ui.ctx(), "Restarting servers");
+                }
+                if shown {
+                    let bottom = egui::pos2(ui.max_rect().right(), ui.cursor().min.y);
+                    ui.scroll_to_rect(egui::Rect::from_min_max(top, bottom), None);
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("Open restart schedule")
@@ -749,19 +806,24 @@ impl App {
                         self.open_page(Page::Schedule);
                     }
                     if ui.link("Edit player warnings").clicked() {
-                        self.open_page(Page::Warnings);
+                        self.open_page(Page::Messages);
                     }
                 });
-                changed
+                (changed, crash.pause_ended)
             })
             .inner;
         let cancel = (base.auto_update && !server.auto_update && !self.on_client()).then(|| base.endpoint.clone());
+        let resume = (pause_ended && !self.on_client()).then(|| base.endpoint.clone());
         self.keep_edits(index, base, server, changed, |before, after, stored| {
-            put_back!(before, after => stored; auto_update, update_check_minutes, update_warn_minutes);
+            put_back!(before, after => stored; auto_update, update_check_minutes, update_warn_minutes, auto_start, startup_timeout_minutes);
         });
         // A remote host cancels its own countdown when it receives the edit.
         if let Some(endpoint) = cancel {
             self.engine.cancel_countdown_as(index, &endpoint);
+        }
+        // It ends its own wait after a manual stop then too.
+        if let Some(endpoint) = resume {
+            self.engine.end_auto_start_pause_as(&endpoint);
         }
     }
 
@@ -836,7 +898,7 @@ impl App {
                         changed |= tick(ui, &mut s.restart_update, "Update the server during restarts").changed();
                         if s.restart_enabled {
                             let Some((countdown, _)) = defaults else {
-                                ui.label(RichText::new("Host countdown settings are unavailable.").color(MUTED));
+                                ui.label(RichText::new(COUNTDOWNS_THERE).color(MUTED));
                                 return;
                             };
                             let next = restart_forecast(s, self.engine.live().get(index), Local::now(), countdown);
@@ -864,7 +926,7 @@ impl App {
                         self.open_page(Page::Updates);
                     }
                     if ui.link("Edit player warnings").clicked() {
-                        self.open_page(Page::Warnings);
+                        self.open_page(Page::Messages);
                     }
                     let dinos = if s.respawn_after_restart {
                         "Replace wild dinos after each scheduled restart: on"
@@ -1089,7 +1151,7 @@ impl App {
         self.engine.toast(format!("Updated {}{left_out}", plural(count, "server")));
     }
 
-    pub(super) fn messages_page(&mut self, ui: &mut Ui, index: usize) {
+    fn scheduled_messages_tab(&mut self, ui: &mut Ui, index: usize) {
         let shared_ready =
             self.client_app_settings_card(ui) && self.host_app_fields_available(&["global_messages_enabled", "global_messages"]);
         let shared_editable = shared_ready && self.client_why("appSettingsEdit").is_none();
@@ -1111,14 +1173,15 @@ impl App {
         let read = (global_on, global.clone());
         let s = &mut server;
         let mut copy = false;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let scroll = egui::ScrollArea::vertical().id_salt("scheduled-messages").auto_shrink(false);
+        scroll.show(ui, |ui| {
             section(ui, "This server", "", |ui| {
                 changed |= tick(ui, &mut s.pause_messages, "Pause messages on this server").changed();
                 if s.pause_messages {
                     ui.label(RichText::new("Sending is paused on this server, including shared messages.").color(WARN));
                 }
                 if self.on_client() {
-                    ui.colored_label(MUTED, "To copy messages between servers, open Messages on the host computer.");
+                    ui.colored_label(MUTED, "To copy messages between servers, open Player messages on the host computer.");
                     return;
                 }
                 let empty = s.messages.is_empty();
@@ -1517,8 +1580,14 @@ impl App {
                         for i in 0..s.events.len() {
                             Self::event_row(ui, s, i, today, &profiles, &mut changed);
                         }
+                        let mut note = "ARK moves most events a little each year, so check the announcement.".to_owned();
+                        // A host can be an earlier version, with last year's.
+                        if !self.on_client() || events::has_current_dates(&s.events) {
+                            note = format!("The usual dates are from {}. {note}", events::DATES_YEAR);
+                        }
+                        ui.label(RichText::new(note).color(MUTED));
                         if !self.on_client() {
-                            reset |= ui.button("Reset to the usual dates").clicked();
+                            reset |= ui.button(format!("Reset to the {} dates", events::DATES_YEAR)).clicked();
                         }
                     });
                 };
@@ -1671,6 +1740,7 @@ fn message_list(ui: &mut Ui, messages: &mut Vec<Message>, next: &[Option<DateTim
                         remove = Some(i);
                     }
                 });
+                letters_note(ui, &[message.text.as_str()]);
                 ui.horizontal_wrapped(|ui| {
                     changed |= tick(ui, &mut message.fixed_time, "At a set time").changed();
                     if message.fixed_time {
@@ -1780,6 +1850,35 @@ mod tests {
     }
 
     #[test]
+    fn a_host_still_on_last_years_dates_is_not_said_to_have_this_years() {
+        use crate::ui::tests::{draw_headless, TALL};
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let (mut app, _commands) = crate::ui::client::live_host(&[], serde_json::json!({}));
+        app.engine.config().servers[0].schedule_events = true;
+        app.page = Page::Schedule;
+        app.tab = 2;
+        let says = |app: &mut App| {
+            let text = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.page_body(ui, 0)).text;
+            assert!(text.contains("ARK moves most events a little each year"), "{text}");
+            text.contains("The usual dates are from 2026")
+        };
+        assert!(says(&mut app));
+        for (at, start, end) in [
+            (1, (4, 16), (4, 30)),
+            (2, (6, 5), (6, 17)),
+            (3, (7, 2), (7, 17)),
+            (4, (10, 29), (11, 12)),
+            (5, (11, 25), (12, 8)),
+            (6, (12, 19), (1, 5)),
+        ] {
+            let mut config = app.engine.config();
+            (config.servers[0].events[at].start, config.servers[0].events[at].end) = (start, end);
+        }
+        assert!(!says(&mut app));
+    }
+
+    #[test]
     fn remote_automation_does_not_offer_unavailable_dialogs_or_guess_a_first_wipe() {
         use crate::ui::tests::{draw_headless, TALL};
         let ctx = egui::Context::default();
@@ -1789,8 +1888,8 @@ mod tests {
         for (page, tab, missing) in [
             (Page::Schedule, 0, "Copy to all servers"),
             (Page::Schedule, 1, "Start wiping on this schedule"),
-            (Page::Schedule, 2, "Reset to the usual dates"),
-            (Page::Messages, 0, "Clear other servers' individual messages..."),
+            (Page::Schedule, 2, "Reset to the 2026 dates"),
+            (Page::Messages, 1, "Clear other servers' individual messages..."),
             (Page::Alerts, 0, "Copy these alerts to all servers"),
         ] {
             app.page = page;
@@ -1822,7 +1921,7 @@ mod tests {
         // A mirror field that differs from the last read must stay outside the app draft.
         app.engine.config().servers[0].port = 7799;
         click_named(&ctx, TALL, "Send these on all servers instead of each server's own", &mut |ui| {
-            app.messages_page(ui, 0)
+            app.scheduled_messages_tab(ui, 0)
         });
         let view = lock(&remote);
         assert_eq!(view.drafts.len(), 1);
@@ -2454,7 +2553,7 @@ mod tests {
             }
             let mut draw = |ui: &mut Ui| {
                 if messages {
-                    app.messages_page(ui, 0)
+                    app.scheduled_messages_tab(ui, 0)
                 } else {
                     app.schedule_page(ui, 0)
                 }
@@ -2532,7 +2631,7 @@ mod tests {
                 if tab < 3 {
                     app.schedule_page(ui, 0)
                 } else {
-                    app.messages_page(ui, 0)
+                    app.scheduled_messages_tab(ui, 0)
                 }
             });
             let (rows, held) = crate::hang::drawing::rows();

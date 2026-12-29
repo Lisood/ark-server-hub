@@ -72,9 +72,9 @@ pub(crate) struct Claim(Vec<crate::paths::Real>, Use);
 
 /// Tells whoever waits on a background copy, move or deletion whether it ended as asked: `true` only when it
 /// did. Nobody waiting is fine, and a sender dropped unsent reads as a failure on the other end.
-pub(super) fn report(finished: Option<mpsc::Sender<bool>>, ok: bool) {
+pub(super) fn report<T>(finished: Option<mpsc::Sender<T>>, ended: T) {
     if let Some(finished) = finished {
-        let _ = finished.send(ok);
+        let _ = finished.send(ended);
     }
 }
 

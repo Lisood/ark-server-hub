@@ -212,6 +212,7 @@ fn world_backup_verification_restore_and_undo_drill() {
         fs::write(&original, b"synthetic world").unwrap();
     }
     let what = Contents {
+        before_update: None,
         map: targets.map.clone(),
         advanced: false,
         profiles: false,
@@ -405,6 +406,7 @@ fn another_maps_world_is_not_this_ones() {
     fs::create_dir_all(&saves).unwrap();
     fs::write(saves.join("Other.ark"), "another world").unwrap();
     let advanced = Contents {
+        before_update: None,
         advanced: true,
         profiles: true,
         ..only_world("Map")
@@ -566,6 +568,7 @@ fn nothing_below_the_backup_folder_goes_in() {
     fs::write(mods.join("Backups").join("nested").join("notes.txt"), "n").unwrap();
     real_zip(&mods.join("Backups").join("nested").join("earlier.zip"));
     let what = Contents {
+        before_update: None,
         save_games: Some(mods.clone()),
         ..only_world("Map")
     };
@@ -613,6 +616,7 @@ fn a_backup_never_holds_earlier_backups() {
     fs::write(mods.join("Mod.sav"), "mod").unwrap();
     fs::write(out.join(PLAYER_FOLDER).join("note.txt"), "p").unwrap();
     let what = Contents {
+        before_update: None,
         save_games: Some(mods.clone()),
         ..only_world("Map")
     };
@@ -796,6 +800,7 @@ fn server_settings_are_kept_apart_from_the_other_restores() {
     fs::write(saves.join("Map.ark"), "world").unwrap();
     fs::write(saves.join(SETTINGS_FILE), "left over from a crash").unwrap();
     let what = Contents {
+        before_update: None,
         save_games: None,
         map: "Map".into(),
         advanced: true,
@@ -845,6 +850,7 @@ fn mod_data_and_the_mod_list_come_back_from_a_backup() {
     fs::write(saves.join("Map.ark"), "world").unwrap();
     fs::write(data.join("Mod").join("data.bin"), "mod data").unwrap();
     let what = Contents {
+        before_update: None,
         save_games: Some(data.clone()),
         map: "Map".into(),
         advanced: false,
@@ -936,6 +942,7 @@ fn dated_world_copies_go_after_a_backup_in_either_layout() {
     }
     fs::write(dir.join("Other_WP_08.11.2026_12.00.00.ark"), b"x").unwrap();
     let what = Contents {
+        before_update: None,
         save_games: None,
         map: "TheIsland_WP".into(),
         advanced: false,
@@ -950,18 +957,18 @@ fn dated_world_copies_go_after_a_backup_in_either_layout() {
     let broken = dir.join("backups").join("TheIsland_WP_09.11.2026_12.00.00.zip");
     fs::write(&broken, &fs::read(&backup).unwrap()[..20]).unwrap();
     assert_eq!(
-        remove_rolling_copies(&dir, &broken, since),
+        remove_rolling_copies(&dir, &broken, since, None, None),
         0,
         "a cut-short zip never stands in for the world"
     );
-    assert_eq!(remove_rolling_copies(&dir, &dir.join("missing.zip"), since), 0);
+    assert_eq!(remove_rolling_copies(&dir, &dir.join("missing.zip"), since, None, None), 0);
     let before = since - std::time::Duration::from_secs(3600);
     assert_eq!(
-        remove_rolling_copies(&dir, &backup, before),
+        remove_rolling_copies(&dir, &backup, before, None, None),
         0,
         "copies written after the backup began stay"
     );
-    assert_eq!(remove_rolling_copies(&dir, &backup, since), 2);
+    assert_eq!(remove_rolling_copies(&dir, &backup, since, None, None), 2);
     assert!(
         dir.join("TheIsland_WP.ark").exists()
             && dir.join("a.arkprofile").exists()
@@ -1067,6 +1074,7 @@ fn simple_mode_takes_only_the_world_and_skips_rolling_copies() {
         fs::write(dir.join(name), b"x").unwrap();
     }
     let mut what = Contents {
+        before_update: None,
         save_games: None,
         map: "Map".into(),
         advanced: false,
@@ -1102,6 +1110,7 @@ fn create_prune_and_restore_round_trip() {
     let ini = std::env::temp_dir().join(format!("hub-backup-ini-{}.ini", std::process::id()));
     fs::write(&ini, b"[A]").unwrap();
     let what = Contents {
+        before_update: None,
         save_games: None,
         map: "Map".into(),
         advanced: true,
@@ -1292,7 +1301,7 @@ fn missing_mod_folder_is_optional_but_io_errors_mark_the_world_incomplete() {
     let missing = create_made_owned(&saves, &out, false, &what, false, "me").unwrap();
     assert!(missing.failed.is_empty());
     let mut warnings = Vec::new();
-    prune_complete(&out, "Map", &Limit::Newest(1), &missing.path, Some("me"), |message| {
+    prune_complete(&out, "Map", &Limit::Newest(1), &missing.path, Some("me"), None, |message| {
         warnings.push(message)
     })
     .unwrap();

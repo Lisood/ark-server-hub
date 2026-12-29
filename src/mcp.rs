@@ -404,7 +404,7 @@ fn outcome_unknown(cause: Value, server: &str, request_id: Option<&str>, job_id:
 /// A read that fails is repeated until the deadline, and a wait that ends without the job's result says so
 /// with the job and request ids.
 /// `countdown` is how long the job waits before its work begins, such as a running server's update warning.
-fn wait_host_job(
+pub fn wait_host_job(
     id: &str,
     (job_id, request_id): (&str, Option<&str>),
     countdown: Duration,
@@ -457,7 +457,10 @@ fn wait_host_job(
         failure = None;
         let (status, error, message) = match reply.body["job"]["state"].as_str().unwrap_or_default() {
             "succeeded" => return Ok(reply),
-            "failed" => (500, "job_failed", "The host job failed"),
+            "failed" => {
+                let why = reply.body["job"]["message"].as_str().unwrap_or("The host job failed");
+                (500, "job_failed", why)
+            }
             "cancelled" => (409, "job_cancelled", "The host job was cancelled"),
             "unknown" => (
                 500,
@@ -559,11 +562,15 @@ fn wait_job(
             {
                 let backup = &body["lastFullBackup"];
                 if !backup["failedAt"].is_null() {
+                    let message = match backup["reason"].as_str() {
+                        Some(why) => format!("The server backup failed: {}", why.strip_prefix("Backup failed: ").unwrap_or(why)),
+                        None => "The server backup failed".into(),
+                    };
                     return Ok(PipeReply {
                         v: 1,
                         status: 500,
                         body: json!({
-                            "error": "backup_failed", "message": "The server backup failed", "action": "fullbackup", "id": id
+                            "error": "backup_failed", "message": message, "action": "fullbackup", "id": id
                         }),
                     });
                 }
@@ -1446,12 +1453,14 @@ mod tests {
                 ),
                 _ => reply(
                     200,
-                    json!({"state": "Running", "lastFullBackup": {"requestedAt": "now", "failedAt": "later"}}),
+                    json!({"state": "Running", "lastFullBackup": {"requestedAt": "now", "failedAt": "later", "reason": "Backup failed: Drive C: is full"}}),
                 ),
             }
         });
         assert_eq!(attempts, 3);
-        assert_eq!(output[0]["result"]["structuredContent"]["error"], "backup_failed");
+        let told = &output[0]["result"]["structuredContent"];
+        assert_eq!(told["error"], "backup_failed");
+        assert_eq!(told["message"], "The server backup failed: Drive C: is full");
     }
 
     #[test]

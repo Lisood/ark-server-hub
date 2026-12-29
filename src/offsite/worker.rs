@@ -59,7 +59,8 @@ fn hour() -> u8 {
 fn daily(saved: &mut Saved, h: u8, date: &str) -> bool {
     if !saved.settings.daily_disaster
         || saved.settings.hold(true, h).is_some()
-        || saved.last_daily.as_str() >= date
+        // Any other day, a later one too, as that was made while the clock ran ahead.
+        || saved.last_daily == date
         || saved.jobs.len() >= LIMIT
     {
         return false;
@@ -205,6 +206,9 @@ impl Control {
     }
 }
 
+/// The waits between the tries of an automatic copy, in seconds.
+const RETRIES: [i64; 4] = [60, 300, 900, 3600];
+
 pub(super) fn choose(saved: &Saved, h: u8, now: i64) -> Result<Job, Option<String>> {
     let mut reason = None;
     // A blocked automatic copy must never prevent a manual request.
@@ -214,7 +218,8 @@ pub(super) fn choose(saved: &Saved, h: u8, now: i64) -> Result<Job, Option<Strin
                 reason = Some(why.into());
                 continue;
             }
-            if job.retry_at > now {
+            // A time further ahead than any wait was saved while the clock ran ahead.
+            if job.retry_at > now && job.retry_at - now <= RETRIES[RETRIES.len() - 1] {
                 reason = Some("Waiting to retry a failed transfer".into());
                 continue;
             }
@@ -292,7 +297,7 @@ pub(super) fn run(shared: Arc<Shared>) {
         if let Some(why) = result
             .as_ref()
             .err()
-            .filter(|why| stopped && (transfer::leftover(why) || s3::check_bucket(why)))
+            .filter(|why| stopped && (transfer::leftover(why) || s3::may_be_saved(why)))
         {
             s.saved.note(format!("{label}. {why}"));
             shared.changed(&mut s);
@@ -311,15 +316,22 @@ pub(super) fn run(shared: Arc<Shared>) {
                 format!("Saved {label} as {key}")
             }
             Err(why)
-                if job.auto && !gone && job.attempts < 4 && !s3::check_bucket(&why) && !why.starts_with("A copy may already exist") =>
+                if job.auto
+                    && !gone
+                    && usize::from(job.attempts) < RETRIES.len()
+                    && !s3::check_bucket(&why)
+                    && !why.starts_with("A copy may already exist") =>
             {
                 let j = &mut s.saved.jobs[pos];
                 j.attempts += 1;
-                j.retry_at = Local::now().timestamp() + [60, 300, 900, 3600][j.attempts as usize - 1];
+                j.retry_at = Local::now().timestamp() + RETRIES[j.attempts as usize - 1];
                 format!("{label}. {why} Will retry.")
             }
             Err(why) => {
                 s.saved.jobs.remove(pos);
+                if job.auto && !gone {
+                    s.saved.gave_up(&job.item, &why);
+                }
                 format!("{label}. {why}")
             }
         };
@@ -346,7 +358,10 @@ mod tests {
         assert_eq!(saved.jobs.len(), 1);
         saved.jobs.clear();
         assert!(!daily(&mut saved, 3, "2026-11-03"));
-        assert!(!daily(&mut saved, 3, "2026-11-01"));
+        // The clock ran ahead and was put right, so the day's copy is made again rather than held back until the 3rd.
+        assert!(daily(&mut saved, 3, "2026-11-01"));
+        saved.jobs.clear();
+        assert!(!daily(&mut saved, 4, "2026-11-01"));
         assert!(daily(&mut saved, 3, "2026-11-04"));
     }
     #[test]

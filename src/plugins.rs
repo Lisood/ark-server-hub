@@ -396,11 +396,14 @@ fn reserve(root: &Path, launching: bool) -> Result<InstallLock> {
     // Start-all can reach two profiles sharing Win64 in parallel. Only launches
     // wait for the other writer. A manual change must fail promptly.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Windows denies access to the name while it removes the last claim. Longer than this is a real refusal.
+    let removed = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let file = loop {
         match options.open(&path) {
             Err(e) if launching && std::time::Instant::now() < deadline
                 && (matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::WouldBlock)
-                        || e.raw_os_error() == Some(32)) => {
+                        || e.raw_os_error() == Some(32)
+                        || cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && std::time::Instant::now() < removed) => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             result => break result,

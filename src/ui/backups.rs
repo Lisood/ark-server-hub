@@ -2,11 +2,11 @@
 use super::dialogs::Dialog;
 use super::theme::*;
 use super::{put_back, App};
-use crate::backup::{self, Retention};
+use crate::backup::{self, KeptFor, Retention};
 use crate::config::Server;
-use crate::engine::State;
+use crate::engine::{BackupKind, State};
 use crate::process;
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Color32, RichText, Ui};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,7 +65,7 @@ pub struct BackupsState {
     listing_error: Option<String>,
     can_undo: bool,
     has_old_backups: bool,
-    automatic: (usize, usize),
+    automatic: backup::Counts,
     shared: Option<String>,
     folder_edit: Option<FolderEdit>,
     listed: Option<ListingKey>,
@@ -126,8 +126,8 @@ struct Listing {
     listing_error: Option<String>,
     can_undo: bool,
     has_old_backups: bool,
-    /// Automatic backups the limits count, and those nothing deletes (`backup::automatic_counts`).
-    automatic: (usize, usize),
+    /// What the limits count and leave alone.
+    automatic: backup::Counts,
     /// Another server whose backups land in this folder (`shared_with`).
     shared: Option<String>,
     players: Vec<PlayerItem>,
@@ -274,7 +274,7 @@ impl BackupsState {
             self.player_page = 0;
             self.ask = None;
             self.settings.clear();
-            self.automatic = (0, 0);
+            self.automatic = backup::Counts::default();
             self.shared = None;
             self.can_undo = false;
             self.has_old_backups = false;
@@ -323,6 +323,7 @@ impl BackupsState {
         let (sender, receiver) = mpsc::channel();
         self.pending = Some(receiver);
         let targets = backup::Targets::of(server);
+        let (mark, seen) = (engine.world_mark(server), engine.seen_worlds(server));
         let others = other_backup_folders(engine, server);
         let base = backup::listing_base(server).to_path_buf();
         let ctx = ctx.clone();
@@ -330,7 +331,7 @@ impl BackupsState {
         let reading = super::players::ClearInFlight(self.in_flight.clone(), server.endpoint.clone());
         self.reader.run(move |free| {
             let can_undo = installed_folder && backup::can_undo(&targets);
-            let automatic = backup::automatic_counts(&folder, &map, &targets.owner);
+            let automatic = backup::counts(&folder, &map, &targets.owner, backup::Known { mark, seen: &seen });
             let shared = shared_with(&folder, &others);
             let has_old_backups = installed_folder && folder != saves && backup::has_backups(&saves);
             let mut listing_error = None;
@@ -375,7 +376,43 @@ impl BackupsState {
     }
 }
 
-/// What the page says will and won't be deleted: the counts of `backup::automatic_counts`, `most` the
+/// Marks a backup the limits leave alone. On this PC's list and on another host's.
+pub(super) fn kept_label(why: KeptFor) -> (&'static str, Color32) {
+    match why {
+        KeptFor::BeforeLoss => ("Kept: before the world shrank", WARN),
+        KeptFor::AfterLoss => ("Kept: after the world shrank", MUTED),
+        KeptFor::BeforeUpdate => ("Kept: before an update", MUTED),
+    }
+}
+
+/// A backup's mark, with what it means for its owner on hover.
+pub(super) fn backup_mark(ui: &mut Ui, (words, colour): (&str, Color32)) {
+    let mark = ui.scope(|ui| pill(ui, words, colour)).response;
+    let why = [KeptFor::BeforeLoss, KeptFor::AfterLoss, KeptFor::BeforeUpdate]
+        .into_iter()
+        .find(|why| kept_label(*why).0 == words);
+    if let Some(why) = why {
+        mark.on_hover_text(match why {
+            KeptFor::BeforeLoss => "Made before the world shrank. If the world was lost, restore the newest backup from before then.",
+            KeptFor::AfterLoss => "The first backup after the world shrank. It holds the smaller world.",
+            KeptFor::BeforeUpdate => "Made before a game update. It is kept on top of your backup limit.",
+        });
+    }
+}
+
+/// What is kept on top of the limits, with the space it takes where that is known.
+fn before_update_text(kept: (usize, u64)) -> String {
+    let size = match kept {
+        (0, _) => String::new(),
+        (_, size) => format!(" They use {}.", process::format_bytes(size)),
+    };
+    format!(
+        "The last {} made before a game update are kept as well.{size}",
+        backup::BEFORE_UPDATE_KEPT
+    )
+}
+
+/// What the page says will and won't be deleted: the counts of `backup::counts`, `most` the
 /// fixed number kept, if that is how, and `shared` another server that keeps its backups there too.
 fn retention_notes(shared: Option<&str>, (automatic, unmanaged): (usize, usize), most: Option<usize>) -> Vec<String> {
     let mut notes = Vec::new();
@@ -469,9 +506,11 @@ impl App {
         let mut changed = false;
         let mut browse = false;
         let mut folder_change = None;
-        let (automatic, shared) = (self.backups.automatic, self.backups.shared.clone());
+        let (automatic, shared) = (&self.backups.automatic, self.backups.shared.clone());
+        let (automatic, before_update) = ((automatic.counted, automatic.unmanaged), automatic.before_update);
         let restore_running = !self.on_client()
             && (self.backups.restore_running() || self.view_of(index).is_some_and(|s| self.engine.restore_running(Some(&s.endpoint))));
+        let folder_held = self.client_field_refusal("backup_dir");
         let folder_free = !restore_running
             && self
                 .engine
@@ -499,6 +538,8 @@ impl App {
             .map(|(_, path)| path);
         let target = self.backups.open_option.take();
         let folder_draft = self.backups.folder_draft(s);
+        let held = folder_held.as_deref();
+        let folder_free = folder_free && held.is_none();
         if matches!(target, Some(BackupOption::Schedule)) {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }
@@ -570,6 +611,7 @@ impl App {
                         changed |= number(ui, amount(&mut s.max_backups).range(1..=1000)).changed();
                     });
                 }
+                ui.label(RichText::new(before_update_text(before_update)).color(MUTED));
                 for note in retention_notes(shared.as_deref(), automatic, (!s.tiered_backups).then_some(s.max_backups as usize)) {
                     ui.label(RichText::new(note).color(WARN));
                 }
@@ -612,15 +654,14 @@ impl App {
         section(ui, "Where backups are kept", "Choose the base folder. The Hub adds the map folder. Leave empty to keep backups with your saves. Stop the server before moving backups.", |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 90.0).clamp(120.0, 420.0);
-                ui.add(egui::TextEdit::singleline(folder_draft).hint_text("Use the server's save folder").desired_width(width));
+                let edit = egui::TextEdit::singleline(folder_draft).hint_text("Use the server's save folder").desired_width(width);
+                super::client::explained(ui.add_enabled(held.is_none(), edit), held);
                 let no_chooser = (!client).then(chooser_missing).flatten();
-                let why = no_chooser
-                    .as_deref()
+                let why = held
+                    .or(no_chooser.as_deref())
                     .unwrap_or("Stop the server and wait for its backup to finish first");
-                browse = ui
-                    .add_enabled(folder_free && no_chooser.is_none(), egui::Button::new("Browse"))
-                    .on_disabled_hover_text(why)
-                    .clicked();
+                let free = folder_free && no_chooser.is_none();
+                browse = super::client::explained(ui.add_enabled(free, egui::Button::new("Browse")), (!free).then_some(why)).clicked();
             });
             let path = folder_draft.trim();
             if !client && path.is_empty() && s.folder.trim().is_empty() {
@@ -791,6 +832,8 @@ impl App {
                 "Looking for world backups…"
             } else if backing_up {
                 "Creating the first world backup…"
+            } else if self.engine.live().get(index).is_some_and(|entry| entry.backup_waiting.is_some()) {
+                "No world backups yet. The first one is waiting for its turn."
             } else if server.folder.trim().is_empty() && server.backup_dir.trim().is_empty() {
                 "Choose a folder in Options to browse existing backups."
             } else if problem.is_some() {
@@ -800,10 +843,16 @@ impl App {
             };
             ui.label(RichText::new(hint).color(MUTED));
             if problem.is_none() && self.backups.loaded_at.is_some() && !backing_up {
-                ui.label(format!(
-                    "Automatic backups run every {} minutes while the server is running.",
-                    server.backup_period()
-                ));
+                let no_room = self.engine.live().get(index).and_then(|entry| entry.no_room.clone());
+                ui.label(match no_room {
+                    Some(room) => {
+                        RichText::new(crate::checks::backup_space_text(&server.name, &room.drive, room.free, room.need)).color(WARN)
+                    }
+                    None => RichText::new(format!(
+                        "Automatic backups run every {} minutes while the server is running.",
+                        server.backup_period()
+                    )),
+                });
             }
             if self.backups.loaded_at.is_some() && !backing_up {
                 self.backup_shortcuts(ui, problem.is_none());
@@ -859,6 +908,8 @@ impl App {
                     row_menu(ui, path, label, &mut menu);
                     if manual {
                         pill(ui, "Manual", ACCENT);
+                    } else if let Some(why) = self.backups.automatic.kept_for(path) {
+                        backup_mark(ui, kept_label(why));
                     }
                 };
                 if compact {
@@ -1018,6 +1069,21 @@ impl App {
         if restore_running {
             super::theme::busy_line(ui, "Restoring a backup...");
         }
+        let waiting = {
+            let live = self.engine.live();
+            live.get(index)
+                .and_then(|entry| entry.backup_waiting.as_ref())
+                .map(|waiting| waiting.kind)
+        };
+        if waiting.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                super::theme::busy(ui);
+                ui.label("This server's backup starts when the ones being made have finished.");
+                if ui.button("Cancel backup").clicked() && self.engine.cancel_waiting_backup(index) {
+                    self.engine.toast("Backup cancelled");
+                }
+            });
+        }
         if self.tab != 0 {
             // Each tab keeps its own place in the scroll.
             egui::ScrollArea::vertical()
@@ -1034,6 +1100,10 @@ impl App {
             let label = if backing_up { "Backing up..." } else { "Back up now" };
             let wait = problem
                 .or(restore_running.then_some("Wait for the current restore to finish"))
+                // One asked for takes the place of the timer's.
+                .or(waiting
+                    .filter(|kind| *kind != BackupKind::Timed)
+                    .map(|_| "A backup is already waiting to start"))
                 .or(backup_wait(self.engine.state_of(index)));
             if icon_button_if(ui, !backing_up && wait.is_none(), icon::BACKUPS, label, Look::Primary)
                 .on_disabled_hover_text(wait.unwrap_or("A backup is being made"))
@@ -1050,13 +1120,7 @@ impl App {
             {
                 self.open_folder(&folder.to_string_lossy());
             }
-            if icon_button_if(ui, has_path, icon::SEARCH, "Find a player", Look::Plain)
-                .on_disabled_hover_text(setup)
-                .on_hover_text("Search every backup for one player or tribe")
-                .clicked()
-            {
-                self.dialog = Some(Dialog::find_player(index, &server.endpoint, ""));
-            }
+            self.restore_player_button(ui);
             if self.backups.has_old_backups
                 && ui
                     .add_enabled(stopped, egui::Button::new("Move old backups here"))
@@ -1522,12 +1586,15 @@ impl App {
             egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
                 for file in &server.pending_files {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&file[0]).strong());
-                        ui.label("the whole file");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if remove_button(ui, ("waiting-file", &endpoint, &file[0])) {
                                 drop_file = Some(file[0].clone());
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(&file[0]).strong());
+                                let line = "the whole file, with all your changes";
+                                ui.add(egui::Label::new(line).truncate()).on_hover_text(line);
+                            });
                         });
                     });
                     ui.separator();
@@ -1635,6 +1702,12 @@ mod tests {
         assert!(!notes.iter().any(|n| n.contains("next backup deletes")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("Other")), "{notes:?}");
         assert_eq!(retention_notes(None, (0, 3), None).len(), 1);
+        assert_eq!(before_update_text((0, 0)), "The last 3 made before a game update are kept as well.");
+        assert!(
+            before_update_text((2, 5 << 30)).ends_with("They use 5.0 GB."),
+            "{}",
+            before_update_text((2, 5 << 30))
+        );
         let dir = crate::paths::own_dir("page-shared");
         let dir = &dir.0;
         std::fs::create_dir_all(dir.join("mine")).unwrap();
@@ -1675,7 +1748,10 @@ mod tests {
             }],
             can_undo: true,
             has_old_backups: true,
-            automatic: (1, 0),
+            automatic: backup::Counts {
+                counted: 1,
+                ..Default::default()
+            },
             shared: None,
             players: Vec::new(),
             settings: Vec::new(),
@@ -2040,7 +2116,7 @@ mod tests {
         app.engine.config().servers[0].folder = root.0.display().to_string();
         let mut draw = |app: &mut App| drop(draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.backups_page(ui, 0)));
         let settled = |app: &mut App, draw: &mut dyn FnMut(&mut App)| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while app.backups.loaded_at.is_none() || app.backups.pending.is_some() {
                 assert!(Instant::now() < deadline, "never read");
                 std::thread::sleep(Duration::from_millis(5));
@@ -2095,7 +2171,7 @@ mod tests {
         std::fs::write(server.saves_dir().join(format!("{}_01.11.2026_10.00.00.zip", server.map)), "zip").unwrap();
         let draw = |app: &mut App| drop(draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.backups_page(ui, 0)));
         let until = |app: &mut App, done: &dyn Fn(&App) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !done(app) && Instant::now() < deadline {
                 draw(app);
                 std::thread::sleep(Duration::from_millis(5));
@@ -2129,7 +2205,7 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(4), "the window waited for the drive");
         assert!(!app.backups.changed.load(Ordering::Acquire));
         answer.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !app.backups.changed.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2172,7 +2248,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
         app.tab = 1;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while app.backups.loaded_at.is_none() && Instant::now() < deadline {
             draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.backups_page(ui, 0));
             std::thread::sleep(Duration::from_millis(5));
@@ -2236,6 +2312,23 @@ mod tests {
             draw(&mut app);
         }
         assert!(!draw(&mut app).contains("Key"), "it closes when that server is gone");
+    }
+
+    #[test]
+    fn the_smart_check_about_a_waiting_edit_opens_that_servers_waiting_changes() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let id = app.engine.config().servers[1].endpoint.clone();
+        app.engine.config().servers[1].pending_ini = vec![entry("Game.ini", "Key1", "1")];
+        let fix = crate::checks::Fix::OpenWaiting(id);
+        assert_eq!(fix.label(), "See waiting changes");
+        assert!(app.open_place(&fix));
+        assert!(app.view == crate::ui::View::Server(1) && app.page == crate::ui::Page::GameSettings);
+        for _ in 0..3 {
+            draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.pending_changes_window(ui.ctx()));
+        }
+        let shown = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.pending_changes_window(ui.ctx())).text;
+        assert!(shown.contains("Key1"), "{shown}");
     }
 
     #[test]

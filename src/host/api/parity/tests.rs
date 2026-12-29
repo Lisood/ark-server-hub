@@ -85,7 +85,7 @@ fn every_new_route_is_advertised() {
     with_api(Vec::new(), |api, engine| {
         let probe = api.dispatch(engine, "GET", "/api/host/capabilities", "", AUTH, None);
         let document = expect(probe, "200 OK");
-        for op in super::OPERATIONS {
+        for (op, _) in super::OPERATIONS {
             assert_eq!(document["operations"][op], 1, "{op} is not advertised");
         }
     });

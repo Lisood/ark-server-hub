@@ -11,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const FRESH: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(60);
+/// How long the last answer that ArkAPI has nothing for a build holds an update back once no mirror answers.
+const MISSING_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 const ZIP_LIMIT: u64 = 64 << 20;
 const MAP_LIMIT: u64 = 128 << 20;
 const FILES: [(&str, usize); 2] = [("cached_offsets.cache", 8), ("cached_bitfields.cache", 32)];
@@ -229,6 +231,9 @@ pub(crate) struct Mirror {
     pub verified: bool,
 }
 
+/// How a mirror says it has no file: the storage behind one of them refuses the question instead.
+const ABSENT: [&str; 2] = ["No archive for this build (404)", "HTTP 403"];
+
 fn request(host: &str, hash: &str, full: bool) -> Result<(), String> {
     let mut req = net::http()
         .get(format!("https://{host}/cache/{hash}.zip"))
@@ -256,7 +261,7 @@ fn request(host: &str, hash: &str, full: bool) -> Result<(), String> {
                 .get("Content-Range")
                 .and_then(|h| h.to_str().ok())
                 .is_some_and(|s| s.starts_with("bytes 0-3/")) => {}
-        404 => return Err("No archive for this build (404)".into()),
+        404 => return Err(ABSENT[0].into()),
         code => return Err(format!("HTTP {code}")),
     }
     if full {
@@ -369,6 +374,93 @@ fn probe(
         mirrors,
         full,
     }
+}
+
+/// Whether ArkAPI can load on a game build that is downloaded and not installed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Support {
+    Ready,
+    Missing,
+    Unknown,
+}
+
+/// A mirror that has the installed build and not the new one has nothing for it yet. One that has neither may have
+/// moved its files or lost them, so it says nothing.
+fn support(hosts: &[&'static str], installed: &str, staged: &str, fetch: impl Fn(&str, &str) -> Result<(), String>) -> Support {
+    let mut missing = false;
+    for host in hosts {
+        match fetch(host, staged) {
+            Ok(()) => return Support::Ready,
+            Err(why) if ABSENT.contains(&why.as_str()) => missing = missing || fetch(host, installed).is_ok(),
+            Err(_) => {}
+        }
+    }
+    if missing {
+        Support::Missing
+    } else {
+        Support::Unknown
+    }
+}
+
+/// When an update goes in though nobody can say whether ArkAPI has its build. A mirror that said it doesn't and is
+/// down now has not taken that back, so the wait counts from that answer and is longer.
+fn silent_until(old: Option<&super::ApiWait>, now: Instant) -> Instant {
+    match old {
+        Some(super::ApiWait { missing: Some(said), .. }) => *said + MISSING_WAIT,
+        old => old.and_then(|wait| wait.until).unwrap_or(now + super::FAILED_UPDATE_WAIT),
+    }
+}
+
+/// What was last worked out about builds that aren't installed yet.
+#[derive(Default)]
+pub(super) struct Ahead {
+    files: HashMap<PathBuf, Files>,
+    answers: HashMap<(String, String, Sources), (Instant, Support)>,
+}
+
+impl Ahead {
+    fn support(&mut self, server: &Server, staged: &Path, fetch: impl Fn(&str, &str) -> Result<(), String>) -> Support {
+        let raw = match read_small(&server.win64().join("config.json")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"{}".to_vec(),
+            Err(_) => return Support::Unknown,
+        };
+        let Ok(json) = serde_json::from_slice(&raw) else {
+            return Support::Unknown;
+        };
+        // Its downloads are switched off or come from mirrors the Hub doesn't know, so no wait would ever end in an answer.
+        let Ok(sources) = sources(&json) else {
+            return Support::Ready;
+        };
+        let mut hash = |path: &Path| {
+            let file = stamp(path)?;
+            self.files.entry(path.into()).or_default().hash(&file, false)
+        };
+        let (Some(installed), Some(staged)) = (hash(&server.server_exe()), hash(staged)) else {
+            return Support::Unknown;
+        };
+        if installed == staged {
+            return Support::Ready;
+        }
+        self.answers.retain(|_, (at, _)| at.elapsed() < FRESH);
+        let key = (installed, staged, sources);
+        if let Some((_, known)) = self.answers.get(&key) {
+            return *known;
+        }
+        let mut found = support(&key.2.hosts, &key.0, &key.1, fetch);
+        if found == Support::Missing && key.2.skipped {
+            // One of the owner's own mirrors may have it.
+            found = Support::Unknown;
+        }
+        self.answers.insert(key, (Instant::now(), found));
+        found
+    }
+}
+
+/// ArkAPI from 2.11 on downloads its files for each game build. Its versions are plain numbers: 2.2 comes after 2.11.
+pub(crate) fn downloads_cache(version: &str) -> bool {
+    let number: Vec<_> = version.trim().trim_start_matches(['v', 'V']).split('.').take(2).collect();
+    number.join(".").parse::<f32>().is_ok_and(|number| number >= 2.11)
 }
 
 #[derive(Debug, Clone)]
@@ -499,14 +591,100 @@ pub(super) struct Monitor {
 }
 
 impl Engine {
+    /// The profiles on this install that load plugins through an ArkAPI that downloads its files.
+    fn api_users(&self, server: &Server) -> Vec<usize> {
+        if !server.installed() || !server.win64().join("AsaApiLoader.exe").is_file() {
+            return Vec::new();
+        }
+        let mut users = self.on_install(&server.folder);
+        let config = self.config();
+        users.retain(|i| {
+            config
+                .servers
+                .get(*i)
+                .is_some_and(|s| s.use_server_api && downloads_cache(&s.api_version))
+        });
+        users
+    }
+
+    pub(super) fn uses_api(&self, server: &Server) -> bool {
+        !self.api_users(server).is_empty()
+    }
+
+    /// Whether the update in `cache` may go in by itself. Not while ArkAPI has nothing for its game build, nor, for
+    /// a few hours, while nobody can say. Reads the game's program and asks the mirrors, so never on the window's thread.
+    pub(super) fn api_allows_update(&self, index: usize, server: &Server, cache: &Path) -> bool {
+        self.api_allows_update_by(index, server, cache, |host, hash| request(host, hash, false))
+    }
+
+    fn api_allows_update_by(&self, index: usize, server: &Server, cache: &Path, fetch: impl Fn(&str, &str) -> Result<(), String>) -> bool {
+        let users = self.api_users(server);
+        let found = if users.is_empty() {
+            Support::Ready
+        } else {
+            lock(&self.api_ahead).support(server, &cache.join(steam::SERVER_PROGRAM), fetch)
+        };
+        let build = steam::installed_build(cache);
+        let on_it = self.on_install(&server.folder);
+        let now = Instant::now();
+        let (mut waits, mut tell) = (false, false);
+        {
+            let mut live = self.live();
+            for i in on_it {
+                let Some(entry) = live.get_mut(i) else { continue };
+                let old = entry.api_wait.take().filter(|wait| wait.build == build);
+                let missing = match found {
+                    Support::Ready => continue,
+                    Support::Missing => Some(now),
+                    Support::Unknown => old.as_ref().and_then(|wait| wait.missing),
+                };
+                let until = (found == Support::Unknown).then(|| silent_until(old.as_ref(), now));
+                let told = old.is_some_and(|wait| wait.told);
+                if until.is_none_or(|until| now < until) {
+                    waits = true;
+                    tell |= i == index && until.is_none() && !told;
+                    let again = now + super::API_RECHECK;
+                    entry.next_update_check = Some(until.map_or(again, |until| until.min(again)));
+                }
+                entry.api_wait = Some(super::ApiWait {
+                    build: build.clone(),
+                    until,
+                    missing,
+                    checked: now,
+                    peers: users.iter().any(|user| *user != i),
+                    told: told || until.is_none(),
+                });
+            }
+        }
+        if tell {
+            let text = "Update waiting. ArkAPI doesn't support the new game build yet.";
+            self.note(index, text);
+            self.alert(server, super::Alert::Failed, Some(text), super::Tone::Leave);
+        }
+        !waits
+    }
+
     pub(crate) fn api_health_status(&self, server: &Server) -> (bool, Option<Report>) {
         let monitor = lock(&self.api_health);
         let pending = monitor.active.as_ref() == Some(&server.folder) || monitor.queue.iter().any(|(s, _)| s.folder == server.folder);
         (pending, monitor.reports.get(&server.folder).cloned())
     }
 
+    /// Whether every download site said it has nothing for the installed build. One that can't be reached says
+    /// nothing about it.
+    pub(crate) fn api_build_missing(&self, server: &Server) -> bool {
+        server.use_server_api
+            && lock(&self.api_health).reports.get(&server.folder).is_some_and(|report| {
+                report.state == Health::Unavailable
+                    && report
+                        .mirrors
+                        .iter()
+                        .all(|mirror| mirror.result.as_ref().is_err_and(|why| ABSENT.contains(&why.as_str())))
+            })
+    }
+
     pub(crate) fn monitor_api_health(self: &Arc<Self>, index: usize, server: &Server) {
-        if !Self::API_BYPASS_SUPPORTED || server.folder.is_empty() || server.api_version != "2.11" {
+        if !Self::API_BYPASS_SUPPORTED || server.folder.is_empty() || !downloads_cache(&server.api_version) {
             return;
         }
         let Some(state) = self.state_of(index) else { return };
@@ -526,7 +704,7 @@ impl Engine {
     pub(crate) fn check_api_health(self: &Arc<Self>, server: &Server, force: bool) {
         let mut monitor = lock(&self.api_health);
         if !Self::API_BYPASS_SUPPORTED
-            || server.api_version != "2.11"
+            || !downloads_cache(&server.api_version)
             || server.folder.trim().is_empty()
             || monitor.active.as_ref() == Some(&server.folder)
             || (!force && monitor.reports.get(&server.folder).is_some_and(|r| !r.expired()))
@@ -612,8 +790,77 @@ impl Engine {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_build_is_missing_only_when_every_source_says_so() {
+        let server = Server {
+            folder: "X:/shared".into(),
+            use_server_api: true,
+            ..Server::default()
+        };
+        let engine = Engine::new(crate::config::Config::default(), false);
+        assert!(!engine.api_build_missing(&server), "not looked at yet");
+        let found = |state: Health, results: &[Result<(), &str>]| {
+            let mirrors = results.iter().map(|result| Mirror {
+                host: HOSTS[0],
+                ms: 1,
+                result: result.map_err(str::to_owned),
+                verified: false,
+            });
+            let report = Report {
+                state,
+                mirrors: mirrors.collect(),
+                ..Report::unknown("")
+            };
+            lock(&engine.api_health).reports.insert(server.folder.clone(), report);
+            engine.api_build_missing(&server)
+        };
+        assert!(found(Health::Unavailable, &[Err(ABSENT[0]), Err(ABSENT[1])]));
+        assert!(
+            !found(Health::Unavailable, &[Err(ABSENT[0]), Err("Timed out")]),
+            "one that didn't answer may have it"
+        );
+        assert!(!found(Health::Unknown, &[Err(ABSENT[0])]));
+        assert!(found(Health::Unavailable, &[Err(ABSENT[0])]));
+        let without = Server {
+            use_server_api: false,
+            ..server.clone()
+        };
+        assert!(!engine.api_build_missing(&without), "it doesn't use ArkAPI");
+    }
+
     fn map(width: usize) -> Vec<u8> {
         [1u64.to_le_bytes().as_slice(), b"a", &vec![0; width]].concat()
+    }
+
+    #[test]
+    fn a_mirror_that_said_no_and_went_silent_is_waited_for_a_day_and_others_three_hours() {
+        let hours = |h: u64| Duration::from_secs(h * 60 * 60);
+        // Far from the clock's start, so it can go back too.
+        let said = Instant::now() + hours(1000);
+        let wait = |until, missing| super::super::ApiWait {
+            build: Some("5".into()),
+            until,
+            missing,
+            checked: said,
+            peers: false,
+            told: false,
+        };
+        let refused = wait(None, Some(said));
+        for now in [said, said + hours(23), said + hours(30), said - hours(48)] {
+            assert_eq!(silent_until(Some(&refused), now), said + hours(24), "whatever the time is now");
+        }
+        // It keeps to that answer once the silence is noted, and the next answer counts afresh.
+        let silent = wait(Some(said + hours(24)), Some(said));
+        assert_eq!(silent_until(Some(&silent), said + hours(5)), said + hours(24));
+        let again = wait(None, Some(said + hours(5)));
+        assert_eq!(silent_until(Some(&again), said + hours(6)), said + hours(29));
+
+        // Nobody ever gave a clear answer.
+        assert_eq!(silent_until(None, said), said + hours(3));
+        let never = wait(Some(said + hours(3)), None);
+        for now in [said + hours(2), said + hours(9), said - hours(48)] {
+            assert_eq!(silent_until(Some(&never), now), said + hours(3));
+        }
     }
 
     #[test]
@@ -627,6 +874,161 @@ mod tests {
         assert!(selected.skipped);
         assert!(sources(&config(json!({"Enable":false}))).is_err());
         assert!(sources(&config(json!({"DownloadCacheURL":"http://localhost/cache","DownloadCacheURLs":[]}))).is_err());
+    }
+
+    #[test]
+    fn later_versions_download_their_files_too() {
+        for version in ["2.11", "v2.11", "2.12", "2.11.3", "2.2", "3", "3.0"] {
+            assert!(downloads_cache(version), "{version}");
+        }
+        for version in ["", "2.1", "2.10", "1.99", "2.x", "latest"] {
+            assert!(!downloads_cache(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn a_build_is_missing_only_where_the_installed_one_is_there() {
+        let answer = |old: &'static [&'static str], new: &'static [&'static str], absent: &'static str| {
+            support(&HOSTS[..3], "old", "new", move |host, hash| {
+                let has = if hash == "new" { new } else { old };
+                if has.contains(&host) {
+                    Ok(())
+                } else {
+                    Err(absent.to_string())
+                }
+            })
+        };
+        let all = &HOSTS[..3];
+        assert_eq!(answer(all, &HOSTS[2..3], ABSENT[0]), Support::Ready, "one mirror is enough");
+        assert_eq!(answer(all, &[], ABSENT[0]), Support::Missing);
+        assert_eq!(answer(&HOSTS[1..2], &[], ABSENT[1]), Support::Missing);
+        assert_eq!(
+            answer(&[], &[], ABSENT[0]),
+            Support::Unknown,
+            "it doesn't know the installed build either"
+        );
+        assert_eq!(answer(all, &[], "timed out"), Support::Unknown);
+    }
+
+    #[test]
+    fn an_update_waits_for_arkapi_and_never_for_ever() {
+        let root = crate::paths::own_dir("api-ahead");
+        let server = Server {
+            endpoint: "a".into(),
+            folder: root.0.join("server").display().to_string(),
+            use_server_api: true,
+            auto_update: true,
+            api_version: "2.12".into(),
+            ..Server::default()
+        };
+        let cache = root.0.join("cache");
+        for (folder, exe, build) in [
+            (root.0.join("server"), server.server_exe(), 4),
+            (cache.clone(), cache.join(steam::SERVER_PROGRAM), 5),
+        ] {
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::create_dir_all(folder.join("steamapps")).unwrap();
+            fs::write(&exe, format!("build {build}")).unwrap();
+            fs::write(
+                folder.join("steamapps/appmanifest_2430930.acf"),
+                format!("\"buildid\"\t\t\"{build}\"\n"),
+            )
+            .unwrap();
+        }
+        let sibling = Server {
+            endpoint: "b".into(),
+            use_server_api: false,
+            ..server.clone()
+        };
+        let engine = Engine::new(
+            crate::config::Config {
+                servers: vec![server.clone(), sibling],
+                no_save: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let old = hashing::sha256_of(&mut &b"build 4"[..]).unwrap().0;
+        let asked = std::cell::Cell::new(0);
+        let missing = |_: &str, hash: &str| {
+            asked.set(asked.get() + 1);
+            if hash == old {
+                Ok(())
+            } else {
+                Err(ABSENT[0].to_string())
+            }
+        };
+        let down = |_: &str, _: &str| Err("timed out".to_string());
+        let waits = || {
+            let config = engine.config();
+            let live = engine.live();
+            [0, 1].map(|i| live[i].update_waits(&config.servers[i]))
+        };
+        assert!(
+            engine.api_allows_update_by(0, &server, &cache, missing),
+            "without ArkAPI nothing changes"
+        );
+        assert_eq!(asked.get(), 0);
+        fs::write(server.win64().join("AsaApiLoader.exe"), "x").unwrap();
+
+        assert!(!engine.api_allows_update_by(0, &server, &cache, missing));
+        assert_eq!(waits(), [true, true], "both run from the files it would replace");
+        assert!(engine.live()[0].next_update_check.is_some());
+        let alerts = || engine.live()[0].log.iter().filter(|line| line.contains("Update waiting")).count();
+        assert_eq!(alerts(), 1);
+        let before = asked.get();
+        assert!(!engine.api_allows_update_by(0, &server, &cache, missing));
+        assert_eq!(
+            (alerts(), asked.get()),
+            (1, before),
+            "told once, and the mirrors aren't asked again"
+        );
+        engine.live()[0].update_available = true;
+        assert!(!engine.live()[0].update_due(&server), "Start uses the old build");
+        engine.config().servers[0].use_server_api = false;
+        assert!(!waits()[0], "with Load plugins off nothing waits");
+        engine.config().servers[0].use_server_api = true;
+
+        // Nobody ever could say: it waits a few hours for that build, and then goes ahead.
+        *lock(&engine.api_ahead) = Ahead::default();
+        engine.live().iter_mut().for_each(|entry| entry.api_wait = None);
+        assert!(!engine.api_allows_update_by(0, &server, &cache, down));
+        let until = engine.live()[0].api_wait.as_ref().unwrap().until.expect("it ends by itself");
+        assert!(!engine.api_allows_update_by(0, &server, &cache, down));
+        assert_eq!(
+            engine.live()[0].api_wait.as_ref().unwrap().until,
+            Some(until),
+            "asking again doesn't put it off"
+        );
+        for entry in engine.live().iter_mut() {
+            entry.api_wait.as_mut().unwrap().until = Some(Instant::now());
+        }
+        assert!(engine.api_allows_update_by(0, &server, &cache, down));
+        assert_eq!(waits(), [false, false]);
+        assert!(engine.api_allows_update_by(0, &server, &cache, down), "and stays so");
+
+        // Once a mirror said there is nothing for it, silence since is no reason to go ahead sooner.
+        *lock(&engine.api_ahead) = Ahead::default();
+        assert!(!engine.api_allows_update_by(0, &server, &cache, missing));
+        assert_eq!(engine.live()[0].api_wait.as_ref().unwrap().until, None);
+        *lock(&engine.api_ahead) = Ahead::default();
+        assert!(!engine.api_allows_update_by(0, &server, &cache, down));
+        let left = engine.live()[0].api_wait.as_ref().unwrap().until.unwrap() - Instant::now();
+        assert!(left > Duration::from_secs(23 * 60 * 60), "{left:?}");
+
+        // ArkAPI has the build.
+        *lock(&engine.api_ahead) = Ahead::default();
+        assert!(engine.api_allows_update_by(0, &server, &cache, |_, _| Ok(())));
+        assert!(engine.live().iter().all(|entry| entry.api_wait.is_none()));
+
+        // Downloads switched off in ArkAPI's own settings, so no answer would ever come.
+        *lock(&engine.api_ahead) = Ahead::default();
+        fs::write(
+            server.win64().join("config.json"),
+            r#"{"settings":{"AutomaticCacheDownload":{"Enable":false}}}"#,
+        )
+        .unwrap();
+        assert!(engine.api_allows_update_by(0, &server, &cache, missing));
     }
 
     #[test]

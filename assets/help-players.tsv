@@ -51,3 +51,4 @@ PerLevelStatsMultiplier_Player[8]	Scales how much melee damage a survivor gains 
 PerLevelStatsMultiplier_Player[9]	Scales how much movement speed a survivor gains for each point spent on that stat. Enable speed leveling first.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
 PerLevelStatsMultiplier_Player[10]	Scales how much fortitude a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
 PerLevelStatsMultiplier_Player[11]	Scales how much crafting skill a survivor gains for each point spent on that stat.	2 = double the gain per point	https://ark.wiki.gg/wiki/Server_configuration
+AllowThirdPersonPlayer	Lets players switch to the third-person camera. Turn it off to keep everyone in first person.	-	https://ark.wiki.gg/wiki/Server_configuration

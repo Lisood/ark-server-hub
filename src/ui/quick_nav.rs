@@ -21,6 +21,9 @@ struct Destination {
     tab: Option<usize>,
 }
 
+/// Where the mod update options stand among the tasks of Mods.
+pub(super) const MOD_UPDATES: usize = 2;
+
 // A bare page keeps its last tab when already open. A task names an explicit tab.
 pub(super) fn tasks(page: Page, remote: bool) -> &'static [(&'static str, &'static str)] {
     match page {
@@ -31,6 +34,10 @@ pub(super) fn tasks(page: Page, remote: bool) -> &'static [(&'static str, &'stat
             ("Banned", "ban list unban"),
             ("Whitelist", "allow list allowlist"),
             ("Admins", "administrators"),
+            (
+                "Find a player",
+                "all servers global search lost missing survivor character restore investigate find survivor eos",
+            ),
         ],
         Page::Backups if remote => &[
             ("World backups", "restore zip"),
@@ -61,14 +68,16 @@ pub(super) fn tasks(page: Page, remote: bool) -> &'static [(&'static str, &'stat
             ("Wipes", "world wipe wild dinos timer respawn"),
             ("Events", "seasonal"),
         ],
-        Page::Updates => &[
-            (
-                "Game updates",
-                "steam patch automatic server install automatically look for interval",
-            ),
-            ("Mod updates", "restart when a mod updates download mods fresh"),
+        Page::Messages => &[
+            ("Warnings", "player warnings warn countdowns steps notices"),
+            ("Scheduled messages", "announcements broadcast repeat timed chat"),
         ],
-        Page::Mods => &[("Installed mods", "load order"), ("Browse CurseForge", "find mods")],
+        Page::Mods => &[
+            ("Installed mods", "load order"),
+            ("Browse CurseForge", "find mods"),
+            // Not a tab of its own: a section of the first one.
+            ("Mod updates", "restart when a mod updates download mods fresh startup"),
+        ],
         Page::ServerApi if !remote && crate::engine::Engine::API_BYPASS_SUPPORTED => &[
             (
                 "Plugins",
@@ -98,6 +107,8 @@ enum Target {
     Home,
     HubCopies,
     Settings(usize),
+    /// A section of the General tab of App settings.
+    General(&'static str),
     Page(Destination),
     Server(usize),
 }
@@ -129,7 +140,11 @@ impl App {
 
     fn open_destination(&mut self, index: usize, dest: Destination) {
         let same_page = self.view == View::Server(index) && self.page == dest.page;
-        let tab = dest.tab.unwrap_or(if same_page { self.tab } else { 0 });
+        let mut tab = dest.tab.unwrap_or(if same_page { self.tab } else { 0 });
+        if (dest.page, tab) == (Page::Mods, MOD_UPDATES) {
+            tab = 0;
+            self.mods.show_updates();
+        }
         self.open_server_at(index, Some((dest.page, tab)));
     }
 
@@ -217,7 +232,7 @@ impl App {
                     if !query.split_whitespace().all(|word| words.contains(word)) {
                         return;
                     }
-                    if matches!(target, Target::Page(Destination { tab: Some(_), .. })) {
+                    if matches!(target, Target::General(_) | Target::Page(Destination { tab: Some(_), .. })) {
                         2
                     } else {
                         3
@@ -227,6 +242,7 @@ impl App {
                     Target::Server(i) => servers[i].1,
                     Target::Page(dest) => ui.make_persistent_id(("page", dest.page as u8, dest.tab, active.map(|i| servers[i].1))),
                     Target::Settings(i) => ui.make_persistent_id(("app", i)),
+                    Target::General(name) => ui.make_persistent_id(("app-section", name)),
                     Target::Home => ui.make_persistent_id("home"),
                     Target::HubCopies => ui.make_persistent_id("hub-copies"),
                 };
@@ -242,11 +258,11 @@ impl App {
                     {
                         let extra = match page {
                             Page::Backups => "zip undo",
-                            Page::Launch => "rcon hexagon store DisableHexagonStore",
+                            Page::Launch => "rcon hexagon store DisableHexagonStore kick idle players EnableIdlePlayerKick",
                             Page::Overview => "join address folder",
-                            Page::Updates => "install automatically look for interval",
-                            Page::Recovery => "auto start startup timeout",
-                            Page::Warnings => "warn players countdown steps",
+                            Page::Updates => {
+                                "install game automatically look for interval steam patch crash recovery keep running auto start startup timeout stuck"
+                            }
                             _ => "",
                         };
                         add(
@@ -260,7 +276,8 @@ impl App {
                             group,
                             &format!("{section} {} {} {extra}", page.also_known_as().unwrap_or_default(), page.help()),
                         );
-                        if !query.is_empty() && (matches!(page, Page::Schedule | Page::ServerApi) || !label.to_lowercase().contains(&query))
+                        if !query.is_empty()
+                            && (matches!(page, Page::Schedule | Page::Messages | Page::ServerApi) || !label.to_lowercase().contains(&query))
                         {
                             for (tab, &(name, hints)) in tasks(page, self.on_client()).iter().enumerate() {
                                 add(
@@ -287,6 +304,15 @@ impl App {
                         _ => "",
                     };
                     add(Target::Settings(i), tab, "App settings", &format!("app settings {extra}"));
+                }
+                if !query.is_empty() {
+                    let local = !self.on_client();
+                    for section in app_settings::SECTIONS
+                        .iter()
+                        .filter(|s| super::help::Target::General(s.name).available(local))
+                    {
+                        add(Target::General(section.name), section.name, "App settings", section.keywords);
+                    }
                 }
                 if !self.on_client() && !query.is_empty() {
                     add(
@@ -405,6 +431,7 @@ impl App {
                 self.tab = i;
                 self.offsite.tools_open = false;
             }
+            Some(Target::General(name)) => self.open_general_section(ctx, name),
             Some(Target::Page(dest)) => match active {
                 Some(i) => self.open_destination(i, dest),
                 None => {

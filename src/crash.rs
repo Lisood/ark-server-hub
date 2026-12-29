@@ -460,12 +460,12 @@ mod tests {
             begin(&engine);
             let window = Window {
                 work_wait: Duration::ZERO,
-                chain_wait: Duration::from_millis(400),
+                chain_wait: Duration::from_secs(3),
                 ..Window::new(false, false, own_record("chain-none"), &|_| true, &|_| {})
             };
             let began = Instant::now();
             window.broke(Some(&engine), Duration::ZERO);
-            began.elapsed() >= Duration::from_millis(400)
+            began.elapsed() >= Duration::from_secs(3)
         };
         assert!(
             waits(State::Stopped, |e| e.queue_busy.store(true, Ordering::SeqCst)),

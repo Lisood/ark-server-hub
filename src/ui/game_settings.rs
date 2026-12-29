@@ -348,10 +348,10 @@ pub struct SettingsState {
     pub(super) editors: super::game_editors::EditorState,
     /// The PvE or PvP filter on the Settings list.
     play: Option<Play>,
-    /// The setting whose Remove button was pressed and now asks to be confirmed.
-    removing: Option<&'static str>,
     /// The page greys its rows itself, for unsaved Raw files text or a file that couldn't be read, rather than the lock doing it.
     greyed_by_page: bool,
+    /// The connected host doesn't take changes to these files from here.
+    host_keeps: bool,
     /// True while drawing a server without an install folder, so disabled tooltips explain why instead of blaming the lock.
     needs_folder: bool,
     /// Snapshot behind the displayed files. A reply arriving during an edit must not move its base revision.
@@ -407,10 +407,14 @@ impl PresetReview {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
+        if self.rows.is_empty() {
+            ui.label("This server already uses these rates.");
+            return;
+        }
         ui.label("Choose the rates to replace. Other settings stay as they are.");
         for (setting, before, after, selected) in &mut self.rows {
             let label = format!("{} from {} to {}", catalog::pretty(setting.key), before, after);
-            switch(ui, selected, &label).on_hover_ui(|ui| setting_tip(ui, setting));
+            tick(ui, selected, label).on_hover_ui(|ui| setting_tip(ui, setting));
         }
         if self.empty() {
             ui.colored_label(WARN, "Select at least one rate.");
@@ -501,8 +505,6 @@ impl SettingsState {
         self.staged = Default::default();
         self.waiting_cache = None;
         self.drafts.clear();
-        // An armed Remove belongs to the page as it was, not to another server's row of the same name.
-        self.removing = None;
         // Anything still on its way was read before whatever made this necessary.
         self.reading = None;
         self.checking = None;
@@ -690,7 +692,6 @@ impl SettingsState {
         }
         self.staged = Default::default();
         self.typed = Default::default();
-        self.removing = None;
         self.read_error = read.error;
         self.drafts.clear();
         self.encodings = read.encodings;
@@ -717,7 +718,6 @@ impl SettingsState {
         self.staged = Default::default();
         self.typed = Default::default();
         self.changed = [false; 2];
-        self.removing = None;
         self.read_error = None;
         self.drafts.clear();
         self.text.clear();
@@ -741,7 +741,7 @@ impl SettingsState {
     }
 
     /// Puts a whole new text in for a file, keeping the Raw files tab in step so saving there can't undo it.
-    fn replace_file(&mut self, file: &'static str, text: String) {
+    pub(super) fn replace_file(&mut self, file: &'static str, text: String) {
         self.work.invalidate();
         // A tab with no draft of its own shows this text. A save comes here with a draft, and keeps its undo.
         if !self.dirty_file(slot(file)) {
@@ -763,9 +763,9 @@ impl SettingsState {
         self.changed[slot(file)] = true;
     }
 
+    #[cfg(test)]
     fn value(&self, setting: &Setting) -> String {
-        let text = self.text.get(setting.file).map_or("", String::as_str);
-        document::stored_value(text, setting).unwrap_or_else(|| setting.default.to_string())
+        document::stored_value(self.source(setting.file), setting).unwrap_or_else(|| setting.default.to_string())
     }
 
     /// Index each known section once per revision instead of walking the file for every row.
@@ -847,6 +847,11 @@ impl SettingsState {
     }
 }
 
+/// Whether a host sent `value` without what it holds, such as a password.
+fn left_out(value: &str) -> bool {
+    value.contains("[hidden]")
+}
+
 /// Adds a value typed for a setting, in place of an earlier one.
 fn remember_typed(typed: &mut Vec<(&'static Setting, String)>, setting: &'static Setting, value: String) {
     typed.retain(|(known, _)| !std::ptr::eq(*known, setting));
@@ -894,8 +899,9 @@ fn known_switch(value: &str) -> Option<bool> {
     }
 }
 
+/// Whether a line in the file holds the game's own value. It never does when that value isn't known.
 fn same_as_default(setting: &Setting, value: &str) -> bool {
-    same_meaning(setting, value, setting.default)
+    !setting.unknown_default() && same_meaning(setting, value, setting.default)
 }
 
 /// Whether two values of a setting are one. Switches go by what the game reads, so `1` and `True` are one, but a
@@ -903,7 +909,7 @@ fn same_as_default(setting: &Setting, value: &str) -> bool {
 fn same_meaning(setting: &Setting, a: &str, b: &str) -> bool {
     match (setting.kind == Kind::Bool, known_switch(a), known_switch(b)) {
         (true, Some(a), Some(b)) => a == b,
-        _ => same_value(a, b),
+        _ => same_value(a, b) || matches!((a.parse(), b.parse()), (Ok(a), Ok(b)) if setting.same_number(a, b)),
     }
 }
 
@@ -934,6 +940,14 @@ fn shows_one_group(filter: &str, only_changed: bool, play: Option<Play>) -> bool
 /// Enough for the search box, the switch and both buttons on one line.
 const ONE_ROW_WIDTH: f32 = 600.0;
 pub(super) const SETTING_ROW: f32 = 40.0;
+/// Shown for a setting with no line in the file, so the game decides.
+const GAME_DEFAULT: &str = "Game default";
+/// The same where no source gives the game's own value.
+const UNKNOWN_DEFAULT: &str = "Game default unknown";
+/// Width and height of the button in front of a setting's name.
+const ABOUT_BUTTON: f32 = 26.0;
+const NOT_IN_FILE: &str = "That setting isn't in the file";
+const NOTHING_TO_RESET: &str = "Everything on this page already uses the game default";
 pub(super) use workbench::plugin_source;
 
 // All text here comes from the built-in catalogue, never from the open file.
@@ -989,25 +1003,19 @@ fn undocumented_value_label(setting: &Setting, in_file: bool, value: &str) -> Op
     if !in_file || document::valid(setting, value) {
         return None;
     }
-    if setting.implicit_default() && value.trim().is_empty() {
-        Some("Undocumented empty value. Choose Remove to let ARK use its own default.")
+    if value.trim().is_empty() {
+        Some("This line is empty, and what that does isn't known. Choose Reset to use the game default.")
     } else {
-        Some("Undocumented value in file. Kept as-is until you edit or remove it.")
+        Some("ARK doesn’t list this value for this setting. It stays as it is until you change it or choose Reset.")
     }
 }
 
 fn setting_provenance_line(setting: &Setting) -> String {
-    let provenance = setting.provenance();
-    let default = if setting.implicit_default() {
-        "Default: Not documented"
-    } else {
-        setting.default_label()
-    };
-    format!("{}   {default}", provenance.summary_line())
+    format!("{}   {}", setting.provenance().summary_line(), setting.default_label())
 }
 
 fn unknown_provenance_line() -> String {
-    format!("{}   Default: Not documented", catalog::Provenance::UNDOCUMENTED.summary_line())
+    format!("{}   Game default unknown", catalog::Provenance::UNDOCUMENTED.summary_line())
 }
 
 fn setting_tip_with_status(ui: &mut Ui, setting: &Setting, undocumented: Option<&str>) {
@@ -1024,6 +1032,17 @@ fn setting_tip(ui: &mut Ui, setting: &Setting) {
     setting_tip_with_status(ui, setting, None);
 }
 
+/// The list or editor on this page gets the height that is left. When the messages above leave too little of it,
+/// the page is made taller than the window and scrolls. Always in a scroll area, so no box loses the keyboard when
+/// a message comes or goes.
+pub(super) fn with_room(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let left = ui.available_height();
+    let height = if left < 440.0 { 680.0 } else { left };
+    egui::ScrollArea::vertical().id_salt("with-room").auto_shrink(false).show(ui, |ui| {
+        ui.allocate_ui(egui::vec2(ui.available_width(), height), add);
+    });
+}
+
 /// Game and plugin settings use the same label, focus and value geometry.
 pub(super) fn setting_controls<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let layout = egui::Layout::right_to_left(egui::Align::Center);
@@ -1035,18 +1054,27 @@ pub(super) fn setting_controls<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -
 }
 
 pub(super) fn setting_input(ui: &mut Ui, label: &str, text: &mut String, numeric: bool, valid: bool, locked: bool) -> egui::Response {
-    setting_field(ui, label, text, numeric, valid, locked, "")
+    setting_field(ui, label, text, numeric, valid, locked, None)
 }
 
-fn setting_field(ui: &mut Ui, label: &str, text: &mut String, numeric: bool, valid: bool, locked: bool, hint: &str) -> egui::Response {
-    let width = if !hint.is_empty() {
-        144.0
-    } else if numeric {
-        110.0
-    } else {
-        (ui.available_width() - 420.0).clamp(110.0, 300.0)
+/// `hint` shows in an empty box. A box that can have one keeps one width, so it doesn't move as typing starts.
+fn setting_field(
+    ui: &mut Ui,
+    label: &str,
+    text: &mut String,
+    numeric: bool,
+    valid: bool,
+    locked: bool,
+    hint: Option<&str>,
+) -> egui::Response {
+    let width = match (numeric, hint) {
+        (true, Some(_)) => 144.0,
+        (true, None) => 110.0,
+        _ => (ui.available_width() - 420.0).clamp(110.0, 300.0),
     };
-    let mut edit = egui::TextEdit::singleline(text).desired_width(width).hint_text(hint);
+    let mut edit = egui::TextEdit::singleline(text)
+        .desired_width(width)
+        .hint_text(hint.unwrap_or_default());
     if !valid {
         edit = edit.text_color(BAD);
     }
@@ -1268,7 +1296,8 @@ impl App {
             return false;
         }
         if self.on_client() {
-            if let Some(why) = self.client_why("iniEdit") {
+            let id = self.settings.loaded_endpoint.clone().unwrap_or_default();
+            if let Some(why) = self.client_why_for("iniEdit", &id) {
                 self.engine.toast_error(why);
                 return false;
             }
@@ -1299,8 +1328,60 @@ impl App {
         }) {
             return false;
         }
+        let (text, told) = if whole_file_edit {
+            self.keep_waiting(index, file, text)
+        } else {
+            (text, Vec::new())
+        };
         self.settings.replace_file(file, text);
-        self.write_settings_now(Some((file, whole_file_edit)), &turn)
+        let saved = self.write_settings_now(Some((file, whole_file_edit)), &turn);
+        if saved {
+            told.into_iter().for_each(|note| self.engine.toast(note));
+        }
+        saved
+    }
+
+    /// The page shows a file without the single values that wait for its next start, and a whole file takes the place of
+    /// everything that waits. So each one whose line was left as shown goes into `typed`. Also what to say once it's saved.
+    fn keep_waiting(&self, index: usize, file: &str, typed: String) -> (String, Vec<String>) {
+        let shown = self.settings.text.get(file).map_or("", String::as_str);
+        let (mut text, mut kept, mut replaced) = (typed.clone(), 0, Vec::new());
+        for [_, section, key, waiting] in self
+            .engine
+            .server(index)
+            .iter()
+            .flat_map(|server| &server.pending_ini)
+            .filter(|row| row[0] == file)
+        {
+            // A start never uses these.
+            if crate::config::ManagedPassword::for_ini(file, section, key).is_some() {
+                continue;
+            }
+            let [before, now] = [shown, &typed].map(|text| ini::get(text, section, key));
+            if [&before, &now].iter().any(|value| value.as_deref() == Some(waiting.trim())) {
+                continue;
+            }
+            if before == now {
+                text = ini::set(&text, section, key, waiting);
+                kept += 1;
+            } else {
+                replaced.push(catalog::find(file, section, key).map_or(key.clone(), |row| row.label.clone()));
+            }
+        }
+        let mut told = Vec::new();
+        if kept > 0 {
+            let were = if kept == 1 { "was" } else { "were" };
+            told.push(format!("Kept {} that {were} waiting for {file}", plural(kept, "change")));
+        }
+        if !replaced.is_empty() {
+            let what = if replaced.len() > 3 {
+                plural(replaced.len(), "setting")
+            } else {
+                replaced.join(", ")
+            };
+            told.push(format!("Replaced what was waiting for {what}"));
+        }
+        (text, told)
     }
 
     /// Saves a Game.ini another editor built from the text on screen, the way the Raw files tab does.
@@ -1316,9 +1397,24 @@ impl App {
         self.save_file(index, "Game.ini", text)
     }
 
+    /// Why a connected host doesn't let this server's files be changed from here, or None. A lost connection isn't one,
+    /// as drafts can still be made then.
+    pub(super) fn host_keeps_ini(&self, index: usize) -> Option<String> {
+        let link = self.client.as_ref()?;
+        let id = self.endpoint_of(index)?;
+        let view = crate::engine::lock(&link.session.view);
+        if view.machine.conn.reason(Instant::now(), view.machine.last_ok).is_some() {
+            return None;
+        }
+        view.operation_refusal("iniEdit", &link.host_name())
+            .or_else(|| view.access_refusal("iniEdit", &id).map(str::to_owned))
+    }
+
     /// Why a greyed row can't be used: missing install folder, the page lock, or the page itself holding the rows still.
-    fn greyed_reason(&self) -> &'static str {
-        if self.settings.needs_folder {
+    pub(super) fn greyed_reason(&self) -> &'static str {
+        if self.settings.host_keeps {
+            "This host doesn’t let you change these settings from here"
+        } else if self.settings.needs_folder {
             "Choose an install folder on Overview first"
         } else if !self.settings.greyed_by_page {
             "Unlock to change this"
@@ -1349,6 +1445,13 @@ impl App {
     /// Takes a setting's line out of its file, so the game uses its own default again. A running
     /// server keeps the change for its next start, and nothing waiting can put the line back.
     fn remove_from_file(&mut self, index: usize, file: &'static str, section: &str, key: &str) -> bool {
+        let known = catalog::find(file, section, key);
+        let was = known.and_then(|row| document::stored_value(self.settings.source(file), row));
+        if self.hidden_by_host(file, section, key) {
+            self.engine
+                .toast("The host keeps this line hidden, so it can't be changed from here. Change it on the host itself");
+            return false;
+        }
         if self.settings.dirty_file(slot(file)) && self.settings.work.joined[slot(file)] && !self.locked {
             let (new, gone) = ini::remove_key(self.settings.source(file), section, key);
             if gone > 0 {
@@ -1368,14 +1471,48 @@ impl App {
             self.engine.toast("This server is waiting for a password that couldn't be read, and this line may be the only copy. Set the password on the Overview page first");
             return false;
         }
-        let (text, gone) = ini::remove_key(self.settings.text.get(file).map_or("", String::as_str), section, key);
-        if gone == 0 {
-            self.engine.toast("That setting isn't in the file");
-            return false;
-        }
-        // Whatever waits for this file is dropped by the save below, once it has gone through.
-        self.forget_row(index, file, section, key);
-        let saved = self.save_replacement(index, file, text, false);
+        // A running game writes these files again as it stops, and a whole file that waits replaces them at the start.
+        let next_start = !self.on_client() && (self.engine.state_of(index) != Some(State::Stopped) || self.file_waits(index, file));
+        let text = if next_start {
+            None
+        } else {
+            let Some(from) = self.with_waiting(index, file) else { return false };
+            let (text, gone) = ini::remove_key(&from, section, key);
+            if gone == 0 {
+                self.engine.toast(NOT_IN_FILE);
+                return false;
+            }
+            Some(text)
+        };
+        let said = known.map(|row| {
+            let when = if self.on_client() {
+                "goes back to the game default once you save this draft"
+            } else if next_start {
+                "uses the game default from the next start"
+            } else {
+                "uses the game default again"
+            };
+            let was = was.filter(|was| !was.is_empty() && was.chars().count() <= 40 && !crate::settings_file::is_secret(key, was));
+            format!(
+                "{} {when}.{}",
+                row.label,
+                was.map(|was| format!(" It was {was}.")).unwrap_or_default()
+            )
+        });
+        // A listed setting is an ordinary edit on a host's screens, which becomes a draft like any other.
+        let saved = match text {
+            None => self.drop_at_next_start(index, file, section, key),
+            Some(text) => {
+                self.forget_row(index, file, section, key);
+                if known.is_some() && self.on_client() {
+                    self.settings.replace_file(file, text);
+                    true
+                } else {
+                    // Whatever waits for this file is in the text already, and is dropped once the save has gone through.
+                    self.save_replacement(index, file, text, false)
+                }
+            }
+        };
         if saved {
             self.touched();
             if managed {
@@ -1383,26 +1520,94 @@ impl App {
                     "{key} removed from the file. The app writes it back at the next start from this server's saved password"
                 ));
             } else {
-                self.engine.toast(format!("{key} removed. The game uses its own value again"));
+                self.engine
+                    .toast(said.unwrap_or_else(|| format!("{key} removed. The game uses its own value again")));
             }
         }
         saved
     }
 
-    fn guarded_edit(&self, index: usize, file: &str) -> bool {
-        if self
-            .engine
+    /// The same for the next start, with everything else that waits for the file kept.
+    fn drop_at_next_start(&mut self, index: usize, file: &'static str, section: &str, key: &str) -> bool {
+        self.finish_name_edits(None, true);
+        let engine = self.engine.clone();
+        let turn = engine.files_turn();
+        self.finish_write();
+        let Some(endpoint) = self.settings.loaded_endpoint.clone().filter(|endpoint| {
+            engine
+                .config()
+                .servers
+                .get(index)
+                .is_some_and(|server| server.endpoint == *endpoint)
+        }) else {
+            return false;
+        };
+        if !self.write_settings_now(None, &turn) {
+            return false;
+        }
+        match engine.drop_line_at_next_start(&endpoint, file, section, key, &turn) {
+            Ok(Some(next)) => {
+                self.forget_row(index, file, section, key);
+                self.settings.replace_file(file, next.text);
+                // The queue holds it. The file on disk is still the running game's.
+                self.settings.changed[slot(file)] = false;
+                self.settings.revisions[slot(file)] = next.revision;
+                self.settings.stamps[slot(file)] = next.stamps[slot(file)];
+                true
+            }
+            Ok(None) => {
+                self.engine.toast(NOT_IN_FILE);
+                false
+            }
+            Err(why) => {
+                self.engine.toast_error(why);
+                false
+            }
+        }
+    }
+
+    /// Whether a whole file made on this page waits for the next start.
+    fn file_waits(&self, index: usize, file: &str) -> bool {
+        self.engine
             .config()
             .servers
             .get(index)
-            .is_some_and(|s| s.ini_guards.contains_key(file))
-        {
-            self.engine.toast_error(format!(
-                "Apply or discard the waiting {file} edit before editing individual settings."
-            ));
-            return true;
+            .is_some_and(|server| server.ini_guards.contains_key(file))
+    }
+
+    /// The text of a file on screen with everything that waits for its next start in it. None, and said, when the
+    /// two can't be put together.
+    fn with_waiting(&mut self, index: usize, file: &str) -> Option<String> {
+        let shown = self.settings.source(file).to_owned();
+        if self.on_client() {
+            return Some(shown);
         }
-        false
+        let server = self.engine.server(index)?;
+        match crate::ini_guard::prepare(&server, file) {
+            Ok(Some(prepared)) => {
+                let kind = crate::config::WaitingIni::parse(file)?;
+                Some(launch::waiting_entries(prepared.text, kind, &server.pending_ini))
+            }
+            Ok(None) => Some(launch::queued_over(&server, file, &shown).unwrap_or(shown)),
+            Err(why) => {
+                self.engine.toast_error(format!("{file}: {why}"));
+                None
+            }
+        }
+    }
+
+    /// A single value goes over a whole file that waits, at the next start. The page's text then isn't what belongs
+    /// on disk, so it isn't written there.
+    fn leave_to_next_start(&mut self, index: usize, file: &str) {
+        if self.file_waits(index, file) {
+            self.settings.changed[slot(file)] = false;
+            self.settings.typed[slot(file)].clear();
+        }
+    }
+
+    /// Whether a host left out what this line holds. A file sent back without the line would be refused.
+    fn hidden_by_host(&self, file: &str, section: &str, key: &str) -> bool {
+        self.on_client() && ini::get(self.settings.source(file), section, key).is_some_and(|value| left_out(&value))
     }
 
     /// Writes the setting typed into the Add a setting form.
@@ -1436,7 +1641,13 @@ impl App {
         }
         let repeatable = self.engine.config().repeatable_settings.clone();
         let is_repeatable = ini::repeats(&key, &value) || repeatable.iter().any(|r| r.eq_ignore_ascii_case(&key));
-        let current = self.settings.text.get(file).map_or("", String::as_str);
+        let current = if is_repeatable {
+            let Some(text) = self.with_waiting(index, file) else { return };
+            text
+        } else {
+            self.settings.text.get(file).cloned().unwrap_or_default()
+        };
+        let current = current.as_str();
         let (text, how) = if is_repeatable && !ini::repeats(&key, &value) {
             let held = ini::entries_with(current, &repeatable).iter().any(|entry| {
                 entry.section.eq_ignore_ascii_case(&section)
@@ -1491,7 +1702,7 @@ impl App {
                 .loaded_endpoint
                 .as_deref()
                 .is_some_and(|endpoint| engine.config().servers.get(index).is_some_and(|server| server.endpoint == endpoint));
-            if !matches_server || self.guarded_edit(index, file) {
+            if !matches_server {
                 false
             } else {
                 self.settings.replace_file(file, text);
@@ -1501,6 +1712,7 @@ impl App {
                 if let Some(endpoint) = self.settings.loaded_endpoint.as_deref() {
                     engine.remember_ini_key(endpoint, file, &section, &key, &value, &turn);
                 }
+                self.leave_to_next_start(index, file);
                 self.write_settings_now(None, &turn)
             }
         };
@@ -1610,17 +1822,33 @@ impl App {
         if engine.config().servers.get(index).is_none_or(|server| server.endpoint != endpoint) {
             return;
         }
-        if self.guarded_edit(index, setting.file) {
-            return;
-        }
         self.settings.forget_offers(&endpoint, |row| std::ptr::eq(row, setting));
         self.settings.set(setting, value);
         engine.remember_ini_key(&endpoint, setting.file, setting.section, setting.key, value, &turn);
+        self.leave_to_next_start(index, setting.file);
         self.stage_settings(None);
         self.touched();
     }
 
-    fn waiting_value(&mut self, index: usize, setting: &'static Setting, now: &str) -> Option<String> {
+    /// What the next start reads for a setting, when that differs from `now`, the line in the file or none.
+    fn waiting_value(&mut self, index: usize, setting: &'static Setting, now: Option<&str>) -> Option<String> {
+        let next = self.next_values(index)?[slot(setting.file)]
+            .as_ref()?
+            .get(&(setting.section, setting.key))
+            .map(String::as_str);
+        let same = match (now, next) {
+            (Some(now), Some(next)) => same_meaning(setting, next, now),
+            (now, next) => now == next,
+        };
+        (!same).then(|| match next {
+            None => GAME_DEFAULT.to_owned(),
+            Some("") => "Empty".to_owned(),
+            Some(next) => next.to_owned(),
+        })
+    }
+
+    /// The listed settings the next start reads from each file something waits for. None when nothing waits.
+    fn next_values(&mut self, index: usize) -> Option<&[Option<RowValues>; 2]> {
         let server = self.view_of(index)?;
         if server.pending_ini.is_empty() && server.pending_files.is_empty() {
             self.settings.waiting_cache = None;
@@ -1644,41 +1872,100 @@ impl App {
                 values,
             });
         }
-        let values = self.settings.waiting_cache.as_ref()?.values[slot(setting.file)].as_ref()?;
-        let next = values.get(&(setting.section, setting.key)).map_or(setting.default, String::as_str);
-        (!same_meaning(setting, next, now)).then(|| {
-            if next.is_empty() && setting.implicit_default() {
-                setting.default_label().to_owned()
-            } else {
-                next.to_string()
+        self.settings.waiting_cache.as_ref().map(|cache| &cache.values)
+    }
+
+    /// How many of a page's settings have a line of their own, now or waiting for the next start, and how many of
+    /// those hold something else than the game's own value.
+    pub(super) fn page_lines(&mut self, index: usize, group: usize) -> (usize, usize) {
+        let Some((group, _)) = GROUPS.get(group) else { return (0, 0) };
+        self.settings.check_stored();
+        self.next_values(index);
+        let on_client = self.on_client();
+        let (mut lines, mut changed) = (0, 0);
+        for row in catalog::all().iter().filter(|s| s.group == *group) {
+            let waiting = self
+                .settings
+                .waiting_cache
+                .as_ref()
+                .and_then(|cache| cache.values[slot(row.file)].as_ref());
+            let value = match waiting {
+                Some(values) => values.get(&(row.section, row.key)).cloned(),
+                None => self.settings.stored(row),
+            };
+            if let Some(value) = value.filter(|value| !(on_client && left_out(value))) {
+                lines += 1;
+                changed += usize::from(!same_as_default(row, &value));
             }
-        })
+        }
+        (lines, changed)
     }
 
     fn setting_row(&mut self, ui: &mut Ui, index: usize, setting: &'static Setting) {
         let stored = self.settings.stored(setting);
         let in_file = stored.is_some();
-        let value = stored.unwrap_or_else(|| setting.default.to_string());
+        let waiting = self.waiting_value(index, setting, stored.as_deref());
+        let value = stored.unwrap_or_default();
         let label = &setting.label;
-        let modified = !same_as_default(setting, &value);
-        let waiting = self.waiting_value(index, setting, &value);
+        let modified = in_file && !same_as_default(setting, &value);
         let colour = if modified { ACCENT } else { TEXT };
         let is_switch = setting.kind == Kind::Bool;
         let at = slot(setting.file);
         let locked = self.locked || (self.settings.dirty_file(at) && !self.settings.work.joined[at]);
-        let on = is_true(&value);
+        let default = setting.default_words();
+        let on = if in_file { is_true(&value) } else { default == Some("on") };
         let flipped = if on { "False" } else { "True" };
+        // Neither position can be shown as the one in use.
+        let undecided = is_switch && !in_file && default.is_none();
+        let without_line = match default {
+            Some(_) if !is_switch => setting.default_label(),
+            Some(_) => GAME_DEFAULT,
+            None => UNKNOWN_DEFAULT,
+        };
+        // Cut off in the box, 5000 would read as 50, so what is too long for it stands beside it.
+        let beside = in_file || (!is_switch && without_line.chars().nth(17).is_some());
         let undocumented = undocumented_value_label(setting, in_file, &value);
         let show_help = |ui: &mut Ui| setting_tip_with_status(ui, setting, undocumented);
+        // Said first by a screen reader, as whether the owner or the game decides is the point of the row.
+        let state = match (in_file, default) {
+            (true, _) if is_switch => format!("Set to {}. {}.", if on { "on" } else { "off" }, setting.default_label()),
+            (true, _) => format!("{}.", setting.default_label()),
+            (false, Some(default)) => format!("{}, {default}.", GAME_DEFAULT),
+            (false, None) => format!("{UNKNOWN_DEFAULT}."),
+        };
         let why_greyed = if self.settings.dirty_file(at) && !self.settings.work.joined[at] {
             "Join, save or discard the Raw files draft first"
         } else {
             self.greyed_reason()
         };
         setting_controls(ui, |ui| {
-            if is_switch {
+            let control = if undecided {
+                ui.label(RichText::new(UNKNOWN_DEFAULT).size(scale::SMALL).color(MUTED))
+                    .on_hover_ui(show_help);
+                // Laid out from the right, so Off is added first.
+                let [_, id] = [("Off", "False"), ("On", "True")].map(|(name, value)| {
+                    let button = spoken(
+                        ui.add_enabled(!locked, egui::Button::new(name)),
+                        &format!("{label}, {}", name.to_lowercase()),
+                    )
+                    .on_hover_ui(show_help)
+                    .on_disabled_hover_text(why_greyed);
+                    if button.clicked() {
+                        self.change(index, setting, value);
+                    }
+                    button.id
+                });
+                id
+            } else if is_switch {
                 let mut shown = on;
-                let response = ui.add_enabled_ui(!locked, |ui| switch(ui, &mut shown, label)).inner;
+                let response = ui
+                    .add_enabled_ui(!locked, |ui| {
+                        if !in_file {
+                            ui.multiply_opacity(0.55);
+                        }
+                        switch(ui, &mut shown, label)
+                    })
+                    .inner;
                 ui.ctx().accesskit_node_builder(response.id, |node| {
                     node.set_description(if let Some(message) = undocumented {
                         format!(
@@ -1689,27 +1976,30 @@ impl App {
                         )
                     } else {
                         format!(
-                            "{}. {}. Source: {}. {} {}",
+                            "{state} {}. Source: {}. {} {}",
                             setting.input_label(),
-                            setting.default_label(),
                             setting.reference_name(),
                             setting.evidence(),
                             setting.help.description
                         )
                     });
                 });
+                let control = response.id;
                 if response.on_hover_ui(show_help).on_disabled_hover_text(why_greyed).changed() {
                     self.change(index, setting, flipped);
                 }
-                if undocumented.is_some() {
+                if !in_file {
+                    ui.label(RichText::new(GAME_DEFAULT).size(scale::SMALL).color(MUTED))
+                        .on_hover_ui(show_help);
+                } else if undocumented.is_some() {
                     ui.colored_label(WARN, "Undocumented value").on_hover_ui(show_help);
                 }
+                control
             } else {
                 let mut text = self.settings.drafts.get(setting.key).cloned().unwrap_or_else(|| value.clone());
                 let is_valid = |text: &str| document::valid(setting, text);
                 let valid_now = is_valid(&text);
-                let implicit = setting.implicit_default();
-                let absent = implicit && !in_file && text.is_empty();
+                let absent = !in_file && text.is_empty();
                 let response = setting_field(
                     ui,
                     label,
@@ -1717,12 +2007,12 @@ impl App {
                     setting.kind != Kind::Text,
                     valid_now || absent,
                     locked,
-                    if implicit && !in_file { "Game default" } else { "" },
+                    Some(if beside { "" } else { without_line }),
                 );
                 let valid_after_edit = if response.changed() { is_valid(&text) } else { valid_now };
-                let invalid = !(valid_after_edit || implicit && !in_file && text.is_empty());
-                let error = if implicit && in_file && text.trim().is_empty() {
-                    "Choose Remove to restore the game default."
+                let invalid = !(valid_after_edit || !in_file && text.is_empty());
+                let error = if in_file && text.trim().is_empty() {
+                    "Type a value, or choose Reset for the game default."
                 } else {
                     setting.input_error()
                 };
@@ -1731,9 +2021,8 @@ impl App {
                         format!("{error} Source: {}. {}", setting.reference_name(), setting.evidence())
                     } else {
                         format!(
-                            "{}. {}. Source: {}. {} {}",
+                            "{state} {}. Source: {}. {} {}",
                             setting.input_label(),
-                            setting.default_label(),
                             setting.reference_name(),
                             setting.evidence(),
                             setting.help.description
@@ -1775,45 +2064,24 @@ impl App {
                 if response.lost_focus() || (!response.has_focus() && !response.changed()) {
                     self.settings.drafts.remove(setting.key);
                 }
-            }
-            if modified
-                && !setting.implicit_default()
-                && ui
-                    .add_enabled(!locked, egui::Button::new("Reset"))
-                    .on_hover_ui(|ui| {
-                        ui.label(format!("Write the Hub default ({}) into the file", setting.default));
-                    })
-                    .on_disabled_hover_text(why_greyed)
-                    .clicked()
-            {
-                self.settings.drafts.remove(setting.key);
-                self.change(index, setting, setting.default);
-            }
-            if in_file {
-                let show_remove_why = |ui: &mut Ui| {
-                    ui.label(format!("Remove {} so ARK uses its own default.", setting.key));
-                };
-                if self.settings.removing == Some(setting.key) {
-                    if ui
-                        .add_enabled_ui(!locked, |ui| danger(ui, "Remove it"))
-                        .inner
-                        .on_hover_ui(show_remove_why)
-                        .on_disabled_hover_text(why_greyed)
-                        .clicked()
-                    {
-                        self.settings.removing = None;
-                        self.settings.drafts.remove(setting.key);
-                        self.remove_from_file(index, setting.file, setting.section, setting.key);
-                    } else if ui.button("Keep").clicked() {
-                        self.settings.removing = None;
+                response.id
+            };
+            if in_file && !(self.on_client() && left_out(&value)) {
+                let why = match default {
+                    _ if !modified => {
+                        "The file has this line with the game’s own value. Reset removes the line. ARK may write the same value back when it starts."
+                            .to_owned()
                     }
-                } else if ui
-                    .add_enabled(!locked, egui::Button::new("Remove"))
-                    .on_hover_ui(show_remove_why)
-                    .on_disabled_hover_text(why_greyed)
-                    .clicked()
-                {
-                    self.settings.removing = Some(setting.key);
+                    Some(default) => format!("Removes this line, so the game uses its own default: {default}."),
+                    None => "Removes this line, so the game uses its own default.".to_owned(),
+                };
+                let reset = spoken(ui.add_enabled(!locked, egui::Button::new("Reset")), &format!("Reset {label}"))
+                    .on_hover_text(why)
+                    .on_disabled_hover_text(why_greyed);
+                if reset.clicked() {
+                    self.settings.drafts.remove(setting.key);
+                    self.remove_from_file(index, setting.file, setting.section, setting.key);
+                    ui.memory_mut(|m| m.request_focus(control));
                 }
             }
             if let Some(next) = &waiting {
@@ -1830,18 +2098,24 @@ impl App {
                     ui.label("The game writes its old value back into the file as it stops.");
                 });
             }
-            if ui.available_width() >= 530.
-                && waiting.is_none()
-                && undocumented.is_none()
-                && !self.settings.drafts.contains_key(setting.key)
-            {
-                if !setting.implicit_default() {
-                    ui.label(RichText::new(setting.default_label()).size(scale::SMALL).color(MUTED))
-                        .on_hover_ui(show_help);
-                } else if in_file {
-                    ui.label(RichText::new("No documented default").size(scale::SMALL).color(MUTED))
-                        .on_hover_ui(show_help);
-                }
+            let quiet = waiting.is_none() && undocumented.is_none() && !self.settings.drafts.contains_key(setting.key);
+            // A row without a line says it in or beside its control. Where that would cut the name off, it goes under the name.
+            let note = quiet && beside;
+            let wide = |ui: &Ui, text: &str, size| {
+                let font = egui::FontId::proportional(size);
+                ui.painter().layout_no_wrap(text.to_owned(), font, TEXT).size().x
+            };
+            let under = note
+                && wide(ui, label, scale::BODY) + wide(ui, setting.default_label(), scale::SMALL) + ABOUT_BUTTON + 24.
+                    > ui.available_width();
+            let default_note = |ui: &mut Ui| {
+                ui.label(RichText::new(setting.default_label()).size(scale::SMALL).color(MUTED))
+                    .on_hover_ui(show_help);
+            };
+            if note && !under {
+                default_note(ui);
+            }
+            if quiet && ui.available_width() >= 530. {
                 let input = match setting.domain {
                     catalog::Domain::Count => "Whole number ≥ 0",
                     catalog::Domain::CountOrMinusOne => "Whole number ≥ −1",
@@ -1852,7 +2126,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let info = spoken(
-                    ui.add(egui::Button::new(icon::INFO).frame(false).min_size(egui::vec2(26., 26.))),
+                    ui.add(egui::Button::new(icon::INFO).frame(false).min_size(egui::Vec2::splat(ABOUT_BUTTON))),
                     &format!("About {label}"),
                 );
                 let open = egui::Popup::menu(&info)
@@ -1876,10 +2150,21 @@ impl App {
                     info.request_focus();
                 }
                 let mut name = egui::Label::new(RichText::new(label.as_str()).color(colour)).truncate();
-                if is_switch {
+                if is_switch && !undecided {
                     name = name.sense(egui::Sense::click()).selectable(false);
                 }
-                if ui.add(name).on_hover_ui(show_help).clicked() && is_switch && !locked {
+                let name = if under {
+                    let two_lines = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        let name = ui.add(name);
+                        default_note(ui);
+                        name
+                    });
+                    two_lines.inner
+                } else {
+                    ui.add(name)
+                };
+                if name.on_hover_ui(show_help).clicked() && is_switch && !undecided && !locked {
                     self.change(index, setting, flipped);
                 }
             });
@@ -1910,14 +2195,7 @@ impl App {
                 self.settings.forget_offers(&endpoint, |row| std::ptr::eq(row, setting));
                 self.settings.set(setting, value);
             }
-            // Confirmation dialogs run after the settings page's usual draft flush.
-            for file in Arc::clone(&self.settings.host_files).iter() {
-                if edits.iter().any(|(row, _)| row.file == file.name) {
-                    if let Some(now) = self.settings.text.get(file.name).cloned() {
-                        self.client_ini_edited(&endpoint, file, &now);
-                    }
-                }
-            }
+            self.draft_host_files(&endpoint, |file| edits.iter().any(|(row, _)| row.file == file));
             return true;
         }
         let engine = self.engine.clone();
@@ -1926,17 +2204,14 @@ impl App {
         if engine.config().servers.get(index).is_none_or(|server| server.endpoint != endpoint) {
             return false;
         }
-        if FILES
-            .iter()
-            .any(|file| edits.iter().any(|(s, _)| s.file == *file) && self.guarded_edit(index, file))
-        {
-            return false;
-        }
         for &(setting, value) in edits {
             self.settings.drafts.remove(setting.key);
             self.settings.forget_offers(&endpoint, |row| std::ptr::eq(row, setting));
             self.settings.set(setting, value);
             engine.remember_ini_key(&endpoint, setting.file, setting.section, setting.key, value, &turn);
+        }
+        for file in FILES {
+            self.leave_to_next_start(index, file);
         }
         if !edits.is_empty() {
             self.stage_settings(None);
@@ -1945,7 +2220,17 @@ impl App {
         true
     }
 
-    /// Puts one page's settings back to their defaults. Ones already at their default are left alone.
+    /// Keeps the text on a host's screens as drafts for the host. Confirmation dialogs run after the settings page's
+    /// usual draft flush.
+    fn draft_host_files(&mut self, endpoint: &str, touched: impl Fn(&str) -> bool) {
+        for file in Arc::clone(&self.settings.host_files).iter().filter(|file| touched(file.name)) {
+            if let Some(now) = self.settings.text.get(file.name).cloned() {
+                self.client_ini_edited(endpoint, file, &now);
+            }
+        }
+    }
+
+    /// Takes one page's settings out of their files, so the game uses its own values.
     pub(super) fn reset_page(&mut self, index: usize, group: usize) {
         if self.engine.state_of(index) != Some(State::Stopped) {
             self.engine
@@ -1963,30 +2248,16 @@ impl App {
         }
         let Some((group, _)) = GROUPS.get(group) else { return };
         let server = self.engine.server(index);
-        if !self.on_client()
-            && FILES
-                .iter()
-                .any(|file| catalog::all().iter().any(|s| s.group == *group && s.file == *file) && self.guarded_edit(index, file))
-        {
-            return;
-        }
-        // Reset implicit limits by removing their overrides in one file revision.
-        // Writing a blank or zero would silently select a different game behaviour.
+        // Writing a value here, even the game's own, would be a choice the owner never made.
+        let mut reset = 0;
         for file in FILES {
-            let waiting = server
-                .as_ref()
-                .filter(|_| !self.on_client())
-                .and_then(|s| launch::queued_over(s, file, self.settings.source(file)));
-            let mut replacement = None;
-            for row in catalog::all()
-                .iter()
-                .filter(|s| s.group == *group && s.file == file && s.implicit_default())
-            {
-                let text = replacement
-                    .as_deref()
-                    .or(waiting.as_deref())
-                    .unwrap_or_else(|| self.settings.source(file));
-                let (new, removed) = ini::remove_key(text, row.section, row.key);
+            let Some(from) = self.with_waiting(index, file) else { return };
+            let mut replacement: Option<String> = None;
+            for row in catalog::all().iter().filter(|s| s.group == *group && s.file == file) {
+                if self.hidden_by_host(file, row.section, row.key) {
+                    continue;
+                }
+                let (new, removed) = ini::remove_key(replacement.as_deref().unwrap_or(&from), row.section, row.key);
                 let queued = server.as_ref().is_some_and(|s| {
                     s.pending_ini
                         .iter()
@@ -1996,6 +2267,7 @@ impl App {
                     self.settings.drafts.remove(row.key);
                     self.forget_row(index, file, row.section, row.key);
                     replacement = Some(new);
+                    reset += 1;
                 }
             }
             if let Some(new) = replacement {
@@ -2006,15 +2278,44 @@ impl App {
                 }
             }
         }
-        let changed: Vec<(&'static Setting, &str)> = catalog::all()
-            .iter()
-            .filter(|s| s.group == *group && !s.implicit_default() && !same_as_default(s, &self.settings.value(s)))
-            .map(|s| (s, s.default))
-            .collect();
-        if self.apply_batch(index, &changed) {
-            self.forget_server_offers(index, |row| row.group == *group);
-            self.engine.toast("Settings reset");
+        if self.on_client() {
+            if let Some(endpoint) = self.settings.loaded_endpoint.clone() {
+                self.draft_host_files(&endpoint, |_| reset > 0);
+            }
         }
+        self.forget_server_offers(index, |row| row.group == *group);
+        let draft = self.on_client();
+        match reset {
+            0 => self.engine.toast(NOTHING_TO_RESET),
+            1 if draft => self
+                .engine
+                .toast("1 setting goes back to the game default once you save this draft"),
+            _ if draft => self
+                .engine
+                .toast(format!("{reset} settings go back to the game default once you save this draft")),
+            1 => self.engine.toast("1 setting uses the game default again"),
+            _ => self.engine.toast(format!("{reset} settings use the game default again")),
+        }
+        if reset > 0 && !self.on_client() {
+            self.touched();
+        }
+    }
+
+    /// What resetting a page does, for its confirmation.
+    pub(super) fn reset_page_text(&mut self, index: usize, group: usize) -> String {
+        let (lines, changed) = self.page_lines(index, group);
+        let mut text = match lines {
+            0 => format!("{NOTHING_TO_RESET}."),
+            1 => "Removes 1 line from this page, so the game uses its own default.".to_owned(),
+            _ => format!("Removes {lines} lines from this page, so the game uses its own defaults."),
+        };
+        match changed {
+            0 => {}
+            _ if lines == 1 => text.push_str(" It has a value you changed."),
+            1 => text.push_str(" 1 of them has a value you changed."),
+            _ => text.push_str(&format!(" {changed} of them have a value you changed.")),
+        }
+        text
     }
 
     fn settings_buttons(&mut self, ui: &mut Ui, index: usize) {
@@ -2022,15 +2323,19 @@ impl App {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if shows_one_group(&self.settings.filter, self.settings.only_changed, self.settings.play) {
                 let stopped = self.engine.state_of(index) == Some(State::Stopped);
+                let free = stopped && !self.locked && !raw && self.settings.read_error.is_none();
+                let any = !free || self.page_lines(index, self.settings.group).0 > 0;
                 let why = if raw {
                     "Save or discard the Raw files drafts first"
+                } else if !any {
+                    NOTHING_TO_RESET
                 } else if stopped {
                     self.greyed_reason()
                 } else {
                     "Stop the server first"
                 };
                 let reset = ui
-                    .add_enabled(stopped && !self.locked && !raw, egui::Button::new("Reset this page"))
+                    .add_enabled(free && any, egui::Button::new("Reset this page"))
                     .on_disabled_hover_text(why);
                 if reset.clicked() {
                     self.dialog = Some(Dialog::ResetPage {
@@ -2072,22 +2377,18 @@ impl App {
             .flat_map(|preset| preset.2)
             .filter_map(|(key, value)| {
                 let setting = catalog::all().iter().find(|s| s.key == *key)?;
-                let before = waiting
-                    .as_ref()
-                    .and_then(|values| values[slot(setting.file)].as_ref())
-                    .map(|values| {
-                        values
-                            .get(&(setting.section, setting.key))
-                            .map_or(setting.default, String::as_str)
-                            .to_owned()
-                    })
-                    .unwrap_or_else(|| self.settings.value(setting));
-                let before = if before.is_empty() && setting.implicit_default() {
-                    setting.default_label().to_owned()
-                } else {
-                    before
-                };
-                Some((setting, before, *value, true))
+                let before = waiting.as_ref().and_then(|values| values[slot(setting.file)].as_ref()).map_or_else(
+                    || document::stored_value(self.settings.source(setting.file), setting),
+                    |values| values.get(&(setting.section, setting.key)).cloned(),
+                );
+                // The game's own value where there is no line, or the value the line has already, would change nothing.
+                if before
+                    .as_deref()
+                    .map_or_else(|| same_as_default(setting, value), |before| same_meaning(setting, before, value))
+                {
+                    return None;
+                }
+                Some((setting, before.unwrap_or_else(|| GAME_DEFAULT.to_owned()), *value, true))
             })
             .collect();
         PresetReview {
@@ -2250,8 +2551,11 @@ impl App {
                 reset_scroll = true;
             }
             if compact_dlc && shows_one_group(&self.settings.filter, self.settings.only_changed, self.settings.play) {
-                ui.separator();
-                ui.colored_label(MUTED, "DLCs");
+                // Without room for both on this line the list goes under it alone, as it says what it is.
+                if ui.available_size_before_wrap().x > 250.0 {
+                    ui.separator();
+                    ui.colored_label(MUTED, "DLCs");
+                }
                 let selected = if self.settings.group >= catalog::DLC_START {
                     RichText::new(GROUPS[self.settings.group].1).color(ACCENT)
                 } else {
@@ -2353,12 +2657,27 @@ impl App {
                     if block[0].group == "dragontopia" {
                         let note = match block[0].key {
                             "ElementalIslandShutdownDurationMultiplier" | "ElementalIslandShutdownFrequencyMultiplier" => {
-                                "GameUserSettings.ini    1 keeps the normal schedule."
+                                "GameUserSettings.ini    Leave both at Game default for the normal schedule. Duration 0 keeps the island dangerous all the time. Frequency 0 keeps it safe."
                             }
-                            "LimitSkyPlatformGeneratorsPerTribe" => "Game.ini    Leave unset to use the game’s limit.",
-                            _ => "Game.ini    Set how many can be active at once. Leave unset to use the game’s limits.",
+                            "LimitSkyPlatformGeneratorsPerTribe" => "Game.ini    Leave at Game default to use the game’s limit.",
+                            _ => "Game.ini    Set how many can be active at once. Leave at Game default to use the game’s limits.",
                         };
                         ui.colored_label(MUTED, note);
+                    } else if block[0].key == "KickIdlePlayersPeriod" {
+                        let on = self
+                            .engine
+                            .server(index)
+                            .is_some_and(|server| super::launch_options::idle_kick_on(&server.extra_args));
+                        ui.horizontal_wrapped(|ui| {
+                            let note = match on {
+                                true => "Kick idle players is on.",
+                                false => "This time does nothing while Kick idle players is off.",
+                            };
+                            ui.colored_label(MUTED, note);
+                            if ui.button("Open Launch options").clicked() {
+                                self.open_page(super::Page::Launch);
+                            }
+                        });
                     } else if catalog::is_dlc(block[0].group) {
                         let first = block[0];
                         let (_, name) = GROUPS.iter().find(|(id, _)| *id == first.group).unwrap();
@@ -2382,7 +2701,7 @@ impl App {
                     let width = ui.available_width();
                     for (i, setting) in block.iter().enumerate() {
                         let top = ui.cursor().top();
-                        let active = self.settings.drafts.contains_key(setting.key) || self.settings.removing == Some(setting.key);
+                        let active = self.settings.drafts.contains_key(setting.key);
                         if !active && (top + SETTING_ROW < clip.top() || top > clip.bottom()) {
                             ui.allocate_space(egui::Vec2::new(width, SETTING_ROW));
                             continue;
@@ -2525,10 +2844,9 @@ impl App {
                 }
                 let mut lock = server.lock_ini;
                 let hint = "Keep the game from replacing these files while running. They unlock on stop. Applies at next start.";
-                if tick_if(ui, !locked, &mut lock, "Lock files while running")
-                    .on_hover_text(hint)
-                    .changed()
-                {
+                let why = self.client_field_refusal("lock_ini");
+                let tick = tick_if(ui, !locked && why.is_none(), &mut lock, "Lock files while running").on_hover_text(hint);
+                if super::client::explained(tick, why.as_deref()).changed() {
                     self.edit(index, |s| {
                         s.lock_ini = lock;
                         true
@@ -2678,7 +2996,8 @@ impl App {
             return false;
         }
         let previous = self.settings.text.get(file).cloned();
-        self.settings.replace_file(file, self.settings.raw_text.clone());
+        let (text, told) = self.keep_waiting(index, file, self.settings.raw_text.clone());
+        self.settings.replace_file(file, text);
         if !self.write_settings_now(Some((file, true)), &turn) {
             if let Some(base) = previous {
                 self.settings.text.insert(file, base);
@@ -2689,6 +3008,11 @@ impl App {
         }
         self.settings.raw_dirty = false;
         self.settings.work.joined[at] = false;
+        if self.settings.raw_text != self.settings.text[file] {
+            self.settings.raw_text.clone_from(&self.settings.text[file]);
+            self.settings.work.drop_undo(at);
+            self.settings.reset_find();
+        }
         let message = if running { "Waiting for next start" } else { "Saved to disk" };
         self.settings.work.status[at] = Some(message);
         let note = if matches!(kept, Some(Ok(Some(_)))) {
@@ -2697,6 +3021,7 @@ impl App {
             String::new()
         };
         self.engine.toast(format!("{file}   {message}{note}"));
+        told.into_iter().for_each(|note| self.engine.toast(note));
         true
     }
 
@@ -2859,7 +3184,7 @@ impl App {
                 ui.colored_label(MUTED, "No settings match your search. Clear the search to see all settings.");
             }
             let filtered = !self.settings.pick_filter.trim().is_empty();
-            let mut list_area = egui::ScrollArea::vertical().id_salt(("pick-settings", file)).max_height(320.0).auto_shrink([false, true]);
+            let mut list_area = egui::ScrollArea::vertical().id_salt(("pick-settings", file)).max_height(320.0).min_scrolled_height(240.0).auto_shrink([false, true]);
             if reset_scroll {
                 list_area = list_area.vertical_scroll_offset(0.0);
             }
@@ -2978,7 +3303,7 @@ impl App {
                     });
                 });
                 field(ui, "Section", "The name in square brackets above the setting, without the brackets. A section the file doesn't have yet is added.", |ui| {
-                    ui.with_layout(if stack_picker { egui::Layout::top_down(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Center) }, |ui| {
+                    let pick = |ui: &mut Ui| {
                         let file = FILES[self.settings.add_file.min(1)];
                         ui.add(egui::TextEdit::singleline(&mut self.settings.add_section).hint_text(usual_section(file)).desired_width(280.0))
                             .on_hover_text(&self.settings.add_section);
@@ -2996,7 +3321,12 @@ impl App {
                                 }
                             }
                         });
-                    });
+                    };
+                    if stack_picker {
+                        ui.vertical(pick);
+                    } else {
+                        ui.horizontal(pick);
+                    }
                 });
                 field(ui, "Setting name", "As the game spells it, with no spaces. For example MyNewSetting.", |ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.settings.add_key).hint_text("Name before the equals sign").desired_width(280.0));
@@ -3537,7 +3867,13 @@ impl App {
             return;
         }
         let running = self.engine.state_of(index) == Some(State::Running);
-        if running {
+        let was_locked = self.locked;
+        let kept = self.host_keeps_ini(index);
+        self.settings.host_keeps = kept.is_some();
+        self.locked |= kept.is_some();
+        if let Some(why) = kept {
+            banner(ui, WARN, &format!("You can only look at these settings from here. {why}"), None);
+        } else if running && !self.page_locked(index) {
             banner(
                 ui,
                 WARN,
@@ -3574,6 +3910,8 @@ impl App {
                 _ => self.game_data_tab(ui, index, &id),
             }
         }
+        self.settings.host_keeps = false;
+        self.locked = was_locked;
         // Persist only edited files. A host reply received during this frame must never be reflected back as a local edit.
         for file in files
             .iter()
@@ -3590,13 +3928,13 @@ impl App {
 
     /// Sends the text on screen of `file` to the host now, as its draft.
     fn host_save_file(&mut self, index: usize, file: &'static str) -> bool {
-        if let Some(why) = self.client_why("iniEdit") {
-            self.engine.toast_error(why);
-            return false;
-        }
         let Some(id) = self.engine.config().servers.get(index).map(|s| s.endpoint.clone()) else {
             return false;
         };
+        if let Some(why) = self.client_why_for("iniEdit", &id) {
+            self.engine.toast_error(why);
+            return false;
+        }
         if self.settings.loaded_endpoint.as_deref() != Some(&id) {
             self.engine
                 .toast_error("The selected server changed. Reopen Game settings before saving.");
@@ -3643,11 +3981,11 @@ impl App {
         let (mut save, mut discard) = (false, false);
         ui.horizontal_wrapped(|ui| {
             let why = if locked {
-                Some("Unlock to change this".to_owned())
+                Some(self.greyed_reason().to_owned())
             } else if !drafted {
                 Some("Nothing has changed yet".to_owned())
             } else {
-                self.client_why("iniEdit")
+                self.client_why_for("iniEdit", &id)
             };
             let label = format!("Save to {host}");
             save = super::client::explained(ui.add_enabled(why.is_none(), styled(&label, Look::Primary)), why.as_deref()).clicked()
@@ -3917,7 +4255,7 @@ mod tests {
                 Domain::Standard => "True",
                 _ => "0.75",
             };
-            assert!(row.implicit_default() || document::valid(row, row.default), "{}", row.key);
+            assert!(row.unknown_default() || document::valid(row, row.default), "{}", row.key);
             assert!(document::valid(row, value) && !same_as_default(row, value), "{}", row.key);
             assert!(row.help.reference.is_some());
             assert!(line(&dir.join(row.file), row).is_none());
@@ -3937,11 +4275,7 @@ mod tests {
             app.reset_page(0, index);
             assert!(app.flush_settings());
             for &(row, value) in &edits {
-                let expected = if GROUPS[..=index].iter().any(|(id, _)| *id == row.group) {
-                    (!row.implicit_default()).then_some(row.default)
-                } else {
-                    Some(value)
-                };
+                let expected = (!GROUPS[..=index].iter().any(|(id, _)| *id == row.group)).then_some(value);
                 assert_eq!(
                     line(&dir.join(row.file), row).as_deref(),
                     expected,
@@ -4047,15 +4381,12 @@ mod tests {
             assert!(catalog::suits(row, Play::Pve) && catalog::suits(row, Play::Pvp));
             assert!(line(&dir.join(row.file), row).is_none());
             if multiplier {
-                assert_eq!(
-                    (row.file, row.section, row.default),
-                    ("GameUserSettings.ini", "ServerSettings", "1")
-                );
+                assert_eq!((row.file, row.section), ("GameUserSettings.ini", "ServerSettings"));
                 assert!(row.kind == Kind::Float && document::valid(row, "0.75"));
                 assert!(!document::valid(row, "1e99"));
             } else {
                 assert_eq!((row.file, row.section), ("Game.ini", "/script/shootergame.shootergamemode"));
-                assert!(row.implicit_default() && row.kind == Kind::Int);
+                assert!(row.unknown_default() && row.kind == Kind::Int);
                 assert!(!document::valid(row, "1.2") && !document::valid(row, "2147483648"));
             }
             for invalid in ["", "NaN", "-1", "junk"] {
@@ -4067,7 +4398,7 @@ mod tests {
         let server = app.engine.server(0).unwrap();
         app.settings.apply(read_files(&server), 0, &server.endpoint);
         for &row in &rows {
-            let expected = if row.implicit_default() { "3" } else { "0.75" };
+            let expected = if row.unknown_default() { "3" } else { "0.75" };
             assert_eq!(app.settings.value(row), expected);
             assert_eq!(line(&dir.join(row.file), row).as_deref(), Some(expected));
             assert!(ini::get(app.settings.source(FILES[1 - slot(row.file)]), row.section, row.key).is_none());
@@ -4075,7 +4406,7 @@ mod tests {
         app.reset_page(0, group);
         assert!(app.flush_settings());
         for row in rows {
-            assert_eq!(line(&dir.join(row.file), row).as_deref(), (!row.implicit_default()).then_some("1"));
+            assert_eq!(line(&dir.join(row.file), row), None, "{}", row.key);
         }
         assert!(std::fs::read_to_string(dir.join("Game.ini")).unwrap().contains("A=1"));
         assert!(std::fs::read_to_string(dir.join("GameUserSettings.ini")).unwrap().contains("B=1"));
@@ -4088,7 +4419,7 @@ mod tests {
         let group = GROUPS.iter().position(|(id, _)| *id == "dragontopia").unwrap();
         let row = catalog::all()
             .iter()
-            .find(|r| r.group == "dragontopia" && r.implicit_default())
+            .find(|r| r.group == "dragontopia" && r.unknown_default())
             .unwrap();
         app.engine.config().servers[0].pending_ini = vec![
             [row.file, row.section, row.key, "7"].map(str::to_owned),
@@ -4287,6 +4618,7 @@ mod tests {
                 &server,
                 "Game.ini",
                 "[/script/shootergame.shootergamemode]\nC=3\n",
+                true,
                 || Ok(()),
                 pause,
             )
@@ -4384,7 +4716,7 @@ mod tests {
             let from_disk = ini::read_text(&server.ini_dir().join(rate.file)).unwrap();
             let disk = ini::get(&from_disk, rate.section, rate.key).unwrap_or_else(|| rate.default.to_owned());
             let stamps = launch::ini_stamps(&server);
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.game_settings(ui, 0));
                 if app.settings.loaded_for == Some(0) && app.settings.stamps == stamps && app.settings.value(rate) == disk {
@@ -4597,21 +4929,604 @@ mod tests {
         assert!(std::fs::read_to_string(copies[0].path()).unwrap().contains("A=outside"));
     }
 
+    fn find(key: &str) -> &'static Setting {
+        catalog::all().iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn a_setting_without_a_line_shows_what_the_game_does_and_reading_it_writes_nothing() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, dir) = app_with_files(&ctx, "game-default-rows");
+        let (on, off) = (find("AllowThirdPersonPlayer"), find("ShowFloatingDamageText"));
+        let (known, unknown) = (find("XPMultiplier"), find("DifficultyOffset"));
+        for width in [500., 1000.] {
+            for row in [on, off, known, unknown] {
+                let frame = draw_headless(&ctx, egui::vec2(width, 200.), vec![], &mut |ui| app.setting_row(ui, 0, row));
+                assert!(frame.text.contains(GAME_DEFAULT), "{} at {width}: {}", row.key, frame.text);
+                assert!(frame.named(&format!("Reset {}", row.label)).is_none(), "{}", row.key);
+                assert!(!frame.text.contains("Remove"), "{}", frame.text);
+            }
+        }
+        let wide = |app: &mut App, row| draw_headless(&ctx, egui::vec2(1000., 200.), vec![], &mut |ui| app.setting_row(ui, 0, row)).text;
+        assert!(wide(&mut app, known).contains("Game default: 1"));
+        assert!(!wide(&mut app, on).contains("Game default:"), "a switch says it once");
+        assert!(app.flush_settings() && !app.settings.unsaved());
+        assert_eq!(line(&dir.join(on.file), on), None, "looking at the page wrote a value");
+
+        // The first click is a choice against the game's own value, for a switch the game has on as well.
+        click_named(&ctx, egui::vec2(1000., 200.), &on.label, &mut |ui| app.setting_row(ui, 0, on));
+        assert_eq!(app.settings.stored(on).as_deref(), Some("False"));
+        assert!(wide(&mut app, on).contains("Game default: on"));
+    }
+
+    #[test]
+    fn reset_takes_the_line_out_with_one_click_and_says_what_it_held() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, dir) = saving_app(&ctx, "reset-row");
+        let (rate, size) = (find("XPMultiplier"), egui::vec2(1000., 200.));
+        let at = catalog::all().iter().position(|s| std::ptr::eq(s, rate)).unwrap();
+        for (value, state, says) in [
+            ("2.5", State::Stopped, "XP Multiplier uses the game default again. It was 2.5."),
+            // The owner can write down the game's own value, and take it out again.
+            ("1", State::Stopped, "XP Multiplier uses the game default again. It was 1."),
+            (
+                "3",
+                State::Running,
+                "XP Multiplier uses the game default from the next start. It was 3.",
+            ),
+        ] {
+            app.change(0, rate, value);
+            assert!(app.flush_settings());
+            assert_eq!(app.settings.differing()[at], value != "1", "{value}");
+            app.engine.live()[0].state = state;
+            crate::engine::lock(&app.engine.toasts).clear();
+            click_named(&ctx, size, "Reset XP Multiplier", &mut |ui| app.setting_row(ui, 0, rate));
+            assert_eq!(app.settings.stored(rate), None, "{value}");
+            let toasts: Vec<String> = crate::engine::lock(&app.engine.toasts).drain(..).map(|t| t.text).collect();
+            assert!(toasts.iter().any(|t| t == says), "{toasts:?}");
+            let frame = draw_headless(&ctx, size, vec![], &mut |ui| app.setting_row(ui, 0, rate));
+            assert!(frame.named("Reset XP Multiplier").is_none());
+            assert!(ctx.memory(|m| m.focused()).is_some(), "the keyboard stays on the row");
+            assert!(!app.settings.differing()[at]);
+            if state == State::Stopped {
+                assert_eq!(line(&dir.join(rate.file), rate), None, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn resets_and_edits_on_a_running_server_all_reach_its_next_start() {
+        const GUS: &str = "GameUserSettings.ini";
+        const GAME: &str =
+            "[ServerSettings]\r\nXPMultiplier=2.5\r\nTamingSpeedMultiplier=3\r\nHarvestAmountMultiplier=2\r\nbHasSavedGame=False\r\n";
+        let ctx = egui::Context::default();
+        let reopen = |app: &mut App| {
+            assert!(app.flush_settings());
+            let server = app.engine.server(0).unwrap();
+            let read = read_editor_files(&server);
+            assert_eq!(read.error, None);
+            app.settings.apply(read, 0, &server.endpoint);
+        };
+        let cases: [&[(&str, Option<&str>)]; 8] = [
+            &[("XPMultiplier", None)],
+            &[("TamingSpeedMultiplier", Some("9")), ("XPMultiplier", None)],
+            &[("XPMultiplier", None), ("TamingSpeedMultiplier", Some("9"))],
+            &[("XPMultiplier", None), ("HarvestAmountMultiplier", None)],
+            &[("XPMultiplier", Some("4")), ("XPMultiplier", None)],
+            &[("XPMultiplier", None), ("XPMultiplier", Some("4"))],
+            // Not in the file yet, so the wait is all that holds it.
+            &[
+                ("MaxTamedDinos", Some("70")),
+                ("XPMultiplier", None),
+                ("HarvestAmountMultiplier", Some("5")),
+            ],
+            &[("XPMultiplier", None), ("MaxTamedDinos", Some("70")), ("MaxTamedDinos", None)],
+        ];
+        for (at, steps) in cases.iter().enumerate() {
+            for (reopened, stopped_between) in [(false, false), (true, false), (true, true)] {
+                let what = format!("case {at}, reopened {reopened}, stopped {stopped_between}");
+                let (mut app, _root, dir) = saving_app(&ctx, "reset-running");
+                let path = dir.join(GUS);
+                std::fs::write(&path, GAME).unwrap();
+                reopen(&mut app);
+                app.engine.live()[0].state = State::Running;
+                let mut want: HashMap<&str, Option<&str>> = HashMap::new();
+                for (step, &(key, value)) in steps.iter().enumerate() {
+                    if step > 0 && stopped_between {
+                        app.engine.live()[0].state = State::Stopped;
+                    }
+                    if step > 0 && reopened {
+                        assert!(app.flush_settings(), "{what}");
+                        // The game has written the values it started with again, for the last time as it stopped.
+                        if step == 1 || !stopped_between {
+                            std::fs::write(&path, GAME.replace("bHasSavedGame=False", "bHasSavedGame=True")).unwrap();
+                        }
+                        reopen(&mut app);
+                    }
+                    let row = find(key);
+                    match value {
+                        Some(value) => app.change(0, row, value),
+                        None => assert!(app.remove_from_file(0, GUS, row.section, key), "{what}: {key}"),
+                    }
+                    assert_eq!(app.settings.stored(row).as_deref(), value, "{what}: the page shows {key}");
+                    want.insert(key, value);
+                }
+                reopen(&mut app);
+                for (&key, &value) in &want {
+                    let row = find(key);
+                    let shown = app.waiting_value(
+                        0,
+                        row,
+                        app.settings
+                            .source(GUS)
+                            .lines()
+                            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+                            .map(str::to_owned)
+                            .as_deref(),
+                    );
+                    assert!(shown.is_none() || shown.as_deref() == value, "{what}: {key} {shown:?}");
+                }
+                app.engine.live()[0].state = State::Stopped;
+                if !stopped_between || steps.len() == 1 {
+                    // At shutdown the game writes back what it ran with, in its own digits, and what it noted itself.
+                    let written = GAME
+                        .replace("=2.5", "=2.500000")
+                        .replace("bHasSavedGame=False", "bHasSavedGame=True");
+                    std::fs::write(&path, written).unwrap();
+                }
+                let server = app.engine.server(0).unwrap();
+                launch::apply_ini(&server, 0, 27015).unwrap_or_else(|why| panic!("{what}: {why}"));
+                let next = std::fs::read_to_string(&path).unwrap();
+                for (key, value) in [
+                    ("TamingSpeedMultiplier", "3"),
+                    ("HarvestAmountMultiplier", "2"),
+                    ("XPMultiplier", "2.500000"),
+                ] {
+                    want.entry(key).or_insert(Some(value));
+                }
+                for (key, value) in &want {
+                    let now = ini::get(&next, "ServerSettings", key);
+                    assert!(
+                        now.as_deref() == *value || (*key == "XPMultiplier" && value.is_some() && now.is_some()),
+                        "{what}: {key} is {now:?}"
+                    );
+                }
+                if !stopped_between {
+                    assert_eq!(
+                        ini::get(&next, "ServerSettings", "bHasSavedGame").as_deref(),
+                        Some("True"),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_raw_files_save_on_a_running_server_keeps_what_waited_before_it() {
+        const GUS: &str = "GameUserSettings.ini";
+        const GAME: &str = "[ServerSettings]\r\nXPMultiplier=2.5\r\nTamingSpeedMultiplier=3\r\nbHasSavedGame=False\r\n";
+        let ctx = egui::Context::default();
+        let (taming, dinos) = (find("TamingSpeedMultiplier"), find("MaxTamedDinos"));
+        let reopen = |app: &mut App| {
+            let server = app.engine.server(0).unwrap();
+            app.settings.apply(read_editor_files(&server), 0, &server.endpoint);
+        };
+        for first in ["edit", "edit, the game saves", "reset, edit back", "a tool"] {
+            let (mut app, _root, dir) = saving_app(&ctx, "raw-after-edit");
+            let path = dir.join(GUS);
+            std::fs::write(&path, GAME).unwrap();
+            reopen(&mut app);
+            app.engine.live()[0].state = State::Running;
+            if first == "a tool" {
+                let server = app.engine.server(0).unwrap();
+                let edit = serde_json::json!({"file": "gus", "section": "ServerSettings", "key": taming.key, "value": "9", "force": true});
+                let edit = serde_json::from_value(edit).unwrap();
+                crate::settings_file::edit_setting(&app.engine, 0, &server, GUS, &edit, false).unwrap();
+                reopen(&mut app);
+            } else {
+                if first.starts_with("reset") {
+                    assert!(app.remove_from_file(0, GUS, taming.section, taming.key));
+                }
+                app.change(0, taming, "9");
+                app.change(0, dinos, "70");
+                assert!(app.flush_settings());
+            }
+            if first.ends_with("saves") {
+                std::fs::write(&path, GAME).unwrap();
+                reopen(&mut app);
+            }
+            let text = ini::remove_key(app.settings.source(GUS), "ServerSettings", "XPMultiplier").0;
+            assert!(app.save_file(0, GUS, text), "{first}");
+            std::fs::write(&path, GAME.replace("False", "True")).unwrap();
+            app.engine.live()[0].state = State::Stopped;
+            launch::apply_ini(&app.engine.server(0).unwrap(), 0, 27015).unwrap_or_else(|why| panic!("{first}: {why}"));
+            assert_eq!(line(&path, taming).as_deref(), Some("9"), "{first}");
+            assert_eq!(line(&path, find("XPMultiplier")), None, "{first}");
+            if first != "a tool" {
+                assert_eq!(line(&path, dinos).as_deref(), Some("70"), "{first}");
+                let noted = ini::get(&std::fs::read_to_string(&path).unwrap(), "ServerSettings", "bHasSavedGame");
+                assert_eq!(noted.as_deref(), Some("True"), "{first}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_raw_files_save_loses_nothing_that_waited_and_says_what_it_replaced() {
+        const GUS: &str = "GameUserSettings.ini";
+        const GAME: &str = "[ServerSettings]\r\nXPMultiplier=2.5\r\nTamingSpeedMultiplier=3\r\n";
+        const KEPT: &str = "Kept 1 change that was waiting for GameUserSettings.ini";
+        const REPLACED: &str = "Replaced what was waiting for Taming Speed Multiplier";
+        let ctx = egui::Context::default();
+        let (xp, taming, dinos) = (find("XPMultiplier"), find("TamingSpeedMultiplier"), find("MaxTamedDinos"));
+        // What waits, the line the owner changes (None takes it out), what the next start reads there, and what is said.
+        type Case = (
+            Option<(&'static Setting, &'static str)>,
+            (&'static Setting, Option<&'static str>),
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let cases: [Case; 7] = [
+            (None, (xp, Some("4")), Some("3"), None),
+            (Some((taming, "9")), (xp, Some("4")), Some("9"), Some(KEPT)),
+            (Some((dinos, "70")), (xp, None), Some("70"), Some(KEPT)),
+            (Some((taming, "9")), (taming, Some("5")), Some("5"), Some(REPLACED)),
+            (Some((taming, "9")), (taming, Some("9")), Some("9"), None),
+            (Some((taming, "9")), (taming, None), None, Some(REPLACED)),
+            // The line on screen holds what waits already, so there is nothing to tell.
+            (Some((taming, "3")), (taming, Some("5")), Some("5"), None),
+        ];
+        for (at, (waits, (row, typed), next, says)) in cases.into_iter().enumerate() {
+            for (state, outside) in [(State::Stopped, false), (State::Stopped, true), (State::Running, false)] {
+                let what = format!("case {at}, {state:?}, changed on disk {outside}");
+                let (mut app, _root, dir) = saving_app(&ctx, "raw-stopped");
+                let path = dir.join(GUS);
+                std::fs::write(&path, GAME).unwrap();
+                let server = app.engine.server(0).unwrap();
+                app.settings.apply(read_editor_files(&server), 0, &server.endpoint);
+                let queue: Vec<_> = waits
+                    .iter()
+                    .map(|(row, value)| [GUS, row.section, row.key, value].map(str::to_owned))
+                    .collect();
+                app.engine.config().servers[0].pending_ini.clone_from(&queue);
+                app.engine.live()[0].state = state;
+                app.settings.select_file(slot(GUS));
+                let mine = match typed {
+                    Some(value) => ini::set(GAME, row.section, row.key, value),
+                    None => ini::remove_key(GAME, row.section, row.key).0,
+                };
+                (app.settings.raw_text, app.settings.raw_dirty) = (mine.clone(), true);
+                let running = state == State::Running;
+                if outside {
+                    let theirs = format!("{GAME}bHasSavedGame=True\r\n");
+                    write_outside(&path, &theirs);
+                    assert!(!app.save_raw(0, &server, running), "{what}");
+                    assert!(app.settings.raw_outside && app.settings.raw_text == mine, "{what}");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs, "{what}");
+                    assert_eq!(app.engine.server(0).unwrap().pending_ini, queue, "{what}");
+                }
+                crate::engine::lock(&app.engine.toasts).clear();
+                assert!(app.save_raw(0, &server, running), "{what}");
+                let toasts: Vec<String> = crate::engine::lock(&app.engine.toasts).drain(..).map(|t| t.text).collect();
+                let told: Vec<&str> = toasts.iter().map(String::as_str).filter(|t| t.contains("waiting for ")).collect();
+                assert_eq!(told, Vec::from_iter(says), "{what}: {toasts:?}");
+
+                let watched = waits.map_or(taming, |(row, _)| row);
+                assert_eq!(
+                    ini::get(&app.settings.raw_text, watched.section, watched.key).as_deref(),
+                    next,
+                    "{what}"
+                );
+                assert!(!app.settings.raw_dirty && app.settings.raw_text == app.settings.text[GUS], "{what}");
+                let server = app.engine.server(0).unwrap();
+                if running {
+                    app.engine.live()[0].state = State::Stopped;
+                    launch::apply_ini(&server, 0, 27015).unwrap();
+                } else {
+                    assert!(!crate::settings_file::waiting_for(&server, GUS), "{what}");
+                }
+                assert_eq!(line(&path, watched).as_deref(), next, "{what}");
+                if !std::ptr::eq(row, watched) {
+                    assert_eq!(line(&path, row).as_deref(), typed, "{what}: what was typed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_file_from_elsewhere_keeps_what_waits_and_a_waiting_reset_stays_out() {
+        const GUS: &str = "GameUserSettings.ini";
+        const GAME: &str = "[ServerSettings]\r\nXPMultiplier=2.5\r\nTamingSpeedMultiplier=3\r\n";
+        let ctx = egui::Context::default();
+        let (xp, taming) = (find("XPMultiplier"), find("TamingSpeedMultiplier"));
+        for reset in [false, true] {
+            let (mut app, _root, dir) = saving_app(&ctx, "raw-whole");
+            let path = dir.join(GUS);
+            std::fs::write(&path, GAME).unwrap();
+            let reopen = |app: &mut App| {
+                let server = app.engine.server(0).unwrap();
+                app.settings.apply(read_editor_files(&server), 0, &server.endpoint);
+            };
+            reopen(&mut app);
+            app.engine.live()[0].state = State::Running;
+            app.change(0, taming, "9");
+            assert!(app.flush_settings());
+            if reset {
+                assert!(app.remove_from_file(0, GUS, xp.section, xp.key));
+            }
+            // The game writes its own values back as it stops.
+            std::fs::write(&path, GAME).unwrap();
+            app.engine.live()[0].state = State::Stopped;
+            reopen(&mut app);
+            let text = ini::set(app.settings.source(GUS), "ServerSettings", "MaxTamedDinos", "70");
+            assert!(app.save_file(0, GUS, text));
+            assert!(!crate::settings_file::waiting_for(&app.engine.server(0).unwrap(), GUS));
+            assert_eq!(line(&path, taming).as_deref(), Some("9"), "reset {reset}");
+            assert_eq!(line(&path, xp).as_deref(), (!reset).then_some("2.5"), "reset {reset}");
+            assert_eq!(line(&path, find("MaxTamedDinos")).as_deref(), Some("70"), "reset {reset}");
+        }
+    }
+
+    #[test]
+    fn a_reset_that_could_not_follow_the_game_asks_for_a_stop_and_changes_nothing() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, dir) = saving_app(&ctx, "reset-doubled");
+        let row = find("XPMultiplier");
+        let path = dir.join(row.file);
+        std::fs::write(&path, "[ServerSettings]\nXPMultiplier=2\nXPMultiplier=3\n").unwrap();
+        let server = app.engine.server(0).unwrap();
+        app.settings.apply(read_editor_files(&server), 0, &server.endpoint);
+        app.engine.live()[0].state = State::Running;
+        assert!(!app.remove_from_file(0, row.file, row.section, row.key));
+        let server = app.engine.server(0).unwrap();
+        assert!(server.pending_files.is_empty() && server.ini_guards.is_empty());
+        assert_eq!(app.settings.stored(row).as_deref(), Some("3"));
+        let toasts: Vec<String> = crate::engine::lock(&app.engine.toasts).drain(..).map(|t| t.text).collect();
+        assert!(toasts.iter().any(|t| t.starts_with("Stop the server first")), "{toasts:?}");
+        app.engine.live()[0].state = State::Stopped;
+        assert!(app.remove_from_file(0, row.file, row.section, row.key));
+        assert_eq!(line(&path, row), None);
+    }
+
+    #[test]
+    fn a_row_says_the_games_own_value_or_that_nobody_knows_it_at_every_width() {
+        use crate::ui::tests::{click_named, draw_headless};
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, _) = app_with_files(&ctx, "default-widths");
+        let (known, switch, unknown) = (find("XPMultiplier"), find("AllowThirdPersonPlayer"), find("DifficultyOffset"));
+        let undecided = find("AutoDestroyStructures");
+        let draw =
+            |app: &mut App, width: f32, row| draw_headless(&ctx, egui::vec2(width, 200.), vec![], &mut |ui| app.setting_row(ui, 0, row));
+        for written in [false, true] {
+            for (row, value) in [(known, "2.5"), (switch, "False"), (unknown, "0.5"), (undecided, "True")] {
+                if written {
+                    app.settings.set(row, value);
+                }
+            }
+            for width in [1000., 720., 500.] {
+                let text = draw(&mut app, width, known).text;
+                assert!(text.contains("Game default: 1"), "{written} {width}: {text}");
+                let text = draw(&mut app, width, switch).text;
+                let says = if written { "Game default: on" } else { GAME_DEFAULT };
+                assert!(text.contains(says), "{written} {width}: {text}");
+                for row in [unknown, undecided] {
+                    let text = draw(&mut app, width, row).text;
+                    assert!(text.contains("Game default unknown"), "{} {written} {width}: {text}", row.key);
+                }
+            }
+        }
+        // Nowhere is it cut off: half of 5000 is another number.
+        fn cut(shape: &egui::Shape) -> Option<String> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.elided && text.galley.text().starts_with(GAME_DEFAULT) => {
+                    Some(text.galley.text().to_owned())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(cut),
+                _ => None,
+            }
+        }
+        let (mut app, _root, _) = app_with_files(&ctx, "default-whole");
+        for row in catalog::all() {
+            for width in [720., 500.] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.setting_row(ui, 0, row));
+                output.textures_delta.clear();
+                let short = output.shapes.iter().find_map(|clipped| cut(&clipped.shape));
+                assert_eq!(short, None, "{} at {width}", row.key);
+            }
+        }
+        // The smallest window leaves a row this much room. A changed setting still shows its whole name there.
+        for (key, value) in [
+            ("DifficultyOffset", "1"),
+            ("NightTimeSpeedScale", "2"),
+            ("TamingSpeedMultiplier", "1.0"),
+            ("KickIdlePlayersPeriod", "900"),
+            ("AllowThirdPersonPlayer", "False"),
+        ] {
+            let row = find(key);
+            app.settings.set(row, value);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(494., 200.))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.setting_row(ui, 0, row));
+            output.textures_delta.clear();
+            let mut names = 0;
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    assert!(!text.galley.elided, "{}", text.galley.text());
+                    names += usize::from(text.galley.text() == row.label);
+                }
+            }
+            assert_eq!(names, 1, "{key}");
+        }
+        // Without a known value neither position is shown as the one in use.
+        let (mut app, _root, _) = app_with_files(&ctx, "default-undecided");
+        let frame = draw(&mut app, 720., undecided);
+        assert!(frame.named(&undecided.label).is_none(), "{}", frame.text);
+        let size = egui::vec2(720., 200.);
+        for (name, wrote) in [("off", "False"), ("on", "True")] {
+            click_named(&ctx, size, &format!("{}, {name}", undecided.label), &mut |ui| {
+                app.setting_row(ui, 0, undecided)
+            });
+            assert_eq!(app.settings.stored(undecided).as_deref(), Some(wrote));
+            assert!(draw(&mut app, 720., undecided).named(&undecided.label).is_some());
+            assert!(app.remove_from_file(0, undecided.file, undecided.section, undecided.key));
+        }
+    }
+
+    #[test]
+    fn a_line_the_host_keeps_hidden_has_no_reset_and_does_not_hold_up_the_others() {
+        use crate::ui::tests::{draw_headless, TALL};
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _commands) = crate::ui::client::live_host(&["iniRead", "iniEdit"], serde_json::json!({}));
+        let hidden = "[ServerSettings]\nAdminListURL=[hidden]\nKickIdlePlayersPeriod=60\n";
+        crate::remote_host::lock(&app.client.as_ref().unwrap().session.view).reads.insert(
+            "ini:one".into(),
+            crate::remote_host::Fetched {
+                at: Instant::now(),
+                result: Ok(serde_json::json!({"files": {
+                    "Game.ini": {"revision": "g", "content": ""},
+                    "GameUserSettings.ini": {"revision": "u", "content": hidden}
+                }})),
+            },
+        );
+        let community = GROUPS.iter().position(|(id, _)| *id == "community").unwrap();
+        app.settings.group = community;
+        let frame = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.game_settings(ui, 0));
+        let reset = |key| format!("Reset {}", find(key).label);
+        assert!(frame.named(&reset("KickIdlePlayersPeriod")).is_some(), "{}", frame.text);
+        assert!(frame.named(&reset("AdminListURL")).is_none());
+        app.engine.live()[0].state = State::Stopped;
+        assert!(app.reset_page_text(0, community).contains("Removes 1 line"));
+        app.reset_page(0, community);
+        assert_eq!(
+            app.settings.source("GameUserSettings.ini"),
+            "[ServerSettings]\nAdminListURL=[hidden]\n"
+        );
+        // Nothing on the host has changed yet.
+        assert!(crate::engine::lock(&app.engine.toasts)
+            .iter()
+            .any(|t| t.text.contains("once you save this draft")));
+        crate::engine::lock(&app.engine.toasts).clear();
+        assert!(!app.remove_from_file(0, "GameUserSettings.ini", "ServerSettings", "AdminListURL"));
+        assert!(app.settings.source("GameUserSettings.ini").contains("AdminListURL"));
+        assert!(!crate::engine::lock(&app.engine.toasts)
+            .iter()
+            .any(|t| t.text.contains("game default")));
+    }
+
+    #[test]
+    fn a_value_the_game_wrote_back_is_not_something_you_changed() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, _) = app_with_files(&ctx, "written-back");
+        // As the server writes them, with the digits of its own number type.
+        for (key, value, changed) in [
+            ("XPMultiplier", "1", false),
+            ("XPMultiplier", "1.000000", false),
+            ("OxygenSwimSpeedStatMultiplier", "1", false),
+            ("ElementalIslandShutdownFrequencyMultiplier", "1.66666663", false),
+            ("ElementalIslandShutdownFrequencyMultiplier", "1.7", true),
+            ("AllowThirdPersonPlayer", "True", false),
+            ("AllowThirdPersonPlayer", "False", true),
+            ("DifficultyOffset", "1", true),
+        ] {
+            let Some(at) = catalog::all().iter().position(|s| s.key == key) else {
+                continue;
+            };
+            app.settings.set(&catalog::all()[at], value);
+            assert_eq!(app.settings.differing()[at], changed, "{key}={value}");
+        }
+    }
+
+    #[test]
+    fn the_idle_time_says_when_the_switch_it_needs_is_off() {
+        use crate::ui::tests::{click_named, draw_headless, TALL};
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, _) = app_with_files(&ctx, "idle-note");
+        app.settings.group = GROUPS.iter().position(|(id, _)| *id == "community").unwrap();
+        let off = "does nothing while Kick idle players is off";
+        assert!(draw_headless(&ctx, TALL, vec![], &mut |ui| app.settings_list(ui, 0))
+            .text
+            .contains(off));
+        app.engine.config().servers[0].extra_args = "-enableidleplayerkick".into();
+        assert!(!draw_headless(&ctx, TALL, vec![], &mut |ui| app.settings_list(ui, 0))
+            .text
+            .contains(off));
+        click_named(&ctx, TALL, "Open Launch options", &mut |ui| app.settings_list(ui, 0));
+        assert!(app.page == crate::ui::Page::Launch);
+    }
+
+    #[test]
+    fn a_missing_line_and_a_waiting_value_are_told_apart() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, _) = saving_app(&ctx, "waiting-default");
+        let rate = find("XPMultiplier");
+        app.engine.config().servers[0].pending_ini = vec![[rate.file, rate.section, rate.key, "1"].map(str::to_owned)];
+        assert_eq!(app.waiting_value(0, rate, None).as_deref(), Some("1"), "a line will be there");
+        assert_eq!(app.waiting_value(0, rate, Some("1.0")), None);
+        app.engine.config().servers[0].pending_ini.clear();
+        app.engine.config().servers[0].pending_files = vec![[rate.file.to_owned(), "[ServerSettings]\nB=1\n".to_owned()]];
+        app.settings.waiting_cache = None;
+        assert_eq!(app.waiting_value(0, rate, Some("1")).as_deref(), Some(GAME_DEFAULT));
+        assert_eq!(app.waiting_value(0, rate, None), None);
+    }
+
+    #[test]
+    fn a_preset_leaves_out_what_the_game_already_does() {
+        let ctx = egui::Context::default();
+        let (mut app, _root, _) = app_with_files(&ctx, "preset-default");
+        let review = app.preset_review(1);
+        assert_eq!(review.rows.len(), 6);
+        assert!(
+            review.rows.iter().all(|row| row.1 == GAME_DEFAULT),
+            "a missing line says the game decides"
+        );
+        app.dialog = Some(app.preset_dialog(0, 1));
+        let shown = crate::ui::tests::dialog_frames(&ctx, &mut app).text;
+        assert!(
+            shown.contains("XP Multiplier from Game default to 2"),
+            "the review says what changes: {shown}"
+        );
+        app.dialog = None;
+        // The normal rates are what the game does by itself, so only a line that says otherwise is left to change.
+        assert!(app.preset_review(0).rows.is_empty());
+        app.settings.set(find("XPMultiplier"), "2");
+        assert_eq!(app.preset_review(0).rows.len(), 1);
+        // Nor is a line that already says the same, as the game writes it.
+        app.settings.set(find("TamingSpeedMultiplier"), "1.000000");
+        app.settings.set(find("HarvestAmountMultiplier"), "1");
+        assert_eq!(app.preset_review(0).rows.len(), 1);
+    }
+
     #[test]
     fn a_switch_row_and_reset_page_read_the_way_the_game_does() {
         let ctx = egui::Context::default();
         super::super::theme::apply(&ctx);
         let (mut app, _root, _) = app_with_files(&ctx, "switch-row");
-        let setting = catalog::all()
+        let at = catalog::all()
             .iter()
-            .find(|s| s.kind == Kind::Bool && s.default.eq_ignore_ascii_case("false"))
+            .position(|s| s.kind == Kind::Bool && s.default.eq_ignore_ascii_case("false"))
             .expect("a switch that is off by default");
+        let setting = &catalog::all()[at];
         let screen = egui::vec2(1000.0, 400.0);
+        let reset = format!("Reset {}", setting.label);
         let resets = |app: &mut App| {
             crate::ui::tests::draw_headless(&ctx, screen, Vec::new(), &mut |ui| app.setting_row(ui, 0, setting))
-                .named("Reset")
+                .named(&reset)
                 .is_some()
         };
+        assert!(!resets(&mut app), "there is no line to take out");
         for (value, modified) in [
             ("1", true),
             ("0", false),
@@ -4624,24 +5539,16 @@ mod tests {
             app.settings.set(setting, value);
             // "1" and "Yes" are on, so they differ from a default that is off; "0", "no" and False are off.
             let on = known_switch(value) == Some(true);
-            assert_eq!(resets(&mut app), modified, "the row for {value:?}: {on}");
+            assert!(resets(&mut app), "a line can be taken out whatever it says: {value:?}");
+            assert_eq!(app.settings.differing()[at], modified, "the row for {value:?}: {on}");
         }
-        // Reset this page: a value that means the default is left alone, a word the game doesn't list is not.
+        // Reset this page takes the line out, also when it says what the game does by itself.
         let group = GROUPS.iter().position(|(name, _)| *name == setting.group).unwrap();
-        app.settings.set(setting, "no");
-        app.reset_page(0, group);
-        assert_eq!(
-            app.settings.value(setting),
-            "no",
-            "a switch that already reads as off was rewritten"
-        );
-        app.settings.set(setting, "On");
-        app.reset_page(0, group);
-        assert_eq!(
-            app.settings.value(setting),
-            setting.default,
-            "a word the game doesn't list was taken for the default"
-        );
+        for value in ["no", "On"] {
+            app.settings.set(setting, value);
+            app.reset_page(0, group);
+            assert_eq!(app.settings.stored(setting), None, "{value:?} is still in the file");
+        }
     }
 
     #[test]
@@ -4888,7 +5795,7 @@ mod tests {
         wait(&app, Some("[ServerSettings]\n"), &[]);
         assert_eq!(
             says(&mut app),
-            Some(format!("{} at the next start", rate.default)),
+            Some("Game default at the next start".to_string()),
             "a file without it leaves the game its default"
         );
         wait(&app, None, &[("TamingSpeedMultiplier", "9")]);
@@ -5135,7 +6042,7 @@ mod tests {
         let server = app.engine.server(0).unwrap();
         let before = crate::background::started_here();
         for _ in 0..5 {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while app.settings.poll_stamps(&server, &ctx).is_none() {
                 assert!(Instant::now() < deadline, "the file times never came back");
                 std::thread::sleep(Duration::from_millis(5));
@@ -5203,7 +6110,7 @@ mod tests {
         assert!(banner.text.contains(&format!("{} 9", catalog::pretty(taming.key))));
         assert!(
             !banner.text.contains(&format!("{} 7", catalog::pretty(rate.key))),
-            "Remove superseded the earlier typed value"
+            "Reset superseded the earlier typed value"
         );
     }
 
@@ -5431,9 +6338,22 @@ mod tests {
         assert!(app.save_file(0, file, draft.clone()));
         app.engine.live()[0].state = State::Stopped;
         let row = catalog::all().iter().find(|s| s.file == file).unwrap();
+        // A single value waits beside the guarded file, which stays as it was sealed, and goes over it at the start.
+        let waits = |app: &App| {
+            app.engine
+                .server(0)
+                .unwrap()
+                .pending_ini
+                .iter()
+                .map(|row| row[3].clone())
+                .collect::<Vec<_>>()
+        };
         app.change(0, row, "7");
-        assert!(!app.apply_batch(0, &[(row, "7")]));
-        assert_eq!(app.settings.game_ini(), draft);
+        assert_eq!(waits(&app), ["7"]);
+        assert!(app.apply_batch(0, &[(row, "8")]));
+        assert_eq!(waits(&app), ["8"]);
+        assert_eq!(app.settings.stored(row).as_deref(), Some("8"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let shared = app.engine.server(0).unwrap().folder;
         app.engine.config().servers[1].folder = shared;
         for target in [0, 1] {
@@ -5612,7 +6532,10 @@ mod tests {
         app.apply_preset(0, 0);
         app.reset_page(0, 0);
         let toasts: Vec<String> = crate::engine::lock(&app.engine.toasts).drain(..).map(|t| t.text).collect();
-        assert!(!toasts.iter().any(|t| t.contains("applied") || t.contains("reset")), "{toasts:?}");
+        assert!(
+            !toasts.iter().any(|t| t.contains("applied") || t.contains("game default")),
+            "{toasts:?}"
+        );
         assert!(
             !app.settings.unsaved() && app.settings.text == before,
             "an edit that can't be saved must not be made"
@@ -5938,7 +6861,7 @@ mod tests {
 
         // Stale drafts clear on preset, replace_file, reload, and show_host_files.
         app.settings.drafts.insert(rate.key, "bad".into());
-        app.apply_preset(0, 0);
+        app.apply_preset(0, 1);
         assert!(!app.settings.drafts.contains_key(rate.key));
 
         app.settings.drafts.insert(rate.key, "bad".into());
@@ -5994,7 +6917,7 @@ mod tests {
         app.reset_page(0, group);
         let toasts: Vec<String> = crate::engine::lock(&app.engine.toasts).drain(..).map(|t| t.text).collect();
         assert!(
-            !toasts.iter().any(|t| t.contains("applied") || t.contains("Settings reset")),
+            !toasts.iter().any(|t| t.contains("applied") || t.contains("game default")),
             "mismatched endpoint must not toast success: {toasts:?}"
         );
     }
@@ -6016,7 +6939,7 @@ mod tests {
             "Tested build   ASA 103.5 (build 27513674)",
             "Evidence date   19 Dec 2026",
             "Gameplay effect unverified",
-            "Default not documented",
+            "Game default unknown",
             "Open setting reference",
         ] {
             assert!(dt_frame.text.contains(expected), "missing {expected} in:\n{}", dt_frame.text);

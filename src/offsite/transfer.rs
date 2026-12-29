@@ -38,6 +38,7 @@ fn key(job: &Job, settings: &Settings) -> Result<String, String> {
     Ok(path)
 }
 
+pub(super) const FULL_DESTINATION: &str = "The destination folder is full.";
 const CHANGED: &str = "The local backup changed during the upload, so no copy was published.";
 const LEFTOVER: &str = "A partial file may remain in the destination folder. After reconnecting, check for this upload's .part file. Leave active transfers alone.";
 
@@ -214,11 +215,13 @@ fn folder(settings: &Settings, key: &str, source: &mut dyn Read, size: u64, cont
         partial.0.clear();
         return Err(format!("{why} {LEFTOVER}"));
     }
-    if result.is_err() {
+    if let Err(error) = result {
         let why = if interrupted {
             "The upload was interrupted."
         } else if read_failed {
             READ_FAILED
+        } else if matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+            FULL_DESTINATION
         } else {
             unavailable
         };

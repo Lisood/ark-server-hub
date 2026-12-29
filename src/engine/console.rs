@@ -73,9 +73,24 @@ impl Engine {
             Some(at) => client.run_checked_before(command, at),
             None => client.run_checked(command),
         }
-        .map_err(|(sent, e)| (sent, e.to_string()))?;
+        .map_err(|(sent, e)| (sent, e.to_string()));
+        let answer = self.noting_dinos(&run.key.endpoint, command, answer)?;
         self.with_session(&run.key, |entry| entry.last_answer = Some(Instant::now()));
         Ok(answer)
+    }
+
+    /// Notes a sent `command` that clears the wild dinos, whoever asked for it and even if no answer came.
+    fn noting_dinos(
+        &self,
+        endpoint: &str,
+        command: &str,
+        answer: Result<crate::rcon::Answer, (bool, String)>,
+    ) -> Result<crate::rcon::Answer, (bool, String)> {
+        let sent = !matches!(answer, Err((false, _)));
+        if sent && command.to_ascii_lowercase().contains("destroywilddinos") {
+            self.wild_dinos_cleared(endpoint);
+        }
+        answer
     }
 
     pub(crate) fn rcon_on(&self, run: &ActiveRun, command: &str) -> Result<crate::rcon::Answer, String> {
@@ -224,7 +239,7 @@ impl Engine {
             return Err(unsent("Allow console access is off under Launch options".into()));
         }
         let addr = rcon_addr(&binds).ok_or_else(|| unsent("Bad RCON address".into()))?;
-        self.rcon_linked((addr, password), command, || true)
+        self.noting_dinos(&server.endpoint, command, self.rcon_linked((addr, password), command, || true))
             .map_err(|(sent, e)| (sent, if sent { e } else { guessed_note(&binds, e) }))
     }
 
@@ -233,7 +248,9 @@ impl Engine {
         let current = || self.run_current(run, &takes_commands);
         let known = run.binds.rcon_enabled && !run.binds.guessed && current();
         match rcon_addr(&run.binds).zip(run.password.clone()).filter(|_| known) {
-            Some(key) => self.rcon_linked(key, command, current).map_err(|(_, error)| error),
+            Some(key) => self
+                .noting_dinos(&run.key.endpoint, command, self.rcon_linked(key, command, current))
+                .map_err(|(_, error)| error),
             // It says why.
             None => self.rcon_on(run, command),
         }
@@ -505,7 +522,7 @@ impl Engine {
             }
             entry.dynamic_refreshing = true;
             entry.dynamic_retry = Some(Instant::now() + DYNAMIC_RETRY);
-            "Requesting a refresh over RCON…".clone_into(&mut entry.dynamic_status);
+            "Asking the game to read the rates…".clone_into(&mut entry.dynamic_status);
             (server.clone(), entry.cancel.clone())
         };
         let engine = self.clone();
@@ -520,8 +537,8 @@ impl Engine {
             if let Some(entry) = live.get_mut(index) {
                 if entry.finish_dynamic_refresh(&session) && enabled {
                     entry.dynamic_status = result.map_or_else(
-                        |error| format!("RCON refresh request failed: {error}"),
-                        |_| "RCON refresh requested. HTTP rate delivery is shown separately.".into(),
+                        |error| format!("The game couldn't be asked to read the rates: {error}"),
+                        |_| "The game was asked to read the rates. Read by the game shows when it has.".into(),
                     );
                 }
             }

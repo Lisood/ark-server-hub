@@ -3,8 +3,11 @@ use crate::arkasm_db::{flag, get, number};
 use crate::config::{Message, Server};
 use crate::ini;
 use crate::schedule::ALL_DAYS;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+mod review;
 mod source;
+pub(crate) use review::{plain_map, set_map, worlds, Install, InstallFacts, World};
 pub(crate) use source::{optional_bytes, read_install, read_install_checked, read_json, summary, Fingerprint, Settings, Source};
 
 /// A Windows path needs an explicit mapping before a Linux import can use it.
@@ -39,30 +42,78 @@ pub const MAPS: [&str; 12] = [
     "BobsMissions_WP",
 ];
 
-/// Finds the server root from any folder inside or above an install.
-pub fn find_root(start: &Path) -> Option<PathBuf> {
-    find_roots(start).into_iter().next()
+/// `TheIsland_WP` -> `The Island`.
+pub fn map_name(map: &str) -> String {
+    let plain = map.trim_end_matches("_WP");
+    let mut out = String::new();
+    for c in plain.chars() {
+        if c.is_uppercase() && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
-/// The install a folder is in, or every one directly in it.
-pub(crate) fn find_roots(start: &Path) -> Vec<PathBuf> {
+/// A map's name as people know it, or exactly as it was written for one this app doesn't know, such as a mod's.
+pub(crate) fn shown_map(map: &str) -> String {
+    if MAPS.iter().any(|known| known.eq_ignore_ascii_case(map)) {
+        map_name(map)
+    } else {
+        map.to_owned()
+    }
+}
+
+/// Finds the server root from any folder inside or above an install.
+pub fn find_root(start: &Path) -> Option<PathBuf> {
+    find_roots(start).ok()?.into_iter().next()
+}
+
+/// The install a folder is in, or every one directly in it, by name. At least one, or why there is none: a folder
+/// that is gone and one that can't be read need different things done about them.
+pub(crate) fn find_roots(start: &Path) -> Result<Vec<PathBuf>, String> {
+    const GONE: &str = "That folder can't be found. Check that its drive is connected.";
+    const LOCKED: &str = if cfg!(windows) {
+        "Windows didn't let the Hub read that folder. Check its permissions, or open the Hub as administrator."
+    } else {
+        "The Hub isn't allowed to read that folder. Check its permissions."
+    };
     let exe = Path::new("ShooterGame")
         .join("Binaries")
         .join("Win64")
         .join("ArkAscendedServer.exe");
-    let up = start.ancestors().find(|p| p.join(&exe).is_file()).map(Path::to_path_buf);
-    up.map_or_else(
-        || {
-            std::fs::read_dir(start)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.join(&exe).is_file())
-                .collect()
-        },
-        |root| vec![root],
-    )
+    if let Some(root) = start.ancestors().find(|folder| folder.join(&exe).is_file()) {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    let locked = std::cell::Cell::new(false);
+    let holds = |folder: &Path| match std::fs::metadata(folder.join(&exe)) {
+        Ok(found) => found.is_file(),
+        Err(error) => {
+            locked.set(locked.get() || error.kind() == ErrorKind::PermissionDenied);
+            false
+        }
+    };
+    let listed = std::fs::read_dir(start).and_then(|entries| {
+        entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    let mut roots = match listed {
+        Ok(folders) => folders,
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Err(LOCKED.into()),
+        // A file, or something else that is there and holds no server.
+        Err(_) if start.is_file() => Vec::new(),
+        Err(_) => return Err(GONE.into()),
+    };
+    roots.retain(|folder| holds(folder));
+    roots.sort();
+    if !roots.is_empty() {
+        Ok(roots)
+    } else if locked.get() {
+        Err("No ARK server was found there, but a folder in it couldn't be read. Pick the folder that holds ShooterGame.".into())
+    } else {
+        Err("No ARK server was found in that folder. Pick the folder that holds ShooterGame.".into())
+    }
 }
 
 /// Whether a server made in `folder` would start on the files of an ARK server already there, over its name and
@@ -488,9 +539,23 @@ pub fn import_settings(server: &mut Server) -> std::io::Result<()> {
     let Some(bytes) = optional_bytes(&path, MAX_INI)? else {
         return Ok(());
     };
-    let text = ini::decode_ansi(&bytes)?;
+    let text = settings_text(&bytes)?;
     apply_ini_settings(server, &text)
 }
+
+/// The text of a settings file. One of another encoding that doesn't say so, or one a crash left full of zeros, holds
+/// no section that can be read, and its passwords would be taken as blank.
+pub(crate) fn settings_text(bytes: &[u8]) -> std::io::Result<String> {
+    let text = ini::decode_ansi(bytes)?;
+    let section = |line: &str| line.trim().starts_with('[') && line.trim().ends_with(']');
+    if text.contains('\0') && !text.lines().any(section) {
+        return Err(std::io::Error::new(ErrorKind::InvalidData, NOT_TEXT));
+    }
+    Ok(text)
+}
+
+const NOT_TEXT: &str =
+    "This file is damaged or saved in a way that can't be read, so nothing was taken from it. Open it in Notepad, save it as UTF-8 and try again.";
 pub(crate) const MAX_INI: u64 = 64 * 1024 * 1024;
 pub(crate) fn apply_ini_settings(server: &mut Server, text: &str) -> std::io::Result<()> {
     if let Some(value) = ini::get(text, "ServerSettings", "RCONEnabled") {

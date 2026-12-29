@@ -137,6 +137,15 @@ impl Run {
         if same_run && live.state == State::Running && self.cancel.load(Ordering::Relaxed) && !live.exit_asked {
             return Some(Cancelled);
         }
+        // A stop asked for now took this one's place while it was still counting down.
+        if same_run
+            && !same_stop
+            && live.state == State::Stopping
+            && live.stop_after == Some(After::Nothing)
+            && self.cancel.load(Ordering::Relaxed)
+        {
+            return Some(Cancelled);
+        }
         if restart && live.start_retry.is_some_and(|(_, waiting)| waiting) {
             return Some(Failed);
         }
@@ -251,7 +260,7 @@ impl ApiState {
                 result = Err(why);
             }
         }
-        if let Err(why) = self.refresh_backup_jobs(engine, clock) {
+        if let Err(why) = self.refresh_backup_jobs(clock) {
             if result.is_ok() {
                 result = Err(why);
             }

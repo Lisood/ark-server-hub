@@ -1,5 +1,6 @@
 //! What happened while you weren't looking: crashes, finished updates and failures, kept for the
 //! bell in the title bar. Nothing here touches the window, so the engine can add to it from any thread.
+use crate::checks::RunLog;
 use crate::engine::{lock, write_app_log_as, Engine, LogLevel};
 use chrono::{DateTime, Local};
 use std::collections::{HashSet, VecDeque};
@@ -160,6 +161,10 @@ pub struct Notice {
     /// A stable id for a condition that is still true, such as a failing check. Empty for an event. At most
     /// one notice per key, removed by `settle` once the condition has passed.
     pub key: String,
+    /// Put away by hand. The notice stays while the condition lasts, so the same event isn't shown again.
+    pub dismissed: bool,
+    /// The run whose log a click opens. None opens the server's Overview.
+    pub log: Option<RunLog>,
 }
 
 /// A notice as the file keeps it.
@@ -175,6 +180,10 @@ struct OnDisk {
     // Left out for an event, so such a file reads in the legacy event format.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     key: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<RunLog>,
 }
 
 /// `text` without what follows the site in a web address, as a webhook link's path is its password, and
@@ -243,6 +252,8 @@ impl Notices {
                 text: kept_text(&n.text),
                 read: n.read,
                 key: n.key.clone(),
+                dismissed: n.dismissed,
+                log: n.log.clone(),
             })
             .collect();
         serde_json::to_vec(&kept).unwrap_or_default()
@@ -283,6 +294,8 @@ impl Notices {
                 read: old.read,
                 earlier: true,
                 key: old.key,
+                dismissed: old.dismissed,
+                log: old.log,
             });
         }
         self.trim();
@@ -295,14 +308,16 @@ impl Notices {
     }
 
     /// False when the same notice was already added in the last 10 minutes, so a failure that
-    /// keeps repeating is written to the app's log once rather than every time.
+    /// keeps repeating is written to the app's log once rather than every time. Crashes are the same however long
+    /// each run lasted, and the latest is the one that stays.
     pub fn push(&mut self, tone: Tone, server: &str, endpoint: &str, text: impl Into<String>) -> bool {
         self.next += 1;
         let text = text.into();
         let now = Local::now();
-        let recent = |n: &Notice| {
-            n.key.is_empty() && !n.earlier && n.text == text && n.endpoint == endpoint && now - n.at < chrono::TimeDelta::minutes(10)
-        };
+        let end = crate::supervise::repeated_end(&text);
+        let same = |n: &Notice| n.text == text || end.is_some() && crate::supervise::repeated_end(&n.text) == end;
+        let recent =
+            |n: &Notice| n.key.is_empty() && !n.earlier && same(n) && n.endpoint == endpoint && now - n.at < chrono::TimeDelta::minutes(10);
         let fresh = !self.list.iter().any(&recent);
         // One failure repeating within those 10 minutes is one notice that moves to the top. Older ones stay,
         // so a crash at night isn't merged away by the planned restart after it.
@@ -317,6 +332,8 @@ impl Notices {
             read: false,
             earlier: false,
             key: String::new(),
+            dismissed: false,
+            log: None,
         });
         self.trim();
         self.changed();
@@ -353,9 +370,53 @@ impl Notices {
             read: false,
             earlier: false,
             key: key.to_string(),
+            dismissed: false,
+            log: None,
         });
         self.changed();
         true
+    }
+
+    /// Gives the notice kept for `key` other words without making it news. False when there is none. Not saved for
+    /// it: the words can hold a size that differs every time, and are worked out anew after a restart.
+    pub(crate) fn reword(&mut self, key: &str, tone: Tone, server: &str, text: &str) -> bool {
+        let Some(notice) = self.list.iter_mut().find(|n| n.key == key) else {
+            return false;
+        };
+        notice.tone = tone;
+        if notice.server != server || notice.text != text {
+            (notice.server, notice.text) = (server.to_owned(), text.to_owned());
+        }
+        true
+    }
+
+    /// Adds to the newest notice saying `text` about the server: the run whose log a click opens, and whether a smart
+    /// check shows the same cause, as the bell then counts it once.
+    pub(crate) fn link(&mut self, endpoint: &str, text: &str, log: Option<RunLog>, covered: bool) {
+        if let Some(notice) = self.list.iter_mut().find(|n| n.endpoint == endpoint && n.text == text) {
+            notice.log = log;
+            notice.read |= covered;
+            self.changed();
+        }
+    }
+
+    /// Puts the condition `key` away for as long as it lasts.
+    pub(crate) fn put_away(&mut self, key: &str) {
+        if let Some(notice) = self.list.iter_mut().find(|n| n.key == key) {
+            (notice.dismissed, notice.read) = (true, true);
+            self.changed();
+        }
+    }
+
+    /// Whether an event saying `text` about the server was told at or after `since`, in seconds since 1970.
+    pub(crate) fn told_since(&self, endpoint: &str, text: &str, since: i64) -> bool {
+        self.list
+            .iter()
+            .any(|n| n.key.is_empty() && n.endpoint == endpoint && n.text == text && n.at.timestamp() >= since)
+    }
+
+    pub(crate) fn is_put_away(&self, key: &str) -> bool {
+        self.list.iter().any(|n| n.dismissed && n.key == key)
     }
 
     /// Removes the notice for `key`, as its condition has passed. True when there was one.
@@ -506,6 +567,30 @@ mod tests {
     }
 
     #[test]
+    fn crashes_soon_after_each_other_are_one_row_however_long_each_run_lasted() {
+        let mut notices = Notices::default();
+        let mut push = |text: &str| notices.push(Tone::Bad, "Alpha", "a", text);
+        assert!(push("Crashed after 3 h 12 min. Starting it again."));
+        assert!(!push("Crashed after 40 seconds. Starting it again."), "no second post");
+        assert!(!push("Crashed. Starting it again in 5 minutes."));
+        assert!(!push("Crashed after 58 seconds. Starting it again in 5 minutes."));
+        assert!(push("Didn't start. The game closed 20 seconds after it was started."));
+        assert!(!push(
+            "Didn't start. The game closed soon after it was started. ArkAPI doesn't support this game build yet."
+        ));
+        assert!(push("Crashed 5 times in a row soon after starting."), "Keep running slowed down");
+        assert!(push("Crashed after 9 min, during its restart countdown. The restart goes ahead."));
+        assert!(push("Didn't start: the folder is gone"));
+        let texts: Vec<_> = notices.list().iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(texts.len(), 5);
+        assert_eq!(
+            texts[4], "Crashed after 58 seconds. Starting it again in 5 minutes.",
+            "the latest run's time"
+        );
+        assert!(notices.push(Tone::Bad, "Beta", "b", "Crashed after 40 seconds. Starting it again."));
+    }
+
+    #[test]
     fn the_same_notice_an_hour_apart_keeps_both_rows() {
         let mut notices = Notices::default();
         notices.push(Tone::Bad, "Alpha", "a", "Stopped");
@@ -594,6 +679,47 @@ mod tests {
             !String::from_utf8_lossy(&after.to_json()).contains("\"key\""),
             "an event is written in the legacy event format"
         );
+    }
+
+    #[test]
+    fn a_condition_put_away_stays_away_after_a_restart_until_it_settles() {
+        let mut notices = Notices::default();
+        notices.raise("check:crashed:1:a", Tone::Bad, "Alpha", "a", "Alpha crashed");
+        notices.put_away("check:crashed:1:a");
+        assert!(!notices.unread_bad());
+        assert!(notices.reword("check:crashed:1:a", Tone::Bad, "Alpha", "Alpha crashed at 14:02"));
+        assert!(!notices.unread_bad(), "other words are no news");
+        assert!(!notices.reword("check:crashed:2:a", Tone::Bad, "Alpha", "Alpha crashed"));
+        let mut after = Notices::default();
+        after.bring_back(&notices.to_json()).unwrap();
+        assert!(after.is_put_away("check:crashed:1:a"));
+        assert!(!after.is_put_away("check:crashed:2:a"), "the next one shows");
+        after.settle("check:crashed:1:a");
+        assert!(!after.is_put_away("check:crashed:1:a"));
+    }
+
+    #[test]
+    fn a_linked_event_keeps_its_log_and_counts_once() {
+        let run = RunLog {
+            from: 1,
+            to: 2,
+            file: "ShooterGame".into(),
+        };
+        let mut notices = Notices::default();
+        notices.push(Tone::Bad, "Alpha", "a", "Crashed");
+        assert!(
+            !String::from_utf8_lossy(&notices.to_json()).contains("\"log\""),
+            "as earlier versions wrote it"
+        );
+        notices.link("b", "Crashed", Some(run.clone()), true);
+        assert!(notices.unread_bad(), "another server's");
+        notices.link("a", "Crashed", Some(run.clone()), false);
+        assert!(notices.unread_bad(), "nothing else shows it");
+        notices.link("a", "Crashed", Some(run.clone()), true);
+        assert!(!notices.unread_bad());
+        let mut after = Notices::default();
+        after.bring_back(&notices.to_json()).unwrap();
+        assert_eq!(after.list()[0].log, Some(run));
     }
 
     #[test]

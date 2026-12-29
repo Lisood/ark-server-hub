@@ -60,6 +60,22 @@ impl Queue {
     }
 }
 
+/// Gives the servers held for an edit back when it ends, however it ends.
+struct Claim<'a>(&'a Engine, Vec<usize>);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.release_settings(&self.1)
+    }
+}
+
+/// A settings file as the next start reads it, and the file on disk that was worked out from.
+pub(crate) struct NextFile {
+    pub(crate) text: String,
+    pub(crate) revision: Option<String>,
+    pub(crate) stamps: Stamps,
+}
+
 impl Engine {
     pub(crate) fn touched(&self, now: Instant) {
         lock(&self.edits.state).config_due = Some(now + SAVE_DELAY);
@@ -382,13 +398,11 @@ impl Engine {
             else {
                 return;
             };
-            if server.ini_guards.contains_key(file) {
-                return;
-            }
             let replaced = server.forget_waiting_key(key);
             let waiting = server.pending_ini.len() + server.pending_files.len();
             server.retain_pending_ini(|row| !(row[0] == file && row[1].eq_ignore_ascii_case(section) && row[2].eq_ignore_ascii_case(key)));
-            if self.state_of(index) == Some(State::Stopped) {
+            // A guarded file is only good as it was sealed, so a single value goes over it at the next start instead.
+            if self.state_of(index) == Some(State::Stopped) && !server.ini_guards.contains_key(file) {
                 for pending in server.pending_files.iter_mut().filter(|pending| pending[0] == file) {
                     pending[1] = crate::ini::set(&pending[1], section, key, value);
                 }
@@ -405,6 +419,80 @@ impl Engine {
         }
     }
 
+    /// Takes one setting's line out for the next start, for a server that runs or has a whole file waiting. Whatever
+    /// else waits stays: the single values still go over the file. None when there is no such line.
+    pub(crate) fn drop_line_at_next_start(
+        &self,
+        endpoint: &str,
+        file: &'static str,
+        section: &str,
+        key: &str,
+        _turn: &MutexGuard<'_, ()>,
+    ) -> Result<Option<NextFile>, String> {
+        let say = |error: std::io::Error| error.to_string();
+        let index = self
+            .config()
+            .servers
+            .iter()
+            .position(|s| s.endpoint == endpoint)
+            .ok_or(super::LIST_MOVED)?;
+        let (held, running) = self.hold_for_setting_edit(index, endpoint, true)?;
+        let claim = Claim(self, held);
+        let peers: Vec<_> = claim.1.iter().copied().filter(|i| *i != index).collect();
+        let server = self.server(index).filter(|s| s.endpoint == endpoint).ok_or(super::LIST_MOVED)?;
+        self.ini_edit_conflict(index, file, &server, &peers).map_err(say)?;
+        let kind = crate::config::WaitingIni::parse(file).ok_or("Unknown settings file")?;
+        let old = crate::ini_guard::read(&server, file).map_err(say)?;
+        let disk = crate::ini::decode_checked(old.as_deref().unwrap_or_default()).map_err(say)?;
+        let prepared = crate::ini_guard::prepare(&server, file).map_err(say)?;
+        let whole = server.pending_files.iter().rfind(|row| row[0] == file);
+        // A tool's whole file waits without a guard and replaces whatever is on disk, so it stays that way.
+        let guarded = prepared.is_some() || whole.is_none();
+        let from = match (prepared, whole) {
+            (Some(prepared), _) => prepared.text,
+            (None, Some(row)) => row[1].trim_start_matches('\u{feff}').to_owned(),
+            (None, None) => disk.clone(),
+        };
+        let (text, gone) = crate::ini::remove_key(&from, section, key);
+        let (ours, others): (Vec<_>, Vec<_>) = server
+            .pending_ini
+            .iter()
+            .filter(|row| row[0] == file)
+            .cloned()
+            .partition(|row| row[1].eq_ignore_ascii_case(section) && row[2].eq_ignore_ascii_case(key));
+        if gone == 0 && ours.is_empty() {
+            return Ok(None);
+        }
+        let mut queue = crate::config::QueuedEdits {
+            ini: others.clone(),
+            ..Default::default()
+        };
+        if gone > 0 || whole.is_some() {
+            if guarded {
+                // The game writes the file again as it stops. An edit that can't be added then would keep the server down.
+                if running && !crate::ini_guard::follows(&disk, &text) {
+                    let alone = crate::ini_guard::follows(&disk, &crate::ini::remove_key(&disk, section, key).0);
+                    return Err(if alone {
+                        format!(
+                            "Stop the server first, or remove the {file} edit under See waiting changes. This can't be added to it safely."
+                        )
+                    } else {
+                        format!("Stop the server first. {file} lists this setting more than once, and the game writes the file again as it stops.")
+                    });
+                }
+                let guard = crate::ini_guard::capture(&server, file, &text, old.as_deref()).map_err(say)?;
+                queue.ini_guards.insert(file.into(), guard);
+            }
+            queue.files.push([file.into(), text.clone()]);
+        }
+        self.commit_ini_edit(index, file, &server, &peers, queue).map_err(say)?;
+        Ok(Some(NextFile {
+            text: crate::launch::waiting_entries(text, kind, &others),
+            revision: old.as_deref().map(crate::host::sha256_hex),
+            stamps: crate::launch::ini_stamps(&server),
+        }))
+    }
+
     fn save_whole(&self, server: &Server, file: &'static str, text: &str, expected: &Revisions) -> std::io::Result<Written> {
         use std::io::Error;
         let endpoint = &server.endpoint;
@@ -415,12 +503,6 @@ impl Engine {
             .position(|s| &s.endpoint == endpoint)
             .ok_or_else(|| Error::other(super::LIST_MOVED))?;
         let (held, running) = self.hold_for_setting_edit(index, endpoint, true).map_err(Error::other)?;
-        struct Claim<'a>(&'a Engine, Vec<usize>);
-        impl Drop for Claim<'_> {
-            fn drop(&mut self) {
-                self.0.release_settings(&self.1)
-            }
-        }
         let claim = Claim(self, held);
         let peers: Vec<_> = claim.1.iter().copied().filter(|i| *i != index).collect();
         if !self
@@ -468,9 +550,26 @@ impl Engine {
         }
         let mut queue = crate::config::QueuedEdits::default();
         if running {
-            let guard = crate::ini_guard::capture(server, file, text, old.as_deref())?;
-            queue.ini_guards.insert(file.into(), guard);
-            queue.files.push([file.into(), text.into()]);
+            let mut text = text.to_owned();
+            // A tool's whole file waits without a guard and replaces whatever is on disk, so a text made from it does too.
+            if server.ini_guards.contains_key(file) || !server.pending_files.iter().any(|row| row[0] == file) {
+                // The game writes its old values back as it stops, which would pass for a newer change than a single value
+                // that waited. So those stay single and go over the file at the start, as the text has them now.
+                for row in server.pending_ini.iter().filter(|row| row[0] == file) {
+                    let [_, section, key, waiting] = row;
+                    if crate::ini::repeats(key, waiting) || crate::config::ManagedPassword::for_ini(file, section, key).is_some() {
+                        continue;
+                    }
+                    let value = crate::ini::get(&text, section, key);
+                    text = crate::ini::remove_key(&text, section, key).0;
+                    queue
+                        .ini
+                        .extend(value.map(|value| [file.to_owned(), section.clone(), key.clone(), value]));
+                }
+                let guard = crate::ini_guard::capture(server, file, &text, old.as_deref())?;
+                queue.ini_guards.insert(file.into(), guard);
+            }
+            queue.files.push([file.into(), text]);
             self.commit_ini_edit(index, file, server, &peers, queue)?;
             result.wrote[at] = true;
         } else {

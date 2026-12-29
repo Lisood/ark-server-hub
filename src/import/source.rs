@@ -146,7 +146,7 @@ impl Settings {
             out.mods = read_json(&dir.join("modInfos.json"), true)?;
         }
         if out.ark.is_some() && (out.profile.is_some() || out.mods.is_some()) {
-            return Err("Both ArkASM and ASADedicatedManager settings were found. In App settings → Import, choose the manager that last ran this server.".into());
+            return Err("Both ArkASM and ASADedicatedManager settings were found. Open App settings, then Import, and choose the manager that last ran this server.".into());
         }
         if let Some(data) = &out.ark {
             let mods = get(data, "ServerMods");
@@ -315,7 +315,7 @@ pub(crate) fn read_install_checked(server: &mut Server, settings: &Settings, cop
             hash.add(name.as_bytes());
             hash.add(&bytes);
             if name == "GameUserSettings.ini" {
-                let text = ini::decode_ansi(&bytes).map_err(|e| format!("{name}: {e}"))?;
+                let text = settings_text(&bytes).map_err(|e| format!("{name}: {e}"))?;
                 apply_ini_settings(server, &text).map_err(|e| format!("{name}: {e}"))?;
                 user_settings = Some(bytes);
             } else if let Some(destination) = copied_to {

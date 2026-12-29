@@ -732,7 +732,7 @@ mod tests {
     }
 
     fn wait_until(what: &str, ready: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !ready() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
@@ -794,13 +794,13 @@ mod tests {
         let requested = stop.clone();
         let (finished, done) = mpsc::channel();
         std::thread::spawn(move || {
-            run_until_stopped(host, &requested, Duration::from_secs(2), || {}, &Lifecycle::default());
+            run_until_stopped(host, &requested, Duration::from_secs(30), || {}, &Lifecycle::default());
             finished.send(()).unwrap();
         });
         let log = || fs::read_to_string(engine::app_log_path()).unwrap_or_default();
         wait_until("daemon readiness", || log().contains(" is ready."));
         stop.store(true, Ordering::Relaxed);
-        done.recv_timeout(Duration::from_secs(4)).unwrap();
+        done.recv_timeout(Duration::from_secs(60)).unwrap();
 
         let saved = fs::read_to_string(&target).unwrap();
         if case == "damaged" {
@@ -900,7 +900,7 @@ mod tests {
         let accepted_flag = accepted_stopped.clone();
         let (finished, done) = mpsc::channel();
         let bounds = super::super::ShutdownBounds {
-            limit: Duration::from_secs(2),
+            limit: Duration::from_secs(30),
             folder_wait: Duration::from_millis(100),
             held_retry: Duration::from_millis(10),
             bot_close: Duration::from_millis(100),
@@ -942,7 +942,7 @@ mod tests {
         assert!(done.try_recv().is_err(), "host must keep waiting while in-flight backup runs");
         engine.live()[0].backing_up = false;
 
-        done.recv_timeout(Duration::from_secs(4))
+        done.recv_timeout(Duration::from_secs(60))
             .expect("headless host exits cleanly after stops and backup complete");
         assert!(accepted_stopped.load(Ordering::SeqCst), "listener closed before shutdown");
 

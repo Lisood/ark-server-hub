@@ -1,6 +1,6 @@
 //! Smart checks: common mistakes spotted before they cause trouble, each with a one-click fix.
 use crate::config::{Config, Server};
-use crate::engine::{same_folder, Live, State};
+use crate::engine::{same_folder, ApiWait, Live, State};
 use crate::launch;
 use crate::process;
 use std::collections::{BTreeMap, HashSet};
@@ -32,6 +32,112 @@ pub enum Fix {
     /// Every running server waiting for a restart, once there is more than one.
     RestartNeeded(Vec<String>),
     GetRuntime,
+    /// Starts servers that are stopped.
+    Start(Vec<String>),
+    /// Updates servers whose automatic update is waiting. An update asked for by hand never waits.
+    UpdateAnyway(Vec<String>),
+    /// The rest are places to open. The window showing the check opens them itself, so they need no
+    /// permission and are never sent to a host. No run opens the newest log.
+    OpenLog(String, Option<RunLog>),
+    OpenBackups(String),
+    OpenBackupOptions(String),
+    OpenRemoteCopies,
+    OpenMods(String),
+    /// The changes that wait for a server's next start.
+    OpenWaiting(String),
+}
+
+/// Said before a server is updated ahead of its plugins.
+pub(crate) const PLUGINS_MAY_NOT_LOAD: &str = "Plugins may not load until ArkAPI supports this build.";
+/// The answer to a host's caller asking for a fix that only a window can carry out.
+pub(crate) const OPENS_A_PAGE: &str = "This opens a page in the desktop app.";
+
+/// Which run's log to open: when the run began and was seen to end, in milliseconds since 1970, and the name of
+/// the file it wrote without `.log`, empty when that isn't known. A later start archives the file under a new name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunLog {
+    pub from: i64,
+    pub to: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+}
+
+impl RunLog {
+    /// The newest log of the server that writes `path`, whichever run it is from.
+    pub(crate) fn newest(path: &std::path::Path) -> Self {
+        Self {
+            from: 0,
+            to: i64::MAX,
+            file: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        }
+    }
+}
+
+fn world_shrank_text(name: &str, shrank: &crate::backup::Shrank) -> String {
+    let was = process::format_bytes(shrank.was);
+    match shrank.now {
+        0 => format!("{name}'s world of {was} was gone when it started"),
+        now => format!("{name}'s world shrank from {was} to {}", process::format_bytes(now)),
+    }
+}
+
+/// What an owner reads before the new world is kept, in this app and on a connected PC.
+pub(crate) fn keep_world_question(name: &str, shrank: &crate::backup::Shrank) -> [String; 2] {
+    [
+        format!(
+            "{}. Keep the new world only if you started it over.",
+            world_shrank_text(name, shrank)
+        ),
+        format!(
+            "This uses the normal backup limits again, so later backups can push out those made before {}. If the world was lost, restore one of them instead.",
+            shrank.since.format("%a %d %b %H:%M")
+        ),
+    ]
+}
+
+/// The quiet second choice beside a check's button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Later {
+    /// Puts the row away until the same thing happens again.
+    Dismiss,
+    LeaveStopped,
+    /// The smaller world is the right one, so the normal backup limits work again.
+    KeepWorld,
+}
+
+impl Later {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Later::Dismiss => "Dismiss",
+            Later::LeaveStopped => "Leave it stopped",
+            Later::KeepWorld => "Keep the new world",
+        }
+    }
+}
+
+/// Lasting causes, the most serious first, by the first part of the check's id: what the web page's card says and
+/// the check's quiet link. Their texts hold times and sizes, so other words for one that lasts are no news.
+const CAUSES: [(&str, Option<&str>, Option<Later>); 12] = [
+    ("crashed", Some("Crashed"), Some(Later::Dismiss)),
+    ("crash-loop", Some("Crashed"), None),
+    ("start-failed", Some("Didn't start"), Some(Later::Dismiss)),
+    ("waiting-conflict", Some("Didn't start"), None),
+    ("interrupted", Some("Restart interrupted"), Some(Later::LeaveStopped)),
+    ("wrong-map", Some("Wrong map"), Some(Later::Dismiss)),
+    ("world-shrank", Some("World shrank"), Some(Later::KeepWorld)),
+    ("line-stopped", Some("Update failed"), Some(Later::Dismiss)),
+    ("update-failed", Some("Update failed"), None),
+    ("api-wait", Some("Update waits for ArkAPI"), None),
+    ("backup-space", Some("Backups stopped"), None),
+    ("remote-copies", None, None),
+];
+
+fn kind(id: &str) -> &str {
+    id.split(':').next().unwrap_or_default()
+}
+
+fn cause(id: &str) -> Option<usize> {
+    CAUSES.iter().position(|(cause, ..)| *cause == kind(id))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +159,45 @@ impl Fix {
             Fix::Restart(_) => "Restart",
             Fix::RestartNeeded(_) => "Restart these",
             Fix::GetRuntime => "Download",
+            Fix::Start(servers) if servers.len() > 1 => "Start them",
+            Fix::Start(_) => "Start",
+            Fix::UpdateAnyway(_) => "Update anyway",
+            Fix::OpenLog(..) => "Open log",
+            Fix::OpenBackups(_) => "Open backups",
+            Fix::OpenBackupOptions(_) => "Backup options",
+            Fix::OpenRemoteCopies => "Remote copies",
+            Fix::OpenMods(_) => "Open mods",
+            Fix::OpenWaiting(_) => "See waiting changes",
         }
+    }
+
+    /// The servers of a fix that can name several.
+    pub(crate) fn group(&self) -> &[String] {
+        match self {
+            Self::RestartNeeded(endpoints) | Self::Start(endpoints) | Self::UpdateAnyway(endpoints) => endpoints,
+            _ => &[],
+        }
+    }
+
+    /// An update asked for by hand never waits, so for one server it is the ordinary one.
+    pub(crate) fn plain(self) -> Self {
+        match self {
+            Self::UpdateAnyway(mut endpoints) if endpoints.len() == 1 => Self::Update(endpoints.remove(0)),
+            fix => fix,
+        }
+    }
+
+    /// Whether this only opens a page of the window that shows it.
+    pub(crate) fn opens(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenLog(..)
+                | Self::OpenBackups(_)
+                | Self::OpenBackupOptions(_)
+                | Self::OpenRemoteCopies
+                | Self::OpenMods(_)
+                | Self::OpenWaiting(_)
+        )
     }
 
     pub(crate) fn permission(&self) -> Option<Permission> {
@@ -62,8 +206,16 @@ impl Fix {
             Self::SetupSteamCmd | Self::Install(_) => Some(Permission::Host),
             Self::NewPassword(_) => Some(Permission::ConfigureCredentials),
             Self::NewPorts(_) => Some(Permission::Configure),
-            Self::Update(_) | Self::Restart(_) | Self::RestartNeeded(_) => Some(Permission::Operate),
-            Self::GetRuntime => None,
+            Self::Update(_) | Self::Restart(_) | Self::RestartNeeded(_) | Self::Start(_) | Self::UpdateAnyway(_) => {
+                Some(Permission::Operate)
+            }
+            Self::GetRuntime
+            | Self::OpenLog(..)
+            | Self::OpenBackups(_)
+            | Self::OpenBackupOptions(_)
+            | Self::OpenRemoteCopies
+            | Self::OpenMods(_)
+            | Self::OpenWaiting(_) => None,
         }
     }
 
@@ -73,7 +225,16 @@ impl Fix {
             | Self::NewPassword(endpoint)
             | Self::NewPorts(endpoint)
             | Self::Update(endpoint)
-            | Self::Restart(endpoint) => Some(endpoint),
+            | Self::Restart(endpoint)
+            | Self::OpenLog(endpoint, _)
+            | Self::OpenBackups(endpoint)
+            | Self::OpenBackupOptions(endpoint)
+            | Self::OpenMods(endpoint)
+            | Self::OpenWaiting(endpoint) => Some(endpoint),
+            Self::Start(endpoints) | Self::UpdateAnyway(endpoints) => match endpoints.as_slice() {
+                [endpoint] => Some(endpoint),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -89,6 +250,44 @@ pub struct Issue {
     pub servers: Vec<usize>,
     /// Other servers the issue is about, in the same snapshot, so a tool that may not see one never hears of it.
     pub peers: Vec<usize>,
+}
+
+impl Issue {
+    pub(crate) fn later_label(&self) -> Option<&'static str> {
+        self.later().map(|later| match later {
+            Later::LeaveStopped if self.servers.len() > 1 => "Leave them stopped",
+            _ => later.label(),
+        })
+    }
+
+    pub(crate) fn later(&self) -> Option<Later> {
+        // It stands for a failed safety backup, which lasts.
+        if kind(&self.id) == "line-stopped" && matches!(self.fix, Some(Fix::OpenBackupOptions(_))) {
+            return None;
+        }
+        cause(&self.id).and_then(|at| CAUSES[at].2)
+    }
+
+    /// The servers whose kept reason for being down this tells of.
+    pub(crate) fn down_servers(&self) -> Vec<String> {
+        match (kind(&self.id), &self.fix) {
+            ("crashed" | "start-failed" | "line-stopped", Some(Fix::OpenLog(endpoint, _) | Fix::OpenBackups(endpoint))) => {
+                vec![endpoint.clone()]
+            }
+            ("interrupted", Some(Fix::Start(endpoints))) => endpoints.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The web card's words for it, and its place among the causes, the most serious first.
+    pub(crate) fn phrase(&self) -> Option<(usize, &'static str)> {
+        cause(&self.id).and_then(|at| CAUSES[at].1.map(|phrase| (at, phrase)))
+    }
+
+    /// Whether other words for the same check are news, as they are for one that quotes a setting.
+    pub(crate) fn reworded_is_news(&self) -> bool {
+        cause(&self.id).is_none()
+    }
 }
 
 fn problem(id: impl Into<String>, text: String, fix: Option<Fix>) -> Issue {
@@ -307,6 +506,21 @@ pub(crate) struct CheckLive {
     newest_backup: Option<Option<chrono::DateTime<chrono::Local>>>,
     uptime: Option<std::time::Duration>,
     update_available: bool,
+    down: Option<crate::engine::DownRun>,
+    keeps_crashing: Option<u64>,
+    world_damaged: bool,
+    /// The map it runs, the one it was launched with and which run it is, when they are surely not the same.
+    wrong_map: Option<(String, String, u64)>,
+    /// When the safety backup before an update failed, and why. Until a backup works.
+    backup_failed: Option<(chrono::DateTime<chrono::Local>, String)>,
+    /// When the Hub tries the update again by itself, unless that time has come.
+    update_retry: Option<chrono::DateTime<chrono::Local>>,
+    line_stopped: Option<(chrono::DateTime<chrono::Local>, usize)>,
+    api_wait: Option<ApiWait>,
+    observed: Instant,
+    waiting_conflict: Option<&'static str>,
+    shrank: Option<crate::backup::Shrank>,
+    no_room: Option<crate::backup::NoRoom>,
 }
 
 impl CheckLive {
@@ -324,6 +538,14 @@ impl CheckLive {
         } else {
             None
         };
+        let backup_failed = live
+            .update_backup_failed
+            .clone()
+            .filter(|(at, _)| live.update_failed && live.newest_backup.flatten().is_none_or(|newest| newest <= *at));
+        // Stopped by a failed backup, it goes with that.
+        let line_stopped = live
+            .line_stopped
+            .filter(|_| live.update_backup_failed.is_none() || backup_failed.is_some());
         Self {
             state: live.state,
             active_binds: live.active_binds().cloned(),
@@ -332,7 +554,124 @@ impl CheckLive {
             newest_backup: live.newest_backup,
             uptime,
             update_available: live.update_available,
+            down: live.down,
+            keeps_crashing: live.keeps_crashing(),
+            world_damaged: live.world_damaged,
+            wrong_map: live
+                .wrong_map
+                .as_ref()
+                .filter(|(_, sure)| *sure && matches!(live.state, State::Running | State::Stopping))
+                .and_then(|(map, _)| Some((map.clone(), launch::file_options(&live.applied_line)?.0, live.run_event()))),
+            backup_failed,
+            update_retry: live.next_update_check.and_then(|at| wall_clock(at, observed)),
+            line_stopped,
+            api_wait: live.api_wait.clone(),
+            observed,
+            waiting_conflict: live.waiting_conflict,
+            // Down to the last from before it, there is nothing left to decide about the rest.
+            shrank: live.shrank.clone().filter(|shrank| !shrank.trimmed),
+            no_room: live.no_room.clone(),
         }
+    }
+}
+
+/// The time of day a moment still to come falls on.
+fn wall_clock(at: Instant, observed: Instant) -> Option<chrono::DateTime<chrono::Local>> {
+    let left = at.checked_duration_since(observed).filter(|left| !left.is_zero())?;
+    Some(chrono::Local::now() + chrono::Duration::from_std(left).ok()?)
+}
+
+/// A server whose safety backup failed before an update, and Update all when it stopped there or at one that didn't
+/// come up on the new version.
+fn update_stops(s: &Server, live: &CheckLive, out: &mut Vec<Issue>) {
+    let name = &s.name;
+    let backups = || Some(Fix::OpenBackupOptions(s.endpoint.clone()));
+    let left = || {
+        let now = if matches!(live.state, State::Starting | State::Running) {
+            "It runs the old version"
+        } else {
+            "It is still on the old version"
+        };
+        let again = match live.update_retry {
+            _ if !s.auto_update => String::new(),
+            Some(at) => format!(", and the Hub tries again after {}", at.format("%H:%M")),
+            None => ", and the Hub tries again soon".to_string(),
+        };
+        format!("{now}{again}.")
+    };
+    if let Some((at, others)) = live.line_stopped.filter(|(_, others)| *others > 0) {
+        let others = match others {
+            1 => "1 other server wasn't touched".to_string(),
+            n => format!("{n} other servers weren't touched"),
+        };
+        // It takes the place of the server's own row, so a failed backup's reason and next try are here too.
+        let (text, fix) = if let Some((_, reason)) = &live.backup_failed {
+            let text = format!(
+                "Update all stopped because {name}'s safety backup failed. {reason} {others}. {}",
+                left()
+            );
+            (text, backups())
+        } else {
+            let (damaged, open) = if live.world_damaged {
+                (crate::supervise::WORLD_DAMAGED, Fix::OpenBackups(s.endpoint.clone()))
+            } else {
+                ("", Fix::OpenLog(s.endpoint.clone(), None))
+            };
+            (
+                format!("Update all stopped because {name} didn't come up on the new version.{damaged} {others}."),
+                Some(open),
+            )
+        };
+        out.push(problem(format!("line-stopped:{}", at.timestamp()), text, fix));
+    }
+    if let Some((at, reason)) = &live.backup_failed {
+        out.push(problem(
+            format!("update-failed:{}", at.timestamp()),
+            format!("{name} wasn't updated because its safety backup failed. {reason} {}", left()),
+            backups(),
+        ));
+    }
+}
+
+/// One row for the servers whose automatic update to one build waits for ArkAPI.
+fn api_waits(config: &Config, facts: &[CheckLive], out: &mut Vec<Issue>) {
+    let mut waits: BTreeMap<(&str, bool), Vec<usize>> = BTreeMap::new();
+    for (index, (server, live)) in config.servers.iter().zip(facts).enumerate() {
+        let Some(wait) = live.api_wait.as_ref().filter(|wait| wait.holds(server, live.observed)) else {
+            continue;
+        };
+        if server.installed() && server.auto_update && live.update_available {
+            let build = wait.build.as_deref().unwrap_or_default();
+            waits.entry((build, wait.until.is_none())).or_default().push(index);
+        }
+    }
+    for ((build, missing), mut servers) in waits {
+        servers.sort_by_key(|&index| &config.servers[index].endpoint);
+        let (waiting, they) = match servers.as_slice() {
+            [index] => (format!("{}'s update is waiting", config.servers[*index].name), "it updates"),
+            all => (format!("{} servers' updates are waiting", all.len()), "they update"),
+        };
+        let text = if missing {
+            format!("{waiting}. ArkAPI doesn't support the new game build yet. Players on the new version can't join until {they}.")
+        } else {
+            let until = servers.iter().filter_map(|&index| {
+                let live = &facts[index];
+                wall_clock(live.api_wait.as_ref()?.until?, live.observed)
+            });
+            let after = until.max().map_or(String::new(), |at| {
+                let today = at.date_naive() == chrono::Local::now().date_naive();
+                format!(" after {}", at.format(if today { "%H:%M" } else { "%b %d at %H:%M" }))
+            });
+            let they = if servers.len() == 1 { "It updates" } else { "They update" };
+            format!("{waiting}. The Hub can't check whether ArkAPI supports the new game build. {they} anyway{after}.")
+        };
+        let mut id = format!("api-wait:{}", id_part(build));
+        add_endpoints(&mut id, servers.iter().map(|&index| &config.servers[index]));
+        let endpoints = servers.iter().map(|&index| config.servers[index].endpoint.clone()).collect();
+        out.push(Issue {
+            servers,
+            ..advice(id, text, Some(Fix::UpdateAnyway(endpoints)))
+        });
     }
 }
 
@@ -356,6 +695,185 @@ fn backups_behind(s: &Server, live: &CheckLive, now: chrono::DateTime<chrono::Lo
     })
 }
 
+/// "at 14:02", with the day when it isn't today.
+fn at_time(ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
+    let at = chrono::DateTime::from_timestamp_millis(ms).map_or(now, |at| at.with_timezone(&chrono::Local));
+    let day = if at.date_naive() == now.date_naive() { "at" } else { "on %b %d at" };
+    at.format(&format!("{day} %H:%M")).to_string()
+}
+
+/// The key of the notice for the wrong map of the run `event`.
+pub(crate) fn wrong_map_notice(event: u64, s: &Server) -> String {
+    let mut key = format!("{NOTICE_PREFIX}wrong-map:{event}");
+    add_endpoints(&mut key, std::iter::once(s));
+    key
+}
+
+/// The second button of a row: beside the backups of a damaged world the log of that run, and beside the log of a
+/// server that is down its start.
+pub(crate) fn also(config: &Config, issue: &Issue) -> Option<Fix> {
+    match (kind(&issue.id), &issue.fix) {
+        ("crashed" | "start-failed" | "crash-loop" | "line-stopped", Some(Fix::OpenBackups(endpoint))) => {
+            let log = config.down_marks.get(endpoint).and_then(|mark| mark.log.clone());
+            Some(Fix::OpenLog(endpoint.clone(), log))
+        }
+        ("crashed" | "start-failed", Some(Fix::OpenLog(endpoint, _))) => Some(Fix::Start(vec![endpoint.clone()])),
+        _ => None,
+    }
+}
+
+/// Why the server at `index` is down and stays down, or shouldn't stay up. One that Keep running starts again has no row, unless it keeps crashing.
+fn down_issue(config: &Config, index: usize, live: &CheckLive, now: chrono::DateTime<chrono::Local>) -> Option<Issue> {
+    let s = config.servers.get(index)?;
+    let name = &s.name;
+    if let Some((map, launched, event)) = &live.wrong_map {
+        let names = [map, launched].map(|map| crate::import::shown_map(map));
+        let text = format!(
+            "{name} loaded {} instead of {}. A mod can cause this. Stop the server before players build on the wrong map.",
+            names[0], names[1]
+        );
+        return Some(problem(format!("wrong-map:{event}"), text, Some(Fix::OpenMods(s.endpoint.clone()))));
+    }
+    if s.auto_start {
+        let minutes = live.keeps_crashing?;
+        let damaged = if live.world_damaged { crate::supervise::WORLD_DAMAGED } else { "" };
+        let text = format!("{name} keeps crashing soon after it starts. The Hub tries again every {minutes} minutes.{damaged}");
+        let open = if live.world_damaged {
+            Fix::OpenBackups(s.endpoint.clone())
+        } else {
+            Fix::OpenLog(s.endpoint.clone(), None)
+        };
+        return Some(problem("crash-loop", text, Some(open)));
+    }
+    let mark = config.down_marks.get(&s.endpoint)?;
+    if matches!(live.state, State::Starting | State::Running | State::Stopping) || !live.down?.tells(mark) {
+        return None;
+    }
+    if mark.planned {
+        return interrupted(config, &[index], now);
+    }
+    let (id, mut text) = if mark.early {
+        let cause = if mark.no_api_build && !mark.world_damaged {
+            crate::supervise::NO_API_BUILD
+        } else {
+            ""
+        };
+        let closed = crate::supervise::closed_early(mark.ran);
+        ("start-failed", format!("{name} didn't start. {closed}{cause}"))
+    } else {
+        ("crashed", format!("{name} crashed {} and is stopped.", at_time(mark.at, now)))
+    };
+    let open = if mark.world_damaged {
+        text.push_str(crate::supervise::WORLD_DAMAGED);
+        Fix::OpenBackups(s.endpoint.clone())
+    } else {
+        Fix::OpenLog(s.endpoint.clone(), mark.log.clone())
+    };
+    Some(problem(format!("{id}:{}", mark.at), text, Some(open)))
+}
+
+/// The row for restarts of `servers` cut short by this app closing. Its id and `servers` are still to be completed.
+fn interrupted(config: &Config, servers: &[usize], now: chrono::DateTime<chrono::Local>) -> Option<Issue> {
+    let cut: Vec<_> = servers
+        .iter()
+        .filter_map(|&index| config.servers.get(index))
+        .filter_map(|server| Some((server, config.down_marks.get(&server.endpoint)?)))
+        .collect();
+    let latest = cut.iter().map(|(_, mark)| mark.at).max()?;
+    let work = if cut.iter().all(|(_, mark)| mark.update) {
+        "update"
+    } else {
+        "restart"
+    };
+    let at = at_time(latest, now);
+    let text = match cut.as_slice() {
+        [(server, _)] => format!("{} is stopped. Ark Server Hub closed during its {work} {at}.", server.name),
+        _ => format!(
+            "{} servers are stopped. Ark Server Hub closed during their {work}s {at}.",
+            cut.len()
+        ),
+    };
+    let start = Fix::Start(cut.iter().map(|(server, _)| server.endpoint.clone()).collect());
+    Some(problem(format!("interrupted:{latest}"), text, Some(start)))
+}
+
+/// The checks a caller may hear of: a tool none about a server set to Hidden.
+pub(crate) fn heard_by(config: &Config, issues: &[Issue], tool: bool) -> Vec<Issue> {
+    if tool {
+        issues.iter().filter_map(|issue| seen_by_tools(config, issue)).collect()
+    } else {
+        issues.to_vec()
+    }
+}
+
+/// `issue` as a tool may hear of it. One naming a server set to Hidden is left out, but a row for several cut-short
+/// restarts goes on for those it may see.
+fn seen_by_tools(config: &Config, issue: &Issue) -> Option<Issue> {
+    let sees = |index: &usize| config.servers.get(*index).is_some_and(crate::ipc::visible);
+    if issue.servers.iter().chain(&issue.peers).all(sees) {
+        return Some(issue.clone());
+    }
+    let servers: Vec<usize> = issue.servers.iter().copied().filter(|index| sees(index)).collect();
+    let mut seen = match kind(&issue.id) {
+        "interrupted" => interrupted(config, &servers, chrono::Local::now())?,
+        "api-wait" => updates_waiting(config, issue, &servers)?,
+        "backup-space" => backups_stopped(config, issue, &servers)?,
+        _ => return None,
+    };
+    if !issue.id.starts_with(BACKUP_SPACE) {
+        add_endpoints(&mut seen.id, servers.iter().map(|&index| &config.servers[index]));
+    }
+    seen.servers = servers;
+    Some(seen)
+}
+
+/// The row `issue` for several updates that wait for ArkAPI, for only `servers` of them.
+fn updates_waiting(config: &Config, issue: &Issue, servers: &[usize]) -> Option<Issue> {
+    let (_, rest) = issue.text.split_once(" updates are waiting")?;
+    let text = match servers {
+        [] => return None,
+        [index] => {
+            let rest = rest.replace("they update", "it updates").replace("They update", "It updates");
+            format!("{}'s update is waiting{rest}", config.servers[*index].name)
+        }
+        all => format!("{} servers' updates are waiting{rest}", all.len()),
+    };
+    let build = issue.id.split(':').nth(1)?;
+    let endpoints = servers.iter().map(|&index| config.servers[index].endpoint.clone()).collect();
+    Some(advice(format!("api-wait:{build}"), text, Some(Fix::UpdateAnyway(endpoints))))
+}
+
+/// The row `issue` for several servers whose backups don't fit on one drive, for only `servers` of them.
+fn backups_stopped(config: &Config, issue: &Issue, servers: &[usize]) -> Option<Issue> {
+    let first = &config.servers[*servers.first()?];
+    let whose = match servers {
+        [_] => first.name.clone(),
+        all => format!("{} servers", all.len()),
+    };
+    let all = format!("for {} servers.", issue.servers.len());
+    let text = issue.text.replacen(&all, &format!("for {whose}."), 1);
+    let fix = Fix::OpenBackupOptions(first.endpoint.clone());
+    Some(problem(issue.id.clone(), text, Some(fix)))
+}
+
+/// One row for restarts cut short on more than three servers, which one closing of this app causes.
+fn group_interrupted(config: &Config, issues: &mut Vec<Issue>, now: chrono::DateTime<chrono::Local>) {
+    let mut cut: Vec<usize> = issues
+        .iter()
+        .filter(|issue| kind(&issue.id) == "interrupted")
+        .map(|issue| issue.servers[0])
+        .collect();
+    if cut.len() <= 3 {
+        return;
+    }
+    cut.sort_by_key(|&index| &config.servers[index].endpoint);
+    let Some(mut group) = interrupted(config, &cut, now) else { return };
+    add_endpoints(&mut group.id, cut.iter().map(|&index| &config.servers[index]));
+    group.servers = cut;
+    issues.retain(|issue| kind(&issue.id) != "interrupted");
+    issues.push(group);
+}
+
 pub(crate) fn server_issues(config: &Config, index: usize, s: &Server, all_live: &[CheckLive], out: &mut Vec<Issue>) {
     let start = out.len();
     server_findings(config, index, s, all_live, out);
@@ -370,6 +888,7 @@ fn server_findings(config: &Config, index: usize, s: &Server, all_live: &[CheckL
     let live = all_live.get(index);
     let name = &s.name;
     let endpoint = || s.endpoint.clone();
+    out.extend(live.and_then(|live| down_issue(config, index, live, chrono::Local::now())));
     if !s.installed() {
         if live.is_none_or(|l| !l.state.is_steam_job()) {
             out.push(problem(
@@ -382,6 +901,40 @@ fn server_findings(config: &Config, index: usize, s: &Server, all_live: &[CheckL
     }
     if let Some(hold) = s.start_hold() {
         out.push(problem("start-hold", hold, None));
+    }
+    // Gone once the edit is, as nothing stands in the way of the next start then.
+    let conflict = live
+        .filter(|live| live.state == State::Stopped)
+        .and_then(|live| live.waiting_conflict);
+    if let Some(file) = conflict.filter(|file| s.ini_guards.contains_key(*file)) {
+        let text = format!(
+            "{name} didn't start. {file} changed after you edited it, so the edit that waits for the next start can't be added to it. Remove that edit, then start the server."
+        );
+        out.push(problem("waiting-conflict", text, Some(Fix::OpenWaiting(endpoint()))));
+    }
+    if let Some(shrank) = live.and_then(|live| live.shrank.as_ref()) {
+        // The old size stays the same however the app came to know of it. The time of the first smaller backup may not.
+        let id = format!("world-shrank:{}", shrank.was);
+        let what = world_shrank_text(name, shrank);
+        let since = shrank.since.format("%a %d %b %H:%M");
+        // There is no window here to answer in.
+        let ends = if cfg!(feature = "desktop") {
+            ""
+        } else {
+            " If you did, choose Keep the new world on a connected PC, or they go after 30 days."
+        };
+        out.push(problem(
+            id,
+            format!("{what}, so its older backups are being kept. If you didn't start it over, restore one made before {since}.{ends}"),
+            Some(Fix::OpenBackups(endpoint())),
+        ));
+    }
+    if let Some(no_room) = live.and_then(|live| live.no_room.as_ref()) {
+        out.push(problem(
+            format!("{BACKUP_SPACE}{}", id_part(&no_room.drive)),
+            backup_space_text(name, &no_room.drive, no_room.free, no_room.need),
+            Some(Fix::OpenBackupOptions(endpoint())),
+        ));
     }
     let proposed = launch::effective(s);
     // The console as the launch line has it, which the launch options can switch on or off.
@@ -476,11 +1029,17 @@ fn server_findings(config: &Config, index: usize, s: &Server, all_live: &[CheckL
     let same = |o: &Server| !o.folder.trim().is_empty() && same_folder(Path::new(o.folder.trim()), Path::new(s.folder.trim()));
     let sharing = peers(&|_, o| same(o));
     if !sharing.is_empty() {
+        // Another map or save folder keeps the worlds apart, but not the settings files.
+        let what = if peers(&|_, o| same(o) && same_folder(&o.saves_dir(), &s.saves_dir())).is_empty() {
+            "they use the same server settings files and only one of them can run at a time"
+        } else {
+            "they'd overwrite each other's world"
+        };
         out.push(Issue {
             peers: sharing,
             ..problem(
                 "shared-folder",
-                format!("{name} shares its folder with another server, so they'd overwrite each other's world"),
+                format!("{name} shares its folder with another server, so {what}"),
                 None,
             )
         });
@@ -510,6 +1069,9 @@ fn server_findings(config: &Config, index: usize, s: &Server, all_live: &[CheckL
             format!("{name} is set to run a one-time wipe at its next start. See Launch options"),
             None,
         ));
+    }
+    if let Some(live) = live {
+        update_stops(s, live, out);
     }
     if live.is_some_and(|l| l.update_available) {
         out.push(advice(
@@ -571,6 +1133,51 @@ fn duplicate_sessions(servers: &[Server], out: &mut Vec<Issue>) {
             )
         });
     }
+}
+
+const BACKUP_SPACE: &str = "backup-space:";
+
+pub(crate) fn backup_space_text(whose: &str, drive: &str, free: u64, need: u64) -> String {
+    let [free, need] = [free, need].map(process::format_bytes);
+    format!("World backups have stopped for {whose}. {drive} has {free} free and a backup needs about {need}.")
+}
+
+/// Leaves one row for the servers whose backups don't fit on the same drive.
+fn join_backup_space(config: &Config, facts: &[CheckLive], out: &mut Vec<Issue>) {
+    let mut drives: Vec<(&str, Vec<usize>)> = Vec::new();
+    for issue in out.iter().filter(|issue| issue.id.starts_with(BACKUP_SPACE)) {
+        let index = issue.servers[0];
+        let Some(no_room) = facts.get(index).and_then(|live| live.no_room.as_ref()) else {
+            continue;
+        };
+        match drives.iter_mut().find(|(drive, _)| *drive == no_room.drive) {
+            Some((_, servers)) => servers.push(index),
+            None => drives.push((&no_room.drive, vec![index])),
+        }
+    }
+    for (drive, servers) in drives.into_iter().filter(|(_, servers)| servers.len() > 1) {
+        let rooms = || servers.iter().filter_map(|&index| facts[index].no_room.as_ref());
+        let free = rooms().map(|room| room.free).min().unwrap_or_default();
+        let need = rooms().map(|room| room.need).max().unwrap_or_default();
+        out.retain(|issue| !(issue.id.starts_with(BACKUP_SPACE) && servers.contains(&issue.servers[0])));
+        let fix = Fix::OpenBackupOptions(config.servers[servers[0]].endpoint.clone());
+        // Without the servers in its id, so one more of them is no new alarm.
+        let id = format!("{BACKUP_SPACE}{}", id_part(drive));
+        let text = backup_space_text(&format!("{} servers", servers.len()), drive, free, need);
+        out.push(Issue {
+            servers,
+            ..problem(id, text, Some(fix))
+        });
+    }
+}
+
+/// The drive `folder` is on, as low space is reported.
+pub(crate) fn drive_name(folder: &Path) -> Option<String> {
+    #[cfg(unix)]
+    if let Some((_, mount)) = unix_mount(folder) {
+        return Some(mount);
+    }
+    drive_label(folder)
 }
 
 /// The drive or filesystem root label of `folder` for low-space reporting.
@@ -725,6 +1332,14 @@ pub(crate) fn issues_for_engine(engine: &crate::engine::Engine, config: &Config,
         add_endpoints(&mut issue.id, std::iter::once(server));
         issues.push(issue);
     }
+    #[cfg(feature = "desktop")]
+    issues.extend(engine.offsite.trouble().map(|trouble| {
+        problem(
+            "remote-copies",
+            format!("{} {}.", trouble.headline(), trouble.reason),
+            Some(Fix::OpenRemoteCopies),
+        )
+    }));
     issues
 }
 
@@ -773,22 +1388,451 @@ pub(crate) fn issues_with_facts(config: &Config, facts: &[CheckLive]) -> Vec<Iss
             )
         });
     }
+    api_waits(config, facts, &mut out);
     if config.check_duplicate_sessions {
         duplicate_sessions(&config.servers, &mut out);
     }
-    for drive in low_drives(config, process::disk_free) {
+    join_backup_space(config, facts, &mut out);
+    // A drive that stops backups has its own row, which says more.
+    let stopped: Vec<String> = config
+        .servers
+        .iter()
+        .zip(facts)
+        .filter(|(_, live)| live.no_room.is_some())
+        .filter_map(|(server, _)| drive_name(&server.backups_dir()))
+        .collect();
+    for drive in low_drives(config, process::disk_free)
+        .into_iter()
+        .filter(|drive| !stopped.contains(drive))
+    {
         out.push(advice(
             format!("low-drive:{}", id_part(&drive)),
             format!("Drive {drive} has under 20 GB free, which can stop updates and backups"),
             None,
         ));
     }
+    group_interrupted(config, &mut out, chrono::Local::now());
+    drop_covered(&mut out);
     out.sort_by_key(|i| i.level != Level::Problem);
     out
 }
 
+/// Leaves one row for one cause: a check goes when another that says more shows for all of its servers.
+fn drop_covered(issues: &mut Vec<Issue>) {
+    let covers: Vec<(&[&str], Vec<usize>)> = issues
+        .iter()
+        .filter_map(|issue| {
+            let covered: &[&str] = match kind(&issue.id) {
+                "line-stopped" if matches!(issue.fix, Some(Fix::OpenBackupOptions(_))) => &["update-failed"],
+                "line-stopped" => &["crashed", "crash-loop", "start-failed", "update-failed"],
+                "start-failed" => &["update-failed"],
+                "waiting-conflict" => &["start-failed"],
+                "update-failed" => &["update", "backup-space"],
+                "api-wait" => &["update"],
+                _ => return None,
+            };
+            Some((covered, issue.servers.clone()))
+        })
+        .collect();
+    issues.retain(|issue| {
+        !covers
+            .iter()
+            .any(|(covered, servers)| covered.contains(&kind(&issue.id)) && issue.servers.iter().all(|server| servers.contains(server)))
+    });
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_server_that_is_down_says_why_until_it_runs_again() {
+        use crate::config::DownMark;
+        let server = |endpoint: &str| Server {
+            name: endpoint.to_uppercase(),
+            endpoint: endpoint.into(),
+            ..Server::default()
+        };
+        let mut config = Config {
+            servers: ["a", "b", "c", "d"].map(server).to_vec(),
+            ..Config::default()
+        };
+        let mut live: Vec<_> = (0..4).map(|_| Live::default()).collect();
+        let rows = |config: &Config, live: &[Live]| -> Vec<(String, String, Option<Fix>)> {
+            issues_at(config, live, Instant::now())
+                .into_iter()
+                .filter(|issue| cause(&issue.id).is_some())
+                .map(|issue| (issue.id, issue.text, issue.fix))
+                .collect()
+        };
+        let at = chrono::Local::now().timestamp_millis();
+        let time = chrono::Local::now().format("%H:%M").to_string();
+        let log = Some(RunLog {
+            from: 1,
+            to: at,
+            file: "ShooterGame".into(),
+        });
+        let crash = DownMark {
+            at,
+            ran: 40,
+            log: log.clone(),
+            ..DownMark::default()
+        };
+        config.down_marks.insert("a".into(), crash.clone());
+        assert!(rows(&config, &live).is_empty(), "before the servers left running were picked up");
+        live[0].down = Some(crate::engine::DownRun::here(0));
+        let open = Some(Fix::OpenLog("a".into(), log.clone()));
+        assert_eq!(
+            rows(&config, &live),
+            [(
+                format!("crashed:{at}:a"),
+                format!("A crashed at {time} and is stopped."),
+                open.clone()
+            )]
+        );
+        let early = DownMark {
+            early: true,
+            no_api_build: true,
+            ..crash
+        };
+        config.down_marks.insert("a".into(), early);
+        let text = "A didn't start. The game closed 40 seconds after it was started. ArkAPI doesn't support this game build yet.";
+        assert_eq!(
+            rows(&config, &live),
+            [(format!("start-failed:{at}:a"), text.to_owned(), open.clone())]
+        );
+        // Its log says the world is damaged, so the way on is its backups, with the log beside them.
+        for (early, id, told) in [
+            (
+                true,
+                "start-failed",
+                "A didn't start. The game closed 40 seconds after it was started.".to_owned(),
+            ),
+            (false, "crashed", format!("A crashed at {time} and is stopped.")),
+        ] {
+            let mark = config.down_marks.get_mut("a").unwrap();
+            (mark.early, mark.world_damaged) = (early, true);
+            let text = format!("{told} Its log says the world save is damaged. Restore a backup.");
+            assert_eq!(
+                rows(&config, &live),
+                [(format!("{id}:{at}:a"), text.clone(), Some(Fix::OpenBackups("a".into())))]
+            );
+            let row = problem(format!("{id}:{at}:a"), text, Some(Fix::OpenBackups("a".into())));
+            assert_eq!(also(&config, &row), open);
+            let row = Issue { fix: open.clone(), ..row };
+            assert_eq!(also(&config, &row), Some(Fix::Start(vec!["a".into()])), "with a whole world");
+            assert_eq!(row.down_servers(), ["a"], "putting it away still forgets why it is down");
+        }
+        config.servers[0].auto_start = true;
+        assert!(rows(&config, &live).is_empty(), "Keep running starts it again");
+        live[0].quick_deaths = crate::supervise::QUICK_DEATHS_MOST;
+        live[0].quick_death_wait = std::time::Duration::from_secs(10_800);
+        assert_eq!(rows(&config, &live)[0].0, "crash-loop:a");
+        assert!(rows(&config, &live)[0].1.ends_with("The Hub tries again every 180 minutes."));
+        live[0].world_damaged = true;
+        assert!(rows(&config, &live)[0].1.ends_with("Restore a backup."));
+        assert_eq!(rows(&config, &live)[0].2, Some(Fix::OpenBackups("a".into())));
+        live[0].world_damaged = false;
+
+        config.servers[0].auto_start = false;
+        let cut = |update: bool| DownMark {
+            at,
+            planned: true,
+            update,
+            ..DownMark::default()
+        };
+        config.down_marks.clear();
+        for (index, id) in ["a", "b", "c"].into_iter().enumerate() {
+            config.down_marks.insert(id.into(), cut(index == 0));
+            live[index].down = Some(crate::engine::DownRun::here(0));
+        }
+        assert!(rows(&config, &live).is_empty(), "restarts under way are no trouble");
+        for entry in &mut live {
+            entry.down = Some(crate::engine::DownRun::before(0));
+        }
+        let shown = rows(&config, &live);
+        assert_eq!(shown.len(), 3);
+        assert_eq!(
+            shown[0].1,
+            format!("A is stopped. Ark Server Hub closed during its update at {time}.")
+        );
+        assert_eq!(
+            shown[1].1,
+            format!("B is stopped. Ark Server Hub closed during its restart at {time}.")
+        );
+        config.down_marks.insert("d".into(), cut(false));
+        let all = ["a", "b", "c", "d"].map(String::from).to_vec();
+        assert_eq!(
+            rows(&config, &live),
+            [(
+                format!("interrupted:{at}:a:b:c:d"),
+                format!("4 servers are stopped. Ark Server Hub closed during their restarts at {time}."),
+                Some(Fix::Start(all))
+            )]
+        );
+        let group = issues_at(&config, &live, Instant::now())
+            .into_iter()
+            .find(|issue| issue.servers.len() == 4)
+            .unwrap();
+        assert_eq!(group.later_label(), Some("Leave them stopped"));
+        live[3].state = State::Starting;
+        assert_eq!(rows(&config, &live).len(), 3, "it starts");
+    }
+
+    #[test]
+    fn a_row_for_several_waiting_updates_reaches_a_tool_without_its_hidden_server() {
+        let server = |endpoint: &str, tool_access| Server {
+            name: endpoint.to_uppercase(),
+            endpoint: endpoint.into(),
+            tool_access,
+            ..Server::default()
+        };
+        let mut config = Config {
+            servers: vec![server("a", 2), server("b", 0), server("c", 2)],
+            ..Config::default()
+        };
+        let wait = |text: &str| Issue {
+            servers: vec![0, 1, 2],
+            ..advice(
+                "api-wait:7:a:b:c",
+                text.into(),
+                Some(Fix::UpdateAnyway(["a", "b", "c"].map(String::from).into())),
+            )
+        };
+        let missing = wait("3 servers' updates are waiting. ArkAPI doesn't support the new game build yet. Players on the new version can't join until they update.");
+        let heard = |config: &Config, issue: &Issue| heard_by(config, std::slice::from_ref(issue), true).pop();
+        let told = heard(&config, &missing).unwrap();
+        assert_eq!((told.id.as_str(), told.servers.as_slice()), ("api-wait:7:a:c", [0, 2].as_slice()));
+        assert!(told.text.starts_with("2 servers' updates are waiting. ") && told.text.ends_with("until they update."));
+        assert_eq!(told.fix, Some(Fix::UpdateAnyway(vec!["a".into(), "c".into()])));
+        config.servers[2].tool_access = 0;
+        let told = heard(&config, &missing).unwrap();
+        assert!(
+            told.text.starts_with("A's update is waiting. ") && told.text.ends_with("until it updates."),
+            "{}",
+            told.text
+        );
+        let unknown = wait("3 servers' updates are waiting. The Hub can't check whether ArkAPI supports the new game build. They update anyway after 14:00.");
+        assert!(heard(&config, &unknown).unwrap().text.ends_with("It updates anyway after 14:00."));
+        config.servers[0].tool_access = 0;
+        assert_eq!(heard(&config, &missing), None);
+    }
+
+    #[test]
+    fn a_row_for_several_stopped_backups_reaches_a_tool_without_its_hidden_server() {
+        let server = |endpoint: &str, tool_access| Server {
+            name: endpoint.to_uppercase(),
+            endpoint: endpoint.into(),
+            tool_access,
+            ..Server::default()
+        };
+        let mut config = Config {
+            servers: vec![server("a", 0), server("b", 1), server("c", 2)],
+            ..Config::default()
+        };
+        let row = |whose: &str, endpoint: &str, servers: &[usize]| Issue {
+            servers: servers.to_vec(),
+            ..problem(
+                "backup-space:D%3A",
+                backup_space_text(whose, "D:", 1, 5),
+                Some(Fix::OpenBackupOptions(endpoint.into())),
+            )
+        };
+        let all = [row("3 servers", "a", &[0, 1, 2])];
+        assert_eq!(heard_by(&config, &all, true), [row("2 servers", "b", &[1, 2])]);
+        config.servers[1].tool_access = 0;
+        assert_eq!(heard_by(&config, &all, true), [row("C", "c", &[2])]);
+        config.servers[2].tool_access = 0;
+        assert!(heard_by(&config, &all, true).is_empty());
+    }
+
+    #[test]
+    fn one_cause_shows_one_row() {
+        let row = |id: &str, servers: &[usize]| Issue {
+            servers: servers.to_vec(),
+            ..problem(id, String::new(), None)
+        };
+        let left = |mut issues: Vec<Issue>| {
+            drop_covered(&mut issues);
+            issues.into_iter().map(|issue| issue.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            left(vec![row("api-wait:7:a:b", &[0, 1]), row("update:a", &[0]), row("update:c", &[2])]),
+            ["api-wait:7:a:b", "update:c"]
+        );
+        assert_eq!(
+            left(vec![
+                row("crashed:1:a", &[0]),
+                row("start-failed:2:b", &[1]),
+                row("line-stopped:3:a", &[0])
+            ]),
+            ["start-failed:2:b", "line-stopped:3:a"]
+        );
+        assert_eq!(
+            left(vec![row("update-failed:a", &[0]), row("start-failed:2:a", &[0])]),
+            ["start-failed:2:a"]
+        );
+        assert_eq!(
+            left(vec![
+                row("update-failed:a", &[0]),
+                row("backup-space:a", &[0]),
+                row("backup-space:b", &[1])
+            ]),
+            ["update-failed:a", "backup-space:b"]
+        );
+        // A line that stopped at a backup says nothing about a crash since.
+        let mut backup = row("line-stopped:3:a", &[0]);
+        backup.fix = Some(Fix::OpenBackupOptions("a".into()));
+        assert_eq!(
+            left(vec![row("crashed:4:a", &[0]), row("update-failed:a", &[0]), backup.clone()]),
+            ["crashed:4:a", "line-stopped:3:a"]
+        );
+        assert_eq!(backup.later(), None, "the reason for the failed backup would go with it");
+        assert_eq!(row("line-stopped:3:a", &[0]).later(), Some(Later::Dismiss));
+    }
+
+    /// Three servers on installs of their own, each running with an update waiting.
+    fn waiting_updates(root: &Path) -> (Config, Vec<Live>) {
+        let servers: Vec<_> = ["Alpha", "Beta", "Gamma"]
+            .map(|name| Server {
+                name: name.into(),
+                endpoint: name.to_lowercase(),
+                folder: root.join(name).to_string_lossy().into_owned(),
+                auto_update: true,
+                use_server_api: true,
+                ..Server::default()
+            })
+            .into();
+        for server in &servers {
+            std::fs::create_dir_all(server.win64()).unwrap();
+            std::fs::write(server.server_exe(), "").unwrap();
+        }
+        let live = servers.iter().map(|_| Live {
+            state: State::Running,
+            update_available: true,
+            ..Live::default()
+        });
+        let live = live.collect();
+        let config = Config {
+            servers,
+            ..Config::default()
+        };
+        (config, live)
+    }
+
+    /// The rows about updates, as (id, text).
+    fn update_rows(config: &Config, live: &[Live]) -> Vec<(String, String)> {
+        let about = ["line-stopped", "update-failed", "api-wait", "update"];
+        let rows = issues(config, live).into_iter().filter(|issue| about.contains(&kind(&issue.id)));
+        rows.map(|issue| (issue.id, issue.text)).collect()
+    }
+
+    #[test]
+    fn a_failed_safety_backup_has_one_row_until_a_backup_works() {
+        let root = crate::paths::own_dir("check-update-backup");
+        let (mut config, mut live) = waiting_updates(&root.0);
+        config.servers.truncate(1);
+        live.truncate(1);
+        let failed = chrono::Local::now();
+        let retry = Instant::now() + std::time::Duration::from_secs(3 * 60 * 60);
+        live[0].update_failed = true;
+        live[0].next_update_check = Some(retry);
+        live[0].update_backup_failed = Some((failed, "Drive D: is full.".into()));
+        let id = format!("update-failed:{}:alpha", failed.timestamp());
+        let rows = update_rows(&config, &live);
+        assert_eq!((rows.len(), &rows[0].0), (1, &id), "{rows:?}");
+        let start = "Alpha wasn't updated because its safety backup failed. Drive D: is full. It runs the old version, and the Hub tries again after ";
+        assert!(rows[0].1.starts_with(start), "{rows:?}");
+
+        config.servers[0].auto_update = false;
+        live[0].state = State::Stopped;
+        assert!(update_rows(&config, &live)[0].1.ends_with("full. It is still on the old version."));
+
+        // Update all stopped there, which says more.
+        live[0].line_stopped = Some((failed, 1));
+        let rows = update_rows(&config, &live);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].1,
+            "Update all stopped because Alpha's safety backup failed. Drive D: is full. 1 other server wasn't touched. It is still on the old version."
+        );
+        config.servers[0].auto_update = true;
+        assert!(update_rows(&config, &live)[0].1.contains("version, and the Hub tries again after "));
+
+        live[0].newest_backup = Some(Some(failed + chrono::Duration::minutes(1)));
+        config.servers[0].auto_update = false;
+        assert_eq!(update_rows(&config, &live)[0].0, "update:alpha", "only the update is left");
+    }
+
+    #[test]
+    fn update_all_that_stopped_says_where_and_opens_the_log() {
+        let root = crate::paths::own_dir("check-line-stopped");
+        let (config, mut live) = waiting_updates(&root.0);
+        live[1].update_available = false;
+        live[1].line_stopped = Some((chrono::Local::now(), 2));
+        let found = issues(&config, &live);
+        let row = found.iter().find(|issue| kind(&issue.id) == "line-stopped").unwrap();
+        assert_eq!(
+            row.text,
+            "Update all stopped because Beta didn't come up on the new version. 2 other servers weren't touched."
+        );
+        assert_eq!((row.level, &row.fix), (Level::Problem, &Some(Fix::OpenLog("beta".into(), None))));
+        live[1].world_damaged = true;
+        let found = issues(&config, &live);
+        let row = found.iter().find(|issue| kind(&issue.id) == "line-stopped").unwrap();
+        assert!(row.text.contains(crate::supervise::WORLD_DAMAGED), "{}", row.text);
+        assert_eq!(row.fix, Some(Fix::OpenBackups("beta".into())));
+        assert_eq!(also(&config, row), Some(Fix::OpenLog("beta".into(), None)));
+        // Nobody was left without the update, so its own crash or failed start says it all.
+        live[1].line_stopped = Some((chrono::Local::now(), 0));
+        assert!(issues(&config, &live).iter().all(|issue| kind(&issue.id) != "line-stopped"));
+    }
+
+    #[test]
+    fn updates_waiting_for_arkapi_share_one_row_and_a_button() {
+        let root = crate::paths::own_dir("check-api-wait");
+        let (mut config, mut live) = waiting_updates(&root.0);
+        let now = Instant::now();
+        let wait = |until| ApiWait {
+            build: Some("7".into()),
+            until,
+            missing: None,
+            checked: now,
+            peers: false,
+            told: true,
+        };
+        live[0].api_wait = Some(wait(None));
+        live[1].api_wait = Some(wait(None));
+        live[2].api_wait = Some(wait(Some(now + std::time::Duration::from_secs(60 * 60))));
+        let found = issues(&config, &live);
+        let rows: Vec<_> = found.iter().filter(|issue| kind(&issue.id) == "api-wait").collect();
+        assert_eq!(rows.len(), 2, "{found:?}");
+        let unknown = "Gamma's update is waiting. The Hub can't check whether ArkAPI supports the new game build. It updates anyway after ";
+        assert!(rows[0].text.starts_with(unknown), "{rows:?}");
+        assert_eq!(
+            (rows[1].id.as_str(), rows[1].text.as_str(), rows[1].servers.as_slice()),
+            (
+                "api-wait:7:alpha:beta",
+                "2 servers' updates are waiting. ArkAPI doesn't support the new game build yet. Players on the new version can't join until they update.",
+                [0, 1].as_slice()
+            )
+        );
+        assert_eq!(rows[1].fix, Some(Fix::UpdateAnyway(vec!["alpha".into(), "beta".into()])));
+        assert!(found.iter().all(|issue| kind(&issue.id) != "update"), "said once");
+
+        // A time on another day says which day.
+        live[2].api_wait = Some(wait(Some(now + std::time::Duration::from_secs(30 * 60 * 60))));
+        let day = (chrono::Local::now() + chrono::Duration::hours(30))
+            .format("anyway after %b %d at ")
+            .to_string();
+        assert!(update_rows(&config, &live).iter().any(|(_, text)| text.contains(&day)));
+
+        // Plugins off, an update by hand only and an update that has gone in each end it.
+        config.servers[0].use_server_api = false;
+        config.servers[1].auto_update = false;
+        live[2].update_available = false;
+        let left: Vec<_> = update_rows(&config, &live).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(left, ["update:alpha", "update:beta"]);
+    }
+
     #[test]
     fn a_web_page_kept_open_by_operator_keys_is_not_called_unstarted() {
         let on = Config {
@@ -805,6 +1849,90 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_smaller_world_and_a_full_backup_drive_say_what_is_kept_and_what_is_needed() {
+        let dir = crate::paths::own_dir("check-backups");
+        let servers = ["Alpha", "Beta", "Gamma"].map(|name| {
+            let server = Server {
+                name: name.into(),
+                endpoint: name.to_lowercase(),
+                folder: dir.0.join(name).to_string_lossy().into_owned(),
+                ..Server::default()
+            };
+            std::fs::create_dir_all(server.win64()).unwrap();
+            std::fs::write(server.server_exe(), "").unwrap();
+            server
+        });
+        let config = Config {
+            servers: servers.into(),
+            ..Config::default()
+        };
+        let mut live: Vec<Live> = (0..3).map(|_| Live::default()).collect();
+        let found = |live: &[Live], kind: &str| -> Vec<Issue> {
+            let start = format!("{kind}:");
+            issues(&config, live)
+                .into_iter()
+                .filter(|issue| issue.id.starts_with(&start))
+                .collect()
+        };
+        assert!(found(&live, "world-shrank").is_empty() && found(&live, "backup-space").is_empty());
+
+        let shrank = crate::backup::Shrank {
+            was: 412 << 20,
+            now: 38 << 20,
+            since: chrono::Local::now(),
+            kept: 0,
+            trimmed: false,
+            at_start: false,
+            dinos: false,
+        };
+        live[0].shrank = Some(shrank.clone());
+        let rows = found(&live, "world-shrank");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, format!("world-shrank:{}:alpha", 412 << 20));
+        let text = format!(
+            "Alpha's world shrank from 412.0 MB to 38.0 MB, so its older backups are being kept. If you didn't start it over, restore one made before {}.",
+            shrank.since.format("%a %d %b %H:%M")
+        );
+        let ends = rows[0].text.strip_prefix(&text).unwrap();
+        assert_eq!(
+            ends.contains("30 days"),
+            !cfg!(feature = "desktop"),
+            "without a window it says how it ends"
+        );
+        assert_eq!(rows[0].fix, Some(Fix::OpenBackups("alpha".into())));
+        assert_eq!(rows[0].later(), Some(Later::KeepWorld));
+        live[0].shrank = Some(crate::backup::Shrank { trimmed: true, ..shrank });
+        assert!(found(&live, "world-shrank").is_empty(), "nothing is left to decide after a month");
+
+        let room = |free: u64, need: u64| crate::backup::NoRoom {
+            drive: "Drive Q:".into(),
+            free: free << 30,
+            need: need << 30,
+        };
+        live[1].no_room = Some(room(2, 4));
+        let one = found(&live, "backup-space");
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            one[0].text,
+            "World backups have stopped for Beta. Drive Q: has 2.0 GB free and a backup needs about 4.0 GB."
+        );
+        assert_eq!(
+            (one[0].fix.clone(), one[0].later()),
+            (Some(Fix::OpenBackupOptions("beta".into())), None)
+        );
+        live[2].no_room = Some(room(1, 5));
+        let two = found(&live, "backup-space");
+        assert_eq!(two.len(), 1, "one row for the drive");
+        assert_eq!(
+            two[0].text,
+            "World backups have stopped for 2 servers. Drive Q: has 1.0 GB free and a backup needs about 5.0 GB."
+        );
+        assert_eq!(two[0].servers, [1, 2]);
+        live[0].no_room = Some(room(1, 5));
+        assert_eq!(found(&live, "backup-space")[0].id, two[0].id, "one more server is no new alarm");
+    }
 
     fn issues(config: &Config, live: &[Live]) -> Vec<Issue> {
         issues_at(config, live, Instant::now())
@@ -1530,6 +2658,24 @@ mod tests {
             backup_dir: b_backups,
             ..server
         };
+        let words = |a: &Server, b: &Server| {
+            let config = Config {
+                servers: vec![a.clone(), b.clone()],
+                ..Config::default()
+            };
+            let found = issues(&config, &[]);
+            let row = found.into_iter().find(|i| i.id.starts_with("shared-folder")).unwrap();
+            row.text.split_once(", so ").unwrap().1.to_owned()
+        };
+        assert_eq!(words(&a, &b), "they'd overwrite each other's world");
+        let other_map = Server {
+            map: "Ragnarok_WP".into(),
+            ..b.clone()
+        };
+        assert_eq!(
+            words(&a, &other_map),
+            "they use the same server settings files and only one of them can run at a time"
+        );
         let found = issues(
             &Config {
                 servers: vec![a, b],

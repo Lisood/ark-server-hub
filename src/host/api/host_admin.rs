@@ -199,6 +199,14 @@ fn fix_kind(fix: &Fix) -> &'static str {
         Fix::Restart(_) => "restart",
         Fix::RestartNeeded(_) => "restart_needed",
         Fix::GetRuntime => "get_runtime",
+        Fix::Start(_) => "start",
+        Fix::UpdateAnyway(_) => "update_anyway",
+        Fix::OpenLog(..) => "open_log",
+        Fix::OpenBackups(_) => "open_backups",
+        Fix::OpenBackupOptions(_) => "open_backup_options",
+        Fix::OpenRemoteCopies => "open_remote_copies",
+        Fix::OpenMods(_) => "open_mods",
+        Fix::OpenWaiting(_) => "open_waiting",
     }
 }
 
@@ -310,44 +318,38 @@ impl HostApi<'_> {
 
     /// Contract: `GET /api/host/1/profiles/{id}/checks`, operation `checks`, read set. The host's smart checks
     /// about this server and the app-wide ones: `{checks: [{id, level, text, appWide, fix: {kind, label,
-    /// permission} | null}]}`. A caller under the per-server tool controls gets 404 for a hidden server and never
+    /// permission} | null, also: {kind, label} | null, later}]}`, where `also` is a second place to look and `later`
+    /// names the quiet choice this host's own bell has. A caller under the per-server tool controls gets 404 for a hidden server and never
     /// hears of a check naming one.
     pub(super) fn list_checks(&self, engine: &Engine, id: &str, caller: &Caller) -> Result<(u16, Value)> {
         let id = crate::web::decoded(id);
-        let (index, visible) = {
+        let issues = engine.check_issues();
+        let (index, issues) = {
             let config = engine.config();
             let index = config
                 .servers
                 .iter()
-                .position(|s| !id.is_empty() && s.endpoint == id)
+                .position(|s| !id.is_empty() && s.endpoint == id && (!caller.tool_controls || crate::ipc::visible(s)))
                 .ok_or_else(profiles::no_server)?;
-            let visible: Vec<bool> = config.servers.iter().map(crate::ipc::visible).collect();
-            (index, visible)
+            let heard = checks::heard_by(&config, &issues, caller.tool_controls).into_iter();
+            (
+                index,
+                heard
+                    .map(|issue| (checks::also(&config, &issue).filter(checks::Fix::opens), issue))
+                    .collect::<Vec<_>>(),
+            )
         };
-        if caller.tool_controls && !visible[index] {
-            return Err(profiles::no_server());
-        }
-        let issues = engine.check_issues();
         let listed: Vec<Value> = issues
             .iter()
-            .filter(|issue| {
+            .filter(|(_, issue)| {
                 let about_this = issue.servers.contains(&index)
                     || match &issue.fix {
-                        Some(Fix::RestartNeeded(ids)) => ids.contains(&id),
-                        Some(fix) => fix.endpoint() == Some(id.as_str()),
+                        Some(fix) => fix.group().contains(&id) || fix.endpoint() == Some(id.as_str()),
                         None => false,
                     };
                 about_this || issue.servers.is_empty()
             })
-            .filter(|issue| {
-                !caller.tool_controls
-                    || issue
-                        .servers
-                        .iter()
-                        .chain(&issue.peers)
-                        .all(|at| visible.get(*at).copied().unwrap_or(false))
-            })
-            .map(|issue| {
+            .map(|(also, issue)| {
                 let fix = issue.fix.as_ref().map(|fix| {
                     json!({
                         "kind": fix_kind(fix),
@@ -361,6 +363,8 @@ impl HostApi<'_> {
                     "text": issue.text,
                     "appWide": issue.servers.is_empty(),
                     "fix": fix,
+                    "also": also.as_ref().map(|fix| json!({"kind": fix_kind(fix), "label": fix.label()})),
+                    "later": issue.later_label(),
                 })
             })
             .collect();

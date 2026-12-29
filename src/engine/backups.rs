@@ -1,6 +1,12 @@
 //! Wipes, backups and the settings files waiting to be written.
 use super::*;
 
+/// What a wipe started for another PC does once it has been answered, by the server's folder.
+#[cfg(test)]
+pub(crate) type StartedWipe = (String, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+pub(crate) static STARTED_WIPES: Mutex<Vec<StartedWipe>> = Mutex::new(Vec::new());
+
 impl Engine {
     /// Wipes in the background and reports the result in the console and log.
     pub fn wipe(self: &Arc<Self>, index: usize) {
@@ -16,7 +22,7 @@ impl Engine {
 
     /// Backs up everything, then deletes the world. If the backup fails, nothing is deleted.
     pub(super) fn wipe_now(&self, index: usize) -> Result<(), String> {
-        self.wipe_checked(index, Local::now().date_naive(), |_, _| true, || Ok(()))
+        self.wipe_checked(index, Local::now().date_naive(), |_, _| true, || Ok(()), || ())
     }
 
     pub(crate) fn wipe_as(&self, index: usize, expected: &Server, pipe: bool) -> Result<(), String> {
@@ -25,10 +31,59 @@ impl Engine {
         } else {
             restore::RecoveryAccess::Direct
         };
-        self.wipe_with_access(index, expected, access)
+        self.wipe_with_access(index, expected, access, || ())
     }
 
-    pub(crate) fn wipe_with_access(&self, index: usize, expected: &Server, access: restore::RecoveryAccess) -> Result<(), String> {
+    /// Wipes on a thread of its own. Returns once only the backup and the deletions are left, or with the refusal if there
+    /// was one. How the wipe ended is sent on `done`, after the server is given back.
+    pub(crate) fn start_wipe(
+        self: &Arc<Self>,
+        index: usize,
+        expected: Server,
+        access: restore::RecoveryAccess,
+        done: mpsc::Sender<Result<(), String>>,
+    ) -> Result<(), String> {
+        let (answer, answered) = mpsc::channel();
+        let engine = self.clone();
+        thread::Builder::new()
+            .name("wipe".into())
+            .spawn(move || {
+                let begun = std::cell::Cell::new(false);
+                let begins = || {
+                    begun.set(true);
+                    let _ = answer.send(Ok(()));
+                    #[cfg(test)]
+                    {
+                        let held = {
+                            let mut started = lock(&STARTED_WIPES);
+                            let at = started.iter().position(|(folder, _)| *folder == expected.folder);
+                            at.map(|at| started.swap_remove(at).1)
+                        };
+                        held.into_iter().for_each(|held| held());
+                    }
+                };
+                let wipe = || engine.wipe_with_access(index, &expected, access, begins);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(wipe))
+                    .unwrap_or_else(|_| Err("The wipe stopped unexpectedly. Check the server's save folder and its backups".into()));
+                // Whoever asked has their answer already, so this PC is told as well.
+                if let (Err(why), true) = (&outcome, begun.get()) {
+                    engine.fail(Some(index), &format!("Server wipe: not done. {why}"));
+                }
+                let _ = answer.send(outcome.clone());
+                let _ = done.send(outcome);
+            })
+            .map_err(|error| format!("Could not start the wipe: {error}"))?;
+        answered.recv().unwrap_or_else(|_| Err("The wipe stopped unexpectedly".into()))
+    }
+
+    /// `begins` is told once nothing is left that is quick to check and can refuse the wipe.
+    pub(crate) fn wipe_with_access(
+        &self,
+        index: usize,
+        expected: &Server,
+        access: restore::RecoveryAccess,
+        begins: impl FnOnce(),
+    ) -> Result<(), String> {
         use restore::RecoveryAccess;
         if !Path::new(&expected.folder).is_absolute() {
             return Err("Choose an install folder before wiping the server.".into());
@@ -56,20 +111,24 @@ impl Engine {
             Local::now().date_naive(),
             |server, _| access == RecoveryAccess::Direct || crate::ipc::controls(server),
             check,
-        )?;
+            begins,
+        )
+        // Whoever asked for this one can be at another PC.
+        .map_err(|why| why.replace("The server's console says", "The server's console on the PC it runs on says"))?;
         self.note(index, "Server wipe: done, a backup was kept");
         Ok(())
     }
 
     /// As `wipe_now`, for the wipe date `today`. Whether done or only partly, it uses up a date that has
     /// come, so no restart wipes the new world for it. Deletes nothing unless `allowed`, asked in the
-    /// hold that uses the date up.
+    /// hold that uses the date up. Calls `begins` as the backup, which can take minutes, is about to be made.
     pub(super) fn wipe_checked(
         &self,
         index: usize,
         today: NaiveDate,
         allowed: impl Fn(&Server, &Live) -> bool,
         check: impl Fn() -> Result<(), String>,
+        begins: impl FnOnce(),
     ) -> Result<(), String> {
         let server = self.server(index).ok_or("No such server")?;
         #[cfg(test)]
@@ -103,7 +162,9 @@ impl Engine {
         let listed = match fs::read_dir(&saves) {
             Ok(dir) => dir.map(|entry| entry.map(|e| e.path())).collect::<io::Result<Vec<PathBuf>>>(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return self.use_up_wipe(index, &server.endpoint, today, allowed).map(drop);
+                self.use_up_wipe(index, &server.endpoint, today, allowed)?;
+                self.accept_world(&server);
+                return Ok(());
             }
             Err(error) => Err(error),
         };
@@ -124,18 +185,21 @@ impl Engine {
             .filter(|path| !is_backup_folder(path) && holds_wipeable(path))
             .collect();
         if doomed.is_empty() {
-            return self.use_up_wipe(index, &server.endpoint, today, allowed).map(drop);
+            self.use_up_wipe(index, &server.endpoint, today, allowed)?;
+            self.accept_world(&server);
+            return Ok(());
         }
         // A backup needs a world to hold, so player or tribe files alone can't be backed up.
         if !entries
             .iter()
             .any(|path| path.extension().is_some_and(|x| x.eq_ignore_ascii_case("ark")))
         {
-            return Err("There are saved files but no world to back them up with, so nothing was wiped".into());
+            return Err("There are saved files but no world to back them up with, so nothing was wiped. Start the server once so it makes a world, then wipe again".into());
         }
         check()?;
-        let Some(made) = self.backup_made(index, &server, true, true, true) else {
-            return Err("The world couldn't be backed up first, so nothing was wiped. The console says why".into());
+        begins();
+        let Some(made) = self.backup_made(index, &server, true, true, true, false) else {
+            return Err("The world couldn't be backed up first, so nothing was wiped. The server's console says why".into());
         };
         // Only what the backup verifiably holds is deleted; anything it didn't take stays.
         backup::verify_archived(&made.path, &saves, &made.archived)
@@ -158,17 +222,354 @@ impl Engine {
             self.put_wipe_date_back(index, &server.endpoint, used);
             self.save();
         }
+        let world = saves.join(format!("{}.ark", server.map));
+        // Even when it stopped part way, a world that is gone was meant to go.
+        if !world.exists() {
+            self.accept_world(&server);
+        }
         let kept = removed.map_err(|e| format!("It stopped part way, and the backup made first was kept: {e}"))?;
         if kept > 0 {
             self.note(index, format!("The wipe kept {kept} saved files or links that the backup doesn't hold, that changed since, or that couldn't be deleted"));
         }
         // A world that couldn't be deleted is still the world the server starts on, so this was no wipe.
-        if saves.join(format!("{}.ark", server.map)).exists() {
+        if world.exists() {
             return Err(format!(
                 "The world file couldn't be deleted, so the world wasn't wiped ({kept} files kept). The backup made first was kept"
             ));
         }
         Ok(())
+    }
+
+    /// The world `server` has now is the one its owner wants, as after a wipe, a restore or their say so, so its size is no
+    /// sign of a loss and the normal backup limits work again. Nothing is deleted before the next backup.
+    pub(crate) fn accept_world(&self, server: &Server) {
+        self.settle_world(server, None);
+    }
+
+    /// As `accept_world`, but for the loss its owner was `told` of only while that one still stands. Says whether it did.
+    fn settle_world(&self, server: &Server, told: Option<&backup::Shrank>) -> bool {
+        let servers = self.config().servers.clone();
+        let saves = server.saves_dir();
+        let at = Local::now().timestamp();
+        // Another profile on the same save folder has the same world.
+        let others = servers
+            .iter()
+            .filter(|other| other.endpoint != server.endpoint && same_folder(&other.saves_dir(), &saves));
+        let marks: Vec<(&str, String, crate::config::WorldMark)> = std::iter::once(server)
+            .chain(others)
+            .map(|server| {
+                let size = fs::metadata(saves.join(format!("{}.ark", server.map))).map_or(0, |meta| meta.len());
+                // A world lost again since is not the one the owner answered for, so the next backup still tells of it.
+                let size = size.max(told.map_or(0, |told| told.now));
+                (server.endpoint.as_str(), world_key(server), crate::config::WorldMark { at, size })
+            })
+            .collect();
+        {
+            let mut config = self.config();
+            let config = &mut *config;
+            let mut live = self.live();
+            let stands = |told: &backup::Shrank| {
+                let mut entries = config.servers.iter().zip(live.iter());
+                entries.any(|(there, entry)| {
+                    there.endpoint == server.endpoint && entry.shrank.as_ref().is_some_and(|shrank| shrank.same_loss(told))
+                })
+            };
+            if told.is_some_and(|told| !stands(told)) {
+                return false;
+            }
+            config.world_marks.retain(|key, _| known_world(&config.servers, key));
+            for (_, key, mark) in &marks {
+                config.world_marks.insert(key.clone(), *mark);
+                config.lost_worlds.remove(key);
+            }
+            for (server, entry) in config.servers.iter().zip(live.iter_mut()) {
+                if marks.iter().any(|(endpoint, ..)| *endpoint == server.endpoint) {
+                    entry.shrank = None;
+                }
+            }
+        }
+        self.save();
+        for (endpoint, ..) in marks {
+            self.worked(endpoint, WORLD_SHRANK);
+        }
+        true
+    }
+
+    /// The loss its owner is still asked about.
+    pub(crate) fn world_lost(&self, endpoint: &str) -> Option<backup::Shrank> {
+        let config = self.config();
+        let place = config.servers.iter().position(|server| server.endpoint == endpoint)?;
+        let live = self.live();
+        live.get(place)?.shrank.clone().filter(|shrank| !shrank.trimmed)
+    }
+
+    /// The owner's own answer to the notice of the loss `told`. Reads the disk.
+    pub(crate) fn keep_world_told(&self, endpoint: &str, told: &backup::Shrank) -> Result<(), String> {
+        let server = self.server_by_endpoint(endpoint).ok_or(LIST_MOVED)?;
+        if self.settle_world(&server, Some(told)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Nothing was changed, because {}'s world changed after you were asked. Look at its checks again.",
+                server.name
+            ))
+        }
+    }
+
+    /// As `keep_world_told`, off the window's thread. What stops it is said in a pop-up message.
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn keep_new_world(self: &Arc<Self>, endpoint: String, told: backup::Shrank) {
+        let engine = self.clone();
+        thread::spawn(move || {
+            if let Err(why) = engine.keep_world_told(&endpoint, &told) {
+                engine.toast_error(why);
+            }
+        });
+    }
+
+    pub(crate) fn world_mark(&self, server: &Server) -> Option<crate::config::WorldMark> {
+        let key = world_key(server);
+        {
+            let mut config = self.config();
+            let mark = config.world_marks.get(&key).copied();
+            if backup::known_mark(mark) == mark {
+                return mark;
+            }
+            // Its date will come, and would then settle whatever happened until that day.
+            config.world_marks.remove(&key);
+        }
+        // Not worth an alarm in the middle of a backup: until it is saved, the next look removes it again.
+        let _ = self.try_save();
+        None
+    }
+
+    /// When wipes and restores began to be noted down, which is now if they weren't until now.
+    pub(super) fn worlds_watched_since(&self) -> i64 {
+        let now = Local::now().timestamp();
+        // A time still to come was saved while the clock ran ahead.
+        let since = self.config().worlds_watched_since.filter(|since| *since <= now + 60);
+        since.unwrap_or_else(|| {
+            self.config().worlds_watched_since = Some(now);
+            // Not worth an alarm in the middle of a backup or a wipe: the next save has it too.
+            let _ = self.try_save();
+            now
+        })
+    }
+
+    /// The sizes `server`'s world was started with that may be a loss.
+    pub(crate) fn seen_worlds(&self, server: &Server) -> Vec<crate::config::SeenWorld> {
+        self.config().lost_worlds.get(&world_key(server)).cloned().unwrap_or_default()
+    }
+
+    /// Notes the size of the world `server` starts with, or that it is missing, to be compared with its backups by
+    /// `CheckClock`. The game fills an empty map again within minutes, so the first backup may show nothing. Never touches
+    /// the backup folder, whose drive may not answer.
+    ///
+    /// One already `running` still tells something while its world hasn't been written for a minute.
+    pub(crate) fn note_world(&self, server: &Server, running: bool) {
+        if server.folder.trim().is_empty() || !server.safe_map() {
+            return;
+        }
+        let saves = server.saves_dir();
+        let settled = |meta: &fs::Metadata| {
+            let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
+            age.is_some_and(|age| age >= Duration::from_secs(60))
+        };
+        let size = match fs::metadata(saves.join(format!("{}.ark", server.map))) {
+            Ok(meta) if meta.is_file() && (!running || settled(&meta)) => meta.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !running && nothing_there(server, &saves) => 0,
+            // Not known, which is no loss.
+            _ => return,
+        };
+        let servers = self.config().servers.clone();
+        // Another profile on the same save folder has the same world.
+        let same: Vec<&Server> = servers
+            .iter()
+            .filter(|other| other.endpoint == server.endpoint || same_folder(&other.saves_dir(), &saves))
+            .collect();
+        let at = Local::now().timestamp();
+        {
+            let mut config = self.config();
+            let config = &mut *config;
+            let cleared = |server: &&Server| {
+                config
+                    .dinos_cleared
+                    .get(&server.endpoint)
+                    .is_some_and(|there| within_day(*there, at))
+            };
+            let seen = crate::config::SeenWorld {
+                at,
+                size,
+                // That never takes the whole world.
+                dinos: size > 0 && same.iter().any(cleared),
+                ..Default::default()
+            };
+            config.lost_worlds.retain(|key, _| known_world(&config.servers, key));
+            for server in same {
+                let there = config.lost_worlds.entry(world_key(server)).or_default();
+                backup::note_seen(there, seen.clone());
+            }
+        }
+        let _ = self.try_save();
+    }
+
+    /// The wild dinos were just cleared, so the world is smaller until they are back. Saved, as this app may be closed and
+    /// opened again before that.
+    pub(crate) fn wild_dinos_cleared(&self, endpoint: &str) {
+        if let Some(place) = self.place_of(usize::MAX, endpoint) {
+            if let Some(entry) = self.live().get_mut(place) {
+                entry.dinos_cleared = Some(Instant::now());
+            }
+        }
+        let now = Local::now().timestamp();
+        {
+            let mut config = self.config();
+            config.dinos_cleared.retain(|_, at| within_day(*at, now));
+            config.dinos_cleared.insert(endpoint.to_owned(), now);
+        }
+        let _ = self.try_save();
+    }
+
+    /// Looks at the size of the world in the backup just `made`. One under half the size of the backup before may be a
+    /// loss, so it is said once, and `backup::keeping` leaves the older ones be until the owner has answered.
+    fn check_world_size(&self, server: &Server, made: &Path) -> Option<backup::Shrank> {
+        let read = self.world_reader(server)(Some(made));
+        // What was known stands while the folder can't be read.
+        let shrank = match &read.look {
+            Some(look) => look.shrank.clone(),
+            None => self.world_shown(&server.endpoint),
+        };
+        self.world_looked(read, true);
+        shrank
+    }
+
+    fn world_shown(&self, endpoint: &str) -> Option<backup::Shrank> {
+        let config = self.config();
+        let place = config.servers.iter().position(|server| server.endpoint == endpoint)?;
+        self.live().get(place)?.shrank.clone()
+    }
+
+    /// Reads `server`'s backups for a world that was lost, with the one just made as the newest or else whichever is. The
+    /// drive may never answer, so what this gives knows all it needs and holds nothing.
+    pub(super) fn world_reader(&self, server: &Server) -> impl FnOnce(Option<&Path>) -> WorldRead + Send + 'static {
+        let (server, mark, seen) = (server.clone(), self.world_mark(server), self.seen_worlds(server));
+        let watched = self.worlds_watched_since();
+        move |made| {
+            let folder = server.backups_dir();
+            #[cfg(test)]
+            tests::wait_for_drive(&folder);
+            let known = backup::Known { mark, seen: &seen };
+            let look = backup::look(&folder, backup::listing_base(&server), &server.map, &server.endpoint, made, known);
+            // Most likely a wipe by a version of this app that didn't note them down. The older backups are kept all the same.
+            let wiped = look.as_ref().and_then(|look| look.shrank.as_ref()).is_some_and(|shrank| {
+                let before = || backup::by_hand_before(&folder, &server.map, &server.endpoint, shrank);
+                mark.is_none()
+                    && (shrank.at_start || shrank.since.timestamp() < watched)
+                    && before().is_some_and(|made| !shrank.at_start || made.timestamp() < watched)
+            });
+            WorldRead {
+                server,
+                mark,
+                seen,
+                look,
+                wiped,
+            }
+        }
+    }
+
+    /// Takes in what `world_reader` found, after a backup was `made` or else at any time.
+    pub(super) fn world_looked(&self, read: WorldRead, made: bool) {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let WorldRead {
+            server,
+            mark,
+            seen,
+            look,
+            wiped,
+        } = read;
+        let Some(look) = look else {
+            return self.recall_stored(&server.endpoint);
+        };
+        let key = world_key(&server);
+        let (say, clear, changed) = {
+            let mut config = self.config();
+            let config = &mut *config;
+            // Answered, started or backed up again while the folder was read, so that look counts.
+            let there = config.lost_worlds.get(&key).map_or(&[][..], Vec::as_slice);
+            if config.world_marks.get(&key).copied() != mark || there != seen {
+                return;
+            }
+            let Some(place) = config.servers.iter().position(|there| there.endpoint == server.endpoint) else {
+                return;
+            };
+            let changed = look.seen != seen;
+            if look.seen.is_empty() {
+                config.lost_worlds.remove(&key);
+            } else {
+                config.lost_worlds.insert(key, look.seen);
+            }
+            let mut live = self.live();
+            let Some(entry) = live.get_mut(place) else { return };
+            // The save shrinks when the wild dinos are cleared, until they are back.
+            let cleared = entry.dinos_cleared.is_some_and(|at| at.elapsed() < DAY);
+            let shown = look.shrank.filter(|shrank| {
+                let recent = Local::now() - shrank.since < chrono::TimeDelta::days(1);
+                !(wiped || recent && if shrank.at_start { shrank.dinos } else { cleared })
+            });
+            // One found in the backups while this app ran before is no news.
+            let say = shown.clone().filter(|shrank| made || changed && shrank.at_start);
+            let clear = made && shown.is_none();
+            let stale = entry.shrank.as_ref().is_none_or(|there| there.at_start);
+            if made || stale || shown.as_ref().is_some_and(|shrank| shrank.at_start) {
+                entry.shrank = shown;
+            }
+            (say, clear, changed)
+        };
+        if changed {
+            let _ = self.try_save();
+        }
+        if clear {
+            self.worked(&server.endpoint, WORLD_SHRANK);
+        }
+        if let Some(shrank) = say {
+            let was = process::format_bytes(shrank.was);
+            let what = match shrank.now {
+                0 => format!("The world of {was} was gone when the server started."),
+                now => format!("The world shrank from {was} to {}.", process::format_bytes(now)),
+            };
+            self.say_once(&server.endpoint, WORLD_SHRANK, &format!("{what} Older backups are being kept."));
+        }
+    }
+
+    /// Shows the loss found earlier while the backups can't be read.
+    pub(super) fn recall_stored(&self, endpoint: &str) {
+        let config = self.config();
+        let Some(place) = config.servers.iter().position(|server| server.endpoint == endpoint) else {
+            return;
+        };
+        let stored = config
+            .lost_worlds
+            .get(&world_key(&config.servers[place]))
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(entry) = self.live().get_mut(place) {
+            entry.shrank = entry.shrank.take().or_else(|| backup::Shrank::stored(stored));
+        }
+    }
+
+    /// As `fail_once`, for what a smart check shows too, and not again when it was said before this app was last closed.
+    fn say_once(&self, endpoint: &str, what: &'static str, text: &str) {
+        let key = Self::failure_notice_key(endpoint, what);
+        let said = lock(&self.notices).keys().any(|there| there == key);
+        if !said {
+            self.fail_once(endpoint, what, text);
+            self.link_notice(endpoint, text, None, true);
+        }
+    }
+
+    /// Finds a world that shrank while this app ran before, as the next backup may be a long time off. Reads the folder.
+    #[cfg(test)]
+    pub(super) fn recall_shrank(&self, server: &Server) {
+        self.world_looked(self.world_reader(server)(None), false);
     }
 
     pub fn backup_now(self: &Arc<Self>, index: usize, manual: bool) {
@@ -179,12 +580,29 @@ impl Engine {
         }
     }
 
+    /// Says in its server's console that a backup is held up, as a drive that doesn't answer gives no error.
+    pub(super) fn report_slow_backups(&self) {
+        for (endpoint, running) in self.backup_line.slow() {
+            let Some(index) = self.config().servers.iter().position(|server| server.endpoint == endpoint) else {
+                continue;
+            };
+            let text = if running {
+                "This backup has been running for 15 minutes. Its drive may have stopped answering. Backups of other servers go ahead without waiting for it."
+            } else {
+                "This backup has waited 15 minutes for other backups to finish. One of them may be on a drive that has stopped answering."
+            };
+            self.note_as(LogLevel::Warning, index, text.into());
+        }
+    }
+
     /// Reports a timed backup that failed or was skipped, once a day for each kind of failure until a backup
     /// works again, as one due every few minutes would otherwise be reported all day.
-    fn backup_failed(&self, index: usize, kind: BackupFault, text: &str) {
+    pub(super) fn backup_failed(&self, index: usize, kind: BackupFault, text: &str) {
         let now = Local::now();
         let told = self.live().get_mut(index).is_some_and(|entry| {
-            entry.backups_failing.retain(|(_, at)| now - *at < chrono::TimeDelta::days(1));
+            entry
+                .backups_failing
+                .retain(|(_, at)| (now - *at).abs() < chrono::TimeDelta::days(1));
             let told = entry.backups_failing.iter().any(|(told, _)| *told == kind);
             if !told {
                 entry.backups_failing.push((kind, now));
@@ -203,6 +621,7 @@ impl Engine {
     fn backup_problem(&self, index: usize, kind: BackupFault, level: LogLevel, text: String) {
         if let Some(entry) = self.live().get_mut(index) {
             entry.backup_problem = kind;
+            full_backup_failed(entry, &text);
         }
         self.note_as(level, index, text);
     }
@@ -222,6 +641,186 @@ impl Engine {
         done: Option<mpsc::Sender<bool>>,
     ) -> Result<Outcome, String> {
         self.refuse_on_client_copy()?;
+        // Without one, whichever way it goes on says so.
+        let server = self.server(index).map(|server| server.endpoint).unwrap_or_default();
+        match self.backup_line.try_enter(kind == BackupKind::Timed, &server) {
+            Some(turn) => self.begin_backup(index, expected, kind, requested, done, turn),
+            None => self.wait_to_back_up(index, expected, kind, requested, done),
+        }
+    }
+
+    /// Why a backup of `server` can't begin now, if it can't.
+    fn backup_refusal(&self, server: &Server, entry: &Live) -> Result<(), String> {
+        if !self.has_folder(server) {
+            return Err(format!("Choose an install folder for {} first", server.name));
+        }
+        match entry.state {
+            State::Starting => return Err(format!("Wait until {} has started, then back it up", server.name)),
+            State::Stopping => return Err(format!("Wait until {} has stopped, then back it up", server.name)),
+            _ => {}
+        }
+        if !matches!(entry.state, State::Stopped | State::Running) || !entry.free_of_file_work() {
+            return Err("A backup or another task is already running".into());
+        }
+        Ok(())
+    }
+
+    /// Puts a backup in line behind those being made. It holds nothing meanwhile, so whatever else the server is asked to
+    /// do goes ahead, and it is looked at anew once its turn comes.
+    fn wait_to_back_up(
+        self: &Arc<Self>,
+        index: usize,
+        expected: Option<&str>,
+        kind: BackupKind,
+        requested: DateTime<Local>,
+        done: Option<mpsc::Sender<bool>>,
+    ) -> Result<Outcome, String> {
+        let timed = kind == BackupKind::Timed;
+        let off = Arc::new(AtomicBool::new(false));
+        let endpoint = {
+            let config = self.config();
+            let server = config.servers.get(index).ok_or("That server is gone")?;
+            if expected.is_some_and(|id| id != server.endpoint) {
+                return Err(LIST_MOVED.into());
+            }
+            let mut live = self.live();
+            let entry = live.get_mut(index).ok_or("That server is gone")?;
+            self.backup_refusal(server, entry)?;
+            match &entry.backup_waiting {
+                // The one waiting holds the world as it is once its turn comes, so it does for the timer too.
+                Some(_) if timed => return Ok(Outcome::Started),
+                // One asked for replaces the timer's, which would only be made again right after it.
+                Some(waiting) if waiting.kind == BackupKind::Timed => waiting.off.store(true, Ordering::Relaxed),
+                Some(_) => return Err("A backup of this server is already waiting for its turn".into()),
+                None => {}
+            }
+            entry.backup_waiting = Some(WaitingBackup { kind, off: off.clone() });
+            if kind == BackupKind::Full {
+                entry.last_full_backup = Some((requested, None));
+                entry.full_backup_why.clear();
+            }
+            server.endpoint.clone()
+        };
+        if kind == BackupKind::Manual {
+            self.toast("The backup starts when the ones being made have finished.");
+        }
+        let engine = self.clone();
+        thread::spawn(move || {
+            // Found by its id, as nothing keeps the list as it was meanwhile.
+            let place = || engine.config().servers.iter().position(|server| server.endpoint == endpoint);
+            let turn = engine.backup_line.enter(timed, &endpoint, || {
+                off.load(Ordering::Relaxed) || place().is_none_or(|index| timed && engine.state_of(index) != Some(State::Running))
+            });
+            let index = place();
+            for entry in engine.live().iter_mut() {
+                if entry.backup_waiting.as_ref().is_some_and(|waiting| Arc::ptr_eq(&waiting.off, &off)) {
+                    entry.backup_waiting = None;
+                }
+            }
+            let (Some(turn), Some(index), false) = (turn, index, off.load(Ordering::Relaxed)) else {
+                // Called off, or its server has stopped or gone. One that is restarting gets it soon after.
+                if !off.load(Ordering::Relaxed) {
+                    if let Some(entry) = engine.live().get_mut(index.unwrap_or(usize::MAX)) {
+                        entry.next_backup = Some(Instant::now() + BACKUP_RETRY);
+                    }
+                }
+                engine.full_backup_ended(
+                    index,
+                    kind,
+                    requested,
+                    false,
+                    Some("It was called off while it waited for its turn"),
+                );
+                if let Some(done) = done {
+                    let _ = done.send(false);
+                }
+                return;
+            };
+            if let Err(why) = engine.begin_backup(index, Some(&endpoint), kind, requested, done.clone(), turn) {
+                match kind {
+                    BackupKind::Timed => engine.timed_backup_missed(index, &endpoint, &why),
+                    BackupKind::Manual => engine.toast_error(format!("No backup was made. {why}")),
+                    BackupKind::Full => engine.note(index, format!("No backup was made. {why}")),
+                }
+                engine.full_backup_ended(Some(index), kind, requested, false, Some(&why));
+                if let Some(done) = done {
+                    let _ = done.send(false);
+                }
+            }
+        });
+        Ok(Outcome::Started)
+    }
+
+    fn full_backup_ended(&self, index: Option<usize>, kind: BackupKind, requested: DateTime<Local>, saved: bool, why: Option<&str>) {
+        if let Some(entry) = self
+            .live()
+            .get_mut(index.unwrap_or(usize::MAX))
+            .filter(|_| kind == BackupKind::Full)
+        {
+            if let Some(why) = why {
+                full_backup_failed(entry, why);
+            }
+            entry.last_full_backup = Some((requested, Some((Local::now(), saved))));
+        }
+    }
+
+    /// Takes the server's backup out of the line, if it still waits there.
+    pub(crate) fn cancel_waiting_backup(&self, index: usize) -> bool {
+        let live = self.live();
+        let waiting = live.get(index).and_then(|entry| entry.backup_waiting.as_ref());
+        waiting.is_some_and(|waiting| !waiting.off.swap(true, Ordering::Relaxed))
+    }
+
+    /// As `cancel_waiting_backup`, for the server with this id, and why there was none to take out.
+    pub(crate) fn cancel_backup_of(&self, endpoint: &str) -> Result<(), String> {
+        // Held, so the list can't move under the place found in it.
+        let config = self.config();
+        let index = config
+            .servers
+            .iter()
+            .position(|server| server.endpoint == endpoint)
+            .ok_or(LIST_MOVED)?;
+        if self.cancel_waiting_backup(index) {
+            return Ok(());
+        }
+        let live = self.live();
+        let entry = live.get(index).ok_or(LIST_MOVED)?;
+        let name = &config.servers[index].name;
+        if entry.backup_waiting.is_some() {
+            // Called off a moment ago, and about to leave the line.
+            Ok(())
+        } else if entry.backing_up {
+            Err(format!(
+                "The backup of {name} has already started, so it can't be cancelled. Wait for it to finish."
+            ))
+        } else {
+            Err(format!(
+                "No backup of {name} is waiting for its turn, so there is nothing to cancel."
+            ))
+        }
+    }
+
+    /// Takes the timer's backups out of the line, as when this app is closing: only what is already being written, or was
+    /// asked for by hand, is waited for.
+    pub(crate) fn drop_waiting_timed_backups(&self) {
+        for entry in self.live().iter_mut() {
+            let timed = entry.backup_waiting.as_ref().filter(|waiting| waiting.kind == BackupKind::Timed);
+            if timed.is_some_and(|waiting| !waiting.off.swap(true, Ordering::Relaxed)) {
+                // Closing may still be called off.
+                entry.next_backup = Some(Instant::now() + BACKUP_RETRY);
+            }
+        }
+    }
+
+    fn begin_backup(
+        self: &Arc<Self>,
+        index: usize,
+        expected: Option<&str>,
+        kind: BackupKind,
+        requested: DateTime<Local>,
+        done: Option<mpsc::Sender<bool>>,
+        turn: backup_line::Turn,
+    ) -> Result<Outcome, String> {
         let manual = kind == BackupKind::Manual;
         let (server, run, run_generation) = {
             // Snapshot the destination while reserving the backup, before a folder move can start.
@@ -232,25 +831,16 @@ impl Engine {
             if expected.is_some_and(|id| id != server.endpoint) {
                 return Err(LIST_MOVED.into());
             }
-            if !self.has_folder(server) {
-                return Err(format!("Choose an install folder for {} first", server.name));
-            }
             let mut live = self.live();
             let Some(entry) = live.get_mut(index) else {
                 return Err("That server is gone".into());
             };
-            match entry.state {
-                State::Starting => return Err(format!("Wait until {} has started, then back it up", server.name)),
-                State::Stopping => return Err(format!("Wait until {} has stopped, then back it up", server.name)),
-                _ => {}
-            }
-            if !matches!(entry.state, State::Stopped | State::Running) || !entry.free_of_file_work() {
-                return Err("A backup or another task is already running".into());
-            }
+            self.backup_refusal(server, entry)?;
             let started = recovery::active_data_profile(server, entry)?.unwrap_or_else(|| server.clone());
             entry.backing_up = true;
             if kind == BackupKind::Full {
                 entry.last_full_backup = Some((requested, None));
+                entry.full_backup_why.clear();
             }
             let run = (entry.state == State::Running).then(|| {
                 let mut run = ActiveRun::capture(index, server, entry);
@@ -321,12 +911,13 @@ impl Engine {
                 // file whatever the backup settings pick.
                 Ok((
                     engine
-                        .backup_picked(index, &server, kind != BackupKind::Timed, kind == BackupKind::Full, false)
+                        .backup_picked(index, &server, kind != BackupKind::Timed, kind == BackupKind::Full, false, false)
                         .is_some(),
                     unsaved,
                 ))
             }))
             .unwrap_or(Ok((false, None)));
+            drop(turn);
             let ok = saved.as_ref().is_ok_and(|(made, _)| *made);
             engine.backup_ended(index, &server, kind, requested, saved);
             if let Some(done) = done {
@@ -349,10 +940,9 @@ impl Engine {
         let manual = kind == BackupKind::Manual;
         if let Some(entry) = self.live().get_mut(index) {
             entry.backing_up = false;
-            if kind == BackupKind::Full {
-                entry.last_full_backup = Some((requested, Some((Local::now(), saved.as_ref().is_ok_and(|(saved, _)| *saved)))));
-            }
         }
+        let why = saved.as_ref().err().map(String::as_str);
+        self.full_backup_ended(Some(index), kind, requested, saved.as_ref().is_ok_and(|(saved, _)| *saved), why);
         // Err: something was in its way, which passes, so the timer only tries again soon.
         let (saved, unsaved) = match saved {
             Err(why) if kind == BackupKind::Timed => return self.timed_backup_missed(index, &server.endpoint, &why),
@@ -370,13 +960,9 @@ impl Engine {
                     server.name
                 ),
             );
-        } else if manual {
-            self.toast(if saved {
-                "Backup finished"
-            } else {
-                "The backup failed, see the console"
-            });
-        } else if kind == BackupKind::Timed && !saved {
+        } else if manual && saved {
+            self.toast("Backup finished");
+        } else if manual || kind == BackupKind::Timed && !saved {
             // Unattended, so a failure must reach someone: weeks could pass with no new backup.
             let (kind, note) = self
                 .live()
@@ -388,6 +974,21 @@ impl Engine {
                     )
                 })
                 .unwrap_or_default();
+            if manual {
+                if kind == BackupFault::NoRoom {
+                    // Not kept as a notice too: the bell has a row for as long as there is no room.
+                    return self.toast_only_with(crate::notices::Tone::Bad, format!("No backup was made. {note}."));
+                }
+                return self.toast("The backup failed, see the console");
+            }
+            if kind == BackupFault::NoRoom {
+                if let Some(entry) = self.live().get_mut(index) {
+                    entry.backups_failing.retain(|(known, _)| *known != kind);
+                    entry.backups_failing.push((kind, Local::now()));
+                }
+                let text = format!("World backup skipped. {note}.");
+                return self.say_once(&server.endpoint, BACKUP_ROOM, &text);
+            }
             let more = if kind == BackupFault::Piling {
                 format!(". {note}")
             } else {
@@ -482,7 +1083,9 @@ impl Engine {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("The restored server settings couldn't be read: {error}")),
         };
-        let saved: Server = serde_json::from_slice(&bytes).map_err(|_| "Those server settings can't be read".to_string())?;
+        let mut saved: Server = serde_json::from_slice(&bytes).map_err(|_| "Those server settings can't be read".to_string())?;
+        // The backup can be from before this year's dates, and the one refresh as the app opened is over.
+        crate::events::refresh_dates(&mut saved.events);
         if !saved.safe_map_name()
             || (!saved.cluster_id.trim().is_empty() && !crate::launch::valid_cluster_id(saved.cluster_id.trim()))
             || saved.cluster_dir.contains(['\0', '\r', '\n', '"'])
@@ -914,6 +1517,7 @@ impl Engine {
     /// Returns whether a good backup was made. `all_saves` also takes every world, player, tribe and
     /// profile file whatever the backup settings pick, but still leaves out the game's temporary,
     /// partial and dated copies, which a running server may hold locked.
+    #[cfg(test)]
     pub(crate) fn backup_blocking(&self, index: usize, server: &Server, manual: bool, all_saves: bool) -> bool {
         let profile = match self.backup_profile(index, &server.endpoint) {
             Ok(profile) => profile,
@@ -925,8 +1529,19 @@ impl Engine {
         self.backup_reserved_profile(index, &profile, manual, all_saves)
     }
 
+    /// Every save of `server` before an update or rollback changes the game's files, as good or not at all.
+    pub(super) fn backup_before_update(&self, index: usize, server: &Server) -> bool {
+        match self.backup_profile(index, &server.endpoint) {
+            Ok(profile) => self.backup_made(index, &profile, false, true, false, true).is_some(),
+            Err(why) => {
+                self.note(index, why);
+                false
+            }
+        }
+    }
+
     pub(crate) fn backup_reserved_profile(&self, index: usize, profile: &Server, manual: bool, all_saves: bool) -> bool {
-        self.backup_made(index, profile, manual, all_saves, false).is_some()
+        self.backup_made(index, profile, manual, all_saves, false, false).is_some()
     }
 
     /// A backup an update, rollback or wipe makes first is reported as a timed one is when the server has no
@@ -946,11 +1561,21 @@ impl Engine {
 
     /// As `backup_blocking`, giving the good backup made. `everything` is the backup before a wipe,
     /// which takes every file of the saves and lists them.
-    fn backup_made(&self, index: usize, server: &Server, manual: bool, all_saves: bool, everything: bool) -> Option<backup::Made> {
+    fn backup_made(
+        &self,
+        index: usize,
+        server: &Server,
+        manual: bool,
+        all_saves: bool,
+        everything: bool,
+        before_update: bool,
+    ) -> Option<backup::Made> {
+        // Somebody waits for this one, and it can't be called off, so it only waits for those being written.
+        let _turn = self.backup_line.enter(false, &server.endpoint, || false);
         let _files = Self::backup_file_claim(server)
             .map_err(|why| self.note(index, why.to_string()))
             .ok()?;
-        self.backup_picked(index, server, manual, all_saves, everything)
+        self.backup_picked(index, server, manual, all_saves, everything, before_update)
             .or_else(|| self.backup_place_failed(index, server))
     }
 
@@ -959,7 +1584,12 @@ impl Engine {
     fn limit_incomplete(&self, index: usize, server: &Server, folder: &Path, made: &Path) -> Option<String> {
         let most = Some(server.max_backups as usize)
             .filter(|most| !server.tiered_backups && *most > 0 && self.shares_backups(index, server).is_none());
-        match backup::limit_incomplete(folder, &server.map, most, made, &server.endpoint) {
+        let seen = self.seen_worlds(server);
+        let known = backup::Known {
+            mark: self.world_mark(server),
+            seen: &seen,
+        };
+        match backup::limit_incomplete(folder, &server.map, most, made, &server.endpoint, known) {
             Err(error) => Some(format!("Could not prune incomplete backups: {error}")),
             Ok((gone, left, size)) if gone > 0 => Some(format!(
                 "Deleted {gone} older incomplete backup{}, as the newest {left} ({}) are kept until a whole one is made",
@@ -990,6 +1620,7 @@ impl Engine {
         manual: bool,
         all_saves: bool,
         everything: bool,
+        before_update: bool,
     ) -> Option<backup::Made> {
         if !server.safe_map() || !Path::new(&server.folder).is_absolute() {
             self.backup_problem(index, BackupFault::Location, LogLevel::Info, Self::no_backup_place(server));
@@ -1062,11 +1693,31 @@ impl Engine {
             mods: server.mods.clone(),
             save_games: Some(server.save_games_dir()),
             server: setup.ok(),
+            before_update: before_update.then(|| steam::installed_build(Path::new(&server.folder)).unwrap_or_default()),
         };
+        let mark = self.world_mark(server);
+        let seen = self.seen_worlds(server);
+        let plan = backup::Plan {
+            saves: &saves,
+            folder: &folder,
+            what: &what,
+            everything,
+            owner: &server.endpoint,
+            mark,
+            seen: &seen,
+        };
+        let room = backup::make_room(&plan, self.shares_backups(index, server).is_none(), || drive_free(&folder));
+        if let Ok(gone @ 1..) = room {
+            self.note(
+                index,
+                format!("Deleted {gone} of the oldest automatic backups to make room for this one"),
+            );
+        }
         let good;
         // Only the game's dated copies written before this moment can be in the backup.
         let began = std::time::SystemTime::now();
-        let message = match backup::create_made_owned(&saves, &folder, manual, &what, everything, &server.endpoint) {
+        let made = room.and_then(|_| backup::create_made_owned(&saves, &folder, manual, &what, everything, &server.endpoint));
+        let message = match made {
             Ok(made) => {
                 if !made.links.is_empty() {
                     let links = made
@@ -1093,6 +1744,7 @@ impl Engine {
                         LogLevel::Warning,
                         format!("Couldn't back up {}", made.failed.join(", ")),
                     );
+                    self.check_world_size(server, &made.path);
                     if let Some(said) = (!manual)
                         .then(|| self.limit_incomplete(index, server, &folder, &made.path))
                         .flatten()
@@ -1106,9 +1758,13 @@ impl Engine {
                 }
                 let path = made.path.clone();
                 self.history.mark(&server.endpoint, crate::history::Kind::Backup);
+                let shrank = self.check_world_size(server, &path);
+                // Read again, as the server's start may only have been compared with the backups just now.
+                let seen = self.seen_worlds(server);
+                let known = backup::Known { mark, seen: &seen };
                 #[cfg(feature = "desktop")]
                 if !everything {
-                    self.offsite.after_world(server, &path);
+                    self.offsite.after_world(server, &path, shrank.as_ref().map(|shrank| shrank.since));
                 }
                 good = Some(made);
                 // Never prune a folder another server's backups share, as its archives would go too.
@@ -1128,7 +1784,7 @@ impl Engine {
                     } else {
                         backup::Limit::Newest(server.max_backups as usize)
                     };
-                    match backup::prune_incomplete(&folder, &server.map, &limit, &path, &server.endpoint) {
+                    match backup::prune_incomplete(&folder, &server.map, &limit, &path, &server.endpoint, known) {
                         Ok(0) => {}
                         Ok(gone) => self.note(
                             index,
@@ -1136,14 +1792,14 @@ impl Engine {
                         ),
                         Err(error) => self.note(index, format!("Could not prune incomplete backups: {error}")),
                     }
-                    backup::prune_complete(&folder, &server.map, &limit, &path, Some(&server.endpoint), |warning| {
+                    backup::prune_complete(&folder, &server.map, &limit, &path, Some(&server.endpoint), known, |warning| {
                         self.note(index, warning);
                     })
                 };
                 if let Err(error) = pruned {
                     self.note(index, format!("Could not prune backups: {error}"));
                 }
-                let removed = backup::remove_rolling_copies(&saves, &path, began);
+                let removed = backup::remove_rolling_copies(&saves, &path, began, mark, shrank.as_ref());
                 if removed > 0 {
                     self.note(
                         index,
@@ -1153,6 +1809,7 @@ impl Engine {
                 // Any good backup, manual too, starts the timed backup's interval over, unless the
                 // map or backup folder changed meanwhile and the schedule now follows another.
                 if let Some(entry) = self.live().get_mut(index) {
+                    entry.no_room = None;
                     entry.backups_failing.clear();
                     entry.backup_warning_at = None;
                     if entry
@@ -1164,21 +1821,77 @@ impl Engine {
                         entry.next_backup = Some(Instant::now() + Duration::from_secs(u64::from(server.backup_period()) * 60));
                     }
                 }
+                self.worked(&server.endpoint, BACKUP_ROOM);
                 format!("Backup saved: {}", path.display())
             }
             Err(error) => {
-                self.backup_problem(
-                    index,
-                    BackupFault::Failed(error.kind()),
-                    LogLevel::Error,
-                    format!("Backup failed: {error}"),
-                );
+                let no_room = error.get_ref().and_then(|error| error.downcast_ref::<backup::NoRoom>()).cloned();
+                let fault = if no_room.is_some() {
+                    BackupFault::NoRoom
+                } else {
+                    BackupFault::Failed(error.kind())
+                };
+                if let Some((entry, no_room)) = self.live().get_mut(index).zip(no_room) {
+                    entry.incomplete_note = no_room.to_string();
+                    // One asked for by hand says so where it was asked for.
+                    if !manual {
+                        entry.no_room = Some(no_room);
+                    }
+                }
+                self.backup_problem(index, fault, LogLevel::Error, format!("Backup failed: {error}"));
                 return None;
             }
         };
         self.note(index, message);
         good
     }
+}
+
+/// Keeps `why` for the full backup under way, if there is one.
+fn full_backup_failed(entry: &mut Live, why: &str) {
+    if matches!(entry.last_full_backup, Some((_, None))) {
+        entry.full_backup_why = why.to_owned();
+    }
+}
+
+fn world_key(server: &Server) -> String {
+    format!("{}/{}", server.endpoint, server.map.to_lowercase())
+}
+
+/// Whether the server of `world_key` is still there.
+fn known_world(servers: &[Server], key: &str) -> bool {
+    key.rsplit_once('/')
+        .is_some_and(|(id, _)| servers.iter().any(|server| server.endpoint == id))
+}
+
+/// Whether `at` was within a day before `now`. One still to come was noted while the clock ran ahead.
+fn within_day(at: i64, now: i64) -> bool {
+    (now - 24 * 60 * 60..=now + 60).contains(&at)
+}
+
+/// Whether `saves` is known to hold nothing, not only out of reach, as through a link to a drive that isn't there.
+fn nothing_there(server: &Server, saves: &Path) -> bool {
+    let nearest = saves.ancestors().find(|there| fs::symlink_metadata(there).is_ok());
+    Path::new(&server.folder).is_dir() && nearest.is_some_and(Path::is_dir)
+}
+
+/// What was read of a server's backups, and what was known of its world as that began.
+pub(super) struct WorldRead {
+    server: Server,
+    mark: Option<crate::config::WorldMark>,
+    seen: Vec<crate::config::SeenWorld>,
+    /// None when they can't be read.
+    look: Option<backup::Look>,
+    wiped: bool,
+}
+
+/// Free space for a backup in `folder`.
+fn drive_free(folder: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(free) = tests::DRIVE_FREE.get() {
+        return Some(free);
+    }
+    process::disk_free(folder)
 }
 
 /// Why a tool's edit of `file`, read from `seen`, would be undone at the next start: a whole file the app queued for

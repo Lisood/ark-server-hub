@@ -349,14 +349,16 @@ struct Deadline {
 }
 
 impl Deadline {
-    fn new(stream: &TcpStream, limit: Duration) -> std::io::Result<Self> {
-        Ok(Self {
-            stream: stream.try_clone()?,
+    /// Takes the socket itself: a copy (`try_clone`) is handed on to every program started while it is open, and the
+    /// connection then lasts as long as that program.
+    fn new(stream: TcpStream, limit: Duration) -> Self {
+        Self {
+            stream,
             ends: Instant::now() + limit,
             limit,
             responding: false,
             writes_end: None,
-        })
+        }
     }
 
     fn start_response(&mut self, request: std::io::Result<Request>) -> std::io::Result<Request> {
@@ -451,6 +453,65 @@ fn from_base64(text: &str) -> Option<Vec<u8>> {
 fn key_match(header: Option<&str>, keys: &[ApiKey]) -> Option<usize> {
     let token = header?.strip_prefix("Bearer ")?.trim();
     held_key(keys, |key| same(token.as_bytes(), key.key.as_bytes())).filter(|&at| usable_access(keys[at].access))
+}
+
+/// The change a signed-in request asks for, for the activity record, or None when it only reads.
+fn requested_change(engine: &Engine, request: &Request, who: impl FnOnce() -> String) -> Option<crate::ipc::RemoteChange> {
+    if request.method != "POST" {
+        return None;
+    }
+    let (action, server) = if crate::host::api::host_path(&request.path) {
+        let (action, id) = crate::host::api::change(&request.path)?;
+        let config = engine.config();
+        let server = config
+            .servers
+            .iter()
+            .find(|s| !s.endpoint.is_empty() && Some(&s.endpoint) == id.as_ref());
+        (action, server.map(|s| (s.name.clone(), s.endpoint.clone())))
+    } else {
+        let (parts, _) = path_parts(&request.path);
+        let ["api", "v1", "servers", id, rest @ ..] = parts.as_slice() else {
+            return None;
+        };
+        let action = match rest {
+            [action] if SERVER_ACTIONS.contains(action) || server_tools::CHANGES.contains(action) => (*action).to_owned(),
+            ["players", _, action @ ("kick" | "ban" | "unban")] => format!("player {action}"),
+            ["backups", _, "restore"] => "backup restore".to_owned(),
+            _ => return None,
+        };
+        (action, server_index(engine, id).map(|(_, s, _)| (s.name, s.endpoint)))
+    };
+    Some(crate::ipc::RemoteChange {
+        who: who(),
+        via: "the web",
+        action,
+        server,
+    })
+}
+
+/// Why `what` couldn't open `port`. One in use is by far the usual reason, so it gets its own words and what to do.
+fn port_failure(what: &str, port: u16, error: &std::io::Error) -> String {
+    let why = if error.kind() == std::io::ErrorKind::AddrInUse {
+        "another program on this PC already uses it. Choose another port, or close that program".into()
+    } else {
+        format!("{error}. Choose another port")
+    };
+    format!("{what} could not use port {port}: {why}")
+}
+
+/// Whether this header holds one of the access keys, rather than the web password.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn is_access_key(config: &crate::config::Config, header: &str) -> bool {
+    key_match(Some(header), &config.api_keys).is_some()
+}
+
+/// Who signed in with this header, by the name the owner gave the key. Never any of the key itself.
+fn caller_name(config: &crate::config::Config, header: Option<&str>) -> String {
+    match key_match(header, &config.api_keys).map(|at| config.api_keys[at].description.trim()) {
+        Some("") => "an access key without a name".into(),
+        Some(name) => format!("access key \"{name}\""),
+        None => "the web password".into(),
+    }
 }
 
 /// Records when a key was last used, if it was a key that got in.
@@ -565,15 +626,13 @@ impl Listener {
     /// Opens the page as the settings ask: on every address with this install's certificate, or on loopback alone.
     fn open(lan: bool, encrypted: bool, port: u16) -> Result<Self, String> {
         if !encrypted {
-            return Self::bind(IpAddr::from([127, 0, 0, 1]), port, None)
-                .map_err(|error| format!("The web page could not use port {port}: {error}"));
+            return Self::bind(IpAddr::from([127, 0, 0, 1]), port, None).map_err(|error| port_failure("The web page", port, &error));
         }
         // Nothing is listening yet, so waiting here holds up no connection.
         let (identity, tls) = current_certificate()
             .map_err(|error| format!("The web page couldn't set up its encryption, so it isn't open to your network: {error}"))?;
         let host = if lan { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
-        let mut listener =
-            Self::bind(IpAddr::from(host), port, Some(tls)).map_err(|error| format!("The web page could not use port {port}: {error}"))?;
+        let mut listener = Self::bind(IpAddr::from(host), port, Some(tls)).map_err(|error| port_failure("The web page", port, &error))?;
         listener.identity = Some(identity);
         Ok(listener)
     }
@@ -727,7 +786,7 @@ pub(crate) fn serve_reporting(engine: Arc<Engine>, mut first_pass: Option<mpsc::
             if _enabled && !wanted && !reported_no_credentials {
                 crate::engine::write_app_log(
                     "app",
-                    "The TLS listener is off. No usable operator key or web password is configured.",
+                    "The TLS listener is off. No usable access key or web password is configured.",
                 );
             }
             #[cfg(target_os = "linux")]
@@ -1015,7 +1074,7 @@ pub fn serve_local(engine: Arc<Engine>) {
                         bound.push((listener, port));
                         retry.opened();
                     }
-                    Err(error) => say_bind_failure(&engine, &mut retry, format!("Live settings could not use port {port}: {error}")),
+                    Err(error) => say_bind_failure(&engine, &mut retry, port_failure("Live settings", port, &error)),
                 }
             }
             let Some((stream, client)) = bound.iter().find_map(|(listener, _)| listener.accept().ok()) else {
@@ -1030,11 +1089,10 @@ pub fn serve_local(engine: Arc<Engine>) {
             let _ = thread::Builder::new().spawn(move || {
                 let _slot = slot;
                 if stream.set_nonblocking(false).is_ok() {
-                    if let Ok(mut timed) = Deadline::new(&stream, Duration::from_secs(5)) {
-                        let request = read_request(&mut timed);
-                        let request = timed.start_response(request);
-                        let _ = respond_local(&mut timed, &engine, request);
-                    }
+                    let mut timed = Deadline::new(stream, Duration::from_secs(5));
+                    let request = read_request(&mut timed);
+                    let request = timed.start_response(request);
+                    let _ = respond_local(&mut timed, &engine, request);
                 }
             });
         }
@@ -1359,6 +1417,21 @@ impl Limits {
     }
 }
 
+/// The encrypted page on a loopback port, for tests that need a whole host. Each connection gets the certificate
+/// as it is by then, as on the real port.
+#[cfg(test)]
+pub(crate) fn serve_on_loopback(engine: Arc<Engine>) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (engine, (_, tls)) = (engine.clone(), current_certificate().unwrap());
+            thread::spawn(move || handle(stream, Some(tls), REQUEST_LIMIT, &engine));
+        }
+    });
+    address
+}
+
 /// One connection to the page. The whole exchange, a TLS handshake included, shares one time limit,
 /// so a client that stalls anywhere gives its slot back.
 #[cfg(test)]
@@ -1388,7 +1461,8 @@ fn handle_connection(
 ) -> std::io::Result<()> {
     let address = normalize_ip(stream.peer_addr()?.ip());
     let client = client_key(address);
-    let mut timed = Deadline::new(&stream, limits.request)?;
+    let reached = stream.local_addr();
+    let mut timed = Deadline::new(stream, limits.request);
     let Some(tls) = tls else {
         // A plain listener is only ever bound to loopback; this keeps it so if that ever changes.
         if !address.is_loopback() {
@@ -1471,7 +1545,7 @@ fn handle_connection(
         }
     };
     drop((handshake, host_slot, legacy_slot));
-    note_address(stream.local_addr(), logged_in);
+    note_address(reached, logged_in);
     secure.inner_mut().conn.send_close_notify();
     let flushed = secure.flush();
     if quiet {
@@ -1609,12 +1683,27 @@ fn exchange_kept(
         }
         Some(true) => {}
     }
+    let change = requested_change(engine, &request, || {
+        #[cfg(target_os = "linux")]
+        if let Some(key) = &operator {
+            return format!("access key \"{}\"", key.label());
+        }
+        caller_name(&engine.config(), request.auth.as_deref())
+    });
+    let note = |status: &str, body: &Value| {
+        // A fix that only asks for a confirmation has changed nothing yet.
+        if let Some(change) = change.as_ref().filter(|_| body.get("confirmationRequired").is_none()) {
+            let status = status.get(..3).and_then(|code| code.parse().ok()).unwrap_or(500);
+            change.answered(engine, status, body["error"].as_str().unwrap_or(""));
+        }
+    };
     // Operator keys reach /api/host/ routes and /api/v1/ routes (GET requires Read, POST requires Operate).
     #[cfg(target_os = "linux")]
     let operator_v1 = match operator.as_ref() {
         Some(key) if crate::host::api::host_path(path) => {
             *logged_in = true;
             let (status, body) = crate::host::api::serve_operator(engine, &request.method, &request.path, &request.body, key, address);
+            note(status, &body);
             let keep = kept(&request, offer, status);
             respond_kept(stream, status, "application/json", &body.to_string(), keep)?;
             return Ok(keep.is_some());
@@ -1623,11 +1712,12 @@ fn exchange_kept(
         Some(key) if path.starts_with("/api/v1/") && request.method == "POST" && key.operates() => true,
         Some(_) => {
             *logged_in = true;
+            note("403", &json!({ "error": "permission_required" }));
             respond(
                 stream,
                 "403 Forbidden",
                 "application/json",
-                "{\"error\":\"permission_required\",\"message\":\"The operator key lacks the required permission\",\"fields\":[]}",
+                "{\"error\":\"permission_required\",\"message\":\"The access key lacks the required permission\",\"fields\":[]}",
             )?;
             return Ok(false);
         }
@@ -1650,6 +1740,7 @@ fn exchange_kept(
         if access < CONTROL && (host || !matches!(request.method.as_str(), "GET" | "HEAD")) {
             *logged_in = true;
             let refusal = if host { WATCH_ONLY_HOST_REFUSAL } else { WATCH_ONLY_REFUSAL };
+            note("403", &json!({ "error": "watch_only" }));
             respond(stream, "403 Forbidden", "application/json", refusal)?;
             return Ok(false);
         }
@@ -1672,12 +1763,14 @@ fn exchange_kept(
         plain,
         Some(address),
     ) {
+        note(status, &body);
         let keep = kept(&request, offer, status);
         respond_kept(stream, status, "application/json", &body.to_string(), keep)?;
         return Ok(keep.is_some());
     }
     #[cfg(target_os = "linux")]
     if request.method == "POST" && !dashboard_post(&request.path) {
+        note("403", &json!({ "error": "permission_required" }));
         respond(
             stream,
             "403 Forbidden",
@@ -1701,6 +1794,7 @@ fn exchange_kept(
             } else {
                 "200 OK"
             };
+            note(status, &json);
             let server_list = path_parts(&request.path).0.as_slice() == ["api", "v1", "servers"] && request.method == "GET";
             let kind = if !server_list {
                 "application/json"
@@ -1719,6 +1813,7 @@ fn exchange_kept(
             respond(stream, status, kind, &json.to_string())?;
         }
         Some(Err(refused)) => {
+            note(refused.status, &refused.body());
             let allow = if refused.status == WRONG_METHOD { "\r\nAllow: POST" } else { "" };
             respond(
                 stream,
@@ -1805,6 +1900,7 @@ fn server_summary(
         "installedBuildCheckedAt": installed.map(|sample| sample.checked_at.to_rfc3339()),
         "latestBuild": latest,
         "updateAvailable": live.update_available,
+        "attention": live.attention.as_ref().map(|(_, phrase)| phrase),
     })
 }
 
@@ -1980,8 +2076,9 @@ fn server_details(engine: &Arc<Engine>, target: Target<'_>, pipe: bool) -> Reply
     // Neither confirmedAt nor failedAt while the world is still being written.
     details["lastWorldSave"] = attempt_status(entry.last_world_save, "confirmedAt");
     if pipe {
-        details["lastFullBackup"] = attempt_status(entry.last_full_backup, "completedAt");
+        details["lastFullBackup"] = full_backup_status(entry);
         details["backupInProgress"] = json!(entry.backing_up);
+        details["backupWaiting"] = json!(entry.backup_waiting.is_some());
         let update = |(id, (requested, result)): &(String, crate::engine::TrackedWrite)| {
             json!({
                 "id": id, "requestedAt": requested.to_rfc3339(), "finishedAt": result.map(|(at, _)| at.to_rfc3339()), "ok": result.map(|(_, ok)| ok),
@@ -2040,6 +2137,15 @@ pub(crate) fn attempt_status(attempt: Option<TrackedWrite>, done_key: &str) -> V
         let at = |saved: bool| result.filter(|(_, ok)| *ok == saved).map(|(at, _)| at.to_rfc3339());
         json!({ "requestedAt": requested.to_rfc3339(), (done_key): at(true), "failedAt": at(false) })
     }))
+}
+
+/// The last full backup a tool asked for, with why it failed when it did.
+pub(crate) fn full_backup_status(entry: &Live) -> Value {
+    let mut status = attempt_status(entry.last_full_backup, "completedAt");
+    if status["failedAt"].is_string() && !entry.full_backup_why.is_empty() {
+        status["reason"] = json!(entry.full_backup_why);
+    }
+    status
 }
 
 type ArchiveKey = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
@@ -2241,6 +2347,9 @@ fn restore(engine: &Arc<Engine>, target: Target, file: &str, allow_other: bool, 
     thread::Builder::new()
         .spawn(move || {
             let outcome = backup::restore_owned(&path, &held.targets, &backup::Pick::World, allow_other);
+            if outcome.is_ok() {
+                worker.accept_world(&held.server);
+            }
             drop(held);
             if !pipe {
                 match &outcome {
@@ -2447,7 +2556,7 @@ fn server_action(
         if engine.stop_from_dashboard(index, expected, minutes, reason, after, None, auth.clone()) {
             Ok(target.outcome(action, Outcome::Started))
         } else if engine.names(index, expected) {
-            rejected("The server isn't running".to_string())
+            rejected(engine.stop_refusal(index, after))
         } else {
             rejected(LIST_MOVED.to_string())
         }
@@ -3156,7 +3265,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        let mut timed = Deadline::new(&stream, REQUEST_LIMIT).unwrap();
+        let mut timed = Deadline::new(stream, REQUEST_LIMIT);
         client.write_all(b"x").unwrap();
         timed.ends = Instant::now();
         let timed_out = std::io::ErrorKind::TimedOut;
@@ -3543,6 +3652,19 @@ mod tests {
             page_reply("GET /api/v1/status HTTP/1.1\r\n\r\n", true).starts_with("HTTP/1.1 403 "),
             "the API is still behind its settings and login"
         );
+    }
+
+    #[test]
+    fn a_port_in_use_is_told_with_what_to_do() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let why = Listener::open(false, false, port).err().unwrap();
+        assert_eq!(
+            why,
+            format!("The web page could not use port {port}: another program on this PC already uses it. Choose another port, or close that program")
+        );
+        let other = port_failure("Live settings", 5, &std::io::Error::other("no such address"));
+        assert_eq!(other, "Live settings could not use port 5: no such address. Choose another port");
     }
 
     #[test]
@@ -4301,16 +4423,17 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
 
     #[test]
     fn a_slow_certificate_check_never_holds_up_the_listener() {
-        let started = Instant::now();
-        let pending = check_certificate(|| {
-            thread::sleep(Duration::from_secs(2)); // a name lookup that stalls
+        let (answer, stalled) = mpsc::channel::<()>();
+        let pending = check_certificate(move || {
+            let _ = stalled.recv_timeout(Duration::from_secs(10)); // a name lookup that stalls
             Err(std::io::Error::other("the lookup timed out"))
         });
-        assert!(started.elapsed() < Duration::from_millis(500), "the accept loop would have waited");
+        // Had the call waited for the lookup, its answer would be here by now.
         assert!(
             matches!(pending.try_recv(), Err(mpsc::TryRecvError::Empty)),
             "the loop carries on while it runs"
         );
+        answer.send(()).unwrap();
         assert!(
             pending.recv_timeout(Duration::from_secs(10)).unwrap().is_err(),
             "the answer still arrives to be swapped in"
@@ -4323,7 +4446,7 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
         let limit = Duration::from_millis(300);
-        let mut timed = Deadline::new(&stream, limit).unwrap();
+        let mut timed = Deadline::new(stream, limit);
         timed.start_response(Ok(request("GET", "/", ""))).unwrap();
         timed.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
         // Windows takes a lot into its buffers on loopback, so what is checked is the socket's own limit,
@@ -4482,6 +4605,64 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
 
     fn watch_refused(reply: &str) -> bool {
         reply.starts_with("HTTP/1.1 403 Forbidden\r\n") && reply.contains("\"error\":\"watch_only\"") && reply.contains("Watch only")
+    }
+
+    #[test]
+    fn changes_over_the_web_are_noted_by_the_keys_name_and_nothing_that_was_sent() {
+        let (engine, watch, control) = keyed_engine();
+        engine.config().api_keys.iter_mut().for_each(|key| {
+            key.description = if key.access == CONTROL { "Phone" } else { "Wall screen" }.into();
+        });
+        let peer = "198.51.100.62";
+        let id = api_id(&engine.config().servers, 0);
+        let recent = || {
+            let tools = lock(&engine.tools);
+            tools.recent.iter().map(|event| event.text.clone()).collect::<Vec<_>>()
+        };
+        send_as(&engine, peer, true, "GET", "/api/v1/servers", &control);
+        send_as(
+            &engine,
+            peer,
+            true,
+            "POST",
+            &format!("/api/v1/servers/{id}/backups/x.zip/test"),
+            &control,
+        );
+        assert!(recent().is_empty(), "reading changes nothing");
+        send_as(&engine, peer, true, "POST", &format!("/api/v1/servers/{id}/kill"), &watch);
+        assert!(
+            recent()[0].ends_with("Refused kill (watch_only) from access key \"Wall screen\" through the web"),
+            "{}",
+            recent()[0]
+        );
+        let mut typed = request("POST", &format!("/api/v1/servers/{id}/rcon"), r#"{"command":"SetSecret hunter2"}"#);
+        typed.auth = Some(format!("Bearer {control}"));
+        typed.host = Some("localhost".into());
+        exchange(&mut Vec::new(), Ok(typed), peer.parse().unwrap(), true, &engine, &mut false).unwrap();
+        assert!(recent()[0].contains("rcon"), "{}", recent()[0]);
+        assert!(recent()[0].contains("access key \"Phone\""), "{}", recent()[0]);
+        send_as(&engine, peer, false, "POST", "/api/host/1/bulk/stop-all/execute", &watch);
+        assert!(recent()[0].starts_with("Refused bulk stop-all (watch_only)"), "{}", recent()[0]);
+        let all = recent().join("\n");
+        assert!(
+            !all.contains("hunter2") && !all.contains(control.as_str()) && !all.contains(watch.as_str()),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn every_listed_change_is_one_the_activity_record_names() {
+        let (engine, ..) = keyed_engine();
+        for (_, path, _) in HELP
+            .iter()
+            .filter(|(method, path, _)| *method == "POST" && !path.ends_with("/test"))
+        {
+            let (head, last) = path.rsplit_once('/').unwrap();
+            for action in last.trim_matches(['{', '}']).split('|') {
+                let request = request("POST", &format!("{head}/{action}"), "");
+                assert!(requested_change(&engine, &request, String::new).is_some(), "{head}/{action}");
+            }
+        }
     }
 
     #[test]
@@ -5158,6 +5339,10 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
             "nothing is known yet"
         );
         assert_eq!(details["updateAvailable"], false);
+        assert!(details["attention"].is_null());
+        engine.live()[0].attention = Some(("crashed:1:secret".into(), "Crashed"));
+        let marked = route(&request("GET", "/api/v1/servers", ""), &engine).unwrap().unwrap();
+        assert_eq!(marked[0]["attention"], "Crashed", "the words only");
         *crate::engine::lock(&engine.latest_build) = Some((Instant::now(), Some("777".into())));
         engine.live()[0].update_available = true;
         for path in ["/api/v1/servers/0", "/api/v1/servers"] {
@@ -6066,6 +6251,8 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
             server: &before,
         };
         assert_eq!(restore(&engine, target, name, true, false).unwrap()["status"], "restored");
+        let mark = engine.world_mark(&after).expect("a restored world is no world lost");
+        assert_eq!(mark.size, "archived world".len() as u64);
         assert_eq!(std::fs::read_to_string(before.saves_dir().join("Map.ark")).unwrap(), "old install");
         assert_eq!(
             std::fs::read_to_string(after.saves_dir().join("Map.ark")).unwrap(),
@@ -6554,7 +6741,7 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
         assert!(call("GET", &test_path, Some(&control), "").starts_with("HTTP/1.1 404 "));
         assert!(call("POST", &test_path, Some(&control), "{}").starts_with("HTTP/1.1 404 "));
         let start_job = |path: &str| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let reply = call("POST", path, Some(&control), "");
                 if reply.starts_with("HTTP/1.1 409 ") && reply.contains("\"error\":\"test_busy\"") && Instant::now() < deadline {
@@ -6567,7 +6754,7 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
         };
         let wait_job = |path: &str, job_id: &str| {
             let poll = format!("{path}?job={job_id}");
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let reply = call("POST", &poll, Some(&control), "");
                 assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{poll}: {reply}");

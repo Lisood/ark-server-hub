@@ -741,7 +741,8 @@ fn unpack(archive: &Path, to: &Path) -> Result<BTreeMap<&'static str, String>, S
             .map_err(|error| bad(&error))?;
         // Read to its end, which is where the zip checks the file's CRC.
         let (copied, digest) = release_sig::copy_sha256((&mut entry).take(size + 1), &mut out).map_err(|error| bad(&error))?;
-        out.flush().map_err(|error| bad(&error))?;
+        // On disk, not just handed to Windows, or a power cut soon after the update leaves empty program files.
+        out.sync_all().map_err(|error| bad(&error))?;
         if copied != size {
             return Err(format!("{name} in the download is damaged"));
         }

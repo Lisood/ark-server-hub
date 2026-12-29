@@ -583,10 +583,22 @@ impl Engine {
             || self.cache_busy.load(Ordering::Acquire)
             || self.settings_zip_running()
             || self.restore_running(None)
-            || self.live().iter().any(file_work_in_progress)
+            || self.live().iter().any(|live| {
+                // A backup somebody asked for that waits for its turn is still made. The timer's isn't waited for.
+                let asked = live
+                    .backup_waiting
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.kind != BackupKind::Timed);
+                asked || file_work_in_progress(live)
+            })
     }
 
     pub(super) fn install_deletion_blocker(&self, folder: &str) -> Option<String> {
+        self.install_deletion_blocker_besides(folder, "")
+    }
+
+    /// As `install_deletion_blocker`, for a server still in the list, whose own files are what is to be deleted.
+    pub(super) fn install_deletion_blocker_besides(&self, folder: &str, endpoint: &str) -> Option<String> {
         let (steamcmd, cache, clusters) = {
             let config = self.config();
             (
@@ -597,6 +609,9 @@ impl Engine {
         };
         let mut profiles = Vec::new();
         for (_, planned, active) in self.file_profiles() {
+            if !endpoint.is_empty() && planned.endpoint == endpoint {
+                continue;
+            }
             profiles.push(planned);
             match active {
                 Ok(Some(active)) => profiles.push(active),
@@ -973,7 +988,7 @@ fn survivor_map_key(server: &Server) -> String {
 fn check_survivor_undo(servers: &[&Server], record: &backup::GuidedUndo, targets: &backup::Targets) -> Result<(), String> {
     use crate::paths::{open_scan_dir, ScanDir};
     const STOP: &str =
-        "Survivor Undo stopped. A map changed, storage is unavailable or a transfer may be in progress. Scan all servers before retrying.";
+        "The player restore wasn't undone. A map changed, a folder can't be reached or a transfer may be in progress. Check all servers before you try again.";
     let eos = record
         .entry
         .strip_suffix(".arkprofile")
@@ -1363,7 +1378,7 @@ mod tests {
         let reserve = || engine.reserve_restore_as("own", Some(&backup::Pick::World), false, RecoveryAccess::Legacy);
         assert_eq!(reserve().err().as_deref(), Some(crate::ipc::AFFECTS_HIDDEN_SERVER));
         assert_eq!(
-            engine.wipe_with_access(0, &own, RecoveryAccess::Legacy).unwrap_err(),
+            engine.wipe_with_access(0, &own, RecoveryAccess::Legacy, || ()).unwrap_err(),
             crate::ipc::AFFECTS_HIDDEN_SERVER
         );
         engine.config().servers[1].tool_access = crate::config::CONTROL;
@@ -1529,7 +1544,7 @@ mod tests {
                 engine.reserve_restore("server", Some(&backup::Pick::World), false).is_err(),
                 "{alt}"
             );
-            assert!(engine.backup_picked(0, &server, true, false, false).is_none(), "{alt}");
+            assert!(engine.backup_picked(0, &server, true, false, false, false).is_none(), "{alt}");
         }
     }
 
@@ -1767,7 +1782,9 @@ mod tests {
                 assert!(why.contains("?AltSaveDirectoryName"), "{why}");
             }
             assert!(engine.wipe_now(0).unwrap_err().contains("?AltSaveDirectoryName"));
-            assert!(engine.backup_picked(0, &engine.server(0).unwrap(), true, false, false).is_none());
+            assert!(engine
+                .backup_picked(0, &engine.server(0).unwrap(), true, false, false, false)
+                .is_none());
             assert!(engine.live()[0]
                 .log
                 .iter()
@@ -1893,6 +1910,6 @@ mod tests {
         fs::create_dir_all(&world_dir).unwrap();
         fs::write(world_dir.join("TheIsland_WP.ark"), "world").unwrap();
         let engine = root.engine(vec![evil.clone()]);
-        assert!(engine.backup_picked(0, &evil, true, false, false).is_none());
+        assert!(engine.backup_picked(0, &evil, true, false, false, false).is_none());
     }
 }

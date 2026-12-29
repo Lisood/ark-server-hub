@@ -2,7 +2,7 @@
 //! the notification centre the bell opens.
 use super::theme::*;
 use super::{App, APP_TITLE};
-use crate::checks::{Fix, Level};
+use crate::checks::{Fix, Later, Level};
 #[cfg(test)]
 use crate::engine::{Engine, State};
 #[cfg(test)]
@@ -45,11 +45,15 @@ struct Attention {
     also: Option<(&'static str, Act)>,
     /// Why the first button is greyed out, when it is.
     off: Option<&'static str>,
+    /// What a screen reader says for the button, the link and the second button, when their words don't name the server.
+    spoken: [Option<String>; 3],
 }
 
 #[derive(Clone)]
 enum Act {
     Fix(Fix),
+    /// The quiet choice of the check with this id.
+    CheckLater(String),
     ChooseFolder(String),
     Certificates,
     /// Closes and opens the app again, asking first as any close does.
@@ -957,6 +961,7 @@ impl App {
                 later: None,
                 also: None,
                 off: None,
+                spoken: Default::default(),
             });
         }
         let missing = crate::engine::lock(&self.engine.missing_certs).clone();
@@ -973,6 +978,7 @@ impl App {
                 later: Some(("Don't check again", Act::StopCertificateChecks)),
                 also: None,
                 off: None,
+                spoken: Default::default(),
             });
         }
         let issues = self.engine.check_issues();
@@ -987,17 +993,21 @@ impl App {
                     .map(|s| s.endpoint.clone()),
             );
         }
-        list.extend(issues.iter().map(|issue| Attention {
+        let spoken = self.spoken_names(&issues);
+        let config = self.engine.config();
+        list.extend(issues.iter().zip(spoken).map(|(issue, spoken)| Attention {
             colour: if issue.level == Level::Problem { BAD } else { WARN },
             text: issue.text.clone(),
             action: issue.fix.as_ref().map(|fix| match fix {
                 Fix::Install(id) if needs_folder.contains(id) => ("Set up", Act::ChooseFolder(id.clone())),
                 _ => (fix.label(), Act::Fix(fix.clone())),
             }),
-            later: None,
-            also: None,
+            later: issue.later_label().map(|label| (label, Act::CheckLater(issue.id.clone()))),
+            also: crate::checks::also(&config, issue).map(|fix| (fix.label(), Act::Fix(fix))),
             off: None,
+            spoken,
         }));
+        drop(config);
         // Each connected host's problems and countdowns, naming the host, with a way to show it.
         for mark in self.hosts.marks() {
             list.push(Attention {
@@ -1007,6 +1017,7 @@ impl App {
                 later: None,
                 also: None,
                 off: None,
+                spoken: Default::default(),
             });
         }
         let install = self.app_install.progress();
@@ -1040,9 +1051,39 @@ impl App {
                 later: Some(("Later", Act::UpdateLater)),
                 also,
                 off: None,
+                spoken: Default::default(),
             });
         }
         list
+    }
+
+    /// For each check, what a screen reader says for its button and its link, so rows alike but for the server differ.
+    fn spoken_names(&self, issues: &[crate::checks::Issue]) -> Vec<[Option<String>; 3]> {
+        let config = self.engine.config();
+        let name = |issue: &crate::checks::Issue| {
+            let endpoint = issue.fix.as_ref()?.endpoint()?;
+            config
+                .servers
+                .iter()
+                .find(|server| server.endpoint == endpoint)
+                .map(|server| server.name.clone())
+        };
+        issues
+            .iter()
+            .map(|issue| {
+                let Some((phrase, server)) = issue.phrase().map(|(_, phrase)| phrase).zip(name(issue)) else {
+                    return Default::default();
+                };
+                let button = issue.fix.as_ref().map(|fix| spoken_action(fix.label(), &server));
+                let link = issue.later().map(|later| match later {
+                    Later::Dismiss => format!("Dismiss {server} {}", phrase.to_lowercase()),
+                    Later::LeaveStopped => format!("Leave {server} stopped"),
+                    Later::KeepWorld => format!("Keep the new world for {server}"),
+                });
+                let second = crate::checks::also(&config, issue).map(|fix| spoken_action(fix.label(), &server));
+                [button, link, second]
+            })
+            .collect()
     }
 
     fn bar_update(&self) -> Option<BarUpdate> {
@@ -1269,6 +1310,9 @@ impl App {
                                         for notice in &history {
                                             let index = self.server_by_endpoint(&notice.endpoint);
                                             match notice_row(ui, notice, now, index.is_some()) {
+                                                Some(NoticeClick::Open) if notice.log.is_some() => {
+                                                    act = Some(Act::Fix(Fix::OpenLog(notice.endpoint.clone(), notice.log.clone())))
+                                                }
                                                 Some(NoticeClick::Open) => open_server = index,
                                                 Some(NoticeClick::Dismiss) => dismiss = Some(notice.id),
                                                 None => {}
@@ -1326,7 +1370,7 @@ impl App {
         }
     }
 
-    fn server_by_endpoint(&self, endpoint: &str) -> Option<usize> {
+    pub(super) fn server_by_endpoint(&self, endpoint: &str) -> Option<usize> {
         (!endpoint.is_empty())
             .then(|| self.engine.config().servers.iter().position(|s| s.endpoint == endpoint))
             .flatten()
@@ -1334,7 +1378,29 @@ impl App {
 
     fn act(&mut self, act: Act, ctx: &egui::Context) {
         match act {
-            Act::Fix(fix) => self.apply_fix(ctx, fix),
+            Act::Fix(fix) => {
+                if fix.opens() && self.hosts.on_remote() {
+                    self.hosts.show_from_mark(crate::remote_host::Target::ThisPc);
+                }
+                self.apply_fix(ctx, fix);
+            }
+            Act::CheckLater(id) => {
+                let issues = self.engine.check_issues();
+                let issue = issues.iter().find(|issue| issue.id == id);
+                let asked = issue
+                    .filter(|issue| issue.later() == Some(Later::KeepWorld))
+                    .and_then(|issue| issue.fix.as_ref()?.endpoint())
+                    .and_then(|endpoint| Some((endpoint.to_owned(), self.engine.world_lost(endpoint)?)));
+                // The older backups can go once it is kept, so it is asked about first and the row stays until then.
+                if let Some((endpoint, lost)) = asked {
+                    if self.hosts.on_remote() {
+                        self.hosts.show_from_mark(crate::remote_host::Target::ThisPc);
+                    }
+                    self.dialog = Some(super::dialogs::Dialog::KeepWorld { endpoint, check: id, lost });
+                } else {
+                    self.engine.check_later(&id);
+                }
+            }
             Act::ChooseFolder(id) => {
                 if self.hosts.on_remote() {
                     self.hosts.show_from_mark(crate::remote_host::Target::ThisPc);
@@ -1478,6 +1544,7 @@ fn install_attention(install: &crate::selfupdate::Progress, elevating: bool) -> 
         later,
         also: None,
         off,
+        spoken: Default::default(),
     })
 }
 
@@ -1557,11 +1624,30 @@ fn window_button(ui: &mut Ui, mark: &str, label: &str, close: bool) -> egui::Res
     response.on_hover_text(label)
 }
 
+/// A button's words with the server it is for, for a screen reader.
+pub(super) fn spoken_action(label: &str, server: &str) -> String {
+    match label {
+        "Start" => format!("Start {server}"),
+        _ => format!("{label} for {server}"),
+    }
+}
+
 /// A button that reads as a link, for the list's own small actions.
 fn link(ui: &mut Ui, enabled: bool, text: &str) -> bool {
+    link_button(ui, enabled, text).clicked()
+}
+
+pub(super) fn link_button(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
     let colour = if enabled { LINK } else { FADED };
     let button = egui::Button::new(RichText::new(text).size(scale::SMALL).color(colour)).frame(false);
-    ui.add_enabled(enabled, button).on_hover_cursor(CursorIcon::PointingHand).clicked()
+    ui.add_enabled(enabled, button).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn named(response: egui::Response, name: Option<&String>) -> egui::Response {
+    match name {
+        Some(name) => spoken(response, name),
+        None => response,
+    }
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -1621,18 +1707,25 @@ fn attention_row(ui: &mut Ui, i: usize, item: &Attention) -> Option<Act> {
                         ui.spacing_mut().item_spacing.x = 16.0;
                         ui.push_id(("attention", i), |ui| {
                             if let Some((label, act)) = &item.action {
-                                let button = ui.add_enabled(item.off.is_none(), egui::Button::new(*label));
+                                let button = named(
+                                    ui.add_enabled(item.off.is_none(), egui::Button::new(*label)),
+                                    item.spoken[0].as_ref(),
+                                );
                                 if button.on_disabled_hover_text(item.off.unwrap_or_default()).clicked() {
                                     picked = Some(act.clone());
                                 }
                             }
                             if let Some((label, act)) = &item.also {
-                                if ui.button(*label).clicked() {
+                                if named(ui.button(*label), item.spoken[2].as_ref()).clicked() {
                                     picked = Some(act.clone());
                                 }
                             }
                             if let Some((label, act)) = &item.later {
-                                if link(ui, true, label) {
+                                let mut choice = named(link_button(ui, true, label), item.spoken[1].as_ref());
+                                if *label == Later::KeepWorld.label() {
+                                    choice = choice.on_hover_text("Use the normal backup limits again");
+                                }
+                                if choice.clicked() {
                                     picked = Some(act.clone());
                                 }
                             }
@@ -1688,6 +1781,16 @@ fn notice_row(ui: &mut Ui, notice: &notices::Notice, now: chrono::DateTime<chron
         ui.make_persistent_id(("notice", notice.id)),
         if opens { Sense::click() } else { Sense::hover() },
     );
+    let hit = if opens {
+        let name = if notice.log.is_some() {
+            format!("Open the log for {}", notice.server)
+        } else {
+            format!("Open {}", notice.server)
+        };
+        spoken(hit, &name).on_hover_text(name)
+    } else {
+        hit
+    };
     let hovered = ui.rect_contains_pointer(rect);
     if hovered {
         ui.painter()
@@ -1793,6 +1896,8 @@ mod tests {
             read: false,
             earlier: false,
             key: String::new(),
+            dismissed: false,
+            log: None,
         };
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 400.0))),

@@ -1,27 +1,58 @@
 //! The guided setup for a new server, or for one already on this PC.
+use super::import_review::{drawn, install_list, map_picker, press_once, ImportReview};
 use super::theme::*;
 use super::App;
 use crate::config::{random_password, Server};
-use crate::import::{holds_a_server, MAPS};
+use crate::engine::{Engine, Inspected, InstallReview};
+use crate::import::{holds_a_server, Install, MAPS};
 use crate::process;
 use eframe::egui::{self, RichText, Ui};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
 
 /// Roughly what a fresh server takes on disk.
 const INSTALL_ROOM: u64 = 15 * 1024 * 1024 * 1024;
 
-type InstallReview = Result<(Server, [u8; 32], Vec<String>), String>;
+/// Said of a new server's folder that holds one. The server in it can be added instead.
+const HOLDS_ONE: &str = "This folder already holds an ARK server. Go back and choose Use a server already on this PC.";
+
+/// The most folder checks left waiting on a drive that doesn't answer. Windows can hold one for a while, and it can't
+/// be called off.
+const MOST_CHECKS: usize = 3;
+
+/// What a look at a folder, off the interface thread, came to.
+enum Checked {
+    /// What is in the folder of an existing server.
+    Install(Result<Inspected, String>),
+    /// Why a new server can't go in its folder, or a port that is free for it.
+    Place(Result<u16, &'static str>),
+}
+
+/// What to do about a red line, offered under it.
+#[derive(Clone, PartialEq)]
+enum WayOut {
+    /// The server that already uses the folder: its name and endpoint.
+    Open(String, String),
+    /// The folder of a new server holds one, so add that instead.
+    UseFolder,
+}
 
 pub struct Wizard {
-    trust_backups: bool,
-    reviewing: Option<std::sync::mpsc::Receiver<InstallReview>>,
+    reviewing: Option<std::sync::mpsc::Receiver<Checked>>,
+    /// The folder of a new server was looked at once more after the review, and is still fine.
+    clear: bool,
     /// Its own for each time it is opened, so Ctrl+Z never brings back what was typed for an earlier server.
     serial: u64,
-    /// The exact profile the operator reviewed, its source fingerprint and any adjustments.
-    found: Option<(Box<Server>, [u8; 32], Vec<String>)>,
+    /// The exact install the operator reviews, and what they settle about it.
+    found: Option<(InstallReview, ImportReview)>,
+    /// The servers in a folder that holds several, and the folder of the one chosen.
+    installs: Vec<Install>,
+    chosen: String,
+    /// Hands the keyboard to the first thing the step needs an answer to, once it is drawn.
+    focus: bool,
+    /// The folder is being read once more, as the server couldn't be added.
+    again: bool,
     imported: Option<std::sync::mpsc::Receiver<String>>,
     step: usize,
     import: bool,
@@ -33,8 +64,10 @@ pub struct Wizard {
     suggested: (String, String),
     password: String,
     join_password: String,
-    steam_busy: Arc<AtomicBool>,
+    /// The game port free when the last step was reached.
+    port: Option<u16>,
     error: String,
+    way_out: Option<WayOut>,
     /// Wait until typing pauses before asking Windows about a new path.
     folder_edit: Option<(String, Instant)>,
     /// Asked to move the servers over from ArkASM, which App settings does in one go.
@@ -42,6 +75,11 @@ pub struct Wizard {
 }
 
 impl Wizard {
+    #[cfg(test)]
+    pub(super) fn is_reading(&self) -> bool {
+        self.reviewing.is_some()
+    }
+
     pub(super) fn existing() -> Self {
         let mut wizard = Self::default();
         wizard.start(true);
@@ -54,21 +92,101 @@ impl Wizard {
             self.folder.clear();
             self.suggested = Default::default();
             self.found = None;
-            self.trust_backups = false;
             self.folder_edit = None;
+            self.forget_choice();
         }
         self.import = import;
-        self.step = 1;
+        // A server that is already here needs no questions first: its own files answer them.
+        self.step = if import { 2 } else { 1 };
+        self.focus = true;
     }
 
-    fn reviewed(&mut self, result: InstallReview) {
+    fn back(&mut self) {
+        self.step = if self.import && self.step == 2 { 0 } else { self.step - 1 };
+        self.focus = true;
+        self.clear_error();
+    }
+
+    /// Why the step's button is off, when nothing in the window could make up for it.
+    fn can_go_on(&self) -> Result<(), &'static str> {
+        if !self.import {
+            return Ok(());
+        }
+        match self.step {
+            2 if !self.installs.is_empty() && self.chosen.is_empty() => Err("Every server in this folder is in the Hub already"),
+            3 if self.found.as_ref().is_some_and(|(_, review)| review.map.is_empty()) => Err("Choose the map first"),
+            _ => Ok(()),
+        }
+    }
+
+    fn clear_error(&mut self) {
+        self.error.clear();
+        self.way_out = None;
+    }
+
+    /// Says why a new server can't go in its folder, and offers the server that is in it.
+    fn refuse_folder(&mut self, problem: &str) {
+        self.error = problem.into();
+        self.way_out = (problem == HOLDS_ONE).then_some(WayOut::UseFolder);
+    }
+
+    /// Another folder was picked, so what was said about the last one no longer counts.
+    fn forget_choice(&mut self) {
+        self.installs.clear();
+        self.chosen.clear();
+        self.clear_error();
+    }
+
+    fn reviewed(&mut self, checked: Checked) {
         self.reviewing = None;
-        self.trust_backups = false;
-        match result {
-            Ok((server, digest, notes)) => {
-                self.folder.clone_from(&server.folder);
-                self.found = Some((Box::new(server), digest, notes));
+        // The window of the wait had the keyboard.
+        self.focus = true;
+        let result = match checked {
+            Checked::Install(result) => result,
+            Checked::Place(Err(problem)) => {
+                self.step = 2;
+                return self.refuse_folder(problem);
+            }
+            Checked::Place(Ok(_)) if self.step == 3 => {
+                self.clear = true;
+                return;
+            }
+            Checked::Place(Ok(port)) => {
+                self.port = Some(port);
                 self.step = 3;
+                return;
+            }
+        };
+        self.step = 2;
+        let again = std::mem::take(&mut self.again);
+        match result {
+            Ok(Inspected::Review(read)) => {
+                let mut review = ImportReview::new(read.facts.clone(), read.server.name.clone(), read.notes.clone());
+                if let Some((before, settled)) = &self.found {
+                    if before.server.folder == read.server.folder {
+                        review.keep(settled);
+                    }
+                }
+                if again {
+                    self.error = "The server wasn't added. Look over what was found and try again.".into();
+                }
+                if self.installs.is_empty() {
+                    self.folder.clone_from(&read.server.folder);
+                }
+                self.found = Some((*read, review));
+                self.step = 3;
+            }
+            Ok(Inspected::Several(installs)) => {
+                self.chosen = installs
+                    .iter()
+                    .find(|install| !install.taken)
+                    .map(|install| install.folder.clone())
+                    .unwrap_or_default();
+                self.installs = installs;
+            }
+            Ok(Inspected::Taken { name, endpoint }) => {
+                self.error = format!("{name} already uses that folder.");
+                self.way_out = Some(WayOut::Open(name, endpoint));
             }
             Err(error) => self.error = error,
         }
@@ -81,8 +199,12 @@ impl Default for Wizard {
         Self {
             serial: OPENED.fetch_add(1, Ordering::Relaxed),
             reviewing: None,
-            trust_backups: false,
+            clear: false,
             found: None,
+            installs: Vec::new(),
+            chosen: String::new(),
+            focus: false,
+            again: false,
             imported: None,
             step: 0,
             import: false,
@@ -93,8 +215,9 @@ impl Default for Wizard {
             suggested: (String::new(), String::new()),
             password: random_password(),
             join_password: String::new(),
-            steam_busy: Arc::new(AtomicBool::new(false)),
+            port: None,
             error: String::new(),
+            way_out: None,
             folder_edit: None,
             from_arkasm: false,
         }
@@ -111,6 +234,17 @@ fn safe_folder_name(name: &str) -> String {
         "Server".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Why a new server can't be made in `folder`, which can be on a drive that takes long to answer.
+fn new_install_problem(engine: &Engine, folder: &str) -> Option<&'static str> {
+    if holds_a_server(Path::new(folder)) {
+        Some(HOLDS_ONE)
+    } else {
+        engine
+            .folder_owner(folder, None)
+            .map(|_| "Another server already uses that folder. Pick a different one.")
     }
 }
 
@@ -139,41 +273,73 @@ impl App {
             .any(|s| s.name.trim().eq_ignore_ascii_case(name.trim()))
     }
 
-    fn new_install_problem(&self, folder: &str) -> Option<&'static str> {
-        let folder = folder.trim();
-        if holds_a_server(Path::new(folder)) {
-            Some("This folder already holds an ARK server. Go back and choose Use a server already on this PC.")
-        } else if self.engine.folder_owner(folder, None).is_some() {
-            Some("Another server already uses that folder. Pick a different one.")
-        } else {
-            let steamcmd = self.engine.config().steamcmd_path.clone();
-            (!Path::new(&steamcmd).is_file()).then_some("Set up SteamCMD first")
+    /// Looks at the folder off the interface thread, as it can be on a slow network drive. One that is given up goes
+    /// on until Windows answers, so only a few are ever left.
+    fn check_folder(&mut self, wizard: &mut Wizard, check: impl FnOnce(&Engine) -> Checked + Send + 'static) {
+        if Arc::strong_count(&self.folder_checks) > MOST_CHECKS {
+            wizard.error =
+                "Earlier folder checks are still waiting for a drive to answer. Check that it is connected, then try again.".into();
+            return;
+        }
+        let (engine, running) = (self.engine.clone(), self.folder_checks.clone());
+        let (send, receive) = std::sync::mpsc::channel();
+        match std::thread::Builder::new().name("check-folder".into()).spawn(move || {
+            let checked = check(&engine);
+            drop(running);
+            let _ = send.send(checked);
+        }) {
+            Ok(_) => wizard.reviewing = Some(receive),
+            Err(error) => wizard.error = format!("Could not check this folder. {error}"),
         }
     }
 
-    /// Adds the server. Returns false when it wasn't, so the wizard stays open to try again.
+    fn read_install(&mut self, wizard: &mut Wizard) {
+        let folder = if wizard.chosen.is_empty() {
+            wizard.folder.trim()
+        } else {
+            &wizard.chosen
+        };
+        let folder = PathBuf::from(folder);
+        self.check_folder(wizard, move |engine| Checked::Install(engine.inspect_install(&folder)));
+    }
+
+    fn check_place(&mut self, wizard: &mut Wizard) {
+        let folder = wizard.folder.trim().to_owned();
+        self.check_folder(wizard, move |engine| {
+            Checked::Place(match new_install_problem(engine, &folder) {
+                Some(problem) => Err(problem),
+                None => Ok(engine.config().free_ports().0),
+            })
+        });
+    }
+
+    /// Adds the server. Returns false when it wasn't, or not yet, so the wizard stays open. The folder of a new one is
+    /// looked at once more first, and this is called again when it is still fine.
     fn finish_wizard(&mut self, wizard: &mut Wizard) -> bool {
         // A background import or folder change may have finished while Review was open.
         if !wizard.import {
+            let clear = std::mem::take(&mut wizard.clear);
             if self.wizard_name_taken(&wizard.name) {
                 wizard.step = 1;
                 wizard.error = "Another server already has that name. Pick a different one.".into();
                 return false;
             }
-            if let Some(problem) = self.new_install_problem(&wizard.folder) {
-                wizard.step = 2;
-                wizard.error = problem.into();
+            if !clear {
+                self.check_place(wizard);
                 return false;
             }
         }
         let (game, rcon) = self.engine.config().free_ports();
         let server = self.wizard_server(wizard, game, rcon);
         if wizard.import {
-            let (server, expected) = wizard
-                .found
-                .as_ref()
-                .map_or((server, None), |(reviewed, digest, _)| (*reviewed.clone(), Some(*digest)));
-            match self.engine.start_install_import_reported(server, expected, None) {
+            let settled = match &wizard.found {
+                Some((read, review)) => read
+                    .settled(&review.name, &review.map, review.save.as_deref())
+                    .map(|server| (server, Some(read.fingerprint))),
+                None => Ok((server, None)),
+            };
+            let started = settled.and_then(|(server, expected)| self.engine.start_install_import_reported(server, expected, None));
+            match started {
                 Ok((_, receipt)) => wizard.imported = Some(receipt),
                 Err(error) => wizard.error = error,
             }
@@ -216,26 +382,13 @@ impl App {
     }
 
     fn step_details(&mut self, ui: &mut Ui, wizard: &mut Wizard) {
-        if wizard.import {
-            ui.label(RichText::new("Select the current map. A different map starts a new world. You can review the detected settings before adding the server.").color(WARN));
-        }
         form(ui, "wizard", |ui| {
             field(ui, "Server name", "Shown in this app and in the game's server list.", |ui| {
                 if spoken(wide_text(ui, &mut wizard.name), "Server name").changed() {
-                    wizard.error.clear();
+                    wizard.clear_error();
                 }
             });
-            field(ui, "Map", "", |ui| {
-                let map = egui::ComboBox::from_id_salt("wizard-map")
-                    .selected_text(map_name(&wizard.map))
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for map in MAPS {
-                            ui.selectable_value(&mut wizard.map, map.to_string(), map_name(map));
-                        }
-                    });
-                spoken(map.response, "Map");
-            });
+            field(ui, "Map", "", |ui| drop(map_picker(ui, "wizard-map", &mut wizard.map)));
             field(ui, "Max players", "", |ui| {
                 spoken(number(ui, amount(&mut wizard.players).range(1..=255)), "Max players");
             });
@@ -257,13 +410,18 @@ impl App {
             ui.label("Choose an install folder with at least 15 GB free. Leave extra space for saves and backups.");
         }
         let mut browse = false;
-        if spoken(folder_field(ui, &mut wizard.folder, &mut browse), "Server folder").changed() {
-            wizard.error.clear();
+        let typed = spoken(folder_field(ui, &mut wizard.folder, &mut browse), "Server folder");
+        if wizard.focus && drawn(ui) {
+            typed.request_focus();
+            wizard.focus = false;
+        }
+        if typed.changed() {
+            wizard.forget_choice();
         }
         // The picker runs off the interface thread, so the window stays alive while it is up.
         if let Some(path) = pick_folder_later(ui, ("wizard-folder", wizard.serial, wizard.import), browse) {
             wizard.folder = path;
-            wizard.error.clear();
+            wizard.forget_choice();
         }
         let folder = wizard.folder.trim();
         if wizard.folder_edit.as_ref().is_none_or(|(last, _)| last != folder) {
@@ -297,60 +455,44 @@ impl App {
                 );
             }
         }
-        if !wizard.import {
-            let steamcmd_ready = known_on_disk(ui, &self.engine.config().steamcmd_path, Entry::File);
-            ui.add_space(4.0);
-            if steamcmd_ready.is_none() {
-                ui.label(RichText::new("Looking for SteamCMD").color(MUTED));
-            } else if steamcmd_ready == Some(true) {
-                pill(ui, "SteamCMD is ready", GOOD);
-            } else if wizard.steam_busy.load(Ordering::Relaxed) {
-                super::theme::busy_line(ui, "Downloading SteamCMD...");
-            } else {
-                ui.label("SteamCMD downloads the server from Steam. It takes a few seconds to set up.");
-                if ui.button("Set up SteamCMD for me").clicked() {
-                    wizard.steam_busy.store(true, Ordering::Relaxed);
-                    let flag = wizard.steam_busy.clone();
-                    self.engine.setup_steamcmd(move |_| flag.store(false, Ordering::Relaxed));
+        if wizard.import {
+            ui.label(RichText::new("Nothing is moved, copied or changed.").color(MUTED));
+            if !wizard.installs.is_empty() {
+                ui.add_space(6.0);
+                let before = wizard.chosen.clone();
+                install_list(ui, &wizard.installs, &mut wizard.chosen);
+                if wizard.chosen != before {
+                    wizard.clear_error();
                 }
             }
+        } else if known_on_disk(ui, &self.engine.config().steamcmd_path, Entry::File) == Some(false) {
+            ui.label(RichText::new("SteamCMD, Steam's download tool, is set up for you.").color(MUTED));
         }
     }
 
     fn step_review(&mut self, ui: &mut Ui, wizard: &mut Wizard) {
-        // An import's own files decide these.
-        let (map, players) = wizard
-            .found
-            .as_ref()
-            .filter(|_| wizard.import)
-            .map_or((wizard.map.as_str(), wizard.players), |(s, _, _)| (s.map.as_str(), s.max_players));
-        ui.label(RichText::new(format!("{} on {}", wizard.name, map_name(map))).strong());
+        if wizard.import {
+            if let Some((_, review)) = &mut wizard.found {
+                review.show(ui, &mut wizard.focus);
+            }
+            return;
+        }
+        ui.label(RichText::new(format!("{} on {}", wizard.name, map_name(&wizard.map))).strong());
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Up to {players} players"));
-            if !wizard.import {
-                if wizard.join_password.is_empty() {
-                    pill(ui, "No join password", MUTED);
-                } else {
-                    pill(ui, "Join password required", GOOD);
-                }
+            ui.label(format!("Up to {} players", wizard.players));
+            if wizard.join_password.is_empty() {
+                pill(ui, "No join password", MUTED);
+            } else {
+                pill(ui, "Join password required", GOOD);
             }
         });
         ui.label(RichText::new(wizard.folder.as_str()).color(MUTED));
         ui.add_space(4.0);
-        if wizard.import {
-            if let Some((s, _, notes)) = &wizard.found {
-                ui.label(crate::import::summary(s, true));
-                if !s.backup_dir.is_empty() {
-                    ui.label("The account running the Hub needs write access. If the drive is unavailable, backups will fail instead of switching to local saves.");
-                    tick(ui, &mut wizard.trust_backups, "I trust this backup location");
-                }
-                for note in notes {
-                    ui.colored_label(WARN, note);
-                }
-            }
-            ui.label("Adding this folder leaves its files in place. Only selected mods will load.");
-        } else {
-            ui.label("Ports and a secure admin password are set up for you. You can change them later.");
+        ui.label("Ports and a secure admin password are set up for you. You can change them later.");
+        if let Some(port) = wizard.port {
+            ui.label(format!(
+                "To let friends outside your home join, forward UDP port {port} on your router. Overview shows this again."
+            ));
         }
     }
 
@@ -359,43 +501,43 @@ impl App {
         if wizard.reviewing.is_some() {
             return false;
         }
-        wizard.error.clear();
+        wizard.clear_error();
         match wizard.step {
             1 if wizard.name.trim().is_empty() => wizard.error = "Give your server a name".into(),
             1 if self.wizard_name_taken(&wizard.name) => {
                 wizard.error = "Another server already has that name. Pick a different one.".into()
             }
-            2 if wizard.folder.trim().is_empty() => wizard.error = "Pick a folder".into(),
+            2 if wizard.folder.trim().is_empty() => wizard.error = "Pick a folder first.".into(),
             // A relative one would mean another folder once the app starts from somewhere else.
-            2 if !Path::new(wizard.folder.trim()).is_absolute() => wizard.error = "Choose a full folder path, starting with a drive".into(),
+            2 if !Path::new(wizard.folder.trim()).is_absolute() => {
+                wizard.error = "Choose a full folder path, starting with a drive.".into();
+            }
             2 if wizard.import => {
-                let (game, rcon) = self.engine.config().free_ports();
-                let server = self.wizard_server(wizard, game, rcon);
-                let engine = self.engine.clone();
-                let (send, receive) = std::sync::mpsc::channel();
-                wizard.found = None;
-                match std::thread::Builder::new().name("review-install".into()).spawn(move || {
-                    let _ = send.send(engine.review_install(server));
-                }) {
-                    Ok(_) => wizard.reviewing = Some(receive),
-                    Err(error) => wizard.error = format!("Could not check this server. {error}"),
+                if wizard.can_go_on().is_ok() {
+                    self.read_install(wizard);
                 }
-                return false;
             }
             2 => {
-                if let Some(problem) = self.new_install_problem(&wizard.folder) {
-                    wizard.error = problem.into();
-                } else {
-                    wizard.folder = wizard.folder.trim().to_string();
+                wizard.folder = wizard.folder.trim().to_string();
+                self.check_place(wizard);
+            }
+            3 => {
+                let import = wizard.import;
+                let review = wizard.found.as_mut().filter(|_| import);
+                match review.and_then(|(_, review)| review.problem(|name| self.wizard_name_taken(name))) {
+                    Some(problem) => wizard.error = problem.into(),
+                    None => return true,
                 }
             }
-            3 if wizard.import && !wizard.trust_backups && wizard.found.as_ref().is_some_and(|(s, _, _)| !s.backup_dir.is_empty()) => {
-                wizard.error = "Check the backup location and confirm that you trust it.".into();
-            }
-            3 => return true,
             _ => {}
         }
-        if wizard.error.is_empty() {
+        if wizard.import {
+            // Its next step comes once the folder is read.
+            wizard.focus |= wizard.step == 2 && !wizard.error.is_empty();
+            return false;
+        }
+        // The step after the folder comes once that is looked at.
+        if wizard.error.is_empty() && wizard.reviewing.is_none() {
             wizard.step += 1;
         }
         false
@@ -403,19 +545,29 @@ impl App {
 
     pub(super) fn show_wizard(&mut self, ctx: &egui::Context) {
         let Some(mut wizard) = self.wizard.take() else { return };
+        press_once(ctx);
         if let Some(review) = &wizard.reviewing {
             match review.try_recv() {
                 Ok(result) => wizard.reviewed(result),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => wizard.reviewed(Err("The check stopped. Try again.".into())),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    wizard.reviewing = None;
+                    wizard.error = "The check stopped. Try again.".into();
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     let shown = modal(ctx, "wizard-review", |ui| {
                         ui.set_width((ctx.content_rect().width() - 80.0).clamp(180.0, 360.0));
-                        let close = closable_title(ui, "Reading server settings…");
+                        let title = if wizard.import {
+                            "Reading server settings…"
+                        } else {
+                            "Checking the folder…"
+                        };
+                        let close = closable_title(ui, title);
                         busy(ui);
                         ui.button("Cancel").clicked() || close
                     });
                     if shown.inner || shown.should_close() {
                         wizard.reviewing = None;
+                        wizard.focus = true;
                     }
                     self.wizard = Some(wizard);
                     ctx.request_repaint_after(no_faster(Duration::from_millis(100)));
@@ -446,11 +598,25 @@ impl App {
                     }
                     return;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => wizard.imported = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    wizard.imported = None;
+                    // The notice says why. What was reviewed may be what changed, so it is read afresh.
+                    wizard.again = true;
+                    self.read_install(&mut wizard);
+                }
             }
+        }
+        if wizard.clear {
+            if !self.finish_wizard(&mut wizard) {
+                wizard.focus = true;
+                self.wizard = Some(wizard);
+                ctx.request_repaint();
+            }
+            return;
         }
         let mut close = false;
         let mut finish = false;
+        let mut way_out = None;
         let key = ("wizard", wizard.serial);
         modal(ctx, "wizard", |ui| {
             ui.push_id(key, |ui| {
@@ -459,7 +625,8 @@ impl App {
                 close = closable_title(ui, titles[wizard.step]);
                 if wizard.step > 0 {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("Step {} of 3", wizard.step)).color(MUTED));
+                        let (step, steps) = if wizard.import { (wizard.step - 1, 2) } else { (wizard.step, 3) };
+                        ui.label(RichText::new(format!("Step {step} of {steps}")).color(MUTED));
                         pill(ui, if wizard.import { "Existing server" } else { "New installation" }, ACCENT);
                     });
                 }
@@ -468,6 +635,7 @@ impl App {
                 // Reserve their space so the navigation buttons always stay on screen.
                 let error_room = if wizard.error.is_empty() { 0.0 } else { 80.0 };
                 let room = (ctx.content_rect().height() - 240.0 - error_room).max(96.0);
+                let drawn_step = wizard.step;
                 egui::ScrollArea::vertical()
                     .id_salt(("setup-step", wizard.import, wizard.step))
                     .max_height(room)
@@ -485,6 +653,14 @@ impl App {
                         .min_scrolled_height(error_room)
                         .show(ui, |ui| {
                             ui.add(egui::Label::new(RichText::new(wizard.error.as_str()).color(BAD)).wrap());
+                            way_out = match &wizard.way_out {
+                                Some(way @ WayOut::Open(name, _)) => ui
+                                    .button(format!("Open {}", super::dialogs::button_name(name)))
+                                    .clicked()
+                                    .then(|| way.clone()),
+                                Some(WayOut::UseFolder) => ui.button("Use that server").clicked().then_some(WayOut::UseFolder),
+                                None => None,
+                            };
                         });
                 }
                 ui.add_space(8.0);
@@ -505,18 +681,39 @@ impl App {
                             (3, false) => "Create and install",
                             _ => "Continue",
                         };
-                        if primary(ui, label).clicked() {
+                        let off = wizard.can_go_on().err();
+                        let go = ui.add_enabled(off.is_none(), styled(label, Look::Primary));
+                        // Right after a choice on the first step this is still that step's frame, and the next has other widgets.
+                        if wizard.focus && wizard.step == drawn_step && drawn(ui) {
+                            go.request_focus();
+                            wizard.focus = false;
+                        }
+                        if super::client::explained(go, off).clicked() {
                             finish = self.next_step(&mut wizard);
                         }
                         if ui.button("Back").clicked() {
-                            wizard.step -= 1;
-                            wizard.error.clear();
+                            wizard.back();
                         }
                         close |= ui.button("Not now").clicked();
                     });
                 }
             })
         });
+        match way_out {
+            Some(WayOut::Open(_, endpoint)) => {
+                let index = self.engine.config().servers.iter().position(|server| server.endpoint == endpoint);
+                if let Some(index) = index {
+                    self.open_server_at(index, Some((super::Page::Overview, 0)));
+                }
+                close = true;
+            }
+            Some(WayOut::UseFolder) => {
+                let folder = std::mem::take(&mut wizard.folder);
+                wizard.start(true);
+                wizard.folder = folder;
+            }
+            None => {}
+        }
         if wizard.from_arkasm {
             self.view = super::View::AppSettings;
             self.tab = super::app_settings::IMPORT_TAB;
@@ -526,8 +723,7 @@ impl App {
         // box takes it first, and so does a pop-up over the wizard, as the close question can be.
         if wizard.reviewing.is_none() && self.escape(ctx) && !self.typing && !self.dialog_up {
             if wizard.step > 0 {
-                wizard.step -= 1;
-                wizard.error.clear();
+                wizard.back();
             } else {
                 close = true;
             }
@@ -647,17 +843,25 @@ mod tests {
 
     #[test]
     fn switching_setup_paths_forgets_the_other_folder_and_trust() {
+        let mut review = ImportReview::new(Default::default(), "Existing".into(), Vec::new());
+        review.trust_backups = true;
+        let read = InstallReview {
+            server: Server::default(),
+            fingerprint: [0; 32],
+            notes: Vec::new(),
+            facts: Default::default(),
+        };
         let mut wizard = Wizard {
             import: true,
             folder: "Existing server".into(),
-            trust_backups: true,
+            found: Some((read, review)),
             ..Default::default()
         };
         wizard.start(true);
         assert_eq!(wizard.folder, "Existing server");
         wizard.start(false);
         assert!(wizard.folder.is_empty());
-        assert!(!wizard.trust_backups);
+        assert!(wizard.found.is_none(), "the trust goes with what it was given to");
         assert_eq!(wizard.step, 1);
         wizard.folder = "New server".into();
         wizard.start(true);
@@ -729,7 +933,14 @@ mod tests {
             (false, 2, "New", &fresh, ""),
             (true, 2, "New", "", "Pick a folder"),
             (true, 2, "New", "Servers/Island", "Choose a full folder path"),
-            (true, 2, "New", &missing, "No ARK server was found"),
+            (
+                true,
+                2,
+                "New",
+                &missing,
+                "That folder can't be found. Check that its drive is connected.",
+            ),
+            (true, 2, "New", &taken, "That folder can't be found."),
             (true, 2, "New", &here, ""),
         ] {
             let (said, at, _) = went(&mut app, import, step, name, folder);
@@ -739,8 +950,9 @@ mod tests {
             );
             assert_eq!(at, if error.is_empty() { step + 1 } else { step });
         }
+        // A missing SteamCMD stops nothing, as the install downloads it.
         app.engine.config().steamcmd_path.clear();
-        assert_eq!(went(&mut app, false, 2, "New", &fresh).0, "Set up SteamCMD first");
+        assert_eq!(went(&mut app, false, 2, "New", &fresh), (String::new(), 3, fresh));
     }
 
     #[test]
@@ -756,7 +968,7 @@ mod tests {
             ..Wizard::default()
         };
         let count = app.engine.config().servers.len();
-        assert!(!app.finish_wizard(&mut wizard));
+        assert!(!finished(&mut app, &mut wizard));
         assert_eq!(app.engine.config().servers.len(), count);
         assert_eq!(wizard.step, 3);
         assert!(wizard.error.contains("couldn't be saved"));
@@ -773,25 +985,25 @@ mod tests {
             ..Wizard::default()
         };
         let count = app.engine.config().servers.len();
-        assert!(!app.next_step(&mut wizard));
+        go_on(&mut app, &mut wizard);
         assert_eq!(wizard.step, 3);
         app.engine.config().servers[0].name = "NEW".into();
-        assert!(!app.finish_wizard(&mut wizard));
+        assert!(!finished(&mut app, &mut wizard));
         assert!(wizard.step == 1 && wizard.error.contains("name"));
         wizard.name = "New island".into();
-        assert!(!app.next_step(&mut wizard));
-        assert!(!app.next_step(&mut wizard));
+        go_on(&mut app, &mut wizard);
+        go_on(&mut app, &mut wizard);
         assert_eq!(wizard.step, 3);
         app.engine.config().servers[0].folder.clone_from(&wizard.folder);
-        assert!(!app.finish_wizard(&mut wizard));
+        assert!(!finished(&mut app, &mut wizard));
         assert!(wizard.step == 2 && wizard.error.contains("folder"));
         app.engine.config().servers[0].folder.clear();
-        assert!(!app.next_step(&mut wizard));
+        go_on(&mut app, &mut wizard);
         assert_eq!(wizard.step, 3);
-        app.engine.config().steamcmd_path.clear();
-        assert!(!app.finish_wizard(&mut wizard));
-        assert!(wizard.step == 2 && wizard.error.contains("SteamCMD"));
         assert_eq!(app.engine.config().servers.len(), count);
+        // SteamCMD going missing meanwhile is no reason to stop: the install downloads it.
+        app.engine.config().steamcmd_path.clear();
+        assert_eq!(new_install_problem(&app.engine, &wizard.folder), None);
     }
 
     #[test]
@@ -822,7 +1034,8 @@ mod tests {
             ..Wizard::default()
         };
         let count = app.engine.config().servers.len();
-        assert!(!app.finish_wizard(&mut wizard), "the wizard stays open");
+        assert!(!finished(&mut app, &mut wizard), "the wizard stays open");
+        assert!(wizard.step == 2 && wizard.error == HOLDS_ONE, "{}", wizard.error);
         assert_eq!(app.engine.config().servers.len(), count);
         assert_eq!(std::fs::read(&ini).unwrap(), before);
         // A folder beside other servers is a new one's usual place.
@@ -846,29 +1059,357 @@ mod tests {
         assert_eq!((error.as_str(), stored.as_str()), ("", folder.as_str()));
     }
 
+    /// The setup for a server that is here, with `folder` read.
+    fn read(app: &mut App, folder: &Path) -> Wizard {
+        let mut wizard = Wizard::existing();
+        wizard.folder = folder.to_string_lossy().into_owned();
+        go_on(app, &mut wizard);
+        wizard
+    }
+
+    fn go_on(app: &mut App, wizard: &mut Wizard) {
+        assert!(!app.next_step(wizard));
+        if let Some(review) = wizard.reviewing.take() {
+            wizard.reviewed(review.recv_timeout(Duration::from_secs(10)).unwrap());
+        }
+    }
+
+    /// The last step of a new server, with the look at its folder that comes first. Whether the server was added.
+    fn finished(app: &mut App, wizard: &mut Wizard) -> bool {
+        assert!(!app.finish_wizard(wizard), "nothing is added before the folder is looked at");
+        if let Some(check) = wizard.reviewing.take() {
+            wizard.reviewed(check.recv_timeout(Duration::from_secs(10)).unwrap());
+        }
+        wizard.clear && app.finish_wizard(wizard)
+    }
+
     #[test]
-    fn picking_the_servers_folder_again_imports_the_next_one() {
-        let (mut app, root) = installs("several", &["A", "B"]);
-        let shared = root.0.to_string_lossy().into_owned();
-        let mut added = Vec::new();
-        for _ in 0..2 {
-            let (error, step, folder) = went(&mut app, true, 2, "New", &shared);
-            assert_eq!((error.as_str(), step), ("", 3), "{added:?} were added before");
+    fn a_folder_that_does_not_answer_never_holds_the_window_up() {
+        let (mut app, root) = installs("slow-folder", &[]);
+        let folder = root.0.join("New").to_string_lossy().into_owned();
+        let mut wizard = Wizard {
+            step: 2,
+            name: "New".into(),
+            folder: folder.clone(),
+            suggested: ("New".into(), String::new()),
+            ..Wizard::default()
+        };
+        // Both steps that need to know about the folder ask for it elsewhere.
+        assert!(!app.next_step(&mut wizard));
+        assert!(wizard.reviewing.take().is_some() && wizard.step == 2);
+        wizard.step = 3;
+        let count = app.engine.config().servers.len();
+        assert!(!app.finish_wizard(&mut wizard));
+        assert!(wizard.reviewing.take().is_some() && wizard.error.is_empty());
+        let settled = |app: &App| {
+            let started = Instant::now();
+            while Arc::strong_count(&app.folder_checks) > 1 {
+                assert!(started.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settled(&app);
+
+        // A share that never answers, given up on again and again.
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut held = Vec::new();
+        for _ in 0..MOST_CHECKS {
+            let (answer, share) = std::sync::mpsc::channel::<()>();
+            held.push(answer);
+            app.check_folder(&mut wizard, move |_| {
+                let _ = share.recv();
+                Checked::Place(Ok(7777))
+            });
+            app.wizard = Some(wizard);
+            let mut draw = |ui: &mut Ui| app.show_wizard(ui.ctx());
+            for _ in 0..3 {
+                crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+            }
+            let shown = crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+            assert!(shown.text.contains("Checking the folder"), "{}", shown.text);
+            crate::ui::tests::click_named(&ctx, WINDOW, "Cancel", &mut draw);
+            wizard = app.wizard.take().unwrap();
+            assert!(wizard.reviewing.is_none() && wizard.step == 3 && wizard.folder == folder);
+        }
+        assert!(!app.finish_wizard(&mut wizard));
+        assert!(wizard.reviewing.is_none(), "no more are left waiting");
+        assert!(
+            wizard.error.starts_with("Earlier folder checks are still waiting"),
+            "{}",
+            wizard.error
+        );
+        assert_eq!(app.engine.config().servers.len(), count);
+        // Once Windows gives up on them, it works again.
+        drop(held);
+        settled(&app);
+        wizard.step = 2;
+        wizard.clear_error();
+        go_on(&mut app, &mut wizard);
+        assert_eq!((wizard.step, wizard.error.as_str()), (3, ""));
+    }
+
+    /// Everything under `folder`, to tell whether anything was written.
+    fn files(folder: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut all = Vec::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                all.extend(files(&path));
+                all.push((path, None));
+            } else {
+                all.push((path.clone(), Some(std::fs::read(path).unwrap())));
+            }
+        }
+        all.sort();
+        all
+    }
+
+    fn save_world(root: &Path, install: &str, map: &str) {
+        let folder = root.join(install).join("ShooterGame/Saved/SavedArks").join(map);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{map}.ark")), "world").unwrap();
+    }
+
+    const WINDOW: egui::Vec2 = egui::vec2(860.0, 620.0);
+
+    #[test]
+    fn a_folder_with_several_servers_asks_which_one() {
+        let (mut app, root) = installs("several", &["A", "B", "C"]);
+        let path = |name: &str| root.0.join(name).to_string_lossy().into_owned();
+        app.engine.add_server(Server {
+            folder: path("A"),
+            ..Server::default()
+        });
+        let wizard = read(&mut app, &root.0);
+        assert_eq!((wizard.step, wizard.error.as_str()), (2, ""), "none is taken without asking");
+        assert_eq!(wizard.installs.len(), 3);
+        assert!(wizard.installs[0].taken && !wizard.installs[1].taken);
+        assert_eq!(wizard.chosen, path("B"), "the first that is free");
+        app.wizard = Some(wizard);
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut draw = |ui: &mut Ui| app.show_wizard(ui.ctx());
+        for _ in 0..3 {
+            crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+        }
+        let shown = crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+        assert!(shown.text.contains("This folder holds 3 servers. Choose one."), "{}", shown.text);
+        assert!(shown.text.contains("Already in the Hub"));
+        assert!(shown.named("Choose server: A").unwrap().2, "one in the Hub can't be chosen");
+        crate::ui::tests::click_named(&ctx, WINDOW, "Choose server: C", &mut draw);
+        let mut wizard = app.wizard.take().unwrap();
+        assert_eq!(wizard.chosen, path("C"));
+        go_on(&mut app, &mut wizard);
+        assert_eq!(wizard.step, 3, "{}", wizard.error);
+        assert_eq!(wizard.found.as_ref().unwrap().0.server.folder, path("C"));
+        wizard.back();
+        assert_eq!((wizard.step, wizard.installs.len()), (2, 3), "the choice is still there");
+        assert_eq!(wizard.folder, root.0.to_string_lossy());
+        for name in ["B", "C"] {
             app.engine.add_server(Server {
-                folder: folder.clone(),
+                folder: path(name),
                 ..Server::default()
             });
-            added.push(folder);
         }
-        added.sort();
+        let mut wizard = read(&mut app, &root.0);
+        assert!(wizard.chosen.is_empty() && wizard.can_go_on().is_err());
+        assert!(!app.next_step(&mut wizard) && wizard.reviewing.is_none());
+    }
+
+    #[test]
+    fn one_world_needs_no_question_and_nothing_is_written_before_the_last_step() {
+        let (mut app, root) = installs("one-world", &["Ragnarok Ünïted"]);
+        save_world(&root.0, "Ragnarok Ünïted", "Ragnarok_WP");
+        app.engine.use_test_settings_target(&root.0.join("state").join("config.json"));
+        app.engine.config().no_save = false;
+        let before = files(&root.0);
+        let count = app.engine.config().servers.len();
+        let mut wizard = read(&mut app, &root.0.join("Ragnarok Ünïted"));
+        assert_eq!(wizard.step, 3, "{}", wizard.error);
+        let review = &wizard.found.as_ref().unwrap().1;
+        assert_eq!((review.name.as_str(), review.map.as_str()), ("Ragnarok Ünïted", "Ragnarok_WP"));
+        assert_eq!(review.facts.map_note, "Found from its world");
+        // Out by every step, as Back, Not now and Escape do it.
+        wizard.back();
+        assert_eq!(wizard.step, 2);
+        assert!(!wizard.folder.is_empty());
+        wizard.back();
+        assert_eq!(wizard.step, 0);
+        assert_eq!(files(&root.0), before, "reading and going back write nothing");
+        assert_eq!(app.engine.config().servers.len(), count);
+
+        let mut wizard = read(&mut app, &root.0.join("Ragnarok Ünïted"));
+        assert!(app.next_step(&mut wizard), "{}", wizard.error);
+        assert!(!app.finish_wizard(&mut wizard));
+        let endpoint = wizard.imported.take().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        let added = app
+            .engine
+            .config()
+            .servers
+            .iter()
+            .find(|s| s.endpoint == endpoint)
+            .cloned()
+            .unwrap();
+        assert_eq!((added.map.as_str(), added.max_players), ("Ragnarok_WP", 70));
+        assert_eq!(added.session_name, "Ragnarok Ünïted", "the files held none");
+        assert!(!added.rcon_password.is_empty(), "a new admin password was made");
+        assert_eq!(added.server_password, "locked");
+    }
+
+    #[test]
+    fn several_worlds_are_asked_about_and_a_choice_survives_reading_again() {
+        let (mut app, root) = installs("two-worlds", &["A"]);
+        save_world(&root.0, "A", "Ragnarok_WP");
+        save_world(&root.0, "A", "TheIsland_WP");
+        let mut wizard = read(&mut app, &root.0.join("A"));
+        assert_eq!(wizard.step, 3, "{}", wizard.error);
+        assert!(wizard.found.as_ref().unwrap().1.map.is_empty(), "never chosen for the owner");
+        assert_eq!(wizard.can_go_on(), Err("Choose the map first"));
+        assert!(!app.next_step(&mut wizard));
+        assert_eq!(wizard.error, "Choose the map first");
+        app.wizard = Some(wizard);
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut draw = |ui: &mut Ui| app.show_wizard(ui.ctx());
+        for _ in 0..3 {
+            crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+        }
+        let shown = crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+        assert!(shown.named("Add server").unwrap().2, "it is off until a map is chosen");
+        assert!(shown.text.contains("This folder holds 2 worlds. Choose the one this server plays."));
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.rect);
+        assert_eq!(focused, shown.named("Map").unwrap().3, "the question has the keyboard");
+
+        let mut wizard = app.wizard.take().unwrap();
+        let review = &mut wizard.found.as_mut().unwrap().1;
+        review.map = "TheIsland_WP".into();
+        review.name = "Mine".into();
+        wizard.back();
+        go_on(&mut app, &mut wizard);
+        let review = &wizard.found.as_ref().unwrap().1;
+        assert_eq!((review.map.as_str(), review.name.as_str()), ("TheIsland_WP", "Mine"));
+        assert!(app.next_step(&mut wizard), "{}", wizard.error);
+    }
+
+    #[test]
+    fn a_folder_already_in_the_hub_offers_to_open_its_server() {
+        let (mut app, root) = installs("taken", &["A"]);
+        app.engine.config().servers[1].folder = root.0.join("A").to_string_lossy().into_owned();
+        let wizard = read(&mut app, &root.0.join("A"));
         assert_eq!(
-            added,
-            [
-                root.0.join("A").to_string_lossy().into_owned(),
-                root.0.join("B").to_string_lossy().into_owned()
-            ]
+            (wizard.step, wizard.error.as_str()),
+            (2, "Ragnarok Cluster already uses that folder.")
         );
-        assert_eq!(went(&mut app, true, 2, "New", &shared).0, "Another server already uses that folder");
+        app.wizard = Some(wizard);
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut draw = |ui: &mut Ui| app.show_wizard(ui.ctx());
+        for _ in 0..3 {
+            crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+        }
+        crate::ui::tests::click_named(&ctx, WINDOW, "Open Ragnarok Cluster", &mut draw);
+        assert!(app.wizard.is_none() && app.view == crate::ui::View::Server(1));
+    }
+
+    #[test]
+    fn a_new_server_over_an_install_can_become_that_servers_import() {
+        let (mut app, root) = installs("use-it", &["A"]);
+        let folder = root.0.join("A").to_string_lossy().into_owned();
+        let mut wizard = Wizard {
+            step: 2,
+            folder: folder.clone(),
+            suggested: ("My ARK Server".into(), String::new()),
+            ..Wizard::default()
+        };
+        go_on(&mut app, &mut wizard);
+        app.wizard = Some(wizard);
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut draw = |ui: &mut Ui| app.show_wizard(ui.ctx());
+        for _ in 0..3 {
+            crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+        }
+        crate::ui::tests::click_named(&ctx, WINDOW, "Use that server", &mut draw);
+        let wizard = app.wizard.as_ref().unwrap();
+        assert!(wizard.import && wizard.step == 2 && wizard.error.is_empty());
+        assert_eq!(wizard.folder, folder);
+    }
+
+    #[test]
+    fn a_server_that_could_not_be_added_is_read_again() {
+        let (mut app, root) = installs("changed", &["A"]);
+        save_world(&root.0, "A", "Ragnarok_WP");
+        // Saving works, so only the changed files can be what stops it.
+        app.engine.use_test_settings_target(&root.0.join("state").join("config.json"));
+        app.engine.config().no_save = false;
+        let mut wizard = read(&mut app, &root.0.join("A"));
+        wizard.found.as_mut().unwrap().1.name = "Mine".into();
+        // The game writes its settings while the review is open.
+        let ini = Path::new(&wizard.folder).join("ShooterGame/Saved/Config/WindowsServer/GameUserSettings.ini");
+        std::fs::write(ini, "[/Script/Engine.GameSession]\nMaxPlayers=12\n").unwrap();
+        let count = app.engine.config().servers.len();
+        assert!(!app.finish_wizard(&mut wizard));
+        app.wizard = Some(wizard);
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let started = Instant::now();
+        while app
+            .wizard
+            .as_ref()
+            .is_some_and(|w| w.imported.is_some() || w.reviewing.is_some() || w.error.is_empty())
+        {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut |ui| app.show_wizard(ui.ctx()));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let wizard = app.wizard.as_ref().unwrap();
+        assert_eq!(app.engine.config().servers.len(), count);
+        assert_eq!(wizard.error, "The server wasn't added. Look over what was found and try again.");
+        let (_, review) = wizard.found.as_ref().unwrap();
+        assert_eq!((wizard.step, review.facts.players, review.name.as_str()), (3, 12, "Mine"));
+        let told: Vec<String> = crate::engine::lock(&app.engine.toasts).iter().map(|t| t.text.clone()).collect();
+        assert!(told.iter().any(|t| t.contains("Settings changed after preview")), "{told:?}");
+    }
+
+    #[test]
+    fn a_world_a_start_script_named_is_the_one_the_server_starts_on() {
+        let (mut app, root) = installs("scripted", &["A"]);
+        let world = root.0.join("A/ShooterGame/Saved/MyWorld/Ragnarok_WP/Ragnarok_WP.ark");
+        std::fs::create_dir_all(world.parent().unwrap()).unwrap();
+        std::fs::write(&world, "world").unwrap();
+        app.engine.use_test_settings_target(&root.0.join("state").join("config.json"));
+        app.engine.config().no_save = false;
+        let wizard = read(&mut app, &root.0.join("A"));
+        assert_eq!(wizard.step, 3, "{}", wizard.error);
+        assert!(wizard.can_go_on().is_err(), "it is asked about");
+        app.wizard = Some(wizard);
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut draw = |ui: &mut Ui| app.show_wizard(ui.ctx());
+        for _ in 0..3 {
+            crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+        }
+        let shown = crate::ui::tests::draw_headless(&ctx, WINDOW, Vec::new(), &mut draw);
+        assert!(
+            shown.text.contains("A world was found in the save folder MyWorld."),
+            "{}",
+            shown.text
+        );
+        let mut wizard = app.wizard.take().unwrap();
+        let review = &mut wizard.found.as_mut().unwrap().1;
+        (review.map, review.save) = ("Ragnarok_WP".into(), Some("MyWorld".into()));
+        // Back and forth keeps it.
+        wizard.back();
+        go_on(&mut app, &mut wizard);
+        assert_eq!(wizard.found.as_ref().unwrap().1.save.as_deref(), Some("MyWorld"));
+        assert!(app.next_step(&mut wizard), "{}", wizard.error);
+        assert!(!app.finish_wizard(&mut wizard));
+        let endpoint = wizard.imported.take().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        let config = app.engine.config();
+        let added = config.servers.iter().find(|s| s.endpoint == endpoint).unwrap();
+        assert_eq!(added.extra_args, "?AltSaveDirectoryName=MyWorld");
+        assert!(added.saves_dir().join("Ragnarok_WP.ark").is_file());
     }
 
     #[test]
@@ -905,7 +1446,11 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
-        assert!(said.contains("New on Ragnarok") && said.contains("70 players"), "{said}");
+        assert!(
+            said.contains("Map, Ragnarok, from ArkASM") && said.contains("Players, Up to 70"),
+            "{said}"
+        );
+        assert!(said.contains("Join password, Set") && !said.contains("locked"), "{said}");
     }
 
     #[test]

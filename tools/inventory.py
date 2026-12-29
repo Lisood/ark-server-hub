@@ -144,7 +144,9 @@ def sources(root):
         here = path.parent if path.name in ("main.rs", "mod.rs", "lib.rs") or path.parent.name == "bin" else path.with_suffix("")
         for name in files:
             test_files.update({(here / f"{name}.rs").relative_to(root).as_posix(), (here / name / "mod.rs").relative_to(root).as_posix()})
-    return {rel: Src(text, blank(text)) for rel, text in texts.items() if rel not in test_files}
+    # A test module's own modules are in the folder beside it.
+    test_dirs = tuple(f"{name.removesuffix('.rs').removesuffix('/mod')}/" for name in test_files)
+    return {rel: Src(text, blank(text)) for rel, text in texts.items() if rel not in test_files and not rel.startswith(test_dirs)}
 
 
 Src = namedtuple("Src", "text code")

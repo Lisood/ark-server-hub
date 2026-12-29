@@ -1284,7 +1284,7 @@ impl Engine {
             }
         }
         if categories.game {
-            lines.push("Review next: open Updates for game build rollback and Console for startup logs.".into());
+            lines.push("Review next: open More, Roll back version for an older game build and Console for startup logs.".into());
         }
         if categories.mods {
             lines.push("Review next: open Mods to inspect load order, Console for logs, and Backups before restoring.".into());
@@ -1826,7 +1826,7 @@ mod tests {
         assert!(joined.contains("Game build 100 → 101"), "{joined}");
         assert!(joined.contains("Removed mod 18"), "{joined}");
         assert!(joined.contains("Plugin Shop 2.1 → 2.2"), "{joined}");
-        assert!(joined.contains("open Updates for game build rollback"), "{joined}");
+        assert!(joined.contains("open More, Roll back version for an older game build"), "{joined}");
         assert!(joined.contains("open Mods to inspect load order"), "{joined}");
         assert!(joined.contains("open Server plugins to undo or go back a version"), "{joined}");
         assert!(joined.contains("open Game settings editor and Launch options"), "{joined}");

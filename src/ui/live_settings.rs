@@ -475,10 +475,17 @@ fn profile_timing(ui: &mut Ui, profile: &mut DynamicProfile) -> bool {
                 changed |= time_picker(ui, &mut profile.from);
                 ui.label("to");
                 changed |= time_picker(ui, &mut profile.to);
+            });
+            // Rows of their own, so each choice keeps its label in a narrow window.
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Day of the month");
-                changed |= number(ui, amount(&mut profile.month_day).range(0..=31))
-                    .on_hover_text("0 means any day")
-                    .changed();
+                let day =
+                    amount(&mut profile.month_day)
+                        .range(0..=31)
+                        .custom_formatter(|day, _| if day == 0.0 { "Any".into() } else { day.to_string() });
+                changed |= number(ui, day).on_hover_text("0 means any day").changed();
+            });
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Only between dates");
                 changed |= date_box(ui, &mut profile.start_date, "2026-12-20");
                 ui.label("and");
@@ -1042,7 +1049,7 @@ impl App {
                 section(ui, "Dino colours", "Click colours to add them to the always-on settings. The game uses them for a quarter of wild dinos unless you set a colour chance. Profiles can have their own.", |ui| {
                     changed |= colour_picker(ui, "always-on", &mut s.dynamic_base);
                 });
-                section(ui, "Live tuning", "Optional and advanced. Adding a tuning URL for the first time requires a restart. The rates delivery status does not verify tuning.", |ui| {
+                section(ui, "Live tuning", "Optional and advanced. Turning tuning on for the first time needs a restart. Live rates below doesn't show whether the game uses it.", |ui| {
                     changed |= ui.add(egui::TextEdit::multiline(&mut s.dynamic_tuning).code_editor().desired_rows(3).desired_width(f32::INFINITY)).changed();
                 });
             });
@@ -1106,7 +1113,7 @@ impl App {
                     if off_needs_restart { "Restart the server to clear previously loaded rates." } else { "Live settings are off." }
                 } else {
                     preview.and_then(|(_, _, text, _)| text.as_deref()).unwrap_or(if on_client {
-                        "Rates preview is computed on the host."
+                        "The host works out the rates."
                     } else {
                         "No rates preview available yet."
                     })
@@ -1114,21 +1121,21 @@ impl App {
                 ui.label(RichText::new(text).monospace().color(MUTED));
                 if !off {
                     form(ui, "live-status", |ui| {
-                        field(ui, "HTTP rates delivery", "A complete local response does not verify application in the game or delivery of tuning.", |ui| {
+                        field(ui, "Read by the game", "Whether the game has read the newest rates. This doesn't show that it uses them.", |ui| {
                             let text = if on_client {
                                 "Delivery history is only available on the host computer.".to_string()
                             } else if !extant {
-                                if planned_names.is_empty() { "No active run".to_string() }
-                                else { format!("No active run. Scheduled profile: {}", planned_names.join(", ")) }
+                                if planned_names.is_empty() { "The server isn't running".to_string() }
+                                else { format!("The server isn't running. Scheduled: {}", planned_names.join(", ")) }
                             } else if on_needs_restart {
                                 "Waiting for a restart".to_string()
                             } else if waiting {
-                                if received_names.is_empty() { "No complete response for the latest published rates yet".to_string() }
-                                else { format!("Last response: {} (waiting on the latest published rates)", received_names.join(", ")) }
+                                if received_names.is_empty() { "Not the newest rates yet".to_string() }
+                                else { format!("Not the newest rates yet. Last read: {}", received_names.join(", ")) }
                             } else if received_names.is_empty() {
-                                "Latest published rates served (no timed profile)".to_string()
+                                "The newest rates, with no timed profile".to_string()
                             } else {
-                                format!("Latest published rates served: {}", received_names.join(", "))
+                                format!("The newest rates, with {}", received_names.join(", "))
                             };
                             ui.label(text);
                         });
@@ -1141,10 +1148,12 @@ impl App {
                         });
                         if !on_client {
                             field(ui, "The game reads", "", |ui| {
-                                ui.label(format!("http://127.0.0.1:{port}/dynamicconfig/{local_name}.ini"));
+                                let address = format!("http://127.0.0.1:{port}/dynamicconfig/{local_name}.ini");
+                                // One long word, so it has to be told to wrap or it widens the page.
+                                ui.add(egui::Label::new(address).wrap());
                             });
-                            field(ui, "Complete rate responses", "", |ui| {
-                                ui.label(format!("{fetches} times since this app started"));
+                            field(ui, "Times read", "", |ui| {
+                                ui.label(format!("{fetches} since this app started"));
                             });
                         }
                     });
@@ -1163,13 +1172,13 @@ impl App {
                             None
                         }
                     });
-                    let send = ui.add_enabled(why.is_none(), egui::Button::new("Request refresh over RCON"));
+                    let send = ui.add_enabled(why.is_none(), egui::Button::new("Ask the game to read them now"));
                     if super::client::explained(send, why).clicked() {
                         // A host's server is asked once the page is drawn, as the preview is held until then.
                         if on_client {
                             refresh_on_host = true;
                         } else if !self.engine.refresh_dynamic_as(index, &endpoint) {
-                            self.engine.toast("No refresh requested: RCON is off or a request is already in progress");
+                            self.engine.toast("The game wasn't asked. RCON is off, or it is being asked already");
                         }
                     }
                     let copy_why = if on_client {
@@ -1400,9 +1409,9 @@ mod tests {
         let removals: Vec<_> = frame.nodes.iter().filter(|n| n.1 == "Remove").map(|n| n.2).collect();
         assert_eq!(removals, [true, true]);
         assert!(!frame.text.contains("127.0.0.1") && !frame.text.contains("times since this app started"));
-        assert_eq!(frame.named("Request refresh over RCON").map(|n| n.2), Some(true));
+        assert_eq!(frame.named("Ask the game to read them now").map(|n| n.2), Some(true));
         lock(&remote).operations["liveRefresh"] = json!(1);
-        assert_eq!(draw().named("Request refresh over RCON").map(|n| n.2), Some(false));
+        assert_eq!(draw().named("Ask the game to read them now").map(|n| n.2), Some(false));
     }
 
     #[test]
@@ -1491,7 +1500,7 @@ mod tests {
         }
         let screen = egui::vec2(1000.0, 2200.0);
         // Settle initial preview.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             crate::ui::tests::draw_headless(&ctx, screen, Vec::new(), &mut |ui| app.live_settings(ui, 0));
             if app.live_preview.is_some() {

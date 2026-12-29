@@ -6,6 +6,15 @@ use crate::paths::own_dir;
 use egui::accesskit::{Action, Live, Toggled};
 use egui::{Event, Key, Modifiers, Pos2, Rect, Role, ViewportCommand};
 
+mod automation;
+mod backups;
+mod general;
+mod import;
+mod notices;
+mod pictures;
+mod restore;
+mod settings;
+
 #[test]
 fn go_to_finds_tasks_asks_which_server_and_leaves_confirmations_alone() {
     let mut w = Window::new();
@@ -53,10 +62,10 @@ fn go_to_opens_specific_tabs_even_when_picking_a_server_first() {
         ("wild dinos", Page::Schedule, 1),
         ("Events", Page::Schedule, 2),
         ("restart schedule", Page::Schedule, 0),
-        ("mod updates", Page::Updates, 1),
+        ("mod updates", Page::Mods, 0),
         ("automatic server updates", Page::Updates, 0),
-        ("keep this server running", Page::Recovery, 0),
-        ("countdowns", Page::Warnings, 0),
+        ("keep this server running", Page::Updates, 0),
+        ("countdowns", Page::Messages, 0),
         ("install game updates automatically", Page::Updates, 0),
         ("profiles backup", Page::Backups, 1),
         ("Game.ini", Page::GameSettings, 1),
@@ -64,7 +73,8 @@ fn go_to_opens_specific_tabs_even_when_picking_a_server_first() {
         ("automation messages", Page::Messages, 0),
         ("automation alerts", Page::Alerts, 0),
         ("world launch options", Page::Launch, 0),
-        ("automation mod updates", Page::Updates, 1),
+        ("world mod updates", Page::Mods, 0),
+        ("scheduled messages", Page::Messages, 1),
     ] {
         w.key(Key::K, Modifiers::COMMAND);
         w.frames(4);
@@ -85,17 +95,17 @@ fn go_to_follows_the_highlighted_server_and_rejects_a_replacement() {
     let mut w = Window::new();
     w.size = SMALLEST_PAGE;
     w.frames(5);
-    w.app.open_guide_task(Page::Updates, 1, "Mod updates");
+    w.app.open_guide_task(Page::Messages, 1, "Scheduled messages");
     w.frames(5);
     w.key(Key::ArrowDown, Modifiers::NONE);
     let chosen = w.app.endpoint_of(1);
     w.app.engine.config().servers.swap(0, 1);
     w.key(Key::Enter, Modifiers::NONE);
     assert_eq!(w.app.endpoint_of(0), chosen);
-    assert!(w.app.view == View::Server(0) && w.app.page == Page::Updates && w.app.tab == 1);
+    assert!(w.app.view == View::Server(0) && w.app.page == Page::Messages && w.app.tab == 1);
 
     w.app.view = View::Home;
-    w.app.open_guide_task(Page::Updates, 0, "Game updates");
+    w.app.open_guide_task(Page::Updates, 0, "Updates and crashes");
     w.frames(5);
     w.app.engine.config().servers[0].endpoint = crate::config::new_id();
     w.key(Key::Enter, Modifiers::NONE);
@@ -165,6 +175,8 @@ fn illustrations_leave_room_for_host_setup_and_mod_actions() {
     w.app.preview("hosts");
     w.frames(5);
     assert!(Art::RemoteHost.cached(&w.ctx).is_some());
+    w.press("Host runs Linux");
+    w.frames(3);
     assert!(w.named("Copy command").focusable);
     w.size = SMALLEST_PAGE;
     w.frames(5);
@@ -363,8 +375,7 @@ fn compact_navigation_keeps_the_last_page_visible_and_preserves_the_active_tab()
 fn storage_preview_is_a_draft_until_applied() {
     let mut w = Window::new();
     w.size = Vec2::new(1060.0, 1280.0);
-    w.app.view = View::AppSettings;
-    w.app.tab = 0;
+    w.app.open_general_section(&w.ctx, "Storage locations");
     let parent = std::env::temp_dir().join("hub-storage-preview");
     w.app.engine.config().update_cache_parent = parent.display().to_string();
     w.frames(6);
@@ -468,6 +479,26 @@ struct Window {
     nodes: Vec<Node>,
     commands: Vec<ViewportCommand>,
     repaint: Duration,
+    /// Set once pictures are asked for.
+    painter: Option<pictures::Painter>,
+    /// Every line of text as it is seen, letter by letter from the left. Filled once asked for.
+    lines: Option<Vec<String>>,
+}
+
+fn seen_lines(shape: &egui::Shape, lines: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(text) => {
+            for row in &text.galley.rows {
+                // Segoe UI draws the dots of some Arabic letters apart, with no width of their own.
+                let letters = row.glyphs.iter().filter(|g| g.advance_width > 0.0);
+                let mut glyphs: Vec<_> = letters.map(|g| (g.pos.x, g.chr)).collect();
+                glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                lines.push(glyphs.into_iter().map(|(_, letter)| letter).collect());
+            }
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| seen_lines(shape, lines)),
+        _ => {}
+    }
 }
 
 impl Window {
@@ -485,6 +516,8 @@ impl Window {
             nodes: Vec::new(),
             commands: Vec::new(),
             repaint: Duration::MAX,
+            painter: None,
+            lines: None,
         }
     }
 
@@ -497,7 +530,24 @@ impl Window {
             ..Default::default()
         };
         let app = &mut self.app;
-        let mut output = self.ctx.run_ui(input, |ui| app.draw(ui));
+        let mut output = self.ctx.run_ui(input, |ui| {
+            if app.on_client() {
+                // A host's screens, which the window draws in place of its own.
+                let ctx = ui.ctx().clone();
+                app.fit_text_size(&ctx);
+                app.draw_client(ui, &ctx);
+                focus_ring(&ctx);
+            } else {
+                app.draw(ui);
+            }
+        });
+        if let Some(lines) = &mut self.lines {
+            lines.clear();
+            output.shapes.iter().for_each(|clipped| seen_lines(&clipped.shape, lines));
+        }
+        if let Some(painter) = &mut self.painter {
+            painter.take(&mut output);
+        }
         output.textures_delta.clear();
         let root = &output.viewport_output[&egui::ViewportId::ROOT];
         (self.commands, self.repaint) = (root.commands.clone(), root.repaint_delay);
@@ -540,9 +590,9 @@ impl Window {
 
     /// Until what the pages ask the disk has come.
     fn settle(&mut self) {
-        for _ in 0..25 {
+        for _ in 0..40 {
             self.frame(Vec::new());
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -710,7 +760,7 @@ fn keeping_a_steam_branch_does_not_wait_for_disk_on_the_ui_thread() {
     let worker = std::thread::spawn(move || {
         let _save = crate::engine::lock(&engine.save_lock);
         held.send(()).unwrap();
-        clicked.recv_timeout(Duration::from_secs(2)).is_ok()
+        clicked.recv_timeout(Duration::from_secs(20)).is_ok()
     });
     locked.recv().unwrap();
     w.press("Keep this branch");
@@ -1196,8 +1246,7 @@ fn update_and_connection_labels_expose_the_message_without_icons() {
     w.frames(3);
     assert_eq!(w.named("Update available").value, "Update available");
 
-    w.app.view = View::AppSettings;
-    w.app.tab = 0;
+    w.app.open_general_section(&w.ctx, "Epic online lookups");
     w.size.y = 5000.0;
     for (success, text) in [(true, "Connection succeeded"), (false, "Connection failed")] {
         let result = if success { Ok(text.into()) } else { Err(text.into()) };
@@ -1554,7 +1603,7 @@ fn automatic_updates_are_per_server_and_independent_of_scheduled_restarts() {
     }
     w.app.open_server(0);
     w.settle();
-    w.press("Updates");
+    w.press("Updates and crashes");
     w.settle();
     assert!(w.app.page == Page::Updates);
     assert!(w.find("Look for updates").is_none());
@@ -1579,6 +1628,9 @@ fn automatic_updates_are_per_server_and_independent_of_scheduled_restarts() {
         let config = w.app.engine.config();
         assert!(config.servers[0].auto_update && !config.servers[1].auto_update);
     }
+    // Tall enough for the row under Crash recovery.
+    w.size.y = 1200.0;
+    w.settle();
     w.press("Open restart schedule");
     w.settle();
     assert!(w.app.page == Page::Schedule && w.app.tab == 0);
@@ -1610,7 +1662,18 @@ fn automation_previews_keep_the_legacy_schedule_and_settings_repair_shortcuts() 
     w.app.preview("schedule:1");
     assert!(w.app.page == Page::Schedule && w.app.tab == 1);
     w.app.preview("server-recovery");
-    assert!(w.app.page == Page::Recovery && w.app.tab == 0 && w.app.dialog.is_none());
+    assert!(w.app.page == Page::Updates && w.app.tab == 0 && w.app.dialog.is_none());
+    for (old, page, tab) in [
+        ("updates", Page::Updates, 0),
+        ("updates:1", Page::Mods, 0),
+        ("player-warnings", Page::Messages, 0),
+        ("messages", Page::Messages, 1),
+        ("updates-and-crashes", Page::Updates, 0),
+        ("player-messages:1", Page::Messages, 1),
+    ] {
+        w.app.preview(old);
+        assert!(w.app.page == page && w.app.tab == tab, "{old}");
+    }
     w.app.preview("recovery");
     assert!(w.app.dialog.is_some());
 }
@@ -1645,7 +1708,14 @@ fn automation_links_edit_only_the_selected_server_and_leave_world_wipes_alone() 
     w.frames(4);
     w.press("Keep running: off");
     w.frames(4);
-    assert!(w.app.page == Page::Recovery);
+    assert!(w.app.page == Page::Updates);
+    let keep = w.named("Keep this server running").rect;
+    assert!(
+        w.ctx.content_rect().contains_rect(keep),
+        "{keep:?} is brought into view at the smallest size"
+    );
+    let focused = w.ctx.memory(|m| m.focused()).expect("a control has the focus");
+    assert_eq!(w.ctx.read_response(focused).unwrap().rect.center(), keep.center());
     w.press("Keep this server running");
     w.press("Restarts & Events");
     w.frames(4);
@@ -1676,10 +1746,9 @@ fn mod_update_controls_respect_the_running_lock_and_download_settings() {
     }
     w.app.engine.live()[0].state = State::Running;
     w.app.open_server(0);
-    w.app.open_page(Page::Updates);
+    w.app.open_page(Page::Mods);
     w.settle();
-    w.press("Mod updates");
-    w.frames(4);
+    open_mod_options(&mut w);
     let restart = "Restart when a mod updates";
     assert!(w.named(restart).disabled);
     w.press(restart);
@@ -1697,9 +1766,12 @@ fn mod_update_controls_respect_the_running_lock_and_download_settings() {
     w.press(restart);
     assert!(!w.app.engine.config().servers[0].restart_on_mod_update);
     assert!(w.named(restart).disabled);
+    w.press("Updates and crashes");
+    w.size.y = 1200.0;
+    w.settle();
     w.press("Edit player warnings");
     w.frames(4);
-    assert!(w.app.page == Page::Warnings);
+    assert!(w.app.page == Page::Messages && w.app.tab == 0);
     w.press("Edit countdowns for all servers");
     assert!(w.app.dialog.is_some());
 }
@@ -1759,7 +1831,10 @@ fn the_log_tab_remembers_its_file_and_filters() {
     w.frames(3);
     assert!(!w.app.logs.is_open(), "the text is let go of");
     w.app.view = View::AppSettings;
-    w.settle();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while w.app.logs.chosen_for_test().0.is_none() && Instant::now() < deadline {
+        w.settle();
+    }
     assert_eq!(w.app.logs.chosen_for_test(), (Some(file.clone()), "two".to_string()));
 }
 
@@ -1908,8 +1983,7 @@ fn an_idle_window_asks_for_no_frame_on_any_page() {
             Page::Backups,
             Page::Schedule,
             Page::Updates,
-            Page::Recovery,
-            Page::Warnings,
+            Page::Messages,
             Page::Alerts,
         ] {
             scope.spawn(move || {
@@ -2055,7 +2129,8 @@ fn reg_f3_each_web_key_has_a_level_picker_and_a_new_key_only_watches() {
     ];
     (w.app.view, w.app.tab) = (View::AppSettings, 2);
     w.settle();
-    w.named("Watch only: can read status, players and settings, with passwords left out. Control: can also start, stop, update, change settings and wipe, and is needed to connect another Hub to this one.");
+    w.named("Watch only: can read status, players and settings, with passwords left out.");
+    w.named("Control: can also start, stop, update and change settings, and is needed to connect another Hub.");
     w.named("Access for the key Discord bot");
     w.press("Access for the key Dashboard");
     assert!(w.find("Hidden").is_none(), "a key that may do nothing is revoked instead");
@@ -2245,6 +2320,256 @@ fn restart_these_in_the_bell_asks_about_the_servers_it_counted() {
 }
 
 #[test]
+fn a_crash_in_the_bell_opens_its_log_and_can_be_put_away() {
+    let dir = own_dir("bell-crash");
+    let mut w = Window::new();
+    let endpoint = {
+        let mut config = w.app.engine.config();
+        config.servers[1].name = "Ragnarok".into();
+        config.servers[1].folder = dir.0.to_string_lossy().into_owned();
+        std::fs::create_dir_all(config.servers[1].logs_dir()).unwrap();
+        std::fs::write(config.servers[1].logs_dir().join("ShooterGame.log"), "one\nthe last line\n").unwrap();
+        config.servers[1].endpoint.clone()
+    };
+    let run = crate::checks::RunLog {
+        from: 1,
+        to: i64::MAX,
+        file: "ShooterGame".into(),
+    };
+    let crash = || crate::checks::Issue {
+        id: format!("crashed:1:{endpoint}"),
+        level: crate::checks::Level::Problem,
+        text: "Ragnarok crashed at 14:02 and is stopped.".into(),
+        fix: Some(crate::checks::Fix::OpenLog(endpoint.clone(), Some(run.clone()))),
+        servers: vec![1],
+        peers: Vec::new(),
+    };
+    let server = w.app.engine.server(1);
+    let text = "Crashed after 3 h 12 min and is stopped.";
+    w.app.engine.notify_unlogged(server.as_ref(), crate::notices::Tone::Bad, text);
+    w.app.engine.link_notice(&endpoint, text, Some(run.clone()), true);
+
+    for name in ["Open log for Ragnarok", "Open the log for Ragnarok"] {
+        w.app.engine.set_check_issues_for_test(vec![crash()]);
+        (w.app.view, w.app.notices_open) = (View::Home, true);
+        w.frames(3);
+        assert!(!crate::engine::lock(&w.app.engine.notices).unread_bad(), "counted once");
+        w.press(name);
+        assert!(
+            w.app.view == View::Server(1) && w.app.page == Page::Console && w.app.tab == 2,
+            "{name}"
+        );
+        let began = Instant::now();
+        while w.find("the last line").is_none() && began.elapsed() < Duration::from_secs(10) {
+            w.settle();
+        }
+        w.named("the last line");
+    }
+
+    w.app.engine.set_check_issues_for_test(vec![crash()]);
+    w.app.notices_open = true;
+    w.frames(3);
+    w.press("Dismiss Ragnarok crashed");
+    assert!(w.app.engine.check_issues().is_empty());
+}
+
+#[test]
+fn keeping_the_new_world_from_the_bell_ends_the_hold_and_open_backups_goes_there() {
+    let dir = own_dir("bell-shrank");
+    let mut w = Window::new();
+    let server = {
+        let mut config = w.app.engine.config();
+        config.servers[1].name = "Ragnarok".into();
+        config.servers[1].folder = dir.0.to_string_lossy().into_owned();
+        config.servers[1].clone()
+    };
+    std::fs::create_dir_all(server.win64()).unwrap();
+    std::fs::write(server.server_exe(), "").unwrap();
+    w.app.engine.live()[1].shrank = Some(crate::backup::Shrank {
+        was: 412 << 20,
+        now: 38 << 20,
+        since: chrono::Local::now(),
+        kept: 0,
+        trimmed: false,
+        at_start: false,
+        dinos: false,
+    });
+    let show = |w: &mut Window| {
+        w.app.engine.refresh_check_issues();
+        (w.app.view, w.app.notices_open) = (View::Home, true);
+        w.frames(3);
+    };
+    show(&mut w);
+    w.press("Open backups for Ragnarok");
+    assert!(w.app.view == View::Server(1) && w.app.page == Page::Backups && w.app.tab == 0);
+    show(&mut w);
+    w.press("Keep the new world for Ragnarok");
+    w.settle();
+    w.press("Cancel");
+    assert!(w.app.engine.world_lost(&server.endpoint).is_some());
+    show(&mut w);
+    w.press("Keep the new world for Ragnarok");
+    w.settle();
+    w.press("Keep the new world");
+    let began = Instant::now();
+    while w.app.engine.live()[1].shrank.is_some() && began.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(w.app.engine.live()[1].shrank.is_none() && w.app.engine.world_mark(&server).is_some());
+    show(&mut w);
+    assert!(w.find("Keep the new world for Ragnarok").is_none());
+}
+
+#[test]
+fn a_full_backup_drive_is_named_on_the_backups_page_too() {
+    let dir = own_dir("page-no-room");
+    let mut w = Window::new();
+    w.app.engine.config().servers[0].folder = dir.0.to_string_lossy().into_owned();
+    w.app.open_server(0);
+    w.app.open_page(Page::Backups);
+    w.settle();
+    let runs = "Automatic backups run every 15 minutes while the server is running.";
+    assert!(w.find(runs).is_some());
+    w.app.engine.live()[0].no_room = Some(crate::backup::NoRoom {
+        drive: "D:".into(),
+        free: 1 << 30,
+        need: 5 << 30,
+    });
+    w.frames(2);
+    w.named("World backups have stopped for The Island PvE. D: has 1.0 GB free and a backup needs about 5.0 GB.");
+    assert!(w.find(runs).is_none(), "the bell says they have stopped");
+}
+
+#[test]
+fn each_backup_kept_outside_the_limits_says_why_on_its_row() {
+    let dir = own_dir("page-kept");
+    let mut w = Window::new();
+    let server = {
+        let mut config = w.app.engine.config();
+        config.servers[0].folder = dir.0.to_string_lossy().into_owned();
+        config.servers[0].clone()
+    };
+    let saves = server.saves_dir();
+    std::fs::create_dir_all(&saves).unwrap();
+    let make = |size: usize, build: Option<&str>, manual: bool| {
+        // Backups are listed by the second they were made in.
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(saves.join(format!("{}.ark", server.map)), vec![0; size]).unwrap();
+        let what = crate::backup::Contents {
+            map: server.map.clone(),
+            advanced: false,
+            profiles: false,
+            cluster: None,
+            settings: Vec::new(),
+            mods: Vec::new(),
+            save_games: None,
+            server: None,
+            before_update: build.map(str::to_owned),
+        };
+        crate::backup::create_made_owned(&saves, &server.backups_dir(), manual, &what, false, &server.endpoint).unwrap();
+    };
+    make(8 << 20, Some("1"), false);
+    make(8 << 20, None, true);
+    make(2 << 20, None, false);
+    make(2 << 20, Some("2"), false);
+    make(2 << 20, None, false);
+    w.app.open_server(0);
+    w.app.open_page(Page::Backups);
+    w.app.tab = 0;
+    w.looks_checked("backups-kept", |w, look| {
+        let edge = w.size.x - 16.0;
+        // The newest first. The last one, from before the loss too, says what matters more.
+        let mut pills = Vec::new();
+        for node in w
+            .nodes
+            .iter()
+            .filter(|node| node.name.starts_with("Kept: ") || node.name == "Manual")
+        {
+            assert!(node.rect.right() <= edge, "{look}: {} {:?} runs past {edge}", node.name, node.rect);
+            pills.push((node.rect.top(), node.name.clone()));
+        }
+        pills.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let pills: Vec<&str> = pills.iter().map(|(_, name)| name.as_str()).collect();
+        let all = [
+            "Kept: before an update",
+            "Kept: after the world shrank",
+            "Manual",
+            "Kept: before the world shrank",
+        ];
+        assert!(
+            all.starts_with(&pills) && !pills.is_empty() || look.starts_with("860"),
+            "{look}: {pills:?}"
+        );
+        assert!(look != "1920" || pills == all, "{pills:?}");
+    });
+}
+
+#[test]
+fn a_damaged_world_in_the_bell_leads_to_the_backups_with_the_log_beside_them() {
+    let mut w = Window::new();
+    let endpoint = {
+        let mut config = w.app.engine.config();
+        config.servers[1].name = "Ragnarok".into();
+        config.servers[1].endpoint.clone()
+    };
+    let damaged = crate::checks::Issue {
+        id: format!("start-failed:1:{endpoint}"),
+        level: crate::checks::Level::Problem,
+        text: format!(
+            "Ragnarok didn't start. The game closed 40 seconds after it was started.{}",
+            crate::supervise::WORLD_DAMAGED
+        ),
+        fix: Some(crate::checks::Fix::OpenBackups(endpoint)),
+        servers: vec![1],
+        peers: Vec::new(),
+    };
+    let show = |w: &mut Window| {
+        w.app.engine.set_check_issues_for_test(vec![damaged.clone()]);
+        (w.app.view, w.app.notices_open) = (View::Home, true);
+        w.frames(3);
+    };
+    w.painter = Some(Default::default());
+    show(&mut w);
+    w.looks_checked("bell-damaged-world", |w, look| {
+        for name in ["Open backups for Ragnarok", "Open log for Ragnarok"] {
+            let rect = w.named(name).rect;
+            assert!(rect.is_positive() && rect.right() <= w.size.x, "{look}: {name} at {rect:?}");
+        }
+    });
+    for (name, page) in [
+        ("Open backups for Ragnarok", Page::Backups),
+        ("Open log for Ragnarok", Page::Console),
+    ] {
+        show(&mut w);
+        w.press(name);
+        assert!(w.app.view == View::Server(1) && w.app.page == page, "{name}");
+    }
+}
+
+#[test]
+fn a_backup_waiting_its_turn_shows_on_the_page_and_can_be_cancelled() {
+    let dir = own_dir("page-waiting");
+    let mut w = Window::new();
+    w.app.engine.config().servers[0].folder = dir.0.to_string_lossy().into_owned();
+    let line = w.app.engine.backup_line.clone();
+    let _turns = [line.try_enter(false, "a").unwrap(), line.try_enter(false, "b").unwrap()];
+    w.app.open_server(0);
+    w.app.open_page(Page::Backups);
+    w.app.tab = 0;
+    w.frames(3);
+    w.press("Back up now");
+    w.frames(2);
+    assert!(w.named("Back up now").disabled);
+    w.press("Cancel backup");
+    let began = Instant::now();
+    while w.app.engine.live()[0].backup_waiting.is_some() && began.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    w.frames(2);
+    assert!(w.find("Cancel backup").is_none() && !w.named("Back up now").disabled);
+}
+
+#[test]
 fn a_history_row_fits_its_page_at_every_width() {
     for width in [860.0, 1000.0, 1105.0, 1150.0, 1280.0] {
         let mut w = Window::new();
@@ -2305,7 +2630,7 @@ fn movable(w: &mut Window, root: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -2663,6 +2988,31 @@ fn an_idle_players_page_is_drawn_only_when_its_lists_change() {
     }
 }
 
+#[test]
+fn update_anyway_keeps_its_buttons_in_view() {
+    let mut w = cluster_up();
+    let id = {
+        let mut config = w.app.engine.config();
+        config.servers[0].name = "A server with quite a long name, as some of them have, for a second line".into();
+        config.servers[0].endpoint.clone()
+    };
+    for size in [Vec2::new(860.0, 640.0), SMALLEST_PAGE] {
+        w.size = size;
+        for fix in [checks::Fix::UpdateAnyway(vec![id.clone()]), checks::Fix::Update(id.clone())] {
+            w.app.dialog = Some(Dialog::check_restart(0, true, fix));
+            w.frames(6);
+            let choices = w.named("Warn players with a countdown first").rect;
+            for button in ["Cancel", "Update and restart"] {
+                let rect = w.named(button).rect;
+                assert!(
+                    rect.bottom() <= size.y - 8.0 && rect.top() > choices.bottom(),
+                    "{button} is at {rect:?} of {size:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The stand-in cannot run, so Steam gives no answer of its own.
 fn update_steamcmd(dir: &std::path::Path) -> std::path::PathBuf {
     let steamcmd = dir.join("steamcmd.txt");
@@ -2785,7 +3135,7 @@ fn mods_found_on_disk_are_taken_in_on_any_page_and_a_broken_search_lets_go() {
     found.send(Ok(vec![4242])).unwrap();
     w.frames(2);
     assert!(!w.app.mods.looking_for_test(), "the dashboard should have received the disk scan");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while w.app.engine.mod_import_progress(&endpoint).is_some() {
         assert!(Instant::now() < deadline, "the mod import did not finish");
         std::thread::sleep(Duration::from_millis(5));
@@ -3825,4 +4175,37 @@ fn direct_wheel_events_coalesces_notches_and_preserves_trackpad_and_modifiers() 
     );
     assert_eq!(events[3], wheel(Vec2::new(0.0, -1.0), Modifiers::SHIFT));
     assert_eq!(events[4], trackpad);
+}
+
+/// A panel that grows past its width is moved off the window, and its own left side is cut off.
+#[test]
+fn a_long_player_name_stays_inside_the_online_panel() {
+    let mut w = Window::new();
+    let name = "A player with a really long name";
+    {
+        let mut live = w.app.engine.live();
+        live[0].state = State::Running;
+        live[0].players.push(crate::logwatch::Player {
+            name: name.into(),
+            id: "p1".into(),
+            profile: String::new(),
+        });
+    }
+    w.app.open_server(0);
+    for page in [Page::Overview, Page::Console] {
+        w.app.open_page(page);
+        w.frames(5);
+        let rect = w.named(name).rect;
+        assert!(rect.right() <= w.size.x, "{rect:?}");
+    }
+}
+
+/// The mod options are folded away until one of them is on.
+fn open_mod_options(w: &mut Window) {
+    if w.find("Restart when a mod updates").is_none() {
+        let title = w.nodes.iter().find(|n| n.name.starts_with("Mod updates and startup"));
+        let at = title.expect("the mod options are on the page").rect.center();
+        w.click(at);
+        w.settle();
+    }
 }

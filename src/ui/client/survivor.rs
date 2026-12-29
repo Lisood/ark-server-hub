@@ -1,7 +1,7 @@
 //! Bind a guided recovery to its scan, then follow only the accepted host job.
 //! A lost reply must never cause another restore request.
 use super::*;
-use crate::ui::players::investigate::InvestigationInputs;
+use crate::ui::players::investigate::{what_it_does, InvestigationInputs, OTHERS_STAY};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct Review {
@@ -10,6 +10,9 @@ pub(in crate::ui) struct Review {
     pub(in crate::ui) crc: String,
     pub(in crate::ui) anchor: String,
     pub(in crate::ui) inputs: InvestigationInputs,
+    pub(in crate::ui) player: String,
+    pub(in crate::ui) backup: String,
+    pub(in crate::ui) incident: String,
 }
 
 impl Review {
@@ -18,11 +21,7 @@ impl Review {
         let target = &plan["targets"];
         let entry = request["file"].as_str()?;
         let archive = request["backupFileName"].as_str()?;
-        let action = if target["replacesProfile"].as_bool()? {
-            "Replace"
-        } else {
-            "Create"
-        };
+        let replaces = target["replacesProfile"].as_bool()?;
         if !view.machine.conn.is_live()
             || view.host_id.as_ref() != Some(&self.host)
             || !view.has_operation("survivorRecovery")
@@ -52,13 +51,36 @@ impl Review {
         {
             return None;
         }
-        Some(vec![
-            format!("{action} {entry} on {}", self.map),
-            format!("Server {} ({profile})", target["name"].as_str()?),
-            format!("Backup {archive}"),
-            format!("Entry CRC32 {}", self.crc),
-            "Keep the affected maps stopped. Undo requires the restored profile to remain unchanged.".into(),
-        ])
+        let mut lines = vec![
+            self.player.clone(),
+            format!("{} ({})", target["name"].as_str()?, crate::ui::theme::map_name(&self.map)),
+            self.backup.clone(),
+            "Anything the player did after that is not in this backup.".into(),
+        ];
+        if !self.incident.is_empty() {
+            lines.push(format!("Transfer at {}", self.incident));
+        }
+        lines.extend(what_it_does(replaces).map(str::to_owned));
+        lines.push(OTHERS_STAY.into());
+        lines.push("Keep every server in this cluster stopped until it is done.".into());
+        Some(lines)
+    }
+
+    /// The names and numbers behind it, for the folded part.
+    pub(super) fn details(&self, profile: &str, request: &Value) -> Vec<String> {
+        let text = |key: &str| request[key].as_str().unwrap_or_default().to_owned();
+        vec![
+            format!("Backup file {}", text("backupFileName")),
+            format!("Player file {}, checksum {}", text("file"), self.crc),
+            format!("Map {}, server ID {profile}", self.map),
+        ]
+    }
+
+    /// Whether the plain lines already say what this note of the host says with file names.
+    pub(super) fn told(note: &str) -> bool {
+        ["Files replaced by this restore are saved to ", "Replace only ", "Create only "]
+            .iter()
+            .any(|start| note.starts_with(start))
     }
 }
 
@@ -176,29 +198,26 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
             Status::Verified => {
-                let rescanning = self.rescan_recovered_survivor(&watch.review.inputs, &watch.review.anchor);
-                self.engine.toast(if rescanning {
-                    "Survivor restored. Scanning again. Check the survivor in game before reopening the cluster."
-                } else {
-                    "Survivor restored. Rescan in Find survivor and check in game before reopening the cluster."
-                });
+                self.rescan_recovered_survivor(&watch.review.inputs, &watch.review.anchor);
+                self.engine
+                    .toast("The player was restored. Look for them in game before you open the cluster.");
             }
             Status::Failed => self
                 .engine
-                .toast_error("Survivor recovery failed on the host. Check the host log before retrying."),
+                .toast_error("The host couldn't restore the player. Check the host log before you try again."),
             Status::Cancelled => self
                 .engine
-                .toast_error("The host cancelled survivor recovery. Scan again before retrying."),
+                .toast_error("The host cancelled the restore. Check again before you try again."),
             Status::Refused => self
                 .engine
-                .toast_error("The restore request failed. Check the command result and scan again."),
+                .toast_error("The restore request failed. Look at the command result and check again."),
             Status::Unconfirmed => {
                 let check = watch
                     .job
                     .as_deref()
                     .map_or_else(|| "the command result".to_string(), |id| format!("job {id}"));
                 self.engine.toast_error(format!(
-                    "Survivor recovery was not confirmed. Check {check} on the original host before retrying."
+                    "The restore was not confirmed. Look at {check} on the original host before you try again."
                 ));
             }
         }
@@ -217,6 +236,9 @@ mod tests {
             crc: "01020304".into(),
             anchor: "two".into(),
             inputs: Default::default(),
+            player: "Bobbie (Rex)".into(),
+            backup: "Backup from Mon 21 Dec 2026, 14:02 (3d ago)".into(),
+            incident: String::new(),
         }
     }
 
@@ -230,8 +252,21 @@ mod tests {
             "profileCrc32":"01020304","replacesProfile":true,"recoveryRevision":"revision","backupFileName":"save.zip",
             "file":"one.arkprofile","matchedFiles":["one.arkprofile"]}}});
         let lines = review().lines(&view, "two", &request, &reply).unwrap();
-        assert!(lines[0].contains("Replace one.arkprofile"));
-        assert!(lines[1].contains("Ragnarok (two)"));
+        assert_eq!(lines[0], "Bobbie (Rex)");
+        assert!(lines[1].contains("Ragnarok ("));
+        assert!(lines.iter().any(|line| line.contains("is replaced")));
+        assert!(lines.iter().any(|line| line.contains("is not in this backup")));
+        assert!(!lines.iter().any(|line| line.contains(".arkprofile") || line.contains("01020304")));
+        let details = review().details("two", &request).join(" ");
+        assert!(["save.zip", "one.arkprofile", "01020304", "two"]
+            .iter()
+            .all(|part| details.contains(part)));
+        // Only what the lines above say already is folded away.
+        assert!(Review::told("Replace only one.arkprofile on Ragnarok_WP."));
+        assert!(!Review::told(
+            "This backup is incomplete. Some files were unavailable when it was made."
+        ));
+        assert!(!Review::told("Players are currently online"));
         for key in [
             "name",
             "state",

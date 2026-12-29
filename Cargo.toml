@@ -1,7 +1,7 @@
 [package]
 name = "ark-server-hub"
 default-run = "ark-server-hub"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -47,7 +47,7 @@ chrono = { package = "sad-chrono", version = "0.5.2", default-features = false, 
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = { version = "0.17", optional = true, default-features = false }
-rusqlite = { version = "0.42.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 quick-xml = { version = "0.41", optional = true }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"], optional = true }
 zeroize = { version = "1.9", optional = true }
@@ -66,7 +66,7 @@ eframe = { version = "0.37", optional = true, default-features = false, features
 # DirectX 12 only, for when OpenGL 2.0 isn't there (a Windows server with no graphics card or over
 # Remote Desktop): Windows' own software renderer then draws the window.
 wgpu = { version = "30", optional = true, default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
-tungstenite = { version = "0.28", features = ["native-tls"] }
+tungstenite = { version = "0.30", features = ["native-tls"] }
 # Windows' own certificate trust for outgoing HTTPS (REL-19).
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 
@@ -74,7 +74,7 @@ ureq = { version = "3", default-features = false, features = ["native-tls-no-def
 constant_time_eq = "0.6.2"
 eframe = { version = "0.37", optional = true, default-features = false, features = ["x11", "wayland"] }
 rfd = { version = "0.17", optional = true, default-features = false, features = ["xdg-portal", "wayland"] }
-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # No OpenSSL on Linux: rustls with ring, which the web page already uses.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # openat2, renameat2, statx, name_to_handle_at, file leases and pidfd for src/linux (std has none of them).

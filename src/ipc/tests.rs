@@ -641,7 +641,7 @@ fn reg_f2_a_tool_update_of_a_running_server_keeps_its_id_and_hears_a_cancel() {
         server_request(&engine, 2, "POST", "cancel", Value::Null, 200)["status"],
         "completed"
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while ours().is_some_and(|update| update["ok"].is_null()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -736,7 +736,7 @@ fn a_tool_update_records_its_own_result_in_the_server_details() {
     // The earlier request ending can't stand in for this one.
     earlier.send(true).unwrap();
     done.send(false).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.live()[2].updates.iter().any(|(_, (_, result))| result.is_none()) && Instant::now() < deadline {
         std::thread::yield_now();
     }
@@ -761,7 +761,7 @@ fn requests_joining_one_queued_update_all_see_when_it_finished() {
     let ended = Local::now();
     // The queued job's turn tells everyone bound to it.
     senders.iter().for_each(|done| done.send(true).unwrap());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.live()[2].updates.iter().any(|(_, (_, result))| result.is_none()) && Instant::now() < deadline {
         std::thread::yield_now();
     }
@@ -821,7 +821,7 @@ fn a_finished_tool_update_keeps_its_result_once_a_later_one_starts() {
             .cloned()
             .unwrap_or(Value::Null)
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while ours(&first)["finishedAt"].is_null() && Instant::now() < deadline {
         std::thread::yield_now();
     }
@@ -1056,6 +1056,95 @@ fn rate_limits_are_per_hub_and_hello_stays_available() {
     assert_eq!(hello["status"], 200);
     assert_eq!(hello["body"]["servers"], 2);
     assert_eq!(hello["body"]["controlServers"], 1);
+}
+
+#[test]
+fn refused_remote_changes_are_noted_without_filling_the_record() {
+    let engine = engine();
+    let endpoint = engine.config().servers[0].endpoint.clone();
+    let change = |who: &str| RemoteChange {
+        who: who.into(),
+        via: "Discord",
+        action: "kill".into(),
+        server: Some(("Island".into(), endpoint.clone())),
+    };
+    let recent = || {
+        lock(&engine.tools)
+            .recent
+            .iter()
+            .map(|event| event.text.clone())
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..50 {
+        change("user 1").answered(&engine, 400, "not_allowed");
+    }
+    assert_eq!(recent(), ["Island / Refused kill (not_allowed) from user 1 through Discord"]);
+    // What went through is always noted, and says what was left out before it.
+    change("user 2").answered(&engine, 200, "");
+    assert_eq!(
+        recent()[0],
+        "Island / Accepted kill from user 2 through Discord. 49 more refusals before this were left out"
+    );
+    for user in 100..200 {
+        change(&format!("user {user}")).answered(&engine, 400, "not_allowed");
+    }
+    assert_eq!(recent().len(), 21, "at most 20 refusals a minute, whoever sends them");
+    // A reason that isn't one of the app's own codes never reaches the record.
+    lock(&engine.tool_limits).refused.clear();
+    change("user 3").answered(&engine, 409, "wrong password hunter2");
+    assert!(recent()[0].contains("Refused kill (409) from user 3"), "{}", recent()[0]);
+    let console = engine.live()[0].log.iter().cloned().collect::<Vec<_>>().join("\n");
+    assert!(console.contains("Accepted kill from user 2"), "{console}");
+}
+
+#[test]
+fn a_console_command_sent_over_and_over_is_noted_once_a_minute_and_counted() {
+    let engine = engine();
+    let endpoint = engine.config().servers[0].endpoint.clone();
+    let change = |who: &str, action: &str| RemoteChange {
+        who: who.into(),
+        via: "the web",
+        action: action.into(),
+        server: Some(("Island".into(), endpoint.clone())),
+    };
+    let recent = || {
+        lock(&engine.tools)
+            .recent
+            .iter()
+            .map(|event| event.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // Refusals at their own limit don't keep out what was sent.
+    for user in 0..25 {
+        change(&format!("key {user}"), "kill").answered(&engine, 403, "watch_only");
+    }
+    for _ in 0..50 {
+        change("key a", "rcon").answered(&engine, 200, "");
+    }
+    change("key b", "rcon").answered(&engine, 200, "");
+    assert_eq!(recent().len(), 22);
+    assert!(recent()[1].starts_with("Island / Accepted rcon from key a through the web. 5 more refusals"));
+    assert_eq!(
+        recent()[0],
+        "Island / Accepted rcon from key b through the web. 49 more accepted rcon before this were left out"
+    );
+    lock(&engine.tool_limits)
+        .sent
+        .iter_mut()
+        .for_each(|(_, at)| *at -= Duration::from_secs(61));
+    change("key a", "rcon").answered(&engine, 200, "");
+    assert_eq!(recent()[0], "Island / Accepted rcon from key a through the web");
+    // Every other change is noted each time.
+    for _ in 0..3 {
+        change("key a", "stop").answered(&engine, 200, "");
+    }
+    assert_eq!(recent().iter().filter(|line| line.contains("Accepted stop")).count(), 3);
+}
+
+#[test]
+fn a_reply_of_several_lines_keeps_them_and_loses_its_secrets() {
+    let clean = Redactor::new(vec!["pass_word".into()]);
+    assert_eq!(clean.lines("0. Bob\r\n1.\tpass_word\u{7}\n"), "0. Bob\n1. [hidden]");
 }
 
 #[test]

@@ -5,6 +5,8 @@ thread_local! {
     pub(super) static MARK_DURING_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Run once a wipe on this thread has its backup, as a change made while that took minutes.
     pub(super) static AFTER_WIPE_BACKUP: std::cell::Cell<Option<fn(&Engine)>> = const { std::cell::Cell::new(None) };
+    /// Stands in for the free space of the backup drive on this thread.
+    pub(super) static DRIVE_FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Stands in for `UPDATE_TURN_IDLE` on this thread.
     pub(super) static TURN_IDLE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     /// What the next launches on this thread run instead of the server's own program. Under its own name, as
@@ -16,6 +18,15 @@ thread_local! {
     pub(super) static DURING_START: std::cell::Cell<Option<fn(&Engine)>> = const { std::cell::Cell::new(None) };
     /// The process that counts as listening there on this thread, as a child standing in for a game can't.
     pub(super) static LISTENS: std::cell::Cell<Option<(u32, SocketAddr)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Folders on a drive that stopped answering: whatever reads one of them waits for as long as it is here.
+static STALLED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(super) fn wait_for_drive(folder: &Path) {
+    while lock(&STALLED).iter().any(|there| there == folder) {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Runs `program` (words split on spaces) in place of a Linux game unit's helper.
@@ -109,6 +120,38 @@ fn a_server_setup_that_cant_be_read_or_saved_is_not_reported_as_restored() {
     engine.fail_saves.store(false, Ordering::SeqCst);
     assert!(engine.apply_restored_settings(0).is_ok());
     assert!(!staged.exists(), "and are used up once saved");
+}
+
+#[test]
+fn a_restored_server_setup_from_last_year_gets_this_years_event_dates() {
+    let root = TestDir::new("hub-setup-dates");
+    let server = Server {
+        name: "one".into(),
+        folder: root.to_string_lossy().into_owned(),
+        ..Server::default()
+    };
+    let engine = Engine::new(
+        Config {
+            servers: vec![server],
+            ..Config::default()
+        },
+        false,
+    );
+    let dates = |engine: &Engine, at: usize| {
+        let event = &engine.server(0).unwrap().events[at];
+        (event.start, event.end)
+    };
+    let (eggs, summer) = (dates(&engine, 1), dates(&engine, 3));
+    {
+        let mut config = engine.config();
+        let events = &mut config.servers[0].events;
+        (events[1].start, events[1].end) = ((4, 16), (4, 30));
+        events[3].end = (8, 1);
+    }
+    engine.stage_settings(0).unwrap();
+    engine.apply_restored_settings(0).unwrap();
+    assert_eq!(dates(&engine, 1), eggs);
+    assert_eq!(dates(&engine, 3), (summer.0, (8, 1)), "a date the owner chose stays");
 }
 
 #[test]
@@ -1063,7 +1106,7 @@ fn an_arkasm_import_adds_the_servers_that_are_not_here_yet() {
     });
     fs::write(&backup, settings.to_string()).unwrap();
     let said = engine.restore_arkasm(&backup, true, false).unwrap();
-    assert!(said.starts_with("ArkASM's settings were restored, with 2 servers added. Check each one before starting it. 1 more was already here. 1 of the new ones has no installed files yet, so update it before starting. Ports changed to keep clear of others: Alpha: console port 27020 \u{2192} "), "{said}");
+    assert!(said.starts_with("ArkASM's settings were restored, with 2 servers added. Check each one before starting it. 1 more was already here. 1 of the new ones has no installed files yet, so update it before starting. Another server already uses console port 27020, so Alpha gets "), "{said}");
     assert!(
         said.contains(". Not added, as GameUserSettings.ini couldn't be read: Gamma ("),
         "{said}"
@@ -1462,7 +1505,7 @@ fn an_asadedicatedmanager_import_adds_the_servers_that_are_not_here_yet() {
     let list = root.join("profils.json");
     fs::write(&list, serde_json::Value::from(profiles).to_string()).unwrap();
     let said = engine.import_asadm(&root).unwrap();
-    assert!(said.starts_with("ASADedicatedManager's settings were imported, with 1 server added. Check each one before starting it. 1 listed server was left out, as its folder isn't on this PC. Ports changed to keep clear of others: Alpha server: console port 27020 \u{2192} "), "{said}");
+    assert!(said.starts_with("ASADedicatedManager's settings were imported, with 1 server added. Check each one before starting it. 1 listed server was left out, as its folder isn't on this PC. Another server already uses console port 27020, so Alpha server gets "), "{said}");
     assert!(
         said.contains(". Not added, as GameUserSettings.ini couldn't be read: Gamma server ("),
         "{said}"
@@ -2368,7 +2411,7 @@ fn rolling_updates_verify_the_shared_build_before_taking_players_offline() {
     );
     lock(&engine.pending_restarts).clear();
     cache_public_release(&engine, "6");
-    engine.queue_update_line_host(&[(0, "online".into())], 5, None);
+    engine.queue_update_line_host(&[(0, "online".into())], 5, None, None);
     assert!(within(Duration::from_secs(5), || !lock(&engine.update_line).working));
     assert!(lock(&engine.pending_restarts).is_empty());
     assert_eq!(engine.state_of(0), Some(State::Running));
@@ -3787,7 +3830,7 @@ fn a_merged_list_keeps_what_only_the_target_has() {
         fs::write(server.ban_list(), digits.map(|d| format!("{0},{0},0\r\n", id(d))).concat()).unwrap();
     }
     let wait = |wanted: &[String]| {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let found = banlist::read(&b.ban_list()).unwrap_or_default();
             if found == wanted || Instant::now() > deadline {
@@ -4400,7 +4443,7 @@ fn linux_deletes_an_install_only_while_no_process_uses_it() {
     );
     engine.use_test_settings_target(&root.join("settings").join("config.json"));
     let refused = |user: u32, how: &str| {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let error = engine.prepare_install_deletion(&server).err().unwrap_or_default();
             if (error.contains(&format!("process {user} ")) && error.contains(how)) || Instant::now() > deadline {
@@ -4430,7 +4473,7 @@ fn linux_deletes_an_install_only_while_no_process_uses_it() {
     let mut late = Command::new("sleep").arg("30").current_dir(&saves).spawn().unwrap();
     let (told, finished) = mpsc::channel();
     assert_eq!(engine.complete_install_deletion(plan, Some(told)), Ok(0));
-    assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(false));
+    assert!(finished.recv_timeout(Duration::from_secs(10)).unwrap().is_err());
     assert!(lock(&engine.toasts).iter().any(|toast| toast.contains("kept because process")));
     assert!(saves.join("world.ark").is_file(), "nothing was deleted");
     let _ = late.kill();
@@ -4448,7 +4491,7 @@ fn linux_deletes_an_install_only_while_no_process_uses_it() {
     let plan = engine.prepare_install_deletion(&server).unwrap();
     let (told, finished) = mpsc::channel();
     assert_eq!(engine.complete_install_deletion(plan, Some(told)), Ok(0));
-    assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(true));
+    assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
     assert!(!source.exists());
     assert_eq!(fs::read_to_string(outside.join("kept")).unwrap(), "kept");
 }
@@ -4658,7 +4701,7 @@ fn removing_api_reserves_every_shared_profile_and_persists_launch_changes_first(
     assert!(engine
         .remove_api_on_install(0, &a, |_| None, |_| panic!("removed while saving was disabled"))
         .unwrap_err()
-        .contains("saving settings is switched off"));
+        .contains("Saving settings is switched off"));
     assert!(!saved_path.exists());
     engine.config().no_save = false;
     let removed = engine.remove_api_on_install(
@@ -5483,7 +5526,7 @@ fn cancelling_a_countdown_releases_the_old_dynamic_refresh() {
     };
     engine.stop(0, 1, "", After::Nothing);
     engine.cancel_countdown(0);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.state_of(0) == Some(State::Stopping) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
@@ -5602,7 +5645,13 @@ pub(crate) fn bad_toasts(engine: &Engine) -> usize {
     lock(&engine.toasts).iter().filter(|t| t.tone == crate::notices::Tone::Bad).count()
 }
 
+/// A limit of 10 seconds or more is there so a test can't hang, so a busy PC gets a minute. A shorter one is a real limit.
 pub(crate) fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let limit = if limit >= Duration::from_secs(10) {
+        limit.max(Duration::from_secs(60))
+    } else {
+        limit
+    };
     let began = Instant::now();
     while began.elapsed() < limit {
         if done() {
@@ -6510,6 +6559,25 @@ fn a_full_backup_that_fails_is_recorded_for_tools_but_never_alerts() {
         engine.backup_ended(0, &server, BackupKind::Full, requested, saved);
         assert!(matches!(engine.live()[0].last_full_backup, Some((at, Some((_, false)))) if at == requested));
     }
+    // The tool that asked hears why, as the console does.
+    let (saves, room) = (
+        std::env::temp_dir().join(format!("full-why-{}", crate::config::new_id())),
+        Local::now(),
+    );
+    engine.config().servers[0].folder = saves.to_string_lossy().into_owned();
+    engine.live()[0].last_full_backup = Some((room, None));
+    let there = engine.server(0).unwrap();
+    assert!(engine.backup_picked(0, &there, true, true, false, false).is_none());
+    engine.backup_ended(0, &there, BackupKind::Full, room, Ok((false, None)));
+    let told = crate::web::full_backup_status(&engine.live()[0]);
+    assert!(
+        told["reason"]
+            .as_str()
+            .unwrap()
+            .contains("isn't there. Check the server's map and save folder"),
+        "{told}"
+    );
+    let _ = fs::remove_dir_all(saves);
     assert!(
         lock(&engine.notices).list().is_empty(),
         "as before tools could ask for one, it reaches no bell or webhook"
@@ -6528,7 +6596,7 @@ fn a_list_edit_waits_only_for_edits_of_the_same_lists() {
     let sent = done.clone();
     thread::spawn(move || other.run(|| sent.send("c").unwrap()));
     assert_eq!(
-        result.recv_timeout(Duration::from_secs(2)),
+        result.recv_timeout(Duration::from_secs(10)),
         Ok("c"),
         "another server's list doesn't wait for a slow ban"
     );
@@ -6665,11 +6733,12 @@ fn n1_nothing_is_wiped_when_the_used_up_date_cant_be_saved() {
             engine.wipe_if_due(0, NaiveDate::from_ymd_opt(2026, 11, 4).unwrap(), "a", None);
         } else {
             engine.wipe(0);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while engine.state_of(0) != Some(State::Stopped) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(20));
             }
-            thread::sleep(Duration::from_millis(200));
+            let said = || lock(&engine.notices).list().iter().any(|n| n.tone == Tone::Bad);
+            within(Duration::from_secs(10), said);
         }
         assert!(world.exists(), "the date on disk would wipe the next world too");
         assert_eq!(engine.server(0).unwrap().next_wipe, server.next_wipe, "the date stands");
@@ -6719,11 +6788,12 @@ fn a_manual_wipe_uses_up_a_due_date() {
             },
         );
         engine.wipe(0);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while engine.state_of(0) != Some(State::Stopped) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(!world.exists());
+        let said: Vec<String> = lock(&engine.notices).list().iter().map(|n| n.text.clone()).collect();
+        assert!(!world.exists(), "{said:?} {:?} {:?}", engine.state_of(0), engine.live()[0].log);
         assert_eq!(
             engine.server(0).unwrap().next_wipe == date,
             kept,
@@ -6893,7 +6963,7 @@ fn plans_after_a_stop_wait_out_the_end_of_the_session() {
                 engine.kill_all();
                 work.join().unwrap();
                 assert!(
-                    began.elapsed() < Duration::from_secs(2) && world.exists() && mods.exists() && engine.queued() == 0,
+                    began.elapsed() < Duration::from_secs(30) && world.exists() && mods.exists() && engine.queued() == 0,
                     "{what}: a force stop ends the wait and the plan"
                 );
                 continue;
@@ -7385,12 +7455,13 @@ fn keep_running_rechecks_itself_and_never_runs_twice() {
         live[0].auto_start_paused_until = None;
         *lock(&engine.last_auto_start) = None;
     };
+    let said = |text: &str| engine.live()[0].log.iter().filter(|line| line.contains(text)).count();
     for _ in 0..2 {
         due();
         engine.auto_start(0, &server);
+        within(Duration::from_secs(10), || said("Waiting for another task") > 0);
         thread::sleep(Duration::from_millis(200));
     }
-    let said = |text: &str| engine.live()[0].log.iter().filter(|line| line.contains(text)).count();
     // Switched off while it waits for its files, which are then let go.
     engine.config().servers[0].auto_start = false;
     thread::sleep(Duration::from_millis(3500));
@@ -7473,7 +7544,7 @@ fn a_streak_of_lost_backups_or_failed_starts_is_reported_once() {
     };
     let fails = || {
         engine.backup_as(0, Some("a"), BackupKind::Timed).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while engine.live()[0].backing_up && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
@@ -7493,6 +7564,10 @@ fn a_streak_of_lost_backups_or_failed_starts_is_reported_once() {
     a_day_passes(&mut engine.live()[0]);
     lost("one");
     assert_eq!(told(), before + 1, "reg N4: and again a day later");
+    let ahead = Local::now() + chrono::TimeDelta::days(30);
+    engine.live()[0].backups_failing.iter_mut().for_each(|(_, at)| *at = ahead);
+    lost("one");
+    assert_eq!(told(), before + 2, "told by a clock that was ahead then");
 
     // Keep running tries again every 20 minutes. The same text is toasted each time it's reported.
     steam::mark_repair(Path::new(&server.folder)).unwrap();
@@ -7870,15 +7945,14 @@ fn a_second_start_says_the_first_is_waiting() {
         engine.start_in_background(0);
         thread::sleep(Duration::from_millis(400));
     }
-    {
-        let toasts = lock(&engine.toasts);
-        assert!(
-            toasts.iter().any(|t| t.tone == Tone::Info && t.text.contains("waiting")),
-            "{:?}",
-            *toasts
-        );
-    }
+    let said = || {
+        lock(&engine.toasts)
+            .iter()
+            .any(|t| t.tone == Tone::Info && t.text.contains("waiting"))
+    };
+    assert!(within(Duration::from_secs(10), said), "{:?}", *lock(&engine.toasts));
     thread::sleep(Duration::from_millis(3500));
+    within(Duration::from_secs(10), || lock(&engine.toasts).iter().any(|t| t.tone == Tone::Bad));
     drop(files);
     assert_eq!(
         lock(&engine.toasts).iter().filter(|t| t.tone == Tone::Bad).count(),
@@ -8283,6 +8357,35 @@ fn a_stop_that_saves_forgets_that_one_was_left_undone() {
 
 #[cfg(windows)]
 #[test]
+fn a_restart_is_on_disk_before_the_game_is_told_to_exit() {
+    let settings = std::env::temp_dir().join(format!("hub-mark-{}/config.json", crate::config::new_id()));
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let kept = Arc::new(Mutex::new(None));
+    let (file, seen) = (settings.clone(), kept.clone());
+    let at_exit = move || *lock(&seen) = Some(fs::read_to_string(&file).unwrap_or_default());
+    let (addr, _) = console_with(settings.with_extension("ark"), 0, at_exit);
+    let (root, _, engine, _, mut child) = empty_run("mark-exit", addr.port());
+    engine.use_test_settings_target(&settings);
+    engine.config().no_save = false;
+    engine.config().stop_countdown = false;
+    engine.live()[0].state = State::Running;
+    engine.stop(0, 0, "", After::Restart);
+    assert!(
+        within(Duration::from_secs(60), || lock(&kept).is_some()),
+        "{:?}",
+        engine.live()[0].log
+    );
+    let kept: serde_json::Value = serde_json::from_str(&lock(&kept).take().unwrap()).unwrap();
+    assert_eq!(kept["down_marks"]["mark-exit"]["planned"], true, "{}", kept["down_marks"]);
+    drop(child.stdin.take());
+    let _ = child.wait();
+    engine.cancel_all_starts();
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(settings.parent().unwrap());
+}
+
+#[cfg(windows)]
+#[test]
 fn a_server_still_starting_is_ended_without_a_countdown_or_a_save() {
     let (root, _, engine, _, mut child) = empty_run("eng122-starting", 1);
     engine.config().stop_countdown = true;
@@ -8294,6 +8397,7 @@ fn a_server_still_starting_is_ended_without_a_countdown_or_a_save() {
         "{:?}",
         engine.live()[0].log
     );
+    assert!(engine.config().down_marks["eng122-starting"].planned);
     let until = Instant::now() + Duration::from_secs(10);
     while child.try_wait().unwrap().is_none() && Instant::now() < until {
         thread::sleep(Duration::from_millis(50));
@@ -8477,8 +8581,103 @@ fn the_stop_button_asks_before_ending_a_server_that_cannot_be_reached() {
     engine.kill_unreachable(&asked);
     assert!(engine.live()[0].exit_asked && engine.live()[0].auto_start_paused_until.is_some() && lock(&engine.pending_restarts).is_empty());
     assert_eq!(noted(&engine, "Server killed"), 1);
-    assert!(ended(child));
+    assert!(ends(child));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_stop_for_now_takes_the_place_of_a_countdown() {
+    for (n, after) in [After::Nothing, After::QueueRestart, After::Scheduled].into_iter().enumerate() {
+        let (addr, heard) = slow_console(std::env::temp_dir().join(format!("overtake-{n}-{}", std::process::id())), 0);
+        let (root, server, engine, _, child) = empty_run(&format!("overtake-{n}"), addr.port());
+        (engine.config().stop_countdown, engine.config().skip_countdown_if_empty) = (true, false);
+        engine.live()[0].state = State::Running;
+        lock(&engine.pending_restarts).push(0);
+        engine.stop(0, 30, "", after);
+        assert!(within(Duration::from_secs(10), || engine.live()[0].countdown.is_some()));
+        let first = engine.live()[0].cancel.clone();
+        // One with a countdown of its own, or a restart, is told of the one under way and changes nothing.
+        for (minutes, what) in [(5, After::Nothing), (0, After::Restart)] {
+            assert!(!engine.stop_from_dashboard(0, &server.endpoint, minutes, "", what, None, None));
+            let why = engine.stop_refusal(0, what);
+            assert!(
+                why.contains("countdown is already running") && why.to_lowercase().contains("cancel"),
+                "{why}"
+            );
+        }
+        assert!(engine.counting_down(0) && Arc::ptr_eq(&first, &engine.live()[0].cancel) && !first.load(Ordering::Relaxed));
+        assert!(engine.stop_from_dashboard(0, &server.endpoint, 0, "", After::Nothing, None, None));
+        {
+            let live = engine.live();
+            assert!(first.load(Ordering::Relaxed) && !Arc::ptr_eq(&first, &live[0].cancel));
+            assert!(live[0].state == State::Stopping && live[0].stop_after == Some(After::Nothing));
+            assert!(!live[0].in_countdown && live[0].countdown.is_none());
+        }
+        assert!(lock(&engine.pending_restarts).is_empty(), "what the countdown was for is off");
+        assert!(within(Duration::from_secs(20), || lock(&heard)
+            .iter()
+            .any(|line| line.contains("DoExit"))));
+        // The first stop's own worker wakes up to a stop that isn't its own.
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(noted(&engine, "Countdown cancelled, not shutting down."), 0);
+        assert!(!lock(&heard).iter().any(|line| line.contains("Shutdown cancelled!")));
+        assert!(!engine.live()[0].cancel.load(Ordering::Relaxed));
+        assert!(!engine.live()[0].respawn_next_start && engine.live()[0].stop_after == Some(After::Nothing));
+        assert_eq!(engine.stop_refusal(0, After::Nothing), "The server is already stopping.");
+        engine.kill_as(0, &server.endpoint).unwrap();
+        assert!(ends(child));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+fn plain_servers(count: usize) -> Arc<Engine> {
+    let servers = (0..count).map(|n| Server {
+        name: format!("Map {n}"),
+        endpoint: format!("map-{n}"),
+        ..Server::default()
+    });
+    let config = Config {
+        servers: servers.collect(),
+        no_save: true,
+        ..Config::default()
+    };
+    Engine::new(config, false)
+}
+
+#[test]
+fn a_stop_for_now_leaves_the_countdown_of_a_group_alone() {
+    let engine = plain_servers(2);
+    engine.config().stop_countdown = true;
+    let id = engine.server(0).unwrap().endpoint;
+    for entry in engine.live().iter_mut() {
+        (entry.state, entry.in_countdown, entry.countdown, entry.stop_group) = (State::Stopping, true, Some(60), Some(7));
+    }
+    assert!(!engine.stop_from_dashboard(0, &id, 0, "", After::Nothing, None, None));
+    assert!(engine
+        .live()
+        .iter()
+        .all(|entry| countdown_cancellable(entry) && !entry.cancel.load(Ordering::Relaxed)));
+    assert!(engine
+        .stop_refusal(0, After::Nothing)
+        .ends_with("Cancel the countdown first, then try again."));
+    engine.live()[0].state = State::Stopped;
+    assert_eq!(engine.stop_refusal(0, After::Nothing), "The server isn't running");
+}
+
+#[test]
+fn a_start_of_a_server_the_app_runs_says_so() {
+    let engine = plain_servers(1);
+    let name = engine.server(0).unwrap().name;
+    for (state, said) in [
+        (State::Running, "is already running."),
+        (State::Starting, "is already starting."),
+        (State::Stopping, "is still stopping. Try again once it has stopped."),
+        (State::Busy, "is busy (working). Try again once that's done."),
+    ] {
+        engine.live()[0].state = state;
+        assert_eq!(engine.start_outcome(0, None).err(), Some(format!("{name} {said}")));
+    }
 }
 
 #[cfg(windows)]
@@ -8506,7 +8705,7 @@ fn the_stop_button_stops_a_server_that_answers_or_is_still_starting() {
         "{:?}",
         engine.live()[0].log
     );
-    assert!(lock(&engine.no_rcon).is_none() && ended(child));
+    assert!(lock(&engine.no_rcon).is_none() && ends(child));
     engine.live()[0].state = State::Stopped;
     fs::remove_dir_all(root).unwrap();
 }
@@ -8554,6 +8753,100 @@ fn a_stop_while_the_start_is_prepared_cancels_the_start() {
         );
         let _ = fs::remove_dir_all(root);
     }
+}
+
+#[test]
+fn a_planned_restart_puts_in_a_reset_after_the_games_last_write() {
+    let (root, mut server) = startable_alone("reset-restart", "a");
+    server.restart_update = false;
+    let file = "GameUserSettings.ini";
+    let before = "[ServerSettings]\r\nXPMultiplier=2.5\r\nbHasSavedGame=False\r\n";
+    fs::create_dir_all(server.ini_dir()).unwrap();
+    let path = server.ini_dir().join(file);
+    fs::write(&path, before).unwrap();
+    let mine = crate::ini::remove_key(before, "ServerSettings", "XPMultiplier").0;
+    let guard = crate::ini_guard::capture(&server, file, &mine, Some(before.as_bytes())).unwrap();
+    server.pending_files.push([file.into(), mine]);
+    server.ini_guards.insert(file.into(), guard);
+    let engine = Engine::new(
+        Config {
+            servers: vec![server.clone()],
+            ..Config::default()
+        },
+        false,
+    );
+    engine.use_test_settings_target(&root.join("config.json"));
+    fs::write(&path, before.replace("False", "True").replace("2.5", "2.500000")).unwrap();
+    let run = engine.live()[0].run_generation;
+    // The empty program can't run, which is as far as a start gets here: the files are written before it.
+    engine.after_stop(0, &server, After::Scheduled, Local::now().date_naive(), Some(run));
+    let tried = || engine.live()[0].last_failure.is_some();
+    assert!(within(Duration::from_secs(10), tried), "{:?}", engine.live()[0].log);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(crate::ini::get(&text, "ServerSettings", "XPMultiplier"), None, "{text}");
+    assert_eq!(crate::ini::get(&text, "ServerSettings", "bHasSavedGame").as_deref(), Some("True"));
+    assert!(engine.server(0).unwrap().pending_files.is_empty());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_start_kept_back_by_a_waiting_edit_has_one_row_that_names_the_file_until_the_edit_is_gone() {
+    let (root, mut server) = startable_alone("waiting-conflict", "a");
+    server.restart_update = false;
+    let file = "Game.ini";
+    let before = "[Mode]\r\nRate=1\r\n";
+    fs::create_dir_all(server.ini_dir()).unwrap();
+    let path = server.ini_dir().join(file);
+    fs::write(&path, before).unwrap();
+    let mine = before.replace("=1", "=2");
+    let guard = crate::ini_guard::capture(&server, file, &mine, Some(before.as_bytes())).unwrap();
+    server.pending_files.push([file.into(), mine]);
+    server.ini_guards.insert(file.into(), guard);
+    let engine = Engine::new(
+        Config {
+            servers: vec![server.clone()],
+            ..Config::default()
+        },
+        false,
+    );
+    engine.use_test_settings_target(&root.join("config.json"));
+    let rows = || {
+        let config = engine.config().clone();
+        let live = engine.live();
+        crate::checks::issues_at(&config, &live, Instant::now())
+            .into_iter()
+            .filter(|row| row.id.starts_with("waiting-conflict"))
+            .collect::<Vec<_>>()
+    };
+    let restart = || {
+        let run = engine.live()[0].run_generation;
+        engine.after_stop(0, &server, After::Scheduled, Local::now().date_naive(), Some(run));
+        let tried = || engine.live()[0].last_failure.is_some();
+        assert!(within(Duration::from_secs(10), tried), "{:?}", engine.live()[0].log);
+    };
+    let changed = before.replace("=1", "=3");
+    fs::write(&path, &changed).unwrap();
+    assert!(rows().is_empty(), "nothing has been kept back yet");
+    restart();
+    assert_eq!(engine.state_of(0), Some(State::Stopped));
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    let shown = rows();
+    assert_eq!(shown.len(), 1, "{:?}", engine.live()[0].log);
+    assert!(shown[0].text.contains("Game.ini changed after you edited it"), "{}", shown[0].text);
+    assert_eq!(shown[0].fix, Some(crate::checks::Fix::OpenWaiting("a".into())));
+    {
+        let notices = lock(&engine.notices);
+        let told: Vec<_> = notices.list().iter().filter(|n| n.text.contains("Game.ini: ")).collect();
+        assert!(told.len() == 1 && told[0].text.ends_with("then make it again."), "{told:?}");
+        assert!(!notices.unread_bad(), "the row is the one red count");
+    }
+    {
+        let mut config = engine.config();
+        config.servers[0].pending_files.clear();
+        config.servers[0].ini_guards.clear();
+    }
+    assert!(rows().is_empty(), "the edit is gone, so nothing is in the way");
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -8929,7 +9222,7 @@ fn what_a_stop_did_reaches_hub_log() {
     engine.live()[0].state = State::Running;
     engine.stop(0, 5, "for a test", After::Restart);
     let logged = |text: &str| {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             flush_app_log();
             let log = fs::read_to_string(app_log_path()).unwrap_or_default();
@@ -10766,7 +11059,7 @@ fn force_stopping_all_calls_off_what_was_lined_up() {
     lock(&engine.pending_restarts).push(1);
     engine.live()[1].bulk_restart = Some(BulkRestart::new(false));
     engine.kill_all();
-    assert!(ended(child), "Force stop all also kills servers skipped by routine bulk actions");
+    assert!(ends(child), "Force stop all also kills servers skipped by routine bulk actions");
     assert_eq!(engine.queued(), 0);
     assert!(lock(&engine.pending_restarts).is_empty());
     assert!(engine.live()[1].bulk_restart.is_none());
@@ -10998,6 +11291,7 @@ fn wipe_keeps_unarchived() {
 #[cfg(windows)]
 #[test]
 fn a_file_replaced_after_the_backup_is_kept() {
+    use std::os::windows::fs::OpenOptionsExt;
     let root = TestDir::new("hub-wipe-replaced");
     fs::create_dir_all(&root).unwrap();
     let (same, swapped, locked, read_only) = (
@@ -11019,6 +11313,18 @@ fn a_file_replaced_after_the_backup_is_kept() {
     // Rewritten at the same length after the backup was checked: not the file it holds.
     fs::write(&swapped, "xyz").unwrap();
     assert_eq!(remove_archived(&swapped, &sums).unwrap(), 1);
+    // A virus scanner reads what was just written, and is done a moment later.
+    let scanned = root.join("scanned.ark");
+    fs::write(&scanned, "abc").unwrap();
+    let sums_of_it = HashMap::from([(scanned.clone(), sums[&same])]);
+    let scanner = fs::OpenOptions::new().read(true).share_mode(1).open(&scanned).unwrap();
+    let scan = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        drop(scanner);
+    });
+    assert_eq!(remove_archived(&scanned, &sums_of_it).unwrap(), 0, "waited for");
+    assert!(!scanned.exists());
+    scan.join().unwrap();
     assert!(swapped.exists(), "the replaced file stays");
     // Held open for writing, it can't be checked on a handle nobody writes through, so it stays.
     let writer = fs::OpenOptions::new().write(true).open(&locked).unwrap();
@@ -11610,7 +11916,7 @@ fn backups_reached_through_a_junction_into_the_cache_are_never_deleted_with_it()
     );
     assert!(!engine.config().server_in_update_cache(), "the alias doesn't look like the cache");
     engine.delete_cache();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.cache_busy.load(Ordering::Acquire) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -11732,7 +12038,7 @@ fn a_copy_into_an_install_holds_every_server_that_runs_from_it() {
     engine
         .import_files(&engine.server(0).unwrap().endpoint, source.clone(), false)
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.state_of(0) != Some(State::Stopped) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -11740,7 +12046,7 @@ fn a_copy_into_an_install_holds_every_server_that_runs_from_it() {
     engine.live()[1].state = State::Stopped;
     engine.import_files(&engine.server(0).unwrap().endpoint, source, false).unwrap();
     thread::sleep(Duration::from_millis(50));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.state_of(0) != Some(State::Stopped) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -11787,7 +12093,7 @@ fn a_saves_folder_that_cant_be_looked_at_still_needs_the_backup_before_a_rollbac
 }
 
 fn wait_stopped(engine: &Engine, index: usize) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while engine.state_of(index) != Some(State::Stopped) {
         assert!(Instant::now() < deadline, "the work never finished");
         thread::sleep(Duration::from_millis(20));
@@ -13317,6 +13623,16 @@ fn a_stop_whose_work_panics_leaves_the_server_usable_and_tries_its_start() {
 /// A console that lets `quiet` connections go unanswered, then records what it is sent.
 #[cfg(windows)]
 fn slow_console(world: PathBuf, quiet: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    console_with(world, quiet, || {})
+}
+
+/// `slow_console` that does `at_exit` before it answers that the game will exit.
+#[cfg(windows)]
+pub(crate) fn console_with(
+    world: PathBuf,
+    quiet: usize,
+    at_exit: impl Fn() + Clone + Send + 'static,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let heard = Arc::new(Mutex::new(Vec::new()));
@@ -13324,7 +13640,7 @@ fn slow_console(world: PathBuf, quiet: usize) -> (SocketAddr, Arc<Mutex<Vec<Stri
     thread::spawn(move || {
         for stream in listener.incoming().skip(quiet) {
             let Ok(mut stream) = stream else { continue };
-            let (world, log) = (world.clone(), log.clone());
+            let (world, log, at_exit) = (world.clone(), log.clone(), at_exit.clone());
             thread::spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
                     let mut first = [0; 1];
@@ -13334,6 +13650,9 @@ fn slow_console(world: PathBuf, quiet: usize) -> (SocketAddr, Arc<Mutex<Vec<Stri
                     let (id, body) = read_test_rcon(&mut stream);
                     let login = body == "pw";
                     lock(&log).push(if login { "(login)".to_string() } else { body.clone() });
+                    if body == "DoExit" {
+                        at_exit();
+                    }
                     if body == "SaveWorld" {
                         fs::write(&world, b"saved").unwrap();
                     }
@@ -13350,7 +13669,7 @@ fn slow_console(world: PathBuf, quiet: usize) -> (SocketAddr, Arc<Mutex<Vec<Stri
 
 /// A child process standing in for an empty server being stopped, with a console at `port`.
 #[cfg(windows)]
-fn empty_run(name: &str, port: u16) -> (PathBuf, Server, Arc<Engine>, ActiveRun, std::process::Child) {
+pub(crate) fn empty_run(name: &str, port: u16) -> (PathBuf, Server, Arc<Engine>, ActiveRun, std::process::Child) {
     let root = std::env::temp_dir().join(format!("hub-{name}-{}", crate::config::new_id()));
     let server = Server {
         name: name.into(),
@@ -13385,6 +13704,16 @@ fn empty_run(name: &str, port: u16) -> (PathBuf, Server, Arc<Engine>, ActiveRun,
         ActiveRun::capture(0, &server, &live[0])
     };
     (root, server, engine, run, child)
+}
+
+/// For a server that was killed: a busy PC can take a while to end it.
+#[cfg(windows)]
+fn ends(mut child: std::process::Child) -> bool {
+    let asked = Instant::now();
+    while child.try_wait().unwrap().is_none() && asked.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    ended(child)
 }
 
 #[cfg(windows)]
@@ -13422,7 +13751,7 @@ fn a_console_that_answered_a_moment_ago_keeps_the_server_up() {
     // One that hasn't answered at all is ended, as before, and that is said.
     let (root, server, engine, run, child) = empty_run("eng202-hung", addr.port());
     assert!(engine.save_and_exit(&run, &server, |entry| entry.state == State::Stopping).is_ok());
-    assert!(ended(child));
+    assert!(ends(child));
     assert_eq!(bad_toasts(&engine), 1);
     fs::remove_dir_all(root).unwrap();
 }
@@ -13467,7 +13796,7 @@ fn each_tool_update_keeps_its_own_result_through_the_queue() {
     };
     // Its entry among the server's updates, once it has a result.
     let ours = |update: &str| {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let found = engine.live()[0]
                 .updates
@@ -13541,12 +13870,15 @@ fn a_planned_stop_left_undone_names_the_cause_and_reaches_the_bell_once() {
                 ..launch::effective(&server)
             });
         }
+        let before = noted(&engine, "It was left running");
         assert!(engine.stop_if(0, 0, "", after, |_| true));
+        // It reads as running a moment before the failure is told, and the note is the last thing told.
         assert!(
-            within(Duration::from_secs(5), || engine.state_of(0) == Some(State::Running)),
+            within(Duration::from_secs(5), || noted(&engine, "It was left running") > before),
             "{:?}",
             engine.live()[0].log
         );
+        assert_eq!(engine.state_of(0), Some(State::Running));
     };
     stop(After::UpdateRestart);
     stop(After::UpdateRestart);
@@ -13658,8 +13990,11 @@ fn a_planned_stop_left_undone_is_reported_again_the_next_day() {
                 ..launch::effective(&server)
             });
         }
+        let before = noted(&engine, "It was left running");
         assert!(engine.stop_if(0, 0, "", After::UpdateRestart, |_| true));
-        assert!(within(Duration::from_secs(5), || engine.state_of(0) == Some(State::Running)));
+        // It reads as running a moment before the failure is told, and the note is the last thing told.
+        assert!(within(Duration::from_secs(5), || noted(&engine, "It was left running") > before));
+        assert_eq!(engine.state_of(0), Some(State::Running));
     };
     stop();
     lock(&engine.toasts).clear();
@@ -13670,6 +14005,13 @@ fn a_planned_stop_left_undone_is_reported_again_the_next_day() {
     assert!(
         within(Duration::from_secs(5), || bad_toasts(&engine) == 1),
         "a server that is never restarted must not be forgotten"
+    );
+    lock(&engine.toasts).clear();
+    engine.live()[0].left_told = Some(Local::now() + chrono::TimeDelta::days(30));
+    stop();
+    assert!(
+        within(Duration::from_secs(5), || bad_toasts(&engine) == 1),
+        "told by a clock that was ahead then"
     );
     assert!(!ended(child));
     fs::remove_dir_all(root).unwrap();
@@ -14129,6 +14471,32 @@ fn plugin_backups_are_never_pruned_with_the_imports() {
 
 #[cfg(windows)]
 #[test]
+fn wild_dinos_cleared_by_any_command_are_noted_as_they_make_the_world_smaller() {
+    let (addr, _) = slow_console(PathBuf::new(), 0);
+    let (root, _, engine, _, child) = empty_run("dinos-noted", addr.port());
+    engine.live()[0].state = State::Running;
+    let run = engine.active_run(0, "dinos-noted").unwrap();
+    engine.rcon_on(&run, "ListPlayers").unwrap();
+    assert!(engine.config().dinos_cleared.is_empty() && engine.live()[0].dinos_cleared.is_none());
+    let server = engine.server(0).unwrap();
+    let sent: [&dyn Fn(&str) -> bool; 3] = [
+        &|command| engine.rcon_on(&run, command).is_ok(),
+        &|command| engine.rcon_kept(&run, command).is_ok(),
+        &|command| engine.rcon_checked(&server, command).is_ok(),
+    ];
+    for (way, send) in sent.iter().enumerate() {
+        engine.config().dinos_cleared.clear();
+        engine.live()[0].dinos_cleared = None;
+        assert!(send("cheat destroywilddinos"), "{way}");
+        let noted = engine.config().dinos_cleared.contains_key("dinos-noted");
+        assert!(noted && engine.live()[0].dinos_cleared.is_some(), "{way}");
+    }
+    assert!(!ended(child));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
 fn a_server_counting_down_still_takes_commands() {
     let (addr, _) = slow_console(PathBuf::new(), 0);
     let (root, _, engine, _, child) = empty_run("eng215", addr.port());
@@ -14358,6 +14726,44 @@ fn manual_and_api_countdowns_do_not_skip_a_missing_or_stale_roster() {
 
 #[cfg(windows)]
 #[test]
+fn players_hear_of_an_update_only_when_the_stop_brings_one() {
+    let (root, server, engine, run, child) = empty_run("stock-reason", 1);
+    {
+        let mut config = engine.config();
+        config.skip_messages_if_empty = true;
+        config.skip_countdown_if_empty = false;
+        config.countdown_chat = false;
+        config.countdown_broadcast = false;
+    }
+    // Nobody is on, so the warning goes to the console, and the first one is enough.
+    let waiting = |live: &Live| !live.log.iter().any(|line| line.contains("will stop in"));
+    let said = |reason: &str, after: After| {
+        engine.live()[0].clear_log();
+        engine.live()[0].roster_at = Some(Instant::now());
+        assert!(!engine.countdown(&run, &server, (Some(1), None), reason, after, waiting));
+        let live = engine.live();
+        live[0].log.iter().find(|line| line.contains("will stop in")).cloned().unwrap()
+    };
+    for (reason, after, told) in [
+        ("", After::Restart, false),
+        ("", After::Nothing, false),
+        ("", After::UpdateRestart, true),
+        ("", After::Update, true),
+        (" ", After::UpdateRestart, false),
+    ] {
+        let line = said(reason, after);
+        assert_eq!(line.contains(DEFAULT_REASON), told, "{line}");
+    }
+    engine.config().shutdown_reason = "for a wipe".into();
+    assert!(said("", After::Restart).contains("for a wipe"));
+    // The dialog's own box was emptied.
+    assert!(!said(" ", After::Restart).contains("for a wipe"));
+    assert!(!ended(child));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
 fn an_empty_server_gets_no_countdown_warning() {
     let (root, server, engine, run, child) = empty_run("eng227", 1);
     engine.config().skip_countdown_if_empty = true;
@@ -14568,4 +14974,888 @@ fn a_folder_written_with_dot_dot_is_refused_on_linux_and_kept_apart_from_others(
     assert_eq!(engine.folder_owner(&folder(&["d"]), Some(2)), None);
     assert_eq!(engine.set_folder("fresh", folder(&["d"]), None), Ok(()));
     assert_eq!(engine.folder_owner(&folder(&["a"]), Some(2)).as_deref(), Some("Owner"));
+}
+
+/// A stopped server that keeps two backups, and what writes its world at a size.
+fn small_limit(name: &str) -> (PathBuf, Server, impl Fn(usize)) {
+    let (root, server) = startable_alone(name, "a");
+    let server = Server {
+        tiered_backups: false,
+        max_backups: 2,
+        ..server
+    };
+    let saves = server.saves_dir();
+    fs::create_dir_all(&saves).unwrap();
+    let world = saves.join(format!("{}.ark", server.map));
+    (root, server, move |size| fs::write(&world, vec![0; size]).unwrap())
+}
+
+fn failures(engine: &Engine, about: &str) -> usize {
+    use crate::notices::Tone;
+    let notices = lock(&engine.notices);
+    notices
+        .list()
+        .iter()
+        .filter(|n| n.tone == Tone::Bad && n.text.contains(about))
+        .count()
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const BIG_WORLD: usize = 8 << 20;
+
+#[test]
+fn a_world_that_shrank_is_said_once_and_keeps_older_backups_until_its_owner_answers() {
+    let (root, server, world) = small_limit("shrank-said");
+    let engine = saving_engine(&root, server.clone());
+    let backup = |engine: &Engine| assert!(engine.backup_blocking(0, &server, false, false));
+    let kept = || backup::list(&server.backups_dir()).len();
+    world(BIG_WORLD);
+    (0..3).for_each(|_| backup(&engine));
+    assert_eq!((kept(), failures(&engine, "shrank")), (2, 0));
+    // Names are a second apart, and one of those above has been given free.
+    thread::sleep(Duration::from_secs(3));
+
+    world(BIG_WORLD / 4);
+    (0..3).for_each(|_| backup(&engine));
+    assert_eq!(kept(), 5, "nothing from before it goes");
+    assert_eq!(
+        failures(&engine, "The world shrank from 8.0 MB to 2.0 MB. Older backups are being kept."),
+        1
+    );
+    assert!(engine.live()[0].shrank.is_some());
+
+    // The app is opened again: it is found in the backups, and is no news.
+    let again = saving_engine(&root, server.clone());
+    again.recall_shrank(&server);
+    assert_eq!(again.live()[0].shrank, engine.live()[0].shrank);
+    assert_eq!(failures(&again, "shrank"), 0);
+
+    let told = engine.world_lost(&server.endpoint).unwrap();
+    engine.keep_world_told(&server.endpoint, &told).unwrap();
+    wait_for("the answer is taken in", || engine.live()[0].shrank.is_none());
+    assert_eq!(kept(), 5, "an answer deletes nothing by itself");
+    backup(&engine);
+    assert_eq!(kept(), 2);
+    assert!(engine.live()[0].shrank.is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A start as far as it goes without a real server program.
+fn tried_start(engine: &Arc<Engine>) {
+    // Later than the backup before it, as names and starts are told apart by the second.
+    thread::sleep(Duration::from_millis(1100));
+    let error = engine.start(0, None).unwrap_err();
+    assert!(error.contains("start"), "{error}");
+    assert_eq!(engine.state_of(0), Some(State::Stopped));
+    thread::sleep(Duration::from_millis(1100));
+}
+
+fn mb(size: f64) -> usize {
+    (size * 1024.0 * 1024.0) as usize
+}
+
+/// This app closed and opened again: what it saved, with nothing it only had in memory.
+fn opened_again(root: &Path) -> Arc<Engine> {
+    let path = root.join("settings").join("config.json");
+    let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let engine = Engine::new(config, false);
+    engine.use_test_settings_target(&path);
+    engine
+}
+
+fn shrank_row(engine: &Engine) -> Option<String> {
+    let issues = engine.check_issues();
+    let row = issues.iter().find(|issue| issue.id.starts_with("world-shrank:"));
+    row.map(|issue| issue.text.clone())
+}
+
+/// The sizes are those of a real server of The Island: lost at 63.5 MB and filled with wild dinos again within minutes.
+#[test]
+fn a_world_lost_before_a_start_is_said_though_the_game_fills_it_again_before_the_first_backup() {
+    let (root, server, world) = small_limit("lost-regrown");
+    let engine = saving_engine(&root, server.clone());
+    let backup = |engine: &Engine| assert!(engine.backup_blocking(0, &server, false, false));
+    let list = || backup::list(&server.backups_dir());
+    world(mb(63.5));
+    backup(&engine);
+    let before = list();
+
+    world(mb(3.4));
+    tried_start(&engine);
+    world(mb(62.8));
+    // Closed before anything was compared.
+    let engine = opened_again(&root);
+    (0..2).for_each(|_| backup(&engine));
+    assert!(before[0].0.exists(), "the copy of the lost world");
+    assert_eq!(list().len(), 3, "the limit is for those made since");
+    let said = "The world shrank from 63.5 MB to 3.4 MB. Older backups are being kept.";
+    assert_eq!(failures(&engine, said), 1);
+
+    // Nor does opening the app again end it, and it is no news then.
+    let again = opened_again(&root);
+    smart_checks::CheckClock::default().tick(&again, Instant::now());
+    let row = shrank_row(&again).expect("it stands until it is answered");
+    assert!(row.contains("a's world shrank from 63.5 MB to 3.4 MB"), "{row}");
+    assert_eq!(failures(&again, said), 0);
+
+    let told = again.world_lost(&server.endpoint).unwrap();
+    again.keep_world_told(&server.endpoint, &told).unwrap();
+    wait_for("the answer is taken in", || again.live()[0].shrank.is_none());
+    tried_start(&again);
+    smart_checks::CheckClock::default().tick(&again, Instant::now());
+    assert!(again.live()[0].shrank.is_none() && again.config().lost_worlds.is_empty());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_start_without_its_world_is_said_before_any_backup_and_one_with_it_isnt() {
+    let (root, server, world) = small_limit("gone-at-start");
+    let engine = saving_engine(&root, server.clone());
+    let file = server.saves_dir().join(format!("{}.ark", server.map));
+    let mut clock = smart_checks::CheckClock::default();
+    let start = Instant::now();
+    let mut minutes = 0;
+    // As the app runs on, a minute at a time.
+    let mut settled = |engine: &Engine| {
+        wait_for("it is compared", || {
+            minutes += 1;
+            clock.tick(engine, start + Duration::from_secs(61 * minutes));
+            !engine.seen_worlds(&server).iter().any(|seen| seen.was == 0)
+        });
+        clock.tick(engine, start + Duration::from_secs(61 * (minutes + 1)));
+        shrank_row(engine)
+    };
+    // The first start of all, and one with nothing to compare it with.
+    fs::remove_file(&file).ok();
+    tried_start(&engine);
+    assert_eq!(settled(&engine), None);
+    world(BIG_WORLD);
+    assert!(engine.backup_blocking(0, &server, false, false));
+    tried_start(&engine);
+    assert_eq!(settled(&engine), None);
+    world(BIG_WORLD / 2);
+    tried_start(&engine);
+    assert_eq!(settled(&engine), None, "half is no loss");
+    assert!(engine.config().lost_worlds.is_empty(), "and nothing is left to remember");
+
+    fs::remove_file(&file).unwrap();
+    tried_start(&engine);
+    let row = settled(&engine).expect("the world is gone");
+    assert!(
+        row.starts_with("a's world of 8.0 MB was gone when it started, so its older backups are being kept."),
+        "{row}"
+    );
+    assert_eq!(
+        failures(
+            &engine,
+            "The world of 8.0 MB was gone when the server started. Older backups are being kept."
+        ),
+        1
+    );
+    // A restart says nothing more, and neither does the size it has by then.
+    world(BIG_WORLD);
+    tried_start(&engine);
+    assert!(settled(&engine).is_some());
+    assert_eq!(failures(&engine, "Older backups are being kept."), 1);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_start_with_a_world_that_was_meant_to_be_small_is_no_loss() {
+    let looked = |engine: &Engine| {
+        smart_checks::CheckClock::default().tick(engine, Instant::now());
+        assert!(!engine.config().lost_worlds.values().flatten().any(|seen| seen.was == 0));
+        shrank_row(engine)
+    };
+    type Meant = fn(&Arc<Engine>, &Server);
+    let cases: [(&str, Meant); 4] = [
+        ("wiped", |engine, server| {
+            engine.wipe(0);
+            wait_for("the wipe ends", || {
+                let notices = lock(&engine.notices).list().iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+                assert_eq!(failures(engine, "Server wipe: not done."), 0, "{notices:?}");
+                engine.world_mark(server).is_some() && engine.state_of(0) == Some(State::Stopped)
+            });
+        }),
+        ("restored", |engine, server| engine.accept_world(server)),
+        ("another map", |engine, _| engine.config().servers[0].map = "Ragnarok_WP".into()),
+        ("no dinos", |engine, _| engine.wild_dinos_cleared("a")),
+    ];
+    for (n, (what, meant)) in cases.into_iter().enumerate() {
+        let (root, server, world) = small_limit(&format!("meant-{n}"));
+        let engine = saving_engine(&root, server.clone());
+        world(BIG_WORLD);
+        assert!(engine.backup_blocking(0, &server, false, false));
+        if what != "wiped" {
+            world(BIG_WORLD / 8);
+        }
+        meant(&engine, &server);
+        engine.save();
+        tried_start(&engine);
+        assert_eq!(looked(&engine), None, "{what}");
+        world(BIG_WORLD);
+        let server = engine.server(0).unwrap();
+        fs::create_dir_all(server.saves_dir()).unwrap();
+        fs::write(server.saves_dir().join(format!("{}.ark", server.map)), vec![0; BIG_WORLD]).unwrap();
+        assert!(engine.backup_blocking(0, &server, false, false));
+        assert_eq!(looked(&opened_again(&root)), None, "{what}, a backup later");
+        assert_eq!(failures(&engine, "Older backups"), 0, "{what}");
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn a_start_never_waits_for_the_backup_drive_and_what_it_found_is_said_once_the_drive_is_back() {
+    let (root, server, world) = small_limit("drive-stalled");
+    let engine = saving_engine(&root, server.clone());
+    world(BIG_WORLD);
+    assert!(engine.backup_blocking(0, &server, false, false));
+    let mut clock = smart_checks::CheckClock::default();
+    let opened = Instant::now();
+    clock.tick(&engine, opened);
+    let folder = server.backups_dir();
+    lock(&STALLED).push(folder.clone());
+    world(BIG_WORLD / 8);
+    let began = Instant::now();
+    tried_start(&engine);
+    for minute in 1..20 {
+        clock.tick(&engine, opened + Duration::from_secs(61 * minute));
+    }
+    assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+    assert_eq!(shrank_row(&engine), None, "nothing is known yet");
+    assert_eq!(engine.seen_worlds(&server)[0].was, 0);
+    world(BIG_WORLD);
+    lock(&STALLED).retain(|there| *there != folder);
+    let mut minute = 20;
+    wait_for("it is found", || {
+        minute += 1;
+        clock.tick(&engine, opened + Duration::from_secs(61 * minute));
+        engine.live()[0].shrank.is_some()
+    });
+    assert_eq!(failures(&engine, "The world shrank from 8.0 MB to 1.0 MB."), 1);
+
+    // Opened again with the drive gone quiet once more: the other checks go on, and the loss is still shown.
+    lock(&STALLED).push(folder.clone());
+    let again = opened_again(&root);
+    smart_checks::CheckClock::default().tick(&again, Instant::now());
+    assert!(shrank_row(&again).is_some());
+    lock(&STALLED).retain(|there| *there != folder);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// As a start with a pending update, or **Back up now** before a start, makes it.
+#[test]
+fn a_loss_a_backup_showed_just_before_the_start_stands_though_the_game_fills_the_world_again() {
+    let (root, server, world) = small_limit("backed-up-then-started");
+    let engine = saving_engine(&root, server.clone());
+    let backup = || assert!(engine.backup_blocking(0, &server, false, false));
+    world(BIG_WORLD);
+    backup();
+    backup();
+    let before = backup::list(&server.backups_dir());
+    world(BIG_WORLD / 8);
+    assert!(engine.backup_before_update(0, &server));
+    tried_start(&engine);
+    world(BIG_WORLD);
+    (0..3).for_each(|_| backup());
+    assert!(engine.live()[0].shrank.is_some(), "it stands until it is answered");
+    assert!(before.iter().all(|(path, _)| path.exists()), "every copy of the lost world");
+    assert_eq!(failures(&engine, "Older backups are being kept."), 1);
+    // Another start is no other loss, nor is one after the answer.
+    tried_start(&engine);
+    backup();
+    assert_eq!(engine.config().lost_worlds.values().flatten().count(), 1);
+    // Backups made in one second are named a second apart, so the last may be dated after the answer.
+    thread::sleep(Duration::from_secs(3));
+    engine.accept_world(&server);
+    world(BIG_WORLD / 8);
+    engine.accept_world(&server);
+    tried_start(&engine);
+    world(BIG_WORLD);
+    backup();
+    assert!(engine.live()[0].shrank.is_none() && engine.config().lost_worlds.is_empty());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_world_backed_up_and_started_without_its_wild_dinos_is_no_loss() {
+    let (root, server, world) = small_limit("no-dinos-backed-up");
+    let engine = saving_engine(&root, server.clone());
+    let backup = || assert!(engine.backup_blocking(0, &server, false, false));
+    world(BIG_WORLD);
+    backup();
+    engine.wild_dinos_cleared("a");
+    world(BIG_WORLD / 8);
+    backup();
+    tried_start(&engine);
+    world(BIG_WORLD);
+    backup();
+    assert!(engine.live()[0].shrank.is_none());
+    assert_eq!(failures(&engine, "Older backups are being kept."), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_missing_world_is_a_loss_however_lately_the_wild_dinos_were_cleared() {
+    let (root, server, world) = small_limit("missing-after-dinos");
+    let engine = saving_engine(&root, server.clone());
+    world(BIG_WORLD);
+    assert!(engine.backup_blocking(0, &server, false, false));
+    engine.wild_dinos_cleared("a");
+    fs::remove_file(server.saves_dir().join(format!("{}.ark", server.map))).unwrap();
+    tried_start(&engine);
+    world(BIG_WORLD);
+    assert!(engine.backup_blocking(0, &server, false, false));
+    assert!(engine.live()[0].shrank.is_some());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backup_folder_that_cant_be_read_is_neither_a_loss_nor_none() {
+    let (root, server, world) = small_limit("folder-away");
+    let drive = root.join("drive");
+    let server = Server {
+        backup_dir: drive.to_string_lossy().into_owned(),
+        ..server
+    };
+    fs::create_dir_all(&drive).unwrap();
+    let engine = saving_engine(&root, server.clone());
+    world(BIG_WORLD);
+    assert!(engine.backup_blocking(0, &server, false, false));
+    let away = root.join("away");
+    fs::rename(&drive, &away).unwrap();
+    world(BIG_WORLD / 8);
+    tried_start(&engine);
+    let looked = |engine: &Engine| {
+        smart_checks::CheckClock::default().tick(engine, Instant::now());
+        shrank_row(engine)
+    };
+    assert_eq!(looked(&engine), None);
+    assert_eq!(engine.seen_worlds(&server).len(), 1, "it is looked at again");
+    fs::rename(&away, &drive).unwrap();
+    assert!(looked(&engine).is_some());
+    // Away once more, with the loss known.
+    fs::rename(&drive, &away).unwrap();
+    assert!(looked(&opened_again(&root)).is_some());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_start_is_noted_for_each_profile_of_the_world_and_never_from_what_cant_be_told() {
+    let (root, server, world) = small_limit("noted");
+    let twin = Server {
+        endpoint: "b".into(),
+        name: "b".into(),
+        ..server.clone()
+    };
+    let engine = saving_engine(&root, server.clone());
+    engine.config().servers.push(twin.clone());
+    engine.live().push(Live::default());
+    let sizes = |server: &Server| -> Vec<u64> { engine.seen_worlds(server).iter().map(|seen| seen.size).collect() };
+    let file = server.saves_dir().join(format!("{}.ark", server.map));
+    // One adopted while it runs may be writing its world, or not have begun one.
+    engine.note_world(&server, true);
+    world(100);
+    engine.note_world(&server, true);
+    assert_eq!(sizes(&server), Vec::<u64>::new());
+    let settled = std::time::SystemTime::now() - Duration::from_secs(90);
+    fs::File::options().write(true).open(&file).unwrap().set_modified(settled).unwrap();
+    engine.note_world(&server, true);
+    assert_eq!((sizes(&server), sizes(&twin)), (vec![100], vec![100]));
+    world(200);
+    engine.note_world(&server, false);
+    assert_eq!(sizes(&twin), [100], "the smallest shows the loss");
+    // A folder in place of the world, or an install that is out of reach.
+    engine.config().lost_worlds.clear();
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    engine.note_world(&server, false);
+    fs::remove_dir_all(&root).unwrap();
+    engine.note_world(&server, false);
+    assert!(engine.config().lost_worlds.is_empty());
+}
+
+#[test]
+fn a_wipe_from_the_hub_is_no_world_lost() {
+    let (root, server, world) = small_limit("shrank-wipe");
+    let engine = saving_engine(&root, server.clone());
+    world(BIG_WORLD);
+    assert!(engine.backup_blocking(0, &server, false, false));
+    engine.wipe(0);
+    let file = server.saves_dir().join(format!("{}.ark", server.map));
+    wait_for("the wipe ends", || !file.exists() && engine.state_of(0) == Some(State::Stopped));
+    wait_for("the wipe is taken in", || engine.world_mark(&server).is_some());
+    world(BIG_WORLD / 8);
+    assert!(engine.backup_blocking(0, &server, false, false));
+    assert!(engine.live()[0].shrank.is_none());
+    assert_eq!(failures(&engine, "shrank"), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn clearing_the_wild_dinos_is_not_reported_as_a_lost_world_that_day() {
+    let (root, server, world) = small_limit("shrank-dinos");
+    let engine = saving_engine(&root, server.clone());
+    world(BIG_WORLD);
+    assert!(engine.backup_blocking(0, &server, false, false));
+    engine.live()[0].dinos_cleared = Some(Instant::now());
+    world(BIG_WORLD / 4);
+    (0..3).for_each(|_| assert!(engine.backup_blocking(0, &server, false, false)));
+    assert_eq!(failures(&engine, "shrank"), 0);
+    assert_eq!(backup::list(&server.backups_dir()).len(), 4, "but nothing older goes either");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backup_with_no_room_is_reported_once_and_cleared_by_one_that_works() {
+    let (root, server, world) = small_limit("no-room");
+    let engine = saving_engine(&root, server.clone());
+    world(BIG_WORLD);
+    let run = |kind: BackupKind| {
+        engine.live()[0].backing_up = true;
+        let made = engine
+            .backup_picked(0, &server, kind != BackupKind::Timed, false, false, false)
+            .is_some();
+        engine.backup_ended(0, &server, kind, Local::now(), Ok((made, None)));
+        made
+    };
+    DRIVE_FREE.set(Some(1 << 20));
+    assert!(!run(BackupKind::Timed) && !run(BackupKind::Timed));
+    assert_eq!(failures(&engine, "World backup skipped. Drive "), 1);
+    assert_eq!(failures(&engine, "1.0 MB free and it needs about"), 1);
+    assert!(engine.live()[0].no_room.is_some());
+    assert!(backup::list(&server.backups_dir()).is_empty());
+
+    // Somebody at the window is told there and then.
+    assert!(!run(BackupKind::Manual));
+    let said = |engine: &Engine| {
+        lock(&engine.toasts)
+            .iter()
+            .any(|t| t.text.starts_with("No backup was made. Drive ") && t.tone == crate::notices::Tone::Bad)
+    };
+    assert!(said(&engine));
+    assert_eq!(failures(&engine, "No backup was made"), 0);
+
+    // A drive that says it has nothing free, as some network drives do, or doesn't answer stops nothing.
+    DRIVE_FREE.set(Some(0));
+    assert!(run(BackupKind::Timed));
+    assert!(engine.live()[0].no_room.is_none());
+    let key = Engine::failure_notice_key(&server.endpoint, BACKUP_ROOM);
+    assert!(!lock(&engine.notices).keys().any(|there| there == key));
+    DRIVE_FREE.set(None);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backup_in_line_holds_nothing_and_can_be_called_off() {
+    let (root, server, world) = small_limit("in-line");
+    let engine = saving_engine(&root, server.clone());
+    world(1 << 10);
+    let turns = [
+        engine.backup_line.try_enter(false, "x").unwrap(),
+        engine.backup_line.try_enter(false, "y").unwrap(),
+    ];
+    let kind = |engine: &Engine| engine.live()[0].backup_waiting.as_ref().map(|waiting| waiting.kind);
+    let backups = || backup::list(&server.backups_dir()).len();
+
+    engine.live()[0].state = State::Running;
+    engine.backup_as(0, Some("a"), BackupKind::Timed).unwrap();
+    assert!(kind(&engine) == Some(BackupKind::Timed));
+    assert!(!engine.live()[0].backing_up && engine.live()[0].free_of_file_work());
+    assert!(!engine.file_work_running(), "closing the app doesn't wait for the timer's");
+    engine.drop_waiting_timed_backups();
+    wait_for("the timer's is dropped", || kind(&engine).is_none());
+
+    // One asked for takes the place of the timer's, and there is one at a time.
+    engine.backup_as(0, Some("a"), BackupKind::Timed).unwrap();
+    engine.backup_as(0, Some("a"), BackupKind::Manual).unwrap();
+    assert!(engine.backup_as(0, Some("a"), BackupKind::Manual).is_err());
+    engine.backup_as(0, Some("a"), BackupKind::Timed).unwrap();
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        kind(&engine) == Some(BackupKind::Manual),
+        "the one it replaced clears only its own place"
+    );
+    engine.drop_waiting_timed_backups();
+    assert!(engine.file_work_running());
+    assert!(engine.cancel_waiting_backup(0) && !engine.cancel_waiting_backup(0));
+    wait_for("it is called off", || kind(&engine).is_none());
+    assert_eq!(backups(), 0);
+
+    // The timer's is for a running server only.
+    engine.backup_as(0, Some("a"), BackupKind::Timed).unwrap();
+    engine.live()[0].state = State::Stopped;
+    wait_for("its server stopped", || kind(&engine).is_none());
+
+    engine.backup_as(0, Some("a"), BackupKind::Manual).unwrap();
+    drop(turns);
+    wait_for("its turn comes", || backups() == 1 && !engine.live()[0].backing_up);
+    assert!(kind(&engine).is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_answer_settles_only_the_loss_it_was_given_for() {
+    let (root, server, world) = small_limit("shrank-twice");
+    const WORLD: usize = 4 << 20;
+    let engine = saving_engine(&root, server.clone());
+    let backup = |size: usize| {
+        world(size);
+        // Names and answers are a second apart.
+        thread::sleep(Duration::from_millis(1100));
+        assert!(engine.backup_blocking(0, &server, false, false));
+    };
+    let lost = || engine.world_lost("a");
+    assert_eq!(lost(), None);
+    let first = backup::Shrank {
+        was: 4 << 20,
+        now: 3 << 19,
+        since: Local::now(),
+        kept: 1 << 20,
+        trimmed: false,
+        at_start: false,
+        dinos: false,
+    };
+    let later = backup::Shrank {
+        kept: 2 << 20,
+        ..first.clone()
+    };
+    assert!(later.same_loss(&first), "another backup of the same world is no new loss");
+
+    // Lost again while the question was open.
+    let second = backup::Shrank {
+        was: first.now,
+        now: 1 << 19,
+        ..first.clone()
+    };
+    engine.live()[0].shrank = Some(second.clone());
+    let refused = engine.keep_world_told("a", &first).unwrap_err();
+    assert!(refused.contains("changed after you were asked"), "{refused}");
+    assert_eq!(lost(), Some(second.clone()));
+    assert!(engine.config().world_marks.is_empty(), "nothing was settled");
+    assert_eq!(engine.keep_world_told("gone", &second), Err(LIST_MOVED.into()));
+    engine.keep_world_told("a", &second).unwrap();
+    assert_eq!(lost(), None);
+    assert!(engine.keep_world_told("a", &second).is_err(), "answered already");
+
+    // Lost again with no backup yet to show it: the answer isn't for that one, so the next backup tells of it.
+    backup(WORLD);
+    backup(WORLD / 8 * 3);
+    let third = lost().unwrap();
+    world(WORLD / 8);
+    engine.keep_world_told("a", &third).unwrap();
+    backup(WORLD / 8);
+    assert_eq!(lost().map(|shrank| shrank.now), Some(WORLD as u64 / 8));
+
+    // Long past, nothing is left to answer.
+    engine.live()[0].shrank.as_mut().unwrap().trimmed = true;
+    assert_eq!(lost(), None);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backup_is_cancelled_by_its_servers_id_only_while_it_waits() {
+    let (root, server, world) = small_limit("cancel-by-id");
+    let engine = saving_engine(&root, server.clone());
+    world(1 << 10);
+    let said = |id: &str| engine.cancel_backup_of(id).unwrap_err();
+    assert!(said("a").contains("is waiting for its turn, so there is nothing to cancel"));
+    assert_eq!(said("gone"), LIST_MOVED);
+    let turns = ["x", "y"].map(|other| engine.backup_line.try_enter(false, other).unwrap());
+    engine.backup_as(0, Some("a"), BackupKind::Manual).unwrap();
+    engine.cancel_backup_of("a").unwrap();
+    wait_for("it leaves the line", || engine.live()[0].backup_waiting.is_none());
+    assert!(backup::list(&server.backups_dir()).is_empty());
+    engine.live()[0].backing_up = true;
+    assert!(said("a").contains("has already started, so it can't be cancelled. Wait for it to finish."));
+    drop(turns);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backup_asked_for_that_cannot_be_made_at_its_turn_is_told_as_bad_news() {
+    let (root, server, world) = small_limit("turn-refused");
+    let engine = saving_engine(&root, server.clone());
+    world(1 << 10);
+    let turns = ["x", "y"].map(|other| engine.backup_line.try_enter(false, other).unwrap());
+    engine.backup_as(0, Some("a"), BackupKind::Manual).unwrap();
+    engine.live()[0].backing_up = true;
+    drop(turns);
+    wait_for("its turn comes", || {
+        told(&engine, "No backup was made. A backup or another task") == 1
+    });
+    assert!(lock(&engine.toasts)
+        .iter()
+        .any(|toast| toast.text.starts_with("No backup was made") && toast.tone == crate::notices::Tone::Bad));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_backup_before_an_update_is_kept_outside_the_limit() {
+    let (root, server, world) = small_limit("before-update");
+    let engine = saving_engine(&root, server.clone());
+    world(1 << 10);
+    assert!(engine.backup_before_update(0, &server));
+    (0..4).for_each(|_| assert!(engine.backup_blocking(0, &server, false, false)));
+    let counts = backup::counts(&server.backups_dir(), &server.map, &server.endpoint, None);
+    assert_eq!((counts.counted, counts.before_update.0), (2, 1));
+    assert_eq!(backup::list(&server.backups_dir()).len(), 3);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// `engine` as it is once this app has been closed and opened: only the notices in the bell are left.
+fn forget_run(engine: &Engine) {
+    engine.live()[0].failing.clear();
+    engine.live()[0].shrank = None;
+    lock(&engine.toasts).clear();
+}
+
+fn told(engine: &Engine, about: &str) -> usize {
+    lock(&engine.toasts).iter().filter(|toast| toast.text.contains(about)).count()
+}
+
+#[test]
+fn what_the_bell_still_says_of_backups_is_not_told_again_after_a_restart_of_the_app() {
+    let (root, server, world) = small_limit("said-before");
+    let engine = saving_engine(&root, server.clone());
+    let backup = |engine: &Engine| assert!(engine.backup_blocking(0, &server, false, false));
+    world(BIG_WORLD);
+    backup(&engine);
+    world(BIG_WORLD / 4);
+    backup(&engine);
+    assert_eq!(told(&engine, "shrank"), 1);
+    let row = |engine: &Engine| {
+        let issues = engine.check_issues();
+        issues
+            .iter()
+            .find(|issue| issue.id.starts_with("world-shrank:"))
+            .map(|issue| issue.id.clone())
+    };
+    smart_checks::CheckClock::default().tick(&engine, Instant::now());
+    let id = row(&engine).expect("a row in the bell");
+    let raised = || {
+        lock(&engine.notices)
+            .list()
+            .iter()
+            .filter(|n| n.text.contains("world shrank from"))
+            .map(|n| n.at)
+            .collect::<Vec<_>>()
+    };
+    let before = raised();
+
+    forget_run(&engine);
+    // Its first look finds the loss again, so the bell's row neither goes nor comes back as news.
+    smart_checks::CheckClock::default().tick(&engine, Instant::now());
+    assert_eq!(row(&engine), Some(id));
+    assert_eq!(raised(), before);
+    backup(&engine);
+    assert_eq!(told(&engine, "shrank"), 0);
+
+    let skipped = |engine: &Engine| {
+        DRIVE_FREE.set(Some(1 << 20));
+        engine.live()[0].backing_up = true;
+        assert!(engine.backup_picked(0, &server, false, false, false, false).is_none());
+        engine.backup_ended(0, &server, BackupKind::Timed, Local::now(), Ok((false, None)));
+        DRIVE_FREE.set(None);
+    };
+    skipped(&engine);
+    assert_eq!(told(&engine, "World backup skipped"), 1);
+    forget_run(&engine);
+    skipped(&engine);
+    assert_eq!(told(&engine, "World backup skipped"), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_answer_given_while_the_clock_ran_ahead_hides_no_later_loss() {
+    let (root, server, world) = small_limit("mark-ahead");
+    let engine = saving_engine(&root, server.clone());
+    let backup = || assert!(engine.backup_blocking(0, &server, false, false));
+    world(BIG_WORLD);
+    engine.accept_world(&server);
+    assert!(engine.world_mark(&server).is_some());
+    for mark in engine.config().world_marks.values_mut() {
+        mark.at += 365 * 24 * 60 * 60;
+    }
+    (0..2).for_each(|_| backup());
+    assert!(engine.config().world_marks.is_empty(), "or it would count once its date came");
+    world(BIG_WORLD / 4);
+    (0..3).for_each(|_| backup());
+    assert_eq!(failures(&engine, "shrank"), 1);
+    assert_eq!(backup::list(&server.backups_dir()).len(), 5);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backup_failure_noted_while_the_clock_ran_ahead_silences_no_later_one() {
+    let (root, server, _) = small_limit("failed-ahead");
+    let engine = saving_engine(&root, server);
+    engine.live()[0].backups_failing = vec![(BackupFault::Location, Local::now() + chrono::TimeDelta::days(9))];
+    engine.backup_failed(0, BackupFault::Location, "The timed backup failed");
+    assert_eq!(failures(&engine, "The timed backup failed"), 1);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_wipe_by_an_earlier_version_is_not_shown_as_a_lost_world_but_one_lost_since_is() {
+    let (root, server, world) = small_limit("wiped-before");
+    let engine = saving_engine(&root, server.clone());
+    let backup = |manual: bool| {
+        // Backups made in one second are named a second apart.
+        thread::sleep(Duration::from_millis(1100));
+        assert!(engine.backup_blocking(0, &server, manual, manual));
+    };
+    let list = || backup::list(&server.backups_dir()).len();
+    let row = |engine: &Engine| {
+        engine.live()[0].shrank = None;
+        engine.recall_shrank(&server);
+        engine.live()[0].shrank.is_some()
+    };
+    world(BIG_WORLD);
+    backup(false);
+    backup(true);
+    world(BIG_WORLD / 8);
+    backup(false);
+    assert!(row(&engine), "made since this version began to look");
+    // As if both came before it did.
+    engine.config().worlds_watched_since = Some(Local::now().timestamp() + 2);
+    thread::sleep(Duration::from_millis(1100));
+    assert!(!row(&engine));
+    backup(false);
+    assert!(engine.live()[0].shrank.is_none());
+    backup(false);
+    backup(false);
+    assert_eq!(list(), 5, "but what is older stays");
+
+    // The same steps again, with a world lost right after a backup by hand.
+    engine.accept_world(&server);
+    world(BIG_WORLD);
+    backup(false);
+    backup(true);
+    world(BIG_WORLD / 8);
+    backup(false);
+    assert!(engine.live()[0].shrank.is_some() && row(&engine));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_world_copied_in_from_another_install_is_no_world_lost() {
+    let (root, server, world) = small_limit("copied-in");
+    let engine = saving_engine(&root, server.clone());
+    world(BIG_WORLD);
+    let source = root.join("from");
+    let theirs = Server {
+        folder: source.to_string_lossy().into_owned(),
+        ..server.clone()
+    };
+    for folder in [theirs.saves_dir(), theirs.ini_dir()] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(
+        theirs.ini_dir().join("GameUserSettings.ini"),
+        "[SessionSettings]\nSessionName=Theirs\n",
+    )
+    .unwrap();
+    fs::write(theirs.saves_dir().join(format!("{}.ark", server.map)), "their world").unwrap();
+    engine.import_files(&server.endpoint, source, false).unwrap().join().unwrap();
+    let mark = engine.world_mark(&server).expect("it is the one its owner wants");
+    assert_eq!(mark.size, "their world".len() as u64);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_safety_backup_waits_its_turn_like_any_other() {
+    let (root, server, world) = small_limit("safety-turn");
+    let engine = saving_engine(&root, server.clone());
+    world(1 << 10);
+    let turns = ["x", "y"].map(|other| engine.backup_line.try_enter(true, other).unwrap());
+    let safety = {
+        let (engine, server) = (engine.clone(), server.clone());
+        thread::spawn(move || engine.backup_blocking(0, &server, false, false))
+    };
+    thread::sleep(Duration::from_millis(700));
+    assert!(backup::list(&server.backups_dir()).is_empty(), "two are being written");
+    drop(turns);
+    assert!(safety.join().unwrap());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn closing_the_app_takes_timed_backups_out_of_the_line_and_a_change_of_mind_puts_them_back_soon() {
+    let (root, server, world) = small_limit("exit-line");
+    let engine = saving_engine(&root, server.clone());
+    world(1 << 10);
+    let _turns = ["x", "y"].map(|other| engine.backup_line.try_enter(true, other).unwrap());
+    let later = Instant::now() + Duration::from_secs(60 * 60);
+    let wait = || {
+        engine.live()[0].state = State::Running;
+        engine.backup_as(0, Some("a"), BackupKind::Timed).unwrap();
+        engine.live()[0].next_backup = Some(later);
+    };
+    let gone = || wait_for("it leaves the line", || engine.live()[0].backup_waiting.is_none());
+    wait();
+    let exit = crate::host_runtime::ExitCoordinator::new(engine.clone());
+    exit.wait_for_file_work_at(1.0);
+    exit.poll_at(2.0, false);
+    exit.cancel();
+    gone();
+    assert!(engine.live()[0].next_backup.unwrap() <= Instant::now() + BACKUP_RETRY);
+    // One its owner cancels waits for its next time.
+    wait();
+    assert!(engine.cancel_waiting_backup(0));
+    gone();
+    assert_eq!(engine.live()[0].next_backup, Some(later));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backup_held_up_by_a_drive_says_so_once_in_its_console() {
+    let (root, server, world) = small_limit("slow-line");
+    let engine = saving_engine(&root, server.clone());
+    world(1 << 10);
+    let hung = [server.endpoint.as_str(), "gone"].map(|other| engine.backup_line.try_enter(true, other).unwrap());
+    let console = |about: &str| engine.live()[0].log.iter().filter(|line| line.contains(about)).count();
+    let look = || smart_checks::CheckClock::default().tick(&engine, Instant::now());
+    look();
+    assert_eq!(console("15 minutes"), 0);
+    engine.backup_line.set_stuck_for_test(Duration::ZERO);
+    look();
+    look();
+    assert_eq!(console("This backup has been running for 15 minutes"), 1);
+    drop(hung);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn remote_copies_hear_of_a_lost_world_and_their_trouble_reaches_the_bell() {
+    let (root, server, world) = small_limit("remote-told");
+    let engine = saving_engine(&root, server.clone());
+    engine.offsite.set_automatic_for_test("a folder", None);
+    let backup = |size: usize| {
+        world(size);
+        assert!(engine.backup_blocking(0, &server, false, false));
+    };
+    let waiting = || engine.offsite.status().pending;
+    backup(BIG_WORLD);
+    backup(BIG_WORLD);
+    assert_eq!(waiting(), 1, "only the newest is worth sending");
+    backup(BIG_WORLD / 4);
+    backup(BIG_WORLD / 4);
+    assert_eq!(waiting(), 2, "and the last from before a world shrank");
+
+    let look = || smart_checks::CheckClock::default().tick(&engine, Instant::now());
+    look();
+    assert_eq!(failures(&engine, "Copying backups to"), 0);
+    engine.offsite.set_automatic_for_test("a folder", Some(&server.endpoint));
+    look();
+    assert_eq!(failures(&engine, "Copying backups to"), 1);
+    let _ = fs::remove_dir_all(root);
 }

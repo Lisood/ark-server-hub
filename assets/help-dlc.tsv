@@ -1,4 +1,4 @@
-MaxActiveOutposts	Caps how many Lost Colony outposts can be active at once.	Remove the override to use the server’s own limit.	https://survivetheark.com/index.php?%2Farticles.html%2Fark-lost-colony-is-now-live-r2516%2F=
+MaxActiveOutposts	Caps how many Lost Colony outposts can be active at once.	Choose Reset to use the server’s own limit.	https://survivetheark.com/index.php?%2Farticles.html%2Fark-lost-colony-is-now-live-r2516%2F=
 MaxActiveCityOutposts	Limits active outposts inside the city.	This is separate from the general outpost limit.	https://survivetheark.com/index.php?%2Farticles.html%2Fark-lost-colony-is-now-live-r2516%2F=
 MaxActiveResourceCaches	Caps the number of active resource caches.	Leave this unset to let the game choose the count.	https://survivetheark.com/index.php?%2Farticles.html%2Fark-lost-colony-is-now-live-r2516%2F=
 OutpostSigilRewardMultiplier	Scales sigils earned from outpost missions.	1 keeps the normal reward. 2 doubles it.	https://ark.wiki.gg/wiki/Server_configuration

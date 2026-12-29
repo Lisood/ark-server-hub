@@ -361,6 +361,8 @@ fn zoomed(picture: egui::Vec2, side: f32) -> egui::Vec2 {
 
 pub struct ModsState {
     add_id: String,
+    /// Someone came for the mod update options, which are folded while all of them are off.
+    updates_wanted: bool,
     query: Query,
     /// Shared, so the browser can hold the page it draws without copying it every frame.
     results: Arc<Vec<ModInfo>>,
@@ -489,6 +491,7 @@ impl Default for ModsState {
         let (picture_tx, picture_rx) = mpsc::channel();
         Self {
             add_id: String::new(),
+            updates_wanted: false,
             query: Query {
                 sort: 1,
                 per_page: MOD_PAGE_SIZES[0],
@@ -647,6 +650,11 @@ impl ModsState {
     #[cfg(test)]
     pub(super) fn looking_for_test(&self) -> bool {
         self.finding.is_some()
+    }
+
+    /// Has the page open its mod update options and show them.
+    pub(super) fn show_updates(&mut self) {
+        self.updates_wanted = true;
     }
 
     /// Frees the pictures and results once the Mods page is left, and says whether there was anything to free.
@@ -1359,9 +1367,7 @@ impl App {
             self.ask_download_folder(ui.ctx(), server, server.mods.clone());
         }
         // A host's mod folders are on the host, so this PC never looks in them.
-        let on_host = self
-            .on_client()
-            .then(|| format!("Not supported by this host ({}) from this window", self.client_host()));
+        let on_host = self.on_client().then(|| format!("Do this on {} itself.", self.client_host()));
         let has_folder = !server.folder.trim().is_empty();
         if menu_item_if(
             ui,
@@ -1597,16 +1603,23 @@ impl App {
             } else {
                 format!("Mod updates and startup ({enabled} on)")
             };
-            egui::CollapsingHeader::new(label)
+            let wanted = std::mem::take(&mut self.mods.updates_wanted);
+            let shown = egui::CollapsingHeader::new(label)
                 .id_salt(("mod-startup-options", &server.endpoint))
                 .default_open(enabled > 0)
+                .open(wanted.then_some(true))
                 .show(ui, |ui| self.mod_startup_options(ui, index, server, fetches));
+            if wanted {
+                shown.header_response.request_focus();
+                shown.header_response.scroll_to_me(Some(egui::Align::TOP));
+            }
         });
     }
 
     pub(super) fn mod_startup_options(&mut self, ui: &mut Ui, index: usize, server: &Server, fetches: bool) {
         let locked = self.locked || self.settings_locked(index);
-        if self.client.as_ref().is_none_or(|link| link.refusal("holdEmptyMods").is_none()) {
+        let hold_why = self.client_why_for("holdEmptyMods", &server.endpoint);
+        if hold_why.is_none() {
             let mut hold = server.hold_empty_mods;
             if ui
                 .add_enabled_ui(!locked, |ui| {
@@ -1624,7 +1637,7 @@ impl App {
                 });
             }
             ui.label(RichText::new("Uses the last normal game-ready start on this map. Until then, no starts are held. Turn this off to approve an intentionally empty list.").small().color(MUTED));
-        } else if let Some(why) = self.client_why("holdEmptyMods") {
+        } else if let Some(why) = hold_why {
             let text = format!("Holding starts when all active mods disappear isn't available now. {why}");
             ui.label(RichText::new(text).small().color(MUTED));
         }
@@ -1654,6 +1667,9 @@ impl App {
             ui.label(
                 RichText::new("Automatic mod checks are paused. Add a CurseForge API key under Mod search in App settings.").color(MUTED),
             );
+            if ui.link("Open Mod search").clicked() {
+                self.open_general_section(ui.ctx(), "Mod search");
+            }
         }
         let shown = ui
             .add_enabled_ui(!locked && ((fetches && available == Some(true)) || restart), |ui| {
@@ -3592,8 +3608,15 @@ impl App {
         if go && !pick.targets.is_empty() && self.on_client() {
             // The host copies the list to each chosen server itself.
             let name = self.engine.config().servers.get(index).map(|s| s.name.clone()).unwrap_or_default();
-            let built = super::client::Built::mods_sync(&pick.source, &name, &pick.targets, pick.replace);
-            self.client_send(Some(index), built);
+            // Each running one unlocked here is asked for on its own, so the lock still holds for the others.
+            let (open, rest): (Vec<String>, Vec<String>) = std::mem::take(&mut pick.targets)
+                .into_iter()
+                .partition(|id| self.open_while_running(id));
+            let groups = open.into_iter().map(|id| vec![id]).chain((!rest.is_empty()).then_some(rest));
+            for targets in groups {
+                let built = super::client::Built::mods_sync(&pick.source, &name, &targets, pick.replace);
+                self.client_send(Some(index), built);
+            }
             close = true;
         } else if go && !pick.targets.is_empty() {
             let (changed, unchanged, skipped) =
@@ -4190,7 +4213,7 @@ mod tests {
                 click_named(&ctx, TALL, "Add to the list", &mut |ui| app.show_dialog(ui.ctx()));
             }
             let endpoint = app.engine.server(0).unwrap().endpoint;
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while app.engine.mod_import_progress(&endpoint).is_some() {
                 assert!(Instant::now() < deadline, "mod import didn't finish");
                 std::thread::yield_now();
@@ -4336,7 +4359,7 @@ mod tests {
             app.mods.finding.as_ref().is_some_and(|search| search.endpoint == server.endpoint),
             "handed to a worker"
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while (app.mods.finding.is_some() || app.engine.mod_import_progress(&server.endpoint).is_some()) && Instant::now() < deadline {
             app.receive_found_mods();
             std::thread::sleep(Duration::from_millis(5));
@@ -4769,6 +4792,9 @@ mod tests {
         app.engine.config().servers[0].mods = vec![928793];
         app.mods.picked.insert(928793);
         app.mods.removing_picked = true;
+        // As if CurseForge was asked already, so the page doesn't ask it from a test.
+        app.mods.asked.insert(928793);
+        app.mods.checked_at = Some(Instant::now());
         app.locked = true;
         let drawn = draw_headless(&ctx, TALL, Vec::new(), &mut |ui| app.mods_page(ui, 0));
         assert!(

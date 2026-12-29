@@ -44,10 +44,7 @@ fn clear_recovery(server: &Server) {
 }
 
 fn available(entry: &Live, server: &Server) -> bool {
-    entry.start_retry.is_none()
-        && entry.restart_wanted.is_none()
-        && entry.bulk_restart.is_none()
-        && !(entry.update_available && server.auto_update)
+    entry.start_retry.is_none() && entry.restart_wanted.is_none() && entry.bulk_restart.is_none() && !entry.update_due(server)
 }
 
 impl Engine {
@@ -146,7 +143,7 @@ impl Engine {
             || entry.state != State::Starting
             || entry.cancel.load(Ordering::Relaxed)
             || self.session_ending()
-            || (entry.update_available && current.auto_update)
+            || entry.update_due(current)
             || self.competing_work(index)
         {
             return Err(CHANGED.into());

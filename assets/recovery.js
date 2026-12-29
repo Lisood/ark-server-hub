@@ -96,7 +96,7 @@ function showRecovery(id, root) {
   const entry = cards.get(id);
   const listPath = 'servers/' + encodeURIComponent(id) + '/backups';
   const description = document.createElement('p');
-  description.textContent = 'Check an unencrypted world ZIP on the host. Nothing is restored and the server keeps running.';
+  description.textContent = 'Check an unencrypted world ZIP on the server PC. Nothing is restored and the server keeps running.';
   const label = document.createElement('label');
   label.textContent = 'World backup ';
   const select = document.createElement('select');

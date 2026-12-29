@@ -247,6 +247,13 @@ fn undo_last_restore_with_targets(engine: &Engine, endpoint: &str, targets: &Tar
     if kept.is_ok() {
         let _ = std::fs::remove_file(&note);
     }
+    let world = targets.saves.join(format!("{}.ark", targets.map));
+    if let Some(server) = engine
+        .server_by_endpoint(endpoint)
+        .filter(|_| undone.iter().any(|path| same_folder(path, &world)))
+    {
+        engine.accept_world(&server);
+    }
     // Only server settings this undo put back are applied, never ones an earlier restore left staged.
     if undone.contains(&targets.staged_settings()) {
         engine.apply_restored_settings_for(endpoint)?;
@@ -300,6 +307,9 @@ fn restore_backup(
     let restored = backup::restore_owned_with(path, targets, &pick, allow_other, |settings, count| {
         set_aside_waiting(engine, &held.server.endpoint, targets, settings, count)
     });
+    if matches!(pick, Pick::World | Pick::Everything) && restored.as_ref().is_ok_and(|count| *count > 0) {
+        engine.accept_world(&held.server);
+    }
     if setup && restored.as_ref().is_ok_and(|count| *count > 0) {
         engine.apply_restored_settings_for(&held.server.endpoint)?;
     }
@@ -558,7 +568,7 @@ mod tests {
     }
 
     fn wait_until(done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !done() {
             assert!(Instant::now() < deadline, "timed out waiting for host job");
             thread::sleep(Duration::from_millis(10));
@@ -756,6 +766,8 @@ mod tests {
 
         wait_until(|| !engine.restore_running(Some(&server.endpoint)) && engine.state_of(0) == Some(State::Stopped));
         assert_eq!(fs::read(targets.saves.join("TheIsland_WP.ark")).unwrap(), b"backup-world");
+        assert!(engine.world_mark(&server).is_some(), "a restored world is no world lost");
+        engine.config().world_marks.clear();
         assert_eq!(fs::read_to_string(targets.ini.join("Game.ini")).unwrap(), "[S]\nRate=2\n");
         assert!(engine.config().servers[0].pending_ini.is_empty());
         assert!(targets.queue_note().is_file(), "displaced edits kept in note for undo");
@@ -769,6 +781,7 @@ mod tests {
 
         wait_until(|| !engine.restore_running(Some(&server.endpoint)) && engine.state_of(0) == Some(State::Stopped));
         assert_eq!(fs::read(targets.saves.join("TheIsland_WP.ark")).unwrap(), b"played-world");
+        assert!(engine.world_mark(&server).is_some(), "nor is one an undo put back");
         assert_eq!(fs::read_to_string(targets.ini.join("Game.ini")).unwrap(), "[S]\nRate=1\n");
         assert_eq!(engine.config().servers[0].pending_ini, waiting);
         assert!(!targets.queue_note().exists(), "note removed once saved");

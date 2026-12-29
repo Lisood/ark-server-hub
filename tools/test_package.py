@@ -67,6 +67,15 @@ class DocumentationTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "manifest"):
             release_docs.check(read, "wrong")
 
+    def test_notes_keep_the_layout_and_plain_words(self):
+        good = "Windows x64\n\nWorlds are safer.\n\n### New\n\n- A switch.\n\n### Fixed\n\n- A crash.\n\n[Guide](https://a.example/" + "x" * 400 + ")"
+        release_docs.check_style(good)
+        for bad in (good.replace("### New", "### Highlights"), good.replace("### New", "### Known limits"),
+                    good.replace("A switch.", "A switch. " * 31), good.replace("A switch.", "A switch \u2014 at last."),
+                    good.replace("A switch.", "A seamless switch.")):
+            with self.subTest(bad=bad[:80]), self.assertRaises(SystemExit):
+                release_docs.check_style(bad)
+
     def test_notes_validate_the_candidate_revision(self):
         repo = "https://github.com/Lisood/ark-server-hub/"
         guide = repo + "blob/v2.0.0/GUIDE.md"

@@ -42,7 +42,7 @@ fn draft_value(setting: &crate::catalog::Setting, text: &str) -> String {
             }
         }
     }
-    let Some(raw) = found else { return "Not set".into() };
+    let Some(raw) = found else { return "Game default".into() };
     let value = match setting.kind {
         Kind::Bool => match raw.to_ascii_lowercase().as_str() {
             "true" | "yes" | "1" => Some("True".into()),
@@ -316,8 +316,8 @@ fn apply(engine: &Arc<Engine>, batches: &[Batch]) -> Vec<Outcome> {
 fn value_text(found: Option<&Found>) -> String {
     let Some(found) = found else { return "Couldn't read".into() };
     let text = match found.next.as_slice() {
-        [] => "Not set".to_string(),
-        [value] if value.is_empty() => "Blank".into(),
+        [] => "Game default".to_string(),
+        [value] if value.is_empty() => "Empty".into(),
         [value] => value.clone(),
         many => plural(many.len(), "line"),
     };
@@ -328,9 +328,14 @@ fn value_text(found: Option<&Found>) -> String {
     }
 }
 
+/// Said on a change that takes a line out instead of writing one.
+fn removes_line(name: &str) -> String {
+    format!("Removes the line, so {name} uses the game default. Nothing is written until you apply the review.")
+}
+
 fn lines_text(values: &[String]) -> String {
     if values.is_empty() {
-        "Not set".into()
+        "Game default".into()
     } else {
         values.join("\n")
     }
@@ -501,10 +506,13 @@ fn grid(
     // Fit whole rows in the visible part of the outer workspace.
     let stride = height + ui.spacing().item_spacing.y;
     let space = (ui.clip_rect().bottom() - ui.cursor().min.y - GAP).min(300.);
-    let visible = (space / stride).floor().max(3.);
+    let visible = (space / stride).floor().max(6.);
+    let tall = visible * stride - ui.spacing().item_spacing.y;
     egui::ScrollArea::vertical()
         .id_salt(id)
-        .max_height(visible * stride - ui.spacing().item_spacing.y)
+        .max_height(tall)
+        // The window scrolls to the rest of the rows, rather than the list shrinking to what is left of it.
+        .min_scrolled_height(tall)
         .auto_shrink([false, true])
         .show_rows(ui, height, rows.len(), |ui, range| {
             for (place, &row) in range.clone().zip(&rows[range]) {
@@ -1021,7 +1029,7 @@ impl App {
                 _ if target == 0 => (TEXT, ""),
                 _ if panel.accepted.contains(&(at, target)) => (GOOD, "Accepted difference"),
                 Match::Same => (MUTED, "Same"),
-                Match::DefaultOnly => (LINK, "One leaves this unset, and the other writes the default"),
+                Match::DefaultOnly => (LINK, "One uses the game default, the other has the same value in its file"),
                 Match::Different => (WARN, "Different"),
                 Match::Unknown => (BAD, "Unknown"),
             };
@@ -1032,7 +1040,7 @@ impl App {
             &[
                 ("Same", MUTED),
                 ("Different", WARN),
-                ("Default only", LINK),
+                ("Same as default", LINK),
                 ("Accepted", GOOD),
                 ("Unknown", BAD),
             ],
@@ -1097,9 +1105,13 @@ impl App {
                         Ok(_) if chosen => "Already in the review below.",
                         Ok(_) => "Unlock to change this",
                     };
+                    let hover = match &change {
+                        Ok(change) if change.want.is_none() => removes_line(&profile.name),
+                        _ => "Nothing is written until you apply the review.".to_owned(),
+                    };
                     if ui
                         .add_enabled(ready, egui::Button::new("Add to review"))
-                        .on_hover_text("Nothing is written until you apply the review.")
+                        .on_hover_text(hover)
                         .on_disabled_hover_text(why)
                         .clicked()
                     {
@@ -1138,7 +1150,7 @@ impl App {
         card(ui, |ui| {
             card_title(ui, "Changes to review");
             ui.colored_label(MUTED, "Nothing is written until you apply these.");
-            let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "not set".into());
+            let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "Game default".into());
             egui::ScrollArea::vertical()
                 .id_salt("compare-review")
                 .max_height(180.0)
@@ -1154,7 +1166,13 @@ impl App {
                                     acts.push(Act::Unreview(id.clone()));
                                 }
                                 let text = if let Some([seen, want]) = &change.ordered {
-                                    let sequence = |values: &[String]| if values.is_empty() { "Not set".into() } else { values.join(", ") };
+                                    let sequence = |values: &[String]| {
+                                        if values.is_empty() {
+                                            "Game default".into()
+                                        } else {
+                                            values.join(", ")
+                                        }
+                                    };
                                     format!(
                                         "{}: Replace all engram points in level order\nCurrent: {}\nAfter applying: {}",
                                         profile.name,
@@ -1629,7 +1647,7 @@ mod tests {
             draft_value(xp, "[Other]\nXPMultiplier=1\r[ServerSettings]\rxpmultiplier=2.50"),
             "2.5"
         );
-        assert_eq!(draft_value(xp, "[Other]\nXPMultiplier=4"), "Not set");
+        assert_eq!(draft_value(xp, "[Other]\nXPMultiplier=4"), "Game default");
         assert!(draft_value(xp, "[ServerSettings]\nXPMultiplier=1\nxpmultiplier=3").contains("Repeated"));
         assert!(!draft_value(xp, "[ServerSettings]\nXPMultiplier=private").contains("private"));
         assert!(draft_value(xp, &"a".repeat(256 * 1024 + 1)).contains("large draft"));

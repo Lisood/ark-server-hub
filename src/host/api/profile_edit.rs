@@ -50,14 +50,14 @@ impl ParsedEdit {
     pub(super) fn requires_host_permission(&self) -> bool {
         self.non_secret
             .values()
-            .any(|group| group.fields.keys().any(|field| is_host_privileged_field(field)))
+            .any(|group| group.fields.keys().any(|field| HOST_FIELDS.contains(&field.as_str())))
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn requires_operate_permission(&self) -> bool {
         self.non_secret.values().any(|group| {
             group.fields.iter().any(|(field, edit)| {
-                is_operate_privileged_field(field)
+                OPERATE_FIELDS.contains(&field.as_str())
                     || (field == "messages" && (messages_have_rcon(edit.value.as_ref()) || messages_have_rcon(edit.base.as_ref())))
             })
         })
@@ -260,52 +260,66 @@ pub(super) fn parse_rename(input: &Input) -> Result<ParsedEdit> {
     })
 }
 
-fn is_host_privileged_field(field: &str) -> bool {
-    matches!(
-        field,
-        "folder"
-            | "tool_access"
-            | "firewall_rule"
-            | "backup_dir"
-            | "cluster_dir"
-            | "extra_args"
-            | "use_server_api"
-            | "auto_update_api"
-            | "cpu_mask"
-            | "cpu_extra"
-            | "priority"
-            | "lock_ini"
-    )
-}
+/// Fields only a caller that may change the host itself can edit.
+const HOST_FIELDS: &[&str] = &[
+    "folder",
+    "tool_access",
+    "firewall_rule",
+    "backup_dir",
+    "cluster_dir",
+    "extra_args",
+    "use_server_api",
+    "auto_update_api",
+    "cpu_mask",
+    "cpu_extra",
+    "priority",
+    "lock_ini",
+];
 
+/// Fields that run commands or start and stop the server.
 #[cfg(target_os = "linux")]
-fn is_operate_privileged_field(field: &str) -> bool {
-    matches!(
-        field,
-        "broadcast_command"
-            | "countdown_command"
-            | "shutdown_command"
-            | "auto_start"
-            | "auto_update"
-            | "restart_enabled"
-            | "restart_time"
-            | "restarts_per_day"
-            | "auto_times"
-            | "manual_times"
-            | "restart_days"
-            | "restart_update"
-            | "restart_every_hours"
-            | "memory_restart_gb"
-            | "respawn_after_restart"
-            | "dino_wipe"
-            | "dino_wipe_minutes"
-            | "wipe_day"
-            | "wipe_weeks"
-            | "wipe_frequency"
-            | "schedule_events"
-            | "events"
-            | "restart_on_mod_update"
-    )
+const OPERATE_FIELDS: &[&str] = &[
+    "broadcast_command",
+    "countdown_command",
+    "shutdown_command",
+    "auto_start",
+    "auto_update",
+    "restart_enabled",
+    "restart_time",
+    "restarts_per_day",
+    "auto_times",
+    "manual_times",
+    "restart_days",
+    "restart_update",
+    "restart_every_hours",
+    "memory_restart_gb",
+    "respawn_after_restart",
+    "dino_wipe",
+    "dino_wipe_minutes",
+    "wipe_day",
+    "wipe_weeks",
+    "wipe_frequency",
+    "schedule_events",
+    "events",
+    "restart_on_mod_update",
+];
+
+/// The fields an edit from `caller` is refused for, whatever their value.
+pub(super) fn refused_fields(caller: &Caller) -> Vec<&'static str> {
+    let mut refused = Vec::new();
+    if !caller.allows_host_changes() {
+        refused.extend(HOST_FIELDS);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !caller.allows(super::operators::Set::Operate) {
+            refused.extend(OPERATE_FIELDS);
+        }
+        if !caller.allows(super::operators::Set::Credentials) {
+            refused.extend(profiles::PASSWORD_FIELDS);
+        }
+    }
+    refused
 }
 
 #[cfg(target_os = "linux")]

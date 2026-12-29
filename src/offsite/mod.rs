@@ -202,6 +202,20 @@ impl Settings {
         }
         Ok(())
     }
+
+    /// What to call the destination where others may read it: no bucket name or path.
+    fn destination_name(&self) -> String {
+        if self.region.is_empty() {
+            return "the backup folder".into();
+        }
+        let host = self.endpoint.trim_start_matches("https://").trim_end_matches('/');
+        let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+        if host.is_empty() {
+            "Amazon S3".into()
+        } else {
+            host.into()
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -283,9 +297,148 @@ struct Saved {
     #[serde(default)]
     latest_upload: Option<String>,
     servers: Vec<ServerCopies>,
+    /// Why an automatic copy was given up since one last arrived, empty when none was, and the servers it was of.
+    failed: String,
+    failed_for: Vec<String>,
+    /// When that was last reported, in seconds since 1970.
+    alerted_at: i64,
+}
+
+/// Automatic copies aren't arriving.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Trouble {
+    pub destination: String,
+    /// Local time of the last copy that did arrive.
+    pub since: Option<chrono::NaiveDateTime>,
+    pub reason: String,
+    /// The servers whose copies were given up.
+    pub servers: Vec<String>,
+}
+
+impl Trouble {
+    pub(crate) fn headline(&self) -> String {
+        match self.since {
+            Some(since) => format!(
+                "Backups haven't been copied to {} since {}.",
+                self.destination,
+                since.format("%a %d %b %H:%M")
+            ),
+            None => format!("No backup has been copied to {} yet.", self.destination),
+        }
+    }
+}
+
+/// `why` in words that hold no bucket name, path or key.
+fn plain_reason(why: &str) -> &'static str {
+    let has = |parts: &[&str]| parts.iter().any(|part| why.contains(part));
+    if has(&["denied access", "credentials"]) {
+        "The sign-in was refused"
+    } else if has(&[transfer::FULL_DESTINATION, "HTTP 507"]) {
+        "The destination is full"
+    } else if has(&["local backup", "backup could not be read"]) {
+        "The local backup couldn't be read"
+    } else if has(&[
+        "request failed",
+        "didn't confirm",
+        "HTTP 5",
+        "destination folder",
+        "Can't write",
+        "Cannot identify",
+        "disconnected share",
+        "folder changed",
+    ]) {
+        "The destination can't be reached"
+    } else if why == FULL {
+        "The upload queue is full"
+    } else {
+        "The upload was refused"
+    }
 }
 
 impl Saved {
+    fn gave_up(&mut self, item: &Item, why: &str) {
+        self.failed = plain_reason(why).into();
+        if let Some((endpoint, _)) = item.owner().filter(|(endpoint, _)| !endpoint.is_empty()) {
+            if !self.failed_for.iter().any(|there| there == endpoint) && self.failed_for.len() < LIMIT {
+                self.failed_for.push(endpoint.into());
+            }
+        }
+    }
+
+    fn trouble(&self) -> Option<Trouble> {
+        const STAMP: &str = "%Y-%m-%d %H:%M";
+        let settings = &self.settings;
+        // Nothing is missed once no copies are made by themselves.
+        let wanted = settings.auto_worlds || settings.auto_hub || settings.daily_disaster;
+        if self.failed.is_empty() || settings.remote.is_empty() || !wanted {
+            return None;
+        }
+        let since = self.latest_upload.as_deref().and_then(|text| text.get(..16));
+        Some(Trouble {
+            destination: self.settings.destination_name(),
+            since: since.and_then(|text| chrono::NaiveDateTime::parse_from_str(text, STAMP).ok()),
+            reason: self.failed.clone(),
+            servers: self.failed_for.clone(),
+        })
+    }
+
+    /// Whether `trouble` may be reported now: once a day, however often copies fail and work again. A time still to come
+    /// was saved while the clock ran ahead.
+    fn alert_due(&mut self, now: i64) -> bool {
+        let due = self.trouble().is_some() && (self.alerted_at > now || now - self.alerted_at >= 24 * 60 * 60);
+        if due {
+            self.alerted_at = now;
+        }
+        due
+    }
+
+    /// Puts a new timed copy of a world where the one of the same server and map waits, as only the newest is worth
+    /// sending once the destination is back. It takes over how often that one was tried, or a destination that never
+    /// answers would never be reported. Copies asked for by hand, those being sent and, while the world has shrunk,
+    /// those from before (`shrank`) are left as they are.
+    fn replace_waiting(&mut self, item: &Item, active: Option<&String>, shrank: Option<chrono::DateTime<Local>>) -> bool {
+        let Item::World {
+            map, endpoint, path: new, ..
+        } = item
+        else {
+            return false;
+        };
+        let made = crate::backup::stamp_of(new);
+        let replaced = |job: &Job| {
+            let Item::World {
+                map: its,
+                endpoint: of,
+                path,
+                ..
+            } = &job.item
+            else {
+                return false;
+            };
+            // One dated after the new one was made while the clock ran ahead.
+            let before = shrank.is_some_and(|since| crate::backup::stamp_of(path).is_none_or(|at| at < since || Some(at) > made));
+            job.auto && Some(&job.id) != active && its == map && of == endpoint && !crate::backup::is_manual(path) && !before
+        };
+        let Some(first) = self.jobs.iter().position(replaced) else {
+            return false;
+        };
+        let Ok(id) = transfer::id() else { return false };
+        let tried = |jobs: &[Job], what: fn(&Job) -> i64| jobs.iter().filter(|job| replaced(job)).map(what).max().unwrap_or(0);
+        let (attempts, retry_at) = (
+            tried(&self.jobs, |job| job.attempts.into()) as u8,
+            tried(&self.jobs, |job| job.retry_at),
+        );
+        let new = Job {
+            item: item.clone(),
+            auto: true,
+            id: id.clone(),
+            attempts,
+            retry_at,
+        };
+        self.jobs[first] = new;
+        self.jobs.retain(|job| job.id == id || !replaced(job));
+        true
+    }
+
     fn enqueue(&mut self, item: Item, auto: bool) -> Result<(), String> {
         if self.settings.remote.is_empty() {
             return Err(DESTINATION.into());
@@ -337,6 +490,8 @@ impl Saved {
         if job.item == Item::Test {
             return;
         }
+        self.failed.clear();
+        self.failed_for.clear();
         let when = Local::now().format("%Y-%m-%d %H:%M");
         self.latest_upload = Some(format!("{when}  {key}"));
         let label = job.item.label();
@@ -394,6 +549,9 @@ impl Saved {
         };
         if why == FULL {
             self.skip(&item, "The upload queue was full.");
+            if self.failed.is_empty() {
+                self.gave_up(&item, FULL);
+            }
             if self.recent.iter().any(|r| r.ends_with(FULL)) {
                 return;
             }
@@ -528,7 +686,7 @@ pub(super) fn after_history(path: &Path) {
     let mut pending = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(shared) = DESKTOP.get().and_then(Weak::upgrade) {
         drop(pending);
-        Service(shared).automatic(|| Item::Hub(path.to_owned()), |s| s.auto_hub);
+        Service(shared).automatic(|| Item::Hub(path.to_owned()), |s| s.auto_hub, None);
     } else if pending.len() < LIMIT && path.parent() == Some(config::path().with_file_name(config::COPIES_FOLDER).as_path()) {
         pending.push(path.to_owned());
     }
@@ -657,6 +815,8 @@ impl Service {
             next.recent.clear();
             next.latest_upload = None;
             next.servers.clear();
+            next.failed.clear();
+            next.failed_for.clear();
             next.paused = false;
         }
         self.replace(s, next)
@@ -716,7 +876,7 @@ impl Service {
         self.0.changed(&mut s);
         Ok(())
     }
-    fn automatic(&self, item: impl FnOnce() -> Item, enabled: impl FnOnce(&Settings) -> bool) {
+    fn automatic(&self, item: impl FnOnce() -> Item, enabled: impl FnOnce(&Settings) -> bool, shrank: Option<chrono::DateTime<Local>>) {
         let mut s = self.0.lock();
         if !enabled(&s.saved.settings) {
             return;
@@ -728,11 +888,38 @@ impl Service {
             }
             return;
         }
-        s.saved.enqueue_auto(item());
+        let (item, active) = (item(), s.active.clone());
+        if !s.saved.replace_waiting(&item, active.as_ref(), shrank) {
+            s.saved.enqueue_auto(item);
+        }
         self.0.changed(&mut s);
     }
-    pub(crate) fn after_world(&self, server: &config::Server, path: &Path) {
-        self.automatic(|| world_item(server, path), |s| s.auto_worlds);
+    /// `shrank` is when the first backup of a much smaller world was made, while that hasn't been looked at.
+    pub(crate) fn after_world(&self, server: &config::Server, path: &Path, shrank: Option<chrono::DateTime<Local>>) {
+        self.automatic(|| world_item(server, path), |s| s.auto_worlds, shrank);
+    }
+    pub(crate) fn trouble(&self) -> Option<Trouble> {
+        self.0.lock().saved.trouble()
+    }
+    /// Copies worlds to `remote` by itself, which has failed for good for the server `failed`.
+    #[cfg(test)]
+    pub(crate) fn set_automatic_for_test(&self, remote: &str, failed: Option<&str>) {
+        let mut s = self.0.lock();
+        s.saved.settings.remote = remote.into();
+        s.saved.settings.auto_worlds = true;
+        if let Some(endpoint) = failed {
+            s.saved.failed = "The destination can't be reached".into();
+            s.saved.failed_for = vec![endpoint.into()];
+        }
+    }
+    /// True once a day while copies aren't arriving, for the one who then reports it.
+    pub(crate) fn alert_due(&self) -> bool {
+        let mut s = self.0.lock();
+        let due = s.saved.alert_due(chrono::Utc::now().timestamp());
+        if due {
+            self.0.changed(&mut s);
+        }
+        due
     }
     pub(crate) fn world(&self, server: &config::Server, path: &Path) -> Result<(), String> {
         if !server.safe_map() || server.endpoint.is_empty() {

@@ -406,7 +406,7 @@ impl App {
         let Some(link) = &self.client else {
             return Some("The host has disconnected.".into());
         };
-        if let Some(reason) = link.refusal("iniRead").or_else(|| link.refusal("iniEdit")) {
+        if let Some(reason) = link.refusal("iniRead").or_else(|| link.refusal_for("iniEdit", endpoint)) {
             return Some(reason);
         }
         if self.locked || self.settings.raw_unsaved() || self.settings.unsaved() || self.settings.drafts_unsaved() {

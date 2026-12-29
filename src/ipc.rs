@@ -80,6 +80,12 @@ pub(crate) struct RateLimits {
     gets: VecDeque<Instant>,
     posts: VecDeque<Instant>,
     told: Option<Instant>,
+    /// Refusals of web and Discord changes noted in the last minute, and how many were left out since.
+    refused: VecDeque<(String, Instant)>,
+    left_out: usize,
+    /// The same for console commands that were sent, which a script can repeat all day.
+    sent: VecDeque<(String, Instant)>,
+    sent_left_out: usize,
 }
 
 impl RateLimits {
@@ -109,9 +115,35 @@ impl RateLimits {
         self.told = Some(now);
         true
     }
+
+    /// Whether to note this refused change: not when the same one was noted within a minute, and at most 20 a
+    /// minute, or anyone in the Discord server could fill the log.
+    fn note_refused(&mut self, line: &str, now: Instant) -> bool {
+        self.refused
+            .retain(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        if self.refused.len() >= 20 || self.refused.iter().any(|(noted, _)| noted == line) {
+            self.left_out += 1;
+            return false;
+        }
+        self.refused.push_back((line.to_owned(), now));
+        true
+    }
+
+    /// Whether to note this console command that was sent: not when the same caller's last one to that server was
+    /// noted within a minute. Counted apart from refusals, so those can't keep it out.
+    fn note_sent(&mut self, line: &str, now: Instant) -> bool {
+        self.sent
+            .retain(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        if self.sent.iter().any(|(noted, _)| noted == line) {
+            self.sent_left_out += 1;
+            return false;
+        }
+        self.sent.push_back((line.to_owned(), now));
+        true
+    }
 }
 
-fn strip_marks(text: &str) -> String {
+pub(crate) fn strip_marks(text: &str) -> String {
     text.chars()
         .filter(|c| {
             !c.is_control()
@@ -140,6 +172,12 @@ impl Redactor {
         secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
         Self(secrets)
+    }
+
+    /// As `text`, for a reply of several lines, which `text` would run together.
+    pub(crate) fn lines(&self, text: &str) -> String {
+        let lines: Vec<_> = text.lines().map(|line| self.text(&line.replace('\t', " "), usize::MAX)).collect();
+        lines.join("\n")
     }
 
     pub(crate) fn text(&self, text: &str, cap: usize) -> String {
@@ -398,13 +436,15 @@ pub(crate) fn server_read(
         "countdownSeconds": entry.countdown, "job": web::job(entry),
         "nextRestart": entry.next_restart.map(|at| at.to_rfc3339()), "nextBackup": next_backup.map(|at| at.to_rfc3339()),
         "newestBackup": entry.newest_backup.flatten().map(|at| at.to_rfc3339()), "backupInProgress": entry.backing_up,
-        "lastFullBackup": web::attempt_status(entry.last_full_backup, "completedAt"),
+        "backupWaiting": entry.backup_waiting.is_some(),
+        "lastFullBackup": web::full_backup_status(entry),
         "failingBackups": entry.backups_failing.iter().map(|(fault, at)| {
             let kind = match fault {
                 BackupFault::Unknown => "unknown",
                 BackupFault::Skipped => "skipped",
                 BackupFault::Location => "location",
                 BackupFault::Incomplete | BackupFault::Piling => "incomplete",
+                BackupFault::NoRoom => "no_room",
                 BackupFault::Failed(_) => "failed",
             };
             json!({ "kind": kind, "at": at.to_rfc3339() })
@@ -456,6 +496,7 @@ pub(crate) fn server_read(
     }
     let mut issues = Vec::new();
     crate::checks::server_issues(&snapshot, index, &snapshot.servers[index], &facts, &mut issues);
+    engine.drop_put_away(&mut issues);
     // An issue shared with a server tools can't see would tell them it exists.
     issues.retain(|issue| administrator || issue.peers.iter().all(|&peer| snapshot.servers.get(peer).is_some_and(visible)));
     health["problems"] = json!(issues
@@ -626,6 +667,88 @@ struct Caller<'a> {
     peer: &'a Peer,
 }
 
+/// Keeps one line about a change someone asked for from outside the app: in hub.log, in the console of the server it
+/// was about, given by name and id, and in the activity list of App settings.
+fn record(engine: &Engine, server: Option<(&str, &str)>, line: &str, status: u16) {
+    write_app_log(server.map_or("app", |(name, _)| name), line);
+    if let Some((_, endpoint)) = server {
+        let config = engine.config();
+        if let Some(index) = config.servers.iter().position(|current| current.endpoint == endpoint) {
+            if let Some(live) = engine.live().get_mut(index) {
+                // Resolve the permanent id while holding the list so this can't land in a shifted server's console.
+                live.note(line);
+            }
+        }
+    }
+    let tone = if status >= 500 {
+        ToolTone::Bad
+    } else if status >= 400 {
+        ToolTone::Warn
+    } else {
+        ToolTone::Good
+    };
+    let text = server.map_or_else(|| line.to_owned(), |(name, _)| format!("{} / {line}", strip_marks(name)));
+    let mut tools = lock(&engine.tools);
+    if tools.recent.len() == 30 {
+        tools.recent.pop_back();
+    }
+    tools.recent.push_front(ToolEvent {
+        at: Local::now(),
+        text,
+        tone,
+    });
+    engine.tools_seen.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A change asked for over the web or in Discord. Only fixed words, the owner's name for the key and a Discord user
+/// id go in: never a command, a file's text, a player or a secret.
+pub(crate) struct RemoteChange {
+    pub(crate) who: String,
+    pub(crate) via: &'static str,
+    pub(crate) action: String,
+    /// The name and id of the server it is about, read before the change, which may rename or remove it.
+    pub(crate) server: Option<(String, String)>,
+}
+
+impl RemoteChange {
+    /// Notes how it was answered. `code` says why it was refused, with a status of 400 or more.
+    pub(crate) fn answered(&self, engine: &Engine, status: u16, code: &str) {
+        let Self { who, via, action, server } = self;
+        let who: String = strip_marks(who).chars().take(80).collect();
+        let server = server.as_ref().map(|(name, endpoint)| (name.as_str(), endpoint.as_str()));
+        let mut line = if status < 400 {
+            format!("Accepted {action} from {who} through {via}")
+        } else if !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            format!("Refused {action} ({code}) from {who} through {via}")
+        } else {
+            format!("Refused {action} ({status}) from {who} through {via}")
+        };
+        {
+            let mut limits = lock(&engine.tool_limits);
+            let about = format!("{line} {}", server.map_or("", |(_, endpoint)| endpoint));
+            let noted = match status {
+                400.. => limits.note_refused(&about, Instant::now()),
+                _ if action == "rcon" => limits.note_sent(&about, Instant::now()),
+                _ => true,
+            };
+            if !noted {
+                return;
+            }
+            match std::mem::take(&mut limits.left_out) {
+                0 => {}
+                1 => line.push_str(". 1 more refusal before this was left out"),
+                n => line.push_str(&format!(". {n} more refusals before this were left out")),
+            }
+            match std::mem::take(&mut limits.sent_left_out) {
+                0 => {}
+                1 => line.push_str(". 1 more accepted rcon before this was left out"),
+                n => line.push_str(&format!(". {n} more accepted rcon before this were left out")),
+            }
+        }
+        record(engine, server, &line, status);
+    }
+}
+
 fn audit(engine: &Engine, server: Option<&Server>, caller: Caller<'_>, action: &str, status: u16, risky: bool, code: &str) {
     let Caller { client, source, peer } = caller;
     let did = if status >= 400 {
@@ -642,37 +765,12 @@ fn audit(engine: &Engine, server: Option<&Server>, caller: Caller<'_>, action: &
         ),
         None => line,
     };
-    let name = server.map_or("app", |server| server.name.as_str());
-    write_app_log(name, &line);
-    if let Some(server) = server {
-        let config = engine.config();
-        if let Some(index) = config.servers.iter().position(|current| current.endpoint == server.endpoint) {
-            if let Some(live) = engine.live().get_mut(index) {
-                // Resolve the permanent id while holding the list so this can't land in a shifted server's console.
-                live.note(&line);
-            }
-        }
-    }
-    let tone = if status >= 500 {
-        ToolTone::Bad
-    } else if status >= 400 {
-        ToolTone::Warn
-    } else {
-        ToolTone::Good
-    };
-    let text = server.map_or_else(|| line.clone(), |server| format!("{} / {line}", strip_marks(&server.name)));
-    {
-        let mut tools = lock(&engine.tools);
-        if tools.recent.len() == 30 {
-            tools.recent.pop_back();
-        }
-        tools.recent.push_front(ToolEvent {
-            at: Local::now(),
-            text,
-            tone,
-        });
-        engine.tools_seen.fetch_add(1, Ordering::Relaxed);
-    }
+    record(
+        engine,
+        server.map(|server| (server.name.as_str(), server.endpoint.as_str())),
+        &line,
+        status,
+    );
 
     let about = server.map_or("a server", |server| server.name.as_str());
     let why = match code {

@@ -17,6 +17,7 @@ mod history;
 mod home;
 mod hosts;
 mod illustrations;
+mod import_review;
 mod launch_options;
 mod live_settings;
 mod log_viewer;
@@ -144,8 +145,6 @@ enum Page {
     ServerApi,
     Schedule,
     Updates,
-    Recovery,
-    Warnings,
     Messages,
     Backups,
     Alerts,
@@ -163,10 +162,8 @@ impl Page {
             Page::Live => Some("Also called Dynamic Config"),
             Page::ServerApi => Some("Plugins for your server"),
             Page::Schedule => Some("Restart schedule, world wipes, wild dinos and seasonal events"),
-            Page::Updates => Some("Automatic server updates, mod updates and player warnings"),
-            Page::Recovery => Some("Crash recovery, keep this server running and restart a stuck start"),
-            Page::Warnings => Some("Countdowns, chat notices and on-screen messages"),
-            Page::Messages => Some("Also called Scheduled Messages"),
+            Page::Updates => Some("Automatic server updates, crash recovery, keep this server running and restart a stuck start"),
+            Page::Messages => Some("Player warnings, countdowns, scheduled messages and on-screen messages"),
             Page::Alerts => Some("Also called Web Hooks"),
             Page::Players | Page::Mods | Page::Backups => None,
         }
@@ -178,17 +175,15 @@ impl Page {
             Page::Overview => "Check status, installation and connection details.",
             Page::Stats => "Track players, CPU and memory over time.",
             Page::Console => "Read logs, send commands or chat with players.",
-            Page::Players => "Manage access, search across servers and find missing survivors.",
+            Page::Players => "Manage access and find or restore players.",
             Page::GameSettings => "Rates and rules for your world. Most changes need a restart.",
             Page::Launch => "Set ports, player limits and startup options for the next launch.",
             Page::Mods => "Browse CurseForge, add mods and set their load order.",
             Page::Live => "Once enabled, adjust rates while the server runs.",
             Page::ServerApi => "Add plugins, change their settings and turn them on or off.",
             Page::Schedule => "Plan restarts, wipes and seasonal events.",
-            Page::Updates => "Control game and mod updates.",
-            Page::Recovery => "Restart after a crash or a stalled start.",
-            Page::Warnings => "Choose when and how to notify players.",
-            Page::Messages => "Schedule announcements and reminders for players.",
+            Page::Updates => "Install new versions and get the server back up after a crash.",
+            Page::Messages => "Warnings before restarts and updates, and your scheduled messages.",
             Page::Backups => "Back up your server or restore a world, player or tribe.",
             Page::Alerts => "Choose which events to send to Discord, Slack or Teams.",
         }
@@ -222,10 +217,8 @@ const NAV: [NavGroup; 3] = [
         "Automation",
         &[
             (Page::Schedule, "Restarts & Events", icon::SCHEDULE),
-            (Page::Updates, "Updates", icon::UPDATE),
-            (Page::Recovery, "Recovery", icon::REFRESH),
-            (Page::Warnings, "Player warnings", icon::WARNING),
-            (Page::Messages, "Messages", icon::MESSAGES),
+            (Page::Updates, "Updates and crashes", icon::UPDATE),
+            (Page::Messages, "Player messages", icon::MESSAGES),
             (Page::Alerts, "Alerts", icon::ALERTS),
         ],
     ),
@@ -241,6 +234,8 @@ pub struct App {
     view: View,
     page: Page,
     tab: usize,
+    /// The tab Player messages was left on, which the rail goes back to.
+    messages_tab: usize,
     quick_nav: Option<quick_nav::Picker>,
     toasts: Vec<ShownToast>,
     dialog: Option<dialogs::Dialog>,
@@ -261,6 +256,8 @@ pub struct App {
     /// How far the end of the Windows session has got: see `prepare_session_end`.
     session: Arc<std::sync::atomic::AtomicU8>,
     wizard: Option<wizard::Wizard>,
+    /// Held by each folder check of the setup that is still waiting for its drive, so its count says how many are.
+    folder_checks: Arc<()>,
     console: console::ConsoleState,
     /// Console history and typed text of the servers not on screen, by endpoint, as profiles can share a folder.
     kept_consoles: HashMap<String, console::ConsoleState>,
@@ -654,6 +651,7 @@ impl App {
             .or(load_problem.map(dialogs::Dialog::Notice));
         let mut app = Self {
             wizard: first_run.then(wizard::Wizard::default),
+            folder_checks: Arc::default(),
             engine,
             notices_ready,
             exit,
@@ -665,6 +663,7 @@ impl App {
             under_close: None,
             dialog_serial: 0,
             popup_open: false,
+            messages_tab: 0,
             quick_nav: None,
             typing: false,
             dialog_up: false,
@@ -976,14 +975,17 @@ impl App {
                     1 => Listing {
                         presence: Presence::Missing,
                         others: vec![("198.51.100.7".into(), 7777)],
+                        map: None,
                     },
                     2 => Listing {
                         presence: Presence::Unknown("Epic refused these details".into()),
                         others: Vec::new(),
+                        map: None,
                     },
                     _ => Listing {
                         presence: Presence::Listed,
                         others: Vec::new(),
+                        map: None,
                     },
                 });
             }
@@ -1000,15 +1002,27 @@ impl App {
                 live[0].job = Some(job);
             }
             _ => {
-                let found = NAV.iter().flat_map(|(_, pages)| pages.iter()).find(|(page, label, _)| {
-                    // Keep the old Schedule shortcut and reserve "recovery" for the settings repair dialog above.
-                    (*page == Page::Schedule && matches!(target, "schedule" | "restarts-events"))
-                        || (*page == Page::Recovery && target == "server-recovery")
-                        || label.to_lowercase().replace(' ', "-") == target
-                });
-                if let Some((page, ..)) = found {
+                // Names of pages that have moved. "recovery" stays with the settings repair dialog above.
+                let moved = match (target, tab) {
+                    ("schedule" | "restarts-events", _) => Some((Page::Schedule, tab)),
+                    ("updates", 1) => {
+                        self.mods.show_updates();
+                        Some((Page::Mods, 0))
+                    }
+                    ("updates" | "server-recovery", _) => Some((Page::Updates, 0)),
+                    ("player-warnings", _) => Some((Page::Messages, 0)),
+                    ("messages", _) => Some((Page::Messages, 1)),
+                    _ => None,
+                };
+                let named = || {
+                    let mut pages = NAV.iter().flat_map(|(_, pages)| pages.iter());
+                    pages
+                        .find(|(_, label, _)| label.to_lowercase().replace(' ', "-") == target)
+                        .map(|(page, ..)| (*page, tab))
+                };
+                if let Some((page, tab)) = moved.or_else(named) {
                     self.view = View::Server(0);
-                    self.page = *page;
+                    self.page = page;
                     self.tab = tab;
                 }
             }
@@ -1423,8 +1437,58 @@ impl App {
         }
     }
 
+    /// Opens the page a check or notice points at. False when `fix` is something to do instead.
+    fn open_place(&mut self, fix: &checks::Fix) -> bool {
+        use checks::Fix;
+        let destination = match fix {
+            // A host keeps its log files to itself, so its live output is the nearest.
+            Fix::OpenLog(..) => (Page::Console, if self.on_client() { 0 } else { 2 }),
+            Fix::OpenBackups(_) => (Page::Backups, 0),
+            Fix::OpenBackupOptions(_) => (Page::Backups, 3),
+            Fix::OpenMods(_) => (Page::Mods, 0),
+            Fix::OpenWaiting(_) => (Page::GameSettings, 0),
+            Fix::OpenRemoteCopies => {
+                self.view = View::AppSettings;
+                self.tab = 5;
+                self.offsite.open_tools();
+                return true;
+            }
+            _ => return false,
+        };
+        let endpoint = fix.endpoint().unwrap_or_default().to_owned();
+        let Some(index) = self.server_by_endpoint(&endpoint) else {
+            self.engine.toast("This server is no longer available");
+            return true;
+        };
+        if let Fix::OpenLog(_, run) = fix {
+            if !self.on_client() {
+                // Which of the logs in a shared folder is this server's, when only the newest is asked for.
+                let own = || {
+                    let live = self.engine.live();
+                    let path = &live.get(index)?.log_path;
+                    (!path.as_os_str().is_empty()).then(|| checks::RunLog::newest(path))
+                };
+                let run = run.clone().or_else(own);
+                let console = if self.console.is_of(&endpoint) {
+                    &mut self.console
+                } else {
+                    self.kept_consoles.entry(endpoint).or_default()
+                };
+                console.want_log(run);
+            }
+        }
+        // A host shows what waits on its own Game settings page only.
+        if self.open_server_at(index, Some(destination)) && matches!(fix, Fix::OpenWaiting(_)) && !self.on_client() {
+            self.backups.pending_open = Some(index);
+        }
+        true
+    }
+
     fn apply_fix(&mut self, ctx: &egui::Context, fix: checks::Fix) {
         use crate::engine::CheckFixResult;
+        if self.open_place(&fix) {
+            return;
+        }
         // A host runs its own checks; their fixes are asked of it there.
         if self.on_client() {
             self.client_apply_fix(&fix);
@@ -1437,10 +1501,12 @@ impl App {
                 self.dialog = Some(dialogs::Dialog::check_restart(index, update, fix));
             }
             Ok(CheckFixResult::ConfirmGroup(endpoints)) => {
-                self.dialog = Some(dialogs::Dialog::Bulk {
-                    kind: home::Bulk::RestartNeeded(endpoints),
-                    cluster: None,
-                });
+                let kind = if matches!(fix, checks::Fix::UpdateAnyway(_)) {
+                    home::Bulk::UpdateAnyway(endpoints)
+                } else {
+                    home::Bulk::RestartNeeded(endpoints)
+                };
+                self.dialog = Some(dialogs::Dialog::Bulk { kind, cluster: None });
             }
             Err(error) => self.engine.toast(error),
         }
@@ -1534,7 +1600,11 @@ impl App {
                 self.drag_tab(ui, names);
             });
         self.rail_states = states;
-        let add = self.round_button(ui, icon::ADD, "Add a server", None);
+        let why = self.client_why("profileImport");
+        let add = ui
+            .add_enabled_ui(why.is_none(), |ui| self.round_button(ui, icon::ADD, "Add a server", None))
+            .inner;
+        let add = client::explained(add, why.as_deref());
         if self.rail_tip(add, "Add a server").clicked() {
             // A host's new servers are made, or its installs added, through the host.
             if self.on_client() {
@@ -1821,6 +1891,9 @@ impl App {
                     }
                     if item.clicked() && self.page != *page {
                         self.open_page(*page);
+                        if *page == Page::Messages {
+                            self.tab = self.messages_tab;
+                        }
                     }
                 }
                 ui.spacing_mut().item_spacing.y = 10.0;
@@ -1929,7 +2002,7 @@ impl App {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                         paint_badge(ui.painter(), rect, &player.name, false);
                         let label = ui
-                            .add(egui::Label::new(&player.name).sense(Sense::click()))
+                            .add(egui::Label::new(&player.name).truncate().sense(Sense::click()))
                             .on_hover_text("Right click for actions");
                         context_menu(&label, |ui| self.player_menu(ui, index, &player.id, &player.name));
                     })
@@ -1947,6 +2020,8 @@ impl App {
         matches!(self.page, Page::GameSettings | Page::Launch | Page::Mods)
             && self.engine.config().lock_while_running
             && self.server_running(index)
+            // Unlocking would change nothing.
+            && !(self.page == Page::GameSettings && self.host_keeps_ini(index).is_some())
     }
 
     /// True when the page shows the "Settings are locked" banner.
@@ -2020,15 +2095,13 @@ impl App {
             Page::Stats => self.server_stats(ui, index),
             Page::Console => self.console_page(ui, index),
             Page::Players => self.players_page(ui, index),
-            Page::GameSettings => self.game_settings(ui, index),
+            Page::GameSettings => game_settings::with_room(ui, |ui| self.game_settings(ui, index)),
             Page::Launch => self.launch_options(ui, index),
             Page::Mods => self.mods_page(ui, index),
             Page::Live => self.live_settings(ui, index),
             Page::ServerApi => self.server_api_page(ui, index),
             Page::Schedule => self.schedule_page(ui, index),
             Page::Updates => self.updates_page(ui, index),
-            Page::Recovery => self.recovery_page(ui, index),
-            Page::Warnings => self.warnings_page(ui, index),
             Page::Messages => self.messages_page(ui, index),
             Page::Backups => self.backups_page(ui, index),
             Page::Alerts => self.alerts_page(ui, index),
@@ -2087,7 +2160,8 @@ impl App {
                                 // Constrain only the message. Resizing the row resets its cursor over the icon.
                                 ui.vertical(|ui| {
                                     ui.set_width(312.0);
-                                    decorative(ui.add(egui::Label::new(text.as_str()).selectable(false).wrap()));
+                                    let text = both_ways(ui, RichText::new(text));
+                                    decorative(ui.add(egui::Label::new(text).selectable(false).wrap()));
                                 });
                                 // The whole toast remains a single click target, including this hint.
                                 decorative(ui.add(egui::Label::new(RichText::new(icon::CLOSE).color(MUTED)).selectable(false)));
@@ -2560,6 +2634,7 @@ impl App {
             }
             // Another Hub's screens replace this PC's rail and pages, so nothing from here shows as the host's.
             host.draw_client(ui, &ctx);
+            let open_hosts = host.client.as_mut().is_some_and(|link| std::mem::take(&mut link.open_hosts));
             let client_toasts: Vec<_> = crate::engine::lock(&host.engine.toasts).drain(..).collect();
             let updated = {
                 let hc = host.engine.config();
@@ -2602,6 +2677,9 @@ impl App {
             }
             if !client_toasts.is_empty() {
                 crate::engine::lock(&self.engine.toasts).extend(client_toasts);
+            }
+            if open_hosts {
+                self.hosts.open_window();
             }
         } else if self.hosts.on_remote() {
             let main = Frame::new().fill(MAIN).inner_margin(Margin::symmetric(24, 18));
@@ -2878,8 +2956,6 @@ mod tests {
             Page::ServerApi,
             Page::Schedule,
             Page::Updates,
-            Page::Recovery,
-            Page::Warnings,
             Page::Messages,
             Page::Backups,
             Page::Alerts,

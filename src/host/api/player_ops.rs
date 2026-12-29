@@ -1397,7 +1397,9 @@ fn scan_backup_root(
                     let (kind, detail) = if err.kind() == io::ErrorKind::WouldBlock {
                         (
                             IssueKind::RunningOrLocked,
-                            format!("Another backup scan is using this volume ({archive_name})"),
+                            format!(
+                                "Another backup on this drive is being checked, so {archive_name} wasn't. Check again when that is done."
+                            ),
                         )
                     } else {
                         (
@@ -1486,7 +1488,7 @@ fn scan_backup_root(
                 let (kind, detail) = if err.kind() == io::ErrorKind::WouldBlock {
                     (
                         IssueKind::RunningOrLocked,
-                        format!("Another backup scan is using this volume ({archive_name})"),
+                        format!("Another backup on this drive is being checked, so {archive_name} wasn't. Check again when that is done."),
                     )
                 } else {
                     (
@@ -1661,20 +1663,20 @@ fn rank_candidates(
             .then_with(|| a.archive_name.cmp(&b.archive_name))
     });
 
-    for candidate in candidates.iter_mut() {
+    for (place, candidate) in candidates.iter_mut().enumerate() {
         candidate.elapsed_text = candidate
             .timestamp
             .map_or_else(|| "Unknown age".into(), |ts| format_elapsed(now, ts));
 
         let map_reason = match candidate.relevance {
-            MapRelevance::ExpectedSource => "Matches expected source map",
-            MapRelevance::ExpectedDestination => "Matches expected destination map",
-            MapRelevance::SameCluster => "On the same cluster",
+            MapRelevance::ExpectedSource => "From the first server chosen",
+            MapRelevance::ExpectedDestination => "From the second server chosen",
+            MapRelevance::SameCluster => "From the same cluster",
             MapRelevance::OtherMap => {
                 if source_endpoint.is_none() && destination_endpoint.is_none() {
-                    "Verified match on host profile"
+                    "From one of your servers"
                 } else {
-                    "On another host profile"
+                    "From another server"
                 }
             }
         };
@@ -1683,22 +1685,23 @@ fn rank_candidates(
             (Some(incident), Some(ts)) => {
                 let diff = incident.signed_duration_since(ts).num_seconds();
                 if diff >= 0 {
-                    format!("predates incident time by {}", format_seconds(diff as u64))
+                    format!("made {} before the transfer", format_seconds(diff as u64))
                 } else {
-                    format!("recorded {} after incident time", format_seconds(diff.unsigned_abs()))
+                    format!("made {} after the transfer", format_seconds(diff.unsigned_abs()))
                 }
             }
-            (_, Some(_)) => format!("newest verified copy ({})", candidate.elapsed_text),
-            (_, None) => "timestamp unavailable".into(),
+            (_, Some(_)) if place == 0 => format!("the newest there ({})", candidate.elapsed_text),
+            (_, Some(_)) => format!("made {}", candidate.elapsed_text),
+            (_, None) => "its time isn't known".into(),
         };
 
         candidate.selection_reason = format!("{map_reason}, {time_reason}");
         candidate.progress_note = match candidate.timestamp {
             Some(ts) => format!(
-                "Progress saved after {} may be absent; actual gameplay changes cannot be inferred from the archive alone.",
+                "Anything the player did after {} is not in this backup.",
                 ts.with_timezone(&Utc).format("%Y-%m-%d %H:%M UTC")
             ),
-            None => "Progress saved after this archive was created may be absent.".into(),
+            None => "Anything the player did after this backup was made is not in this backup.".into(),
         };
     }
 }
@@ -1718,27 +1721,41 @@ fn assess_readiness(
     truncated: bool,
 ) -> Vec<Blocker> {
     let mut blockers = Vec::new();
+    let plural = |count: usize, word: &str| format!("{count} {word}{}", if count == 1 { "" } else { "s" });
 
-    if truncated || issues.iter().any(|issue| issue.kind == IssueKind::Truncated) {
+    let incomplete_issues = issues
+        .iter()
+        .filter(|issue| {
+            matches!(
+                issue.kind,
+                IssueKind::UnverifiedRun | IssueKind::Unreachable | IssueKind::SymlinkSkipped | IssueKind::Unreadable
+            )
+        })
+        .count();
+    let unread = incomplete_issues > 0 || unreadable_archives > 0 || timed_out;
+    // A place that can't be read leaves the check unfinished too, and is said for itself below.
+    if issues.iter().any(|issue| issue.kind == IssueKind::Truncated) || (truncated && !unread) {
         blockers.push(Blocker {
-            title: "Incomplete investigation".into(),
-            detail: "The scan reached a limit. Review the omitted evidence before considering a restore.".into(),
+            title: "Incomplete check".into(),
+            detail: "The check reached a limit, so some files weren't looked at. See what is listed below before you restore anything."
+                .into(),
         });
     }
 
     if !valid_id(eos_id) {
         blockers.push(Blocker {
-            title: "Unverified player identity".into(),
+            title: "The player ID isn't complete".into(),
             detail: ID_HELP.into(),
         });
     }
 
     if !transfer_clues.is_empty() {
-        let count = transfer_clues.len();
-        let noun = if count == 1 { "transfer file clue" } else { "transfer file clues" };
         blockers.push(Blocker {
-            title: "Possible in-flight transfer".into(),
-            detail: format!("Found {count} {noun} in cluster transfer storage. Confirm transfer state before restoring any profile."),
+            title: "The player may be between servers".into(),
+            detail: format!(
+                "Found {} of theirs in the cluster. See if they can still join a server in game before you restore anything.",
+                plural(transfer_clues.len(), "transfer file")
+            ),
         });
     }
 
@@ -1749,9 +1766,9 @@ fn assess_readiness(
     if non_empty_active.len() > 1 {
         let maps: Vec<String> = non_empty_active.iter().map(|p| p.server_names.join(", ")).collect();
         blockers.push(Blocker {
-            title: "Conflicting live survivor copies".into(),
+            title: "This player is on more than one server".into(),
             detail: format!(
-                "Non-empty .arkprofile files currently exist on multiple save roots: {}. Review which copy is authoritative before restoring.",
+                "Their character is saved on {}. Find out which one is right before you restore anything.",
                 maps.join("; ")
             ),
         });
@@ -1759,15 +1776,16 @@ fn assess_readiness(
 
     if issues.iter().any(|issue| issue.kind == IssueKind::SaveJournal) || live_profiles.iter().any(|finding| finding.save_in_progress) {
         blockers.push(Blocker {
-            title: "Save journal present".into(),
-            detail: "A save may still be in progress or may have been interrupted. Confirm the save is stable and rescan.".into(),
+            title: "A save may not be finished".into(),
+            detail: "A server may still be saving, or it stopped in the middle of a save. Make sure its save is finished and check again."
+                .into(),
         });
     }
 
     if profiles.iter().any(|profile| profile.online_now) {
         blockers.push(Blocker {
-            title: "Survivor is online".into(),
-            detail: "Wait for the survivor to disconnect and rescan before reviewing a restore.".into(),
+            title: "The player is online".into(),
+            detail: "Wait until they have left and check again.".into(),
         });
     }
 
@@ -1787,42 +1805,33 @@ fn assess_readiness(
         .collect();
     if !relevant_running.is_empty() {
         blockers.push(Blocker {
-            title: "Relevant servers are still running".into(),
+            title: "Servers are still running".into(),
             detail: format!(
-                "{} still active or busy. Wait for file operations to finish, stop the affected cluster and rescan.",
+                "Still running or busy: {}. Stop every server in the cluster, wait until they are done and check again.",
                 relevant_running.join(", ")
             ),
         });
     }
 
-    let incomplete_issues = issues
-        .iter()
-        .filter(|issue| {
-            matches!(
-                issue.kind,
-                IssueKind::UnverifiedRun | IssueKind::Unreachable | IssueKind::SymlinkSkipped | IssueKind::Unreadable
-            )
-        })
-        .count();
-    if incomplete_issues > 0 || unreadable_archives > 0 || timed_out {
+    if unread {
         blockers.push(Blocker {
-            title: "Incomplete or unreadable sources".into(),
+            title: "Some places couldn't be read".into(),
             detail: if timed_out {
                 format!(
-                    "The host scan reached its time limit before inspecting every location ({incomplete_issues} source warning(s), {unreadable_archives} unreadable archive(s)). Rescan with a narrower cluster scope or stop the cluster first."
+                    "The check ran out of time before it had looked everywhere ({} and {} couldn't be read). Stop the cluster or search less, then check again.",
+                    plural(incomplete_issues, "place"),
+                    plural(unreadable_archives, "backup file")
                 )
             } else {
-                format!(
-                    "{incomplete_issues} source warning(s) and {unreadable_archives} unreadable archive(s) were encountered. Resolve offline or unreadable locations and rescan."
-                )
+                "The list below says why for each. Put that right, for example by connecting a missing drive, and check again.".into()
             },
         });
     }
 
     if candidates.is_empty() {
         blockers.push(Blocker {
-            title: "No verified backup candidate".into(),
-            detail: "No readable archive with matching ownership and a non-empty exact .arkprofile entry was found.".into(),
+            title: "No backup to restore from".into(),
+            detail: "No readable backup from your servers has this player. If you keep copies somewhere else, put one in the server's backup folder and check again.".into(),
         });
     }
 
@@ -2090,7 +2099,7 @@ impl HostApi<'_> {
                     layer: "account",
                     server_name: profile.name.clone(),
                     summary: if profile.roster_uncertain {
-                        "Listed in an incomplete or stale roster. Current status unconfirmed.".into()
+                        "On the server's player list, which may be out of date. They may be online.".into()
                     } else {
                         "Currently online".into()
                     },
@@ -2617,7 +2626,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|b| b["title"] == "Save journal present"));
+                .any(|b| b["title"] == "A save may not be finished"));
             let text = body.to_string();
             assert!(
                 !text.contains("hidden-owner") && !text.contains("Ragnarok_WP") && !text.contains("sidebar"),
@@ -2629,7 +2638,14 @@ mod tests {
     #[test]
     fn truncated_scans_are_blocked_even_without_a_source_issue_or_timeout() {
         let blockers = assess_readiness(EOS_ID, &[], None, None, &[], &[], &[], &[], 0, false, true);
-        assert!(blockers.iter().any(|b| b.title == "Incomplete investigation"));
+        assert!(blockers.iter().any(|b| b.title == "Incomplete check"));
+        // A backup that can't be read is no limit.
+        let blockers = assess_readiness(EOS_ID, &[], None, None, &[], &[], &[], &[], 1, false, true);
+        let said: Vec<_> = blockers.iter().map(|b| b.title.as_str()).collect();
+        assert!(
+            said.contains(&"Some places couldn't be read") && !said.contains(&"Incomplete check"),
+            "{said:?}"
+        );
     }
 
     #[test]

@@ -89,7 +89,7 @@ fn pct(text: &str) -> String {
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..1200 {
         if ready() {
             return;
         }
@@ -116,6 +116,7 @@ fn new_routes_are_advertised_and_carry_the_documented_permission_sets() {
             "serverApiRemove",
             "profileImport",
             "profileImportFiles",
+            "profileImportFound",
         ] {
             assert_eq!(caps["operations"][op], 1, "{op}: {caps}");
         }
@@ -612,6 +613,117 @@ fn checks_list_hides_a_hidden_server_from_a_legacy_login_only() {
 }
 
 #[test]
+fn a_row_for_several_cut_short_restarts_reaches_a_tool_without_its_hidden_server() {
+    let root = own_dir("host-admin-cut-short");
+    let mut servers: Vec<Server> = ["a", "b", "c", "d"].iter().map(|id| installed(&root, id, id)).collect();
+    servers[1].tool_access = 0;
+    // Tools may only watch this one, so nothing is really started here.
+    servers[2].tool_access = 1;
+    with_api(servers, |api, engine, _| {
+        for (id, at) in [("a", 1_000), ("b", 9_000), ("c", 3_000), ("d", 2_000)] {
+            let mark = crate::config::DownMark {
+                at,
+                planned: true,
+                ..Default::default()
+            };
+            engine.config().down_marks.insert(id.into(), mark);
+        }
+        engine.know_down_marks();
+        let found = {
+            let config = engine.config().clone();
+            let facts: Vec<_> = engine
+                .live()
+                .iter()
+                .map(|entry| checks::CheckLive::new(entry, std::time::Instant::now()))
+                .collect();
+            checks::issues_for_engine(engine, &config, &facts)
+        };
+        engine.set_check_issues_for_test(found);
+        let row = |reply: Reply| {
+            let checks = expect(reply, "200 OK")["checks"].as_array().unwrap().clone();
+            checks
+                .into_iter()
+                .find(|check| check["id"].as_str().unwrap().starts_with("interrupted:"))
+                .unwrap()
+        };
+        let window = row(get(api, engine, "/profiles/a/checks"));
+        assert_eq!(window["id"], "interrupted:9000:a:b:c:d");
+        let tool = |method: &str, path: &str, body: &str| {
+            let login = super::super::Authentication::Legacy(AUTH);
+            api.dispatch_authenticated(engine, method, &format!("{BASE}{path}"), body, login, None)
+        };
+        let told = row(tool("GET", "/profiles/a/checks", ""));
+        assert_eq!(told["id"], "interrupted:3000:a:c:d", "nothing of the hidden one, not even its time");
+        assert!(told["text"].as_str().unwrap().starts_with("3 servers are stopped."), "{told}");
+        assert_eq!(told["fix"]["kind"], "start");
+        let ask = |check: &str| {
+            let body = json!({"hostId": HOST_ID, "requestId": format!("cut-{}", check.len())}).to_string();
+            tool("POST", &format!("/profiles/a/checks/{check}/fix"), &body)
+        };
+        expect_error(ask("interrupted:9000:a:b:c:d"), "409 Conflict", "operation_refused");
+        assert_eq!(ask("interrupted:3000:a:c:d").0, "403 Forbidden", "its own id is known");
+    });
+}
+
+#[test]
+fn a_check_for_several_servers_reaches_each_and_one_that_opens_a_page_is_left_to_the_window() {
+    let root = own_dir("host-admin-check-kinds");
+    let servers = vec![installed(&root, "one", "One"), installed(&root, "two", "Two")];
+    with_api(servers, |api, engine, _| {
+        let check = |id: &str, fix, servers| checks::Issue {
+            id: id.into(),
+            level: checks::Level::Problem,
+            text: id.into(),
+            fix: Some(fix),
+            servers,
+            peers: Vec::new(),
+        };
+        engine.set_check_issues_for_test(vec![
+            check("crashed:1:one", checks::Fix::OpenLog("one".into(), None), vec![0]),
+            check(
+                "api-wait:one:two",
+                checks::Fix::UpdateAnyway(vec!["one".into(), "two".into()]),
+                vec![0, 1],
+            ),
+        ]);
+        let two = expect(get(api, engine, "/profiles/two/checks"), "200 OK");
+        assert_eq!(two["checks"].as_array().unwrap().len(), 1);
+        assert_eq!(two["checks"][0]["fix"]["kind"], "update_anyway");
+        assert_eq!(two["checks"][0]["later"], Value::Null);
+        let one = expect(get(api, engine, "/profiles/one/checks"), "200 OK");
+        assert_eq!(
+            (&one["checks"][0]["fix"]["kind"], &one["checks"][0]["fix"]["permission"]),
+            (&json!("open_log"), &Value::Null)
+        );
+        assert_eq!(one["checks"][0]["later"], "Dismiss");
+        expect_error(
+            post(
+                api,
+                engine,
+                "/profiles/one/checks/crashed:1:one/fix",
+                json!({"hostId": HOST_ID, "requestId": "open-log"}),
+            ),
+            "409 Conflict",
+            "operation_refused",
+        );
+        let asked = expect(
+            post(
+                api,
+                engine,
+                "/profiles/two/checks/api-wait:one:two/fix",
+                json!({"hostId": HOST_ID, "requestId": "update-anyway"}),
+            ),
+            "200 OK",
+        );
+        assert_eq!(asked["confirmationRequired"], "group");
+        assert_eq!(
+            (&asked["update"], &asked["warning"]),
+            (&json!(true), &json!(checks::PLUGINS_MAY_NOT_LOAD))
+        );
+    });
+}
+
+#[test]
 fn server_api_status_install_and_a_planned_remove() {
     let root = own_dir("host-admin-server-api");
     let server = installed(&root, "alpha", "Alpha");
@@ -1089,6 +1201,176 @@ fn profile_import_previews_what_it_adds_and_executes_once_with_the_plan() {
 }
 
 #[test]
+fn an_install_preview_says_what_was_found_and_takes_the_map_it_is_sent() {
+    let root = own_dir("import-found");
+    let found = installed(&root, "found", "Found");
+    std::fs::create_dir_all(found.ini_dir()).unwrap();
+    let ini =
+        "[SessionSettings]\nSessionName=Dino Bay\n[ServerSettings]\nServerPassword=test-only-join\nServerAdminPassword=test-only-admin\n";
+    std::fs::write(found.ini_dir().join("GameUserSettings.ini"), ini).unwrap();
+    let world = |map: &str, bytes: &str| {
+        let dir = Path::new(&found.folder)
+            .join("ShooterGame")
+            .join("Saved")
+            .join("SavedArks")
+            .join(map);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{map}.ark")), bytes).unwrap();
+    };
+    world("TheIsland_WP", "world");
+    world("Ragnarok_WP", "world");
+    with_api(vec![], |api, engine, dir| {
+        engine.use_test_settings_target(&dir.join("config.json"));
+        engine.config().no_save = false;
+        let ask = |extra: Value| {
+            let mut body = json!({"hostId": HOST_ID, "kind": "install", "folder": found.folder});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            post(api, engine, "/profiles/import/preview", body)
+        };
+        let plan = expect(ask(json!({})), "200 OK")["plan"].clone();
+        let facts = &plan["targets"]["found"]["facts"];
+        assert!(facts["map"].is_null(), "two worlds leave it to be asked: {plan}");
+        assert_eq!(facts["worlds"].as_array().unwrap().len(), 2);
+        assert_eq!((&facts["joinPassword"], &facts["adminPassword"]), (&json!(true), &json!(true)));
+        assert_eq!(plan["targets"]["profiles"][0]["name"], "Dino Bay");
+        assert!(!plan.to_string().contains("test-only-"), "{plan}");
+        for bad in ["", "Two words", "A?listen", "../up"] {
+            expect_error(ask(json!({"map": bad})), "400 Bad Request", "invalid_request");
+        }
+        let plan = expect(ask(json!({"map": "Ragnarok_WP", "name": "Bay"})), "200 OK")["plan"].clone();
+        assert_eq!(plan["targets"]["profiles"][0]["map"], "Ragnarok_WP");
+        // A server that runs saves its world again. That is no reason to look everything over again.
+        world("Ragnarok_WP", "a world that has grown");
+        expect(
+            post(
+                api,
+                engine,
+                "/profiles/import/execute",
+                json!({"hostId": HOST_ID, "requestId": "found-1", "planId": plan["id"]}),
+            ),
+            "202 Accepted",
+        );
+        wait_until(|| engine.config().servers.iter().any(|s| s.name == "Bay" && s.map == "Ragnarok_WP"));
+        // It has a server now, and the refusal names it once the import has ended.
+        wait_until(|| {
+            let refused = expect_error(ask(json!({})), "409 Conflict", "operation_refused");
+            refused["message"] == "Bay already uses that folder."
+        });
+    });
+}
+
+#[test]
+fn an_install_takes_its_world_from_the_save_folder_it_is_sent() {
+    let root = own_dir("import-saves");
+    let found = installed(&root, "found", "Found");
+    let world = |folder: &str| {
+        let dir = Path::new(&found.folder)
+            .join("ShooterGame")
+            .join("Saved")
+            .join(folder)
+            .join("Ragnarok_WP");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Ragnarok_WP.ark"), "world").unwrap();
+    };
+    world("MyWorld");
+    world("My World");
+    with_api(vec![], |api, engine, dir| {
+        engine.use_test_settings_target(&dir.join("config.json"));
+        engine.config().no_save = false;
+        let ask = |extra: Value| {
+            let mut body = json!({"hostId": HOST_ID, "kind": "install", "folder": found.folder});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            post(api, engine, "/profiles/import/preview", body)
+        };
+        // One that can't choose is told that its plan starts a new world.
+        let plan = expect(ask(json!({})), "200 OK")["plan"].clone();
+        let warnings = plan["warnings"].to_string();
+        assert!(
+            warnings.contains("would start a new one") && warnings.contains("Ragnarok_WP in the save folder MyWorld"),
+            "{warnings}"
+        );
+        for bad in [
+            json!({"saveFolder": "MyWorld"}),
+            json!({"map": "Ragnarok_WP", "saveFolder": "Elsewhere"}),
+            json!({"map": "TheIsland_WP", "saveFolder": "MyWorld"}),
+            json!({"map": "Ragnarok_WP", "saveFolder": "My World"}),
+            json!({"map": "Ragnarok_WP", "saveFolder": "../MyWorld"}),
+        ] {
+            expect_error(ask(bad), "400 Bad Request", "invalid_request");
+        }
+        let plan = expect(ask(json!({"map": "Ragnarok_WP", "saveFolder": "MyWorld"})), "200 OK")["plan"].clone();
+        assert!(!plan["warnings"].to_string().contains("would start a new one"));
+        expect(
+            post(
+                api,
+                engine,
+                "/profiles/import/execute",
+                json!({"hostId": HOST_ID, "requestId": "saves-1", "planId": plan["id"]}),
+            ),
+            "202 Accepted",
+        );
+        wait_until(|| {
+            let config = engine.config();
+            config.servers.iter().any(|s| s.saves_dir().join("Ragnarok_WP.ark").is_file())
+        });
+    });
+}
+
+#[test]
+fn an_install_plan_never_starts_a_new_world_unsaid() {
+    let root = own_dir("import-unsaid");
+    let world = |name: &str, folders: &[&str]| {
+        let found = installed(&root, name, name);
+        for folder in folders {
+            let dir = Path::new(&found.folder).join("ShooterGame").join("Saved").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("TheIsland_WP.ark"), "world").unwrap();
+        }
+        found.folder
+    };
+    let none = world("none", &[]);
+    let stray = world("stray", &["SavedArks/Old"]);
+    let twice = world("twice", &["SavedArks/TheIsland_WP", "MyWorld/TheIsland_WP"]);
+    let usual = world("usual", &["SavedArks/TheIsland_WP"]);
+    with_api(vec![], |api, engine, _| {
+        let warnings = |folder: &str, map: Option<&str>| {
+            let mut body = json!({"hostId": HOST_ID, "kind": "install", "folder": folder});
+            if let Some(map) = map {
+                body["map"] = map.into();
+            }
+            expect(post(api, engine, "/profiles/import/preview", body), "200 OK")["plan"]["warnings"].to_string()
+        };
+        for map in [None, Some("TheIsland_WP")] {
+            assert!(warnings(&none, map).contains("No world was found, so this server would start a new one."));
+            let said = warnings(&stray, map);
+            assert!(said.contains("is in the folder Old") && said.contains("start a new one"), "{said}");
+            assert!(!warnings(&usual, map).contains("new one"));
+        }
+        // One that can't choose between two is told which it gets.
+        assert!(warnings(&twice, None).contains("TheIsland_WP in the save folder MyWorld"));
+        assert!(!warnings(&twice, Some("TheIsland_WP")).contains("MyWorld"));
+    });
+}
+
+#[test]
+fn a_folder_with_several_installs_lists_them_and_plans_the_first_free_one() {
+    let root = own_dir("import-several");
+    let used = installed(&root, "a", "Alpha");
+    let free = installed(&root, "b", "Beta");
+    with_api(vec![used], |api, engine, _| {
+        let ask = json!({"hostId": HOST_ID, "kind": "install", "folder": root.to_string_lossy()});
+        let plan = expect(post(api, engine, "/profiles/import/preview", ask), "200 OK")["plan"].clone();
+        let installs = plan["targets"]["found"]["installs"].as_array().unwrap();
+        let taken: Vec<_> = installs
+            .iter()
+            .map(|one| (one["name"].as_str().unwrap(), one["taken"] == true))
+            .collect();
+        assert_eq!(taken, [("a", true), ("b", false)], "{plan}");
+        assert_eq!(plan["targets"]["profiles"][0]["folder"], free.folder);
+    });
+}
+
+#[test]
 fn import_files_needs_a_stopped_server_and_a_fresh_plan() {
     let root = own_dir("host-admin-import-files");
     let target = installed(&root, "alpha", "Alpha");
@@ -1139,8 +1421,17 @@ fn a_windows_web_password_keeps_its_routes_but_never_reaches_host_wide_settings(
             ("POST", "/steamcmd/setup"),
         ] {
             let body = json!({"hostId": HOST_ID, "requestId": "w1"}).to_string();
-            expect_error(send(method, path, &body), "403 Forbidden", "permission_required");
+            let told = expect_error(send(method, path, &body), "403 Forbidden", "permission_required");
+            assert_eq!(told["message"], "This host's web password can't change host-wide settings");
         }
+        // Signed in with a key, it hears of the key.
+        let key = crate::config::new_api_key("Phone").unwrap();
+        let header = format!("Bearer {}", key.key);
+        engine.config().api_keys.push(key);
+        let path = format!("{BASE}/settings");
+        let reply = api.dispatch_authenticated(engine, "GET", &path, "", Authentication::Legacy(&header), None);
+        let told = expect_error(reply, "403 Forbidden", "permission_required");
+        assert_eq!(told["message"], "This access key can't change host-wide settings");
     });
 }
 

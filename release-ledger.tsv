@@ -51,6 +51,8 @@ DLG-047	dialog	FindPlayer	src/ui/dialogs.rs	ported			pending
 DLG-048	dialog	SettingsHistory	src/ui/dialogs.rs	ported			pending
 DLG-049	dialog	Recovery	src/ui/dialogs.rs	ported			pending
 DLG-050	dialog	CopyMods	src/ui/dialogs.rs	ported	Review selected mods and replacement options before copying.		pending
+DLG-051	dialog	ModWarning	src/ui/dialogs.rs	ported			pending
+DLG-052	dialog	KeepWorld	src/ui/dialogs.rs	ported			pending
 NAV-001	nav-page	Overview	src/ui/mod.rs	ported			pending
 NAV-002	nav-page	Console	src/ui/mod.rs	ported	game console comes from the host's log and RCON; no game window on Linux		pending
 NAV-003	nav-page	Players	src/ui/mod.rs	ported			pending
@@ -65,8 +67,6 @@ NAV-011	nav-page	Messages	src/ui/mod.rs	ported			pending
 NAV-012	nav-page	Alerts	src/ui/mod.rs	ported			pending
 NAV-013	nav-page	Stats	src/ui/mod.rs	ported			pending
 NAV-014	nav-page	Updates	src/ui/mod.rs	ported			pending
-NAV-015	nav-page	Recovery	src/ui/mod.rs	ported			pending
-NAV-016	nav-page	Warnings	src/ui/mod.rs	ported			pending
 TAB-001	settings-tab	General	src/ui/app_settings.rs	ported	host facts (autostart, elevation, renderer) follow host capabilities; Windows-only rows listed under windows-text		pending
 TAB-002	settings-tab	Discord bot	src/ui/app_settings.rs	ported			pending
 TAB-003	settings-tab	Web page	src/ui/app_settings.rs	ported			pending
@@ -85,6 +85,14 @@ FIX-005	fix	Update	src/checks.rs	ported			pending
 FIX-006	fix	Restart	src/checks.rs	ported			pending
 FIX-007	fix	RestartNeeded	src/checks.rs	ported			pending
 FIX-008	fix	GetRuntime	src/checks.rs	replaced	Linux: the runner generation (GE-Proton in the Steam Linux Runtime through umu) carries the runtime; hubctl doctor reports a missing piece		pending
+FIX-009	fix	Start	src/checks.rs	ported			pending
+FIX-010	fix	UpdateAnyway	src/checks.rs	ported			pending
+FIX-011	fix	OpenLog	src/checks.rs	ported			pending
+FIX-012	fix	OpenBackups	src/checks.rs	ported			pending
+FIX-013	fix	OpenBackupOptions	src/checks.rs	ported			pending
+FIX-014	fix	OpenRemoteCopies	src/checks.rs	ported			pending
+FIX-015	fix	OpenMods	src/checks.rs	ported			pending
+FIX-016	fix	OpenWaiting	src/checks.rs	ported			pending
 AFT-001	after	Nothing	src/engine.rs	ported			pending
 AFT-002	after	Restart	src/engine.rs	ported			pending
 AFT-003	after	UpdateRestart	src/engine.rs	ported			pending
@@ -249,6 +257,23 @@ MENU-156	menu	menus::copy_items {name} #3	src/ui/menus.rs	ported	Copy mods betwe
 MENU-157	menu	client::client_server_menu Cancel queued work	src/ui/client.rs	ported			pending
 MENU-158	menu	game_settings::presets Close	src/ui/game_settings.rs	ported			pending
 MENU-159	menu	menus::power_items Cancel queued work	src/ui/menus.rs	ported			pending
+MENU-160	menu	backups::backup_list Upload copy...	src/ui/backups.rs	ported			pending
+MENU-161	menu	host_admin::client_server_api Remove...	src/ui/client/host_admin.rs	ported			pending
+MENU-162	menu	client::client_player_menu Check and restore...	src/ui/client.rs	ported			pending
+MENU-163	menu	launch_options::server_api Open folder	src/ui/launch_options.rs	replaced	host path: Copy path, Download and the in-app viewer; the client opener only for files it created or picked (spec Opening and browsing)		pending
+MENU-164	menu	launch_options::server_api Remove...	src/ui/launch_options.rs	ported			pending
+MENU-165	menu	players::player_menu Check and restore...	src/ui/players.rs	ported			pending
+MENU-166	menu	editor::draw Compare with defaults	src/ui/plugins/editor.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-167	menu	editor::draw Raw text	src/ui/plugins/editor.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-168	menu	editor::draw Add or remove entries	src/ui/plugins/editor.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-169	menu	editor::draw Hide values	src/ui/plugins/editor.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-170	menu	list::toolbar Open plugins folder	src/ui/plugins/list.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-171	menu	list::toolbar Scan again	src/ui/plugins/list.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-172	menu	list::toolbar {&format!("Get {} (web page)", source.name)}	src/ui/plugins/list.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-173	menu	updates::automatic_item Check every hour	src/ui/plugins/updates.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-174	menu	updates::version_items {if locked { "Unlock version" } else { "Lock version" }}	src/ui/plugins/updates.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-175	menu	updates::version_items Stop skipping a version	src/ui/plugins/updates.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-176	menu	updates::version_items Use these files	src/ui/plugins/updates.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
 PICK-001	picker	app_settings::name_lists_section name-list	src/ui/app_settings.rs	ported	client: rfd off the UI thread with a typed path; the file's contents go to the host		pending
 PICK-002	picker	app_settings::general_tab steamcmd-exe	src/ui/app_settings.rs	replaced	host: chosen in the in-app browser that lists folders through the host, typed path accepted (spec Dialogs); Linux uses the Hub's own SteamCMD home		pending
 PICK-003	picker	app_settings::general_tab servers-folder	src/ui/app_settings.rs	ported	host: chosen in the in-app browser that lists folders through the host, typed path accepted (spec Dialogs)		pending
@@ -274,6 +299,16 @@ PICK-023	picker	pages::client_ask host-copy-folder	src/ui/client/pages.rs	ported
 PICK-024	picker	pages::client_ask host-move-folder	src/ui/client/pages.rs	ported	host: the new folder for a move is browsed through the host (folders).		pending
 PICK-025	picker	pages::client_ask host-mod-import	src/ui/client/pages.rs	ported	host: the folder of mods to import is browsed through the host (folders).		pending
 PICK-026	picker	storage::location	src/ui/storage.rs	ported	host: chosen in the in-app browser that lists folders through the host, typed path accepted (spec Dialogs)		pending
+PICK-027	picker	download::panel	src/ui/client/pages/download.rs	ported	client: chosen off the UI thread, with a typed path beside it.		pending
+PICK-028	picker	browser::actions	src/ui/offsite/browser.rs	ported	host: chosen off the UI thread, with a typed path beside it.		pending
+PICK-029	picker	offsite::form remote-backup	src/ui/offsite.rs	ported	host: chosen off the UI thread, with a typed path beside it.		pending
+PICK-030	picker	offsite::test_form offsite-test	src/ui/offsite.rs	ported	host: chosen off the UI thread, with a typed path beside it.		pending
+PICK-031	picker	offsite::show offsite-input	src/ui/offsite.rs	ported	host: chosen off the UI thread, with a typed path beside it.		pending
+PICK-032	picker	offsite::show offsite-output	src/ui/offsite.rs	ported	host: chosen off the UI thread, with a typed path beside it.		pending
+PICK-033	picker	retained::retained_ui	src/ui/plugins/retained.rs	windows-only	client: Plugins are managed on Windows hosts only; a Linux host says so.		pending
+PICK-034	picker	retained::retained_ui #2	src/ui/plugins/retained.rs	windows-only	client: Plugins are managed on Windows hosts only; a Linux host says so.		pending
+PICK-035	picker	plugins::choose	src/ui/plugins.rs	windows-only	client: Plugins are managed on Windows hosts only; a Linux host says so.		pending
+PICK-036	picker	guide::render	src/ui/schedule/guide.rs	ported	client: chosen off the UI thread, with a typed path beside it.		pending
 WIN-001	windows-text	Off leaves them to Windows. Each server's choices are kept.	src/ui/app_settings.rs	ported	CPU pinning and priority follow the host's capability list		pending
 WIN-002	windows-text	Starting with Windows	src/ui/app_settings.rs	replaced	Linux: the system unit starts the Hub at boot before any login; no sign-in start (spec Host behavior)		pending
 WIN-003	windows-text	Open this app when I sign in to Windows	src/ui/app_settings.rs	replaced	Linux: the system unit starts the Hub at boot before any login; no sign-in start (spec Host behavior)		pending
@@ -328,7 +363,6 @@ WIN-054	windows-text	the program was stopped but Windows couldn't end it	src/con
 WIN-055	windows-text	The save before Windows ends the session was not confirmed ({waited} s)	src/engine/console.rs	replaced	Linux: SIGTERM and host shutdown order through the units; the desktop flushes on SIGTERM/SIGHUP (spec Host safety)		pending
 WIN-056	windows-text	The world could not be saved before Windows ends the session: {error}	src/engine/console.rs	replaced	Linux: SIGTERM and host shutdown order through the units; the desktop flushes on SIGTERM/SIGHUP (spec Host safety)		pending
 WIN-057	windows-text	Windows has said for {} minutes that it is shutting down or signing out, and hasn't. Servers are looked after again as usual, so finish or cancel the shutdown.	src/engine/console.rs	replaced	Linux: SIGTERM and host shutdown order through the units; the desktop flushes on SIGTERM/SIGHUP (spec Host safety)		pending
-WIN-058	windows-text	{name} isn't saved as UTF-8, so it was read in the old Windows encoding and is saved as UTF-8 now. Check it if its letters look wrong.	src/engine/start.rs	ported	files copied from Windows are converted the same way		pending
 WIN-059	windows-text	Windows didn't say when the server started	src/engine/start.rs	replaced	Linux reads the start time from the game unit and its cgroup		pending
 WIN-060	windows-text	Windows refused to stop the server, as it was started with administrator rights. Stop it from its console, or run this app as administrator.	src/engine/stop.rs	windows-only	a game started with administrator rights is a Windows case; Linux games run as the service account in their own unit		pending
 WIN-061	windows-text	The wipe set for {day} wasn't done, as Windows began to end the session during its backup. Nothing was wiped. A scheduled restart later that day tries it again.	src/engine/stop.rs	replaced	Linux: SIGTERM and host shutdown order through the units; the desktop flushes on SIGTERM/SIGHUP (spec Host safety)		pending
@@ -391,7 +425,6 @@ WIN-118	windows-text	this release has no Windows download the app can install	sr
 WIN-121	windows-text	The app is restarting as administrator, as you asked, so the update waits. Install it again from the bell afterwards.	src/ui/title_bar.rs	windows-only	Elevation is specific to Windows.		pending
 WIN-122	windows-text	Choose a backup drive that supports private Windows file permissions, such as NTFS	src/backup/private_archive.rs	windows-only	Windows NTFS DACL requirement for private backup archive directories; Linux uses POSIX 0700 modes.		pending
 WIN-123	windows-text	This action needs an installed Windows server.	src/engine/api_recovery.rs	windows-only	ArkAPI plugin-cache recovery targets Windows dedicated-server installs.		pending
-WIN-124	windows-text	Cannot bypass ArkAPI. Version.dll may load it even on a direct start. Check the Win64 folder.	src/engine/api_recovery.rs	windows-only	ArkAPI Version.dll bypass warning applies to Windows dedicated-server installs.		pending
 WIN-125	windows-text	Could not seal host revision key with DPAPI	src/host/api/identity.rs	windows-only	Windows DPAPI sealing for host-revision.key; Linux uses POSIX 0600 file permissions.		pending
 WIN-126	windows-text	couldn't lock the socket runtime directory: {error}	src/ipc/unix.rs	ported	Linux Unix-socket runtime directory lock error (matched on word 'runtime').		pending
 WIN-127	windows-text	The Windows system directory isn't valid Unicode	src/launch.rs	windows-only	Windows GetSystemDirectoryW check used for Windows firewall/elevation helpers.		pending
@@ -415,14 +448,54 @@ WIN-144	windows-text	new first install join network firewall router	src/ui/help.
 WIN-145	windows-text	Leave room for Windows or Linux and other apps. Minimum available memory defaults to 4 GiB. Setting it to zero disables the memory check and keeps managed starts sequential.	src/ui/help.rs	ported	Cross-platform startup memory headroom help text naming both Windows and Linux.		pending
 WIN-146	windows-text	Decide who can use in-game administrator commands on each server.	src/ui/help.rs	ported	Cross-platform ARK in-game admin help text (matched on word 'administrator').		pending
 WIN-147	windows-text	administrator permissions whitelist players id	src/ui/help.rs	ported	Cross-platform ARK in-game admin help search keywords (matched on word 'administrator').		pending
-WIN-148	windows-text	On a Windows host, check whether a plugin download is blocking startup.	src/ui/help.rs	ported	Cross-platform help text explicitly scoped to Windows hosts.		pending
-WIN-149	windows-text	Choose Start once without ArkAPI for a single session. A separate Version.dll loader can still load plugins.	src/ui/help.rs	ported	Help text describing single-session ArkAPI bypass when Version.dll is present.		pending
-WIN-150	windows-text	For private betas, download the verified Windows package from the project release page. Quit the Hub from the tray before replacing the app.	src/ui/help.rs	replaced	Linux upgrades use the signed tar.gz release archive and packaging/linux/install.sh.		pending
-WIN-151	windows-text	Open the ArkAPI folder in Explorer	src/ui/launch_options.rs	replaced	Linux desktop opens the folder with the system file manager; remote hosts show the path.		pending
-WIN-152	windows-text	Version.dll can load ArkAPI even when the setting is off. The Hub cannot start without plugins while this file is present.	src/ui/launch_options.rs	ported	ArkAPI Version.dll loader notice (applies to Windows installs and Proton Win64 installs).		pending
-WIN-153	windows-text	Automatic recovery is paused while Version.dll is present.	src/ui/launch_options.rs	ported	ArkAPI Version.dll automatic-recovery pause notice.		pending
 WIN-154	windows-text	This release has no complete signed Windows package. Wait for a signed release to update in the Hub.	src/ui/title_bar.rs	windows-only	Windows in-app self-updater release-package check; Linux updates via packaging/linux/install.sh.		pending
 WIN-155	windows-text	{why}. Extract the full Windows release and try again	src/updater.rs	windows-only	Windows self-updater error message; Linux updates via packaging/linux/install.sh.		pending
+WIN-156	windows-text	Web, Discord, managed administrator and tool access was reset for safety. Review access settings before enabling it again.	src/config.rs	ported	The same check on every host; no Windows part in it.		pending
+WIN-157	windows-text	Server plugins require a local Windows install	src/engine/api.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-158	windows-text	Can't start without plugins, as Version.dll in the server's Win64 folder may load them anyway. See Server plugins, ArkAPI tab.	src/engine/api_recovery.rs	ported	ArkAPI Version.dll notice (applies to Windows installs and Proton Win64 installs).		pending
+WIN-159	windows-text	Version.dll can load plugins. Review the restored ArkAPI installation before starting without ArkAPI.	src/engine/start.rs	ported	ArkAPI Version.dll notice (applies to Windows installs and Proton Win64 installs).		pending
+WIN-160	windows-text	Version.dll appeared during startup. Review ArkAPI and retry.	src/engine/start.rs	ported	ArkAPI Version.dll notice (applies to Windows installs and Proton Win64 installs).		pending
+WIN-161	windows-text	Windows didn't let the Hub read that folder. Check its permissions, or open the Hub as administrator.	src/import.rs	windows-only	Windows accounts, protected permissions and elevation; Linux uses the service account and owner-only files.		pending
+WIN-162	windows-text	{rel} in this ZIP isn't a copy of {name}.dll, so the Hub can't tell which one to install. Ask the publisher which to use.	src/plugins/archive.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-163	windows-text	Choose a local Windows drive for the export.	src/plugins/lifecycle.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-164	windows-text	Cannot create a private export folder there. On Windows, choose a folder on an NTFS drive. {e}	src/plugins/lifecycle.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-165	windows-text	The plugin must be a Windows x64 DLL.	src/plugins/metadata.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-166	windows-text	The original Windows account must own both the plugin store and its manifest. Restore the original backup and permissions.	src/plugins/rebind.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-167	windows-text	Restore the private store with its original Windows account and protected permissions.	src/plugins/rebind.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-168	windows-text	Plugin management requires a local Windows installation.	src/plugins.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-169	windows-text	A new plugin file, {name}.dll.ArkApi, is waiting in the folder of {name}, and ArkAPI could load it. Open {name} in Server plugins to see what to do, then start again.	src/plugins.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-170	windows-text	A new plugin file ending in .dll.ArkApi is waiting in this folder, and ArkAPI could load it at the next start. Move it out of the folder, then scan again. To update the plugin, use the publisher's ZIP.	src/plugins.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-171	windows-text	The Hub can't read {name}.dll. Check that the file is there and that the folder has the same name, then scan again. {e}	src/plugins.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-172	windows-text	These settings were saved by another Windows account or PC. Open them there, or discard them.	src/plugins.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-173	windows-text	{file} was not replaced. The upload changes a password, a private link or the admin list, and only a Discord administrator can do that here. Download the file again, leave those lines as they are and try once more.	src/settings_file.rs	ported	The same check on every host; no Windows part in it.		pending
+WIN-174	windows-text	{file} was not replaced. Line {line} of the upload {why}, and only a Discord administrator can add that here. Take that line out and try once more, or ask an administrator to upload the file.	src/settings_file.rs	ported	The same check on every host; no Windows part in it.		pending
+WIN-175	windows-text	{file} has bytes that Windows-1252 gives no character, so it was not converted.	src/settings_file.rs	ported	files copied from Windows are converted the same way		pending
+WIN-176	windows-text	Browse official Windows releases, including betas.	src/ui/app_settings.rs	windows-only	Windows self-update; Linux upgrades use the signed tar.gz and packaging/linux/install.sh.		pending
+WIN-178	windows-text	If the other PC can't reach this address, open Windows Security, Firewall & network protection, then Allow an app through firewall. Choose Change settings and tick Ark Server Hub under Private.	src/ui/app_settings.rs	replaced	Linux: the documented ufw rule set and port table; the host reports its firewall method (spec Wording)		pending
+WIN-179	windows-text	Then open Windows Settings, Network & internet, and choose Wi-Fi or Ethernet. Under Network profile type, choose Private network if you trust the devices on it.	src/ui/app_settings.rs	replaced	Linux: the documented ufw rule set and port table; the host reports its firewall method (spec Wording)		pending
+WIN-180	windows-text	The Hub only manages plugins on Windows hosts. {host} runs Linux.	src/ui/client/host_admin.rs	ported	Said on a connected PC about its host.		pending
+WIN-181	windows-text	The Hub only manages plugins on Windows hosts, so there are none to manage here.	src/ui/client/host_admin.rs	ported	Said on a connected PC about its host.		pending
+WIN-182	windows-text	The Hub only manages plugins on Windows hosts. If {host} runs Windows, open Ark Server Hub there to add or change them.	src/ui/client/host_admin.rs	ported	Said on a connected PC about its host.		pending
+WIN-184	windows-text	{host} can't be reached. Check that it is on and on this network, that Ark Server Hub is open there with its web page on, that the port is right, and that its firewall allows Ark Server Hub on private networks.	src/ui/client.rs	ported	Said on a connected PC about its host.		pending
+WIN-185	windows-text	On Windows it is in App settings, Web page, under Connect another Hub.	src/ui/client.rs	ported	Said on a connected PC about its host.		pending
+WIN-186	windows-text	Stop servers and close stops {stops} the usual way, with the countdown from Stop options, including servers left out of multi-server commands. Close anyway leaves running servers running. Run in the background keeps everything going. Use the notification icon to reopen the window. If the icon is unavailable, the window minimizes to the taskbar.	src/ui/dialogs.rs	replaced	Linux desktop has no background mode and the host stops servers through systemd.		pending
+WIN-187	windows-text	{file} is not saved as UTF-8, so it can't be edited here. It can be converted from Windows-1252 once you have checked the result.	src/ui/game_settings/legacy.rs	ported	files copied from Windows are converted the same way		pending
+WIN-188	windows-text	Convert {file} from Windows-1252 to UTF-8	src/ui/game_settings/legacy.rs	ported	files copied from Windows are converted the same way		pending
+WIN-189	windows-text	Lines with bytes that Windows-1252 gives no character: {}. This file can't be converted here. Save it as UTF-8 in a text editor.	src/ui/game_settings/legacy.rs	ported	files copied from Windows are converted the same way		pending
+WIN-190	windows-text	On the Windows host, add plugins from ZIP files and manage them in one list. Maps that share an installation share its plugins.	src/ui/help.rs	ported	Help text that says which part is for a Windows host.		pending
+WIN-192	windows-text	ArkAPI downloads files for each game version. On a Windows host, a failed download can leave the server stuck while starting.	src/ui/help.rs	ported	Help text that says which part is for a Windows host.		pending
+WIN-193	windows-text	If your server is safe without plugins, choose Start once without plugins. This is blocked while Version.dll is in the server’s Win64 folder.	src/ui/help.rs	ported	ArkAPI Version.dll notice (applies to Windows installs and Proton Win64 installs).		pending
+WIN-194	windows-text	Host runs Windows	src/ui/hosts.rs	ported	Said on a connected PC about its host.		pending
+WIN-195	windows-text	Running with plugins. Version.dll is in the server's Win64 folder, so the next start can still load them.	src/ui/launch_options.rs	ported	ArkAPI Version.dll notice (applies to Windows installs and Proton Win64 installs).		pending
+WIN-196	windows-text	Version.dll is in the server's Win64 folder, so plugins can still load with this switch off.	src/ui/launch_options.rs	ported	ArkAPI Version.dll notice (applies to Windows installs and Proton Win64 installs).		pending
+WIN-197	windows-text	The Hub can't start this server without plugins while Version.dll is in its Win64 folder. That file can load them by itself.	src/ui/launch_options.rs	ported	ArkAPI Version.dll notice (applies to Windows installs and Proton Win64 installs).		pending
+WIN-198	windows-text	This is paused while Version.dll is there.	src/ui/launch_options.rs	ported	ArkAPI Version.dll notice (applies to Windows installs and Proton Win64 installs).		pending
+WIN-199	windows-text	The Hub can reconnect to its plugin records. First stop every server in this folder. Use the same Windows account as before, and a complete backup with its file permissions intact.	src/ui/plugins/rebind.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+WIN-200	windows-text	asaapi loader core options install update remove recovery bypass direct start once without stuck download check cdn version.dll	src/ui/quick_nav.rs	ported	Search words, not shown.		pending
+WIN-201	windows-text	No other compatible Windows packages were found.	src/ui/versions.rs	windows-only	Windows self-update; Linux upgrades use the signed tar.gz and packaging/linux/install.sh.		pending
+WIN-202	windows-text	autostart startup sign in login boot open administrator	src/ui/app_settings.rs	windows-only	Opening at Windows sign-in; Linux has the system unit.		pending
+WIN-203	windows-text	a Windows PC with Ark Server Hub	src/ui/client/pages.rs	ported	Said on a connected PC about its host.		pending
+WIN-204	windows-text	Install folders, backup and cluster folders, extra launch options, firewall rules, tool access, ArkAPI and plugins stay on the PC that runs the servers. On a Linux host, make the access key with the command shown in Hosts.	src/ui/help.rs	ported	Help text that says which part is for a Windows host.		pending
 API-001	help-route	GET /api/v1/help	src/web.rs	ported	Advertise the same API paths, request inputs and accepted job responses.	help_lists_every_action	pending
 API-002	help-route	GET /api/v1/status	src/web.rs	ported	Return the same status fields from the host snapshot.		pending
 API-003	help-route	GET /api/v1/servers	src/web.rs	ported	List servers from the host snapshot using the existing response shape.		pending
@@ -457,6 +530,10 @@ API-032	help-route	POST /api/v1/servers/{id}/fullbackup	src/web.rs	ported	Preser
 API-033	help-route	POST /api/v1/servers/{id}/destroy	src/web.rs	ported	Preserve the command, save, backup, destroy and kill actions and request shapes.		pending
 API-034	help-route	POST /api/v1/servers/{id}/kill	src/web.rs	ported	Preserve the command, save, backup, destroy and kill actions and request shapes.		pending
 API-035	help-route	GET /api/v1/servers/{id}/history	src/web.rs	ported	Read the server history for the requested time range.		pending
+API-036	help-route	POST /api/v1/servers/{id}/backups/{file}/test	src/web.rs	ported			pending
+API-037	help-route	GET /api/v1/servers/{id}/breeding	src/web.rs	ported			pending
+API-038	help-route	GET /api/v1/servers/{id}/calendar	src/web.rs	ported			pending
+API-039	help-route	GET /api/v1/servers/{id}/startup	src/web.rs	ported			pending
 ENV-001	env-var	LOCALAPPDATA	src/arkasm_db.rs	replaced	Choose Linux state paths and take explicit Windows database copies for import.	server_import_refuses_unmapped_arkasm_paths; server_import_reads_arkasm_wal_without_touching_source	pass
 ENV-002	env-var	APPDATA	src/asadm.rs	replaced	Import from an explicitly selected ASADM export or copied folder.		pending
 ENV-003	env-var	SystemRoot	src/checks.rs	windows-only	Locates Windows system DLLs for the VC runtime check.		pending
@@ -515,7 +592,6 @@ ENG-017	engine-op	keep_queues	src/engine/backups.rs	ported	Keep backup and resto
 ENG-018	engine-op	commit_ini_queues	src/engine/backups.rs	ported	Keep backup and restore coordination on host workers.		pending
 ENG-019	engine-op	commit_ini_edit	src/engine/backups.rs	ported	Commit the queued INI edit on a host worker.		pending
 ENG-020	engine-op	ini_edit_conflict	src/engine/backups.rs	ported	Keep backup and restore coordination on host workers.		pending
-ENG-021	engine-op	backup_blocking	src/engine/backups.rs	ported	Keep backup and restore coordination on host workers.		pending
 ENG-022	engine-op	backup_reserved_profile	src/engine/backups.rs	ported	Keep backup and restore coordination on host workers.		pending
 ENG-023	engine-op	group	src/engine/bulk.rs	ported	Keep bulk and queued operation semantics on the host.		pending
 ENG-025	engine-op	running_to_update	src/engine/bulk.rs	ported	Keep bulk and queued operation semantics on the host.		pending
@@ -577,7 +653,6 @@ ENG-084	engine-op	hold_for_setting_edit	src/engine/holds.rs	ported	Keep host res
 ENG-085	engine-op	release_settings	src/engine/holds.rs	ported	Keep host reservations for saves, settings and shared files.		pending
 ENG-086	engine-op	on_install_mods	src/engine/holds.rs	ported	Keep host reservations for saves, settings and shared files.		pending
 ENG-087	engine-op	release_all	src/engine/holds.rs	ported	Keep host reservations for saves, settings and shared files.		pending
-ENG-088	engine-op	add_server	src/engine/imports.rs	ported	Keep the import action on a host worker with explicit input selection.	server_import_adopts_an_install_after_the_wizard_closes	pass
 ENG-092	engine-op	clean_mods	src/engine/modlists.rs	ported	Keep mod list and file operations on host workers.		pending
 ENG-093	engine-op	reset_mods	src/engine/modlists.rs	ported	Keep mod list and file operations on host workers.		pending
 ENG-094	engine-op	import_mod_list	src/engine/modlists.rs	ported	Keep mod list and file operations on host workers.	mod_import_list_outlives_the_caller_and_follows_the_endpoint	pass
@@ -791,7 +866,6 @@ ENG-329	engine-op	create_settings_backup	src/engine/side_backups.rs	ported	Zips 
 ENG-330	engine-op	delete_side_backup	src/engine/side_backups.rs	ported	Deletes one player or settings backup off the caller's thread; shared by the page and the delete routes.	a_player_backup_is_listed_and_restored_or_deleted_only_through_its_plan	pending
 ENG-331	engine-op	change_backup_folder_as	src/engine/side_backups.rs	ported	Moves backups to an absolute base folder or restores the default when explicitly cleared.	moving_the_backup_folder_accepts_an_absolute_folder_or_an_explicit_reset	pending
 ENG-332	engine-op	switch_to_public_as	src/engine/update.rs	ported	Switches a server back to the stable branch for the switchToPublic route, reporting the result.	a_refresh_or_branch_switch_the_server_cant_take_is_refused_with_the_reason	pending
-ENG-333	engine-op	review_install	src/engine/imports.rs	ported	Preview the installed server before adoption.		pending
 ENG-334	engine-op	commit_mod_edit	src/engine/modlists.rs	ported	Save reviewed mod edits before publishing their state.		pending
 ENG-335	engine-op	start_mod_copy	src/engine/modlists.rs	ported	Copy selected mods on a worker.		pending
 ENG-336	engine-op	copy_mods_between_checked	src/engine/modlists.rs	ported	Check the revisions of both mod lists before replacement.		pending
@@ -836,6 +910,76 @@ ENG-375	engine-op	delete_cache_at	src/engine/update.rs	ported			pending
 ENG-376	engine-op	waiting_snapshot	src/engine.rs	ported			pending
 ENG-377	engine-op	with_profile_live	src/supervise.rs	ported			pending
 ENG-378	engine-op	watch_process	src/supervise.rs	ported			pending
+ENG-379	engine-op	plugin_profiles	src/engine/api.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+ENG-380	engine-op	repair_plugins	src/engine/api.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+ENG-381	engine-op	rebind_plugin_store	src/engine/api.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+ENG-382	engine-op	commit_plugin	src/engine/api.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+ENG-383	engine-op	api_build_missing	src/engine/api_health.rs	ported			pending
+ENG-384	engine-op	wipe_with_access	src/engine/backups.rs	ported			pending
+ENG-385	engine-op	accept_world	src/engine/backups.rs	ported			pending
+ENG-386	engine-op	world_lost	src/engine/backups.rs	ported			pending
+ENG-387	engine-op	keep_world_told	src/engine/backups.rs	ported			pending
+ENG-388	engine-op	keep_new_world	src/engine/backups.rs	ported			pending
+ENG-389	engine-op	world_mark	src/engine/backups.rs	ported			pending
+ENG-390	engine-op	cancel_waiting_backup	src/engine/backups.rs	ported			pending
+ENG-391	engine-op	cancel_backup_of	src/engine/backups.rs	ported			pending
+ENG-392	engine-op	drop_waiting_timed_backups	src/engine/backups.rs	ported			pending
+ENG-393	engine-op	acknowledge_ini_write	src/engine/backups.rs	ported			pending
+ENG-394	engine-op	updates_several_installs	src/engine/bulk.rs	ported			pending
+ENG-395	engine-op	update_all_as	src/engine/bulk.rs	ported			pending
+ENG-396	engine-op	mark_in_line	src/engine/bulk.rs	ported			pending
+ENG-397	engine-op	start_empty_in_background	src/engine/bulk.rs	ported			pending
+ENG-398	engine-op	know_down_marks	src/engine/down.rs	ported			pending
+ENG-399	engine-op	settle_down_mark	src/engine/down.rs	ported			pending
+ENG-400	engine-op	has_staged_ini	src/engine/edits.rs	ported			pending
+ENG-401	engine-op	drop_line_at_next_start	src/engine/edits.rs	ported			pending
+ENG-402	engine-op	hold_for_legacy_conversion	src/engine/holds.rs	ported			pending
+ENG-403	engine-op	add_saved_server	src/engine/imports.rs	ported			pending
+ENG-404	engine-op	inspect_install	src/engine/imports.rs	ported			pending
+ENG-405	engine-op	maintenance_plan	src/engine/maintenance.rs	ported			pending
+ENG-406	engine-op	maintain_plugins	src/engine/maintenance.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+ENG-407	engine-op	reserve_restore_as	src/engine/recovery.rs	ported			pending
+ENG-408	engine-op	survivor_map_keys	src/engine/recovery.rs	ported			pending
+ENG-409	engine-op	reserve_survivor_restore	src/engine/recovery.rs	ported			pending
+ENG-410	engine-op	start_restore_as	src/engine/restore.rs	ported			pending
+ENG-411	engine-op	start_undo_restore_as	src/engine/restore.rs	ported			pending
+ENG-412	engine-op	start_restore_task	src/engine/restore.rs	ported			pending
+ENG-413	engine-op	search_backups_among	src/engine/restore.rs	ported			pending
+ENG-414	engine-op	drop_put_away	src/engine/smart_checks.rs	ported			pending
+ENG-415	engine-op	check_later	src/engine/smart_checks.rs	ported			pending
+ENG-416	engine-op	start_empty_once	src/engine/start.rs	ported			pending
+ENG-417	engine-op	validate_mod_review_start	src/engine/start.rs	ported			pending
+ENG-418	engine-op	start_mod_reviewed_once	src/engine/start.rs	ported			pending
+ENG-419	engine-op	start_mod_reviewed_in_background	src/engine/start.rs	ported			pending
+ENG-420	engine-op	reattach_review	src/engine/startup_review.rs	ported			pending
+ENG-421	engine-op	reattached_loader_start	src/engine/startup_review.rs	ported			pending
+ENG-422	engine-op	review_followed_game	src/engine/startup_review.rs	ported			pending
+ENG-423	engine-op	record_console_answer	src/engine/startup_review.rs	ported			pending
+ENG-424	engine-op	last_ready_mods	src/engine/startup_review.rs	ported			pending
+ENG-425	engine-op	proposed_mod_findings	src/engine/startup_review.rs	ported			pending
+ENG-426	engine-op	empty_mod_risk	src/engine/startup_review.rs	ported			pending
+ENG-427	engine-op	launch_hold	src/engine/startup_review.rs	ported			pending
+ENG-428	engine-op	mod_start_hold	src/engine/startup_review.rs	ported			pending
+ENG-429	engine-op	empty_start_revision	src/engine/startup_review.rs	ported			pending
+ENG-430	engine-op	mod_launch_warnings	src/engine/startup_review.rs	ported			pending
+ENG-431	engine-op	mod_review_revision	src/engine/startup_review.rs	ported			pending
+ENG-432	engine-op	check_mod_review	src/engine/startup_review.rs	ported			pending
+ENG-433	engine-op	record_ready_inputs	src/engine/startup_review.rs	ported			pending
+ENG-434	engine-op	record_plugin_load_reports	src/engine/startup_review.rs	ported			pending
+ENG-435	engine-op	last_verified_plugins	src/engine/startup_review.rs	ported			pending
+ENG-436	engine-op	startup_comparison	src/engine/startup_review.rs	ported			pending
+ENG-437	engine-op	counting_down	src/engine/stop.rs	ported			pending
+ENG-438	engine-op	stop_refusal	src/engine/stop.rs	ported			pending
+ENG-439	engine-op	steamcmd_on_its_way	src/engine/update.rs	ported			pending
+ENG-440	engine-op	update_stopped_server	src/engine/update.rs	ported			pending
+ENG-441	engine-op	waits_for_first	src/engine/update.rs	ported			pending
+ENG-442	engine-op	held_for_first	src/engine/update.rs	ported			pending
+ENG-443	engine-op	link_notice	src/engine.rs	ported			pending
+ENG-444	engine-op	write_history	src/supervise.rs	ported			pending
+ENG-445	engine-op	seen_worlds	src/engine/backups.rs	ported			pending
+ENG-446	engine-op	note_world	src/engine/backups.rs	ported			pending
+ENG-447	engine-op	wild_dinos_cleared	src/engine/backups.rs	ported			pending
+ENG-448	engine-op	start_wipe	src/engine/backups.rs	ported			pending
 BOT-001	bot-command	status	src/bot.rs	ported	Keep Discord /status registration, permission and host dispatch.	every_declared_command_can_be_granted_and_has_help	pending
 BOT-002	bot-command	start	src/bot.rs	ported	Keep Discord /start registration, permission and host dispatch.	every_declared_command_can_be_granted_and_has_help	pending
 BOT-003	bot-command	stop	src/bot.rs	ported	Keep Discord /stop registration, permission and host dispatch.	every_declared_command_can_be_granted_and_has_help	pending
@@ -870,7 +1014,6 @@ THR-016	spawn	conpty::run_piped -> read_all	src/conpty.rs	windows-only	Supports 
 THR-017	spawn	host_runtime::within -> work	src/host_runtime.rs	ported	Bound shutdown writes and crash recovery saves when a drive stops responding.	a_foreground_host_runs_scheduled_work_and_flushes_on_stop	pending
 THR-018	spawn	api::remove_api -> remove_api_on_install	src/engine/api.rs	ported	Keep this job off host request handling and supervisor loops.		pending
 THR-019	spawn	log	src/engine/applog.rs	ported	Mirror foreground host progress to stderr and keep hub.log.	a_foreground_host_runs_scheduled_work_and_flushes_on_stop	pass
-THR-020	spawn	backups::backup_as_at -> catch_unwind	src/engine/backups.rs	ported	Keep this job off host request handling and supervisor loops.		pending
 THR-021	spawn	bulk::ask_steam_first -> from	src/engine/bulk.rs	ported	Keep this job off host request handling and supervisor loops.		pending
 THR-023	spawn	bulk::start_in_background -> start_updated	src/engine/bulk.rs	ported	Keep this job off host request handling and supervisor loops.		pending
 THR-024	spawn	bulk::run_queued_start -> keep_trying	src/engine/bulk.rs	ported	Keep this job off host request handling and supervisor loops.		pending
@@ -947,7 +1090,6 @@ THR-109	spawn	lists::list -> read_list	src/ui/game_editors/lists.rs	ported	Keep 
 THR-110	spawn	lists::import_list -> read_import	src/ui/game_editors/lists.rs	ported	Keep the desktop responsive while client I/O or a host job runs.		pending
 THR-111	spawn	lists::save_later -> lock	src/ui/game_editors/lists.rs	ported	Keep the desktop responsive while client I/O or a host job runs.		pending
 THR-112	spawn	lists::remove_list -> commit	src/ui/game_editors/lists.rs	ported	Keep the desktop responsive while client I/O or a host job runs.		pending
-THR-113	spawn	game_settings::read_now -> lock	src/ui/game_settings.rs	ported	Keep the desktop responsive while client I/O or a host job runs.		pending
 THR-118	spawn	log_viewer::start -> load	src/ui/log_viewer.rs	ported	Keep the desktop responsive while client I/O or a host job runs.		pending
 THR-119	spawn	log_viewer::start_load -> send	src/ui/log_viewer.rs	ported	Keep the desktop responsive while client I/O or a host job runs.		pending
 THR-120	spawn	log_viewer::start_scan -> clear_then_scan	src/ui/log_viewer.rs	ported	Keep the desktop responsive while client I/O or a host job runs.		pending
@@ -1004,7 +1146,6 @@ THR-180	spawn	app-update	src/selfupdate.rs	windows-only	Install in-place Windows
 THR-181	spawn	selfupdate::probe_with -> new	src/selfupdate.rs	windows-only	Probe update availability without blocking the desktop.		pending
 THR-182	spawn	supervise::start -> catch_unwind	src/supervise.rs	ported	Keep the supervisor running independently of the UI.		pending
 THR-183	spawn	title_bar::tidy_after_update -> finish_previous	src/ui/title_bar.rs	windows-only	Remove the previous Windows executable after updating.		pending
-THR-184	spawn	review-install	src/ui/wizard.rs	ported	Read installation details outside the UI thread.		pending
 THR-185	spawn	arkapi-health	src/engine/api_health.rs	ported			pending
 THR-186	spawn	api_recovery::request_api_bypass -> run_without_api	src/engine/api_recovery.rs	ported			pending
 THR-187	spawn	bulk::queue_turns -> run_update_line	src/engine/bulk.rs	ported			pending
@@ -1021,6 +1162,34 @@ THR-197	spawn	mod-search	src/ui/mods.rs	ported			pending
 THR-198	spawn	mod-categories	src/ui/mods.rs	ported			pending
 THR-199	spawn	storage-settings	src/ui/storage.rs	ported			pending
 THR-200	spawn	webhooks::in_order -> recv_timeout	src/webhooks.rs	ported			pending
+THR-201	spawn	backups::keep_new_world -> keep_world_told	src/engine/backups.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-202	spawn	backups::wait_to_back_up -> config	src/engine/backups.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-203	spawn	backups::begin_backup -> catch_unwind	src/engine/backups.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-204	spawn	bulk::start_empty_in_background -> start_empty_once	src/engine/bulk.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-205	spawn	maintenance::stop -> countdown	src/engine/maintenance.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+THR-206	spawn	smart_checks::start_for_check -> check_target	src/engine/smart_checks.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-207	spawn	start::start_mod_reviewed_in_background -> start_mod_reviewed_once	src/engine/start.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-208	spawn	host_runtime::finish_shutdown_with_bounds -> write_history	src/host_runtime.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-209	spawn	browse::read_task -> catch_unwind	src/offsite/browse.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-210	spawn	mod::start -> load	src/offsite/mod.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-211	spawn	mod::start -> persist_loop	src/offsite/mod.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-212	spawn	mod::replace -> identify_folder	src/offsite/mod.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-213	spawn	client-backup-test	src/offsite/recovery_test.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-214	spawn	recovery_test::test_archive -> run_check	src/offsite/recovery_test.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-215	spawn	transfer::recover -> catch_unwind	src/offsite/transfer.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-216	spawn	supervise::check_world_folder -> iter	src/supervise.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-217	spawn	backup-download	src/ui/client/pages/download.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-218	spawn	dialogs::read_backup_age -> list_sized_reporting	src/ui/dialogs.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-219	spawn	game_settings::read_now -> read_editor_files	src/ui/game_settings.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-220	spawn	plugins::worker -> catch_unwind	src/ui/plugins.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+THR-221	spawn	plugins::drop -> remove_file	src/ui/plugins.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+THR-222	spawn	guide::render -> toast	src/ui/schedule/guide.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-223	spawn	planner::show -> new	src/ui/schedule/planner.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-224	spawn	hub-versions	src/ui/versions.rs	windows-only	Windows self-update; Linux upgrades use the signed tar.gz and packaging/linux/install.sh.		pending
+THR-225	spawn	check-folder	src/ui/wizard.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-226	spawn	web-backup-test	src/web/recovery.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-227	spawn	smart_checks::read_worlds -> send	src/engine/smart_checks.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-228	spawn	wipe	src/engine/backups.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
 FLAG-001	flag	ark-server-hub --screenshot	src/start.rs	ported	Keep screenshot capture available in the Linux desktop.	ui135_the_command_line_is_read_as_before	pending
 FLAG-002	flag	ark-server-hub --page	src/start.rs	ported	Keep page selection for screenshots and desktop previews.	ui135_the_command_line_is_read_as_before	pending
 FLAG-003	flag	ark-server-hub --directx	src/start.rs	windows-only	Selects the Windows Direct3D renderer.	ui135_the_command_line_is_read_as_before	pending
@@ -1086,7 +1255,6 @@ LOCK-005	open-file	backup::remove_through_handle	src/backup.rs	replaced	Hold a w
 LOCK-006	open-file	backup::move_one	src/backup.rs	replaced	Verify stopped game, write leases and identity before the journaled move.		pending
 LOCK-007	open-file	backup::move_files	src/backup.rs	replaced	Journal each move and verify source and target identities.		pending
 LOCK-008	open-file	backup::prune_imports	src/backup.rs	replaced	Lease and recheck each retained import file before unlink.		pending
-LOCK-009	open-file	backup::remove_all	src/backup.rs	replaced	Require a stopped cgroup and checked write leases before deletion.		pending
 LOCK-010	open-file	backup::replace_file	src/backup.rs	replaced	Protect restore replacement with write leases and atomic publication.		pending
 LOCK-011	open-file	backup::undo_in_turn	src/backup.rs	replaced	Recheck file identities against the move journal before undo.		pending
 LOCK-012	open-file	backup::prune_player_keeping	src/backup.rs	replaced	Lease and recheck each old player archive before unlink.		pending
@@ -1133,3 +1301,9 @@ LOCK-054	open-file	steam::install_checked_steamcmd	src/steam.rs	windows-only	Win
 LOCK-055	open-file	steam::verify_valve	src/steam.rs	windows-only	Windows Authenticode verification of steamcmd.exe before installation.		pending
 LOCK-056	open-file	steam::cleanup_verification_file	src/steam.rs	windows-only	Windows temporary steamcmd verification file cleanup handling AV sharing locks.		pending
 LOCK-057	open-file	updater::apply_lock	src/updater.rs	windows-only	Windows self-updater staging lock; Linux updates via packaging/linux/install.sh.		pending
+LOCK-058	open-file	backup::reopen	src/backup.rs	replaced	Compare the open file with the checked backup; Linux has no sharing modes.		pending
+LOCK-059	open-file	maintenance::pin	src/engine/maintenance.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+LOCK-060	open-file	restore::hold_destination	src/offsite/restore.rs	replaced	Open each part through held folder descriptors without following links.		pending
+LOCK-061	open-file	source::open_checked	src/offsite/source.rs	replaced	Open each part through held folder descriptors without following links.		pending
+LOCK-062	open-file	plugins::reserve	src/plugins.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+LOCK-063	open-file	recovery::open	src/web/recovery.rs	replaced	Open each part through held folder descriptors without following links.		pending

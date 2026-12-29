@@ -80,6 +80,16 @@ pub(super) fn no_server() -> HostError {
     error(ErrorCode::ServerNotFound, "Profile not found").with_fields(["profileId"])
 }
 
+/// The same refusal for a server its owner keeps from tools. The caller already has it in its server list, so this
+/// says what to change instead of claiming it is gone.
+pub(super) fn hidden_server() -> HostError {
+    error(
+        ErrorCode::ServerNotFound,
+        "This server is hidden from tools, so this is not available here. On the server PC, change that in App settings, CLI and MCP.",
+    )
+    .with_fields(["profileId"])
+}
+
 pub(super) const PASSWORD_FIELDS: [&str; 3] = ["rcon_password", "server_password", "webhook_url"];
 
 pub(super) const NON_SECRET_GROUPS: [ProfileGroup; 9] = [

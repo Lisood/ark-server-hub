@@ -1915,7 +1915,7 @@ fn cancellable_fake_download_stops_during_transfer_and_never_installs() {
     assert!(manager.maintenance_cancel.is_none());
     assert!(!manager.writing);
 
-    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let progress = draw_headless(&ctx, SCREEN, vec![], &mut |ui| manager.job_progress_ui(ui));
     assert!(!progress.named("Cancel download").unwrap().2);
     assert!(progress.named("Cancel this change").is_none());

@@ -1,16 +1,18 @@
 # Ark Server Hub operator guide
 
-[Install on Windows](README.md#install-or-upgrade-on-windows) · [Import servers](#choosing-an-import-source) · [Startup queue](#starting-several-servers) · [ArkAPI recovery](#when-arkapi-cannot-start) · [Passwords](#migrating-saved-passwords-and-waiting-edits) · [Privacy](#privacy-and-network-connections)
+[Install on Windows](README.md#install-or-upgrade-on-windows) · [Import servers](#choosing-an-import-source) · [Startup queue](#starting-several-servers) · [Crashes](#when-a-server-stops-or-does-not-start) · [ArkAPI recovery](#when-arkapi-cannot-start) · [Another PC](#connect-another-pc) · [Passwords](#migrating-saved-passwords-and-waiting-edits) · [Privacy](#privacy-and-network-connections)
 
 ## Getting started
 
-Open the app and follow the guide. It sets up everything and creates a secure admin password.
+1. Open the app and choose **Add server**. Pick **Create a new server**, **Use a server already on this PC** or **Import from ArkASM or ASADedicatedManager**.
+2. For a new server, choose a name, map and install folder with at least 15 GB free, then **Create and install**. The Hub downloads SteamCMD and the game files and makes an admin password. For one you already have, pick its folder and check the name, map, ports and mods the Hub found before you choose **Add server**.
+3. Start the server and join it from this PC. For friends outside your home, forward the game UDP port shown on Overview.
 
 Open **App settings → Help** for searchable, step-by-step guides. Try **queue** to check startup limits, **ArkASM** to migrate a server or **fingerprint** to connect a browser. Settings shortcuts open the matching tab or section. On a remote connection, host-only changes are marked in the guide.
 
-When the build includes the ASA CurseForge connection, leave **App settings → Mod search → CurseForge access** blank to use it for browsing, downloads and automatic mod checks. A personal key overrides it. Builds without the ASA connection need a personal key for those features. Keep personal keys private. Manual ID checks can fall back to [CFWidget](https://cfwidget.com) when the default connection is unavailable. Public results can lag behind CurseForge and do not trigger automatic restarts.
+When the build includes the ASA CurseForge connection, leave **App settings → General → Advanced → Mod search → CurseForge access** blank to use it for browsing, downloads and automatic mod checks. A personal key overrides it. Builds without the ASA connection need a personal key for those features. Keep personal keys private. Manual ID checks can fall back to [CFWidget](https://cfwidget.com) when the default connection is unavailable. Public results can lag behind CurseForge and do not trigger automatic restarts.
 
-Epic online lookups work immediately. App settings includes **Test connection** and an optional custom connection under **Custom connection (advanced)**. Clear all three custom fields, or choose **Use built-in connection**, to restore the default.
+Epic online lookups work immediately. **App settings → General → Advanced → Epic online lookups** has **Test connection** and an optional **Custom connection (advanced)**. Clear all three custom fields, or choose **Use built-in connection**, to restore the default.
 
 ## Running on a Windows server
 
@@ -27,7 +29,7 @@ Epic online lookups work immediately. App settings includes **Test connection** 
 3. **Run in the background:** closing the window offers **Run in the background**. The window is hidden, nothing is drawn, and servers, restarts, backups and the web page keep running. Its icon stays in the notification area: click it, or open `ark-server-hub.exe` again, to bring the window back. Right-click it for **Open Ark Server Hub** and **Quit Ark Server Hub**, which asks first while servers run, as closing the window does. To start it hidden when the server boots, create a Task Scheduler task that runs `ark-server-hub.exe --background` **At log on** of the account that runs the servers, with **Run with highest privileges** ticked if the app runs as administrator. To check on servers from elsewhere, turn on the web page in **App settings** > **Web page**.
    - If the window ever uses more CPU than expected, start the app with the environment variable `ARK_HUB_FRAME_LOG=1`. `hub.log` then gets one line per frame, saying what asked for it and how long it took, plus egui and wgpu debug messages. Warnings from egui and wgpu, and window surface problems, are always logged, at most once a minute each.
    - Command line and MCP access also work with `--background`. Turn access on under **App settings** > **CLI and MCP**, choose which servers to share, and keep `arkhub.exe` beside `ark-server-hub.exe`. Run `.\arkhub.exe help` in PowerShell from that folder for CLI commands or copy the settings for your assistant from the tab. Cargo builds the same CLI as `ark-server-hubctl.exe`.
-4. To switch managers, close the other manager, then open **App settings** > **Import**. Choose **ArkASM** or **ASADedicatedManager**, then **Find on this PC** or select the source manually. Review the servers and skipped items. With ArkASM, clear **Also add servers** to bring over app settings alone.
+4. To switch managers, close the other manager, then open **App settings** > **Import**. Choose **ArkASM** or **ASADedicatedManager**, then the button that finds it on this PC, or select the file or folder yourself. Review the servers and skipped items. With ArkASM, clear **Also add servers from ArkASM’s servers folder** to bring over app settings alone.
 5. The app keeps its settings in `%APPDATA%\ArkServerHub` and its data in `%LOCALAPPDATA%\ArkServerHub`, so you can update the program files in place.
 
 To run multiple profiles at once, give each its own INI files. The app refuses to start a profile while another uses the same physical settings files. Restoring a world backup from another profile or a legacy archive without an owner requires explicit confirmation.
@@ -40,7 +42,7 @@ Keep a private backup of the whole installation, manager data and any external c
 | --- | --- | --- |
 | ArkASM schema 2 or legacy JSON | Arkasm.db, an Arkasm-*.db backup or MasterSettings.config | Supported app settings, scheduled messages and optionally the server folders it lists. Each server uses its own Settings.config or a valid .lastgood recovery. |
 | ASADedicatedManager | The folder containing profils.json | Supported settings from Profile/serverProfil.json and selected mods from Profile/modInfos.json, the web port when available, and the first eligible Discord bot if none is configured here. Network access remains opt-in. The 3.8.2.5 installer templates and constructed profiles were tested separately. |
-| One installed ASA server | **Add server** > **Use a server already on this PC** | The executable identifies the installation. GameUserSettings.ini supplies basic settings. A manager profile can supply launch options. If both managers are present, select one through **App settings** > **Import**. |
+| One installed ASA server | **Add server** > **Use a server already on this PC** | The executable identifies the installation. GameUserSettings.ini supplies basic settings. The map comes from the world in the folder or from a manager profile. With several worlds, none, or one in another save folder, choose the map in the review. A world from another save folder sets `?AltSaveDirectoryName` for you. Start scripts are not read, so check the game port. A manager profile can supply launch options. If both managers are present, select one through **App settings** > **Import**. |
 | A hosting panel or loose INIs | On the destination server, **Game settings** > **Copy and import** | Replace one Game.ini or GameUserSettings.ini at a time. Review managed values separately. INIs alone cannot reconstruct the manager’s launch command, active mods or external paths. |
 
 One physical folder is added once. Move or map paths from another machine first. A downloaded mod is not necessarily active. Check the Mods page if the source lacks a selection. Copying files into a stopped server keeps its ports. Keeping its worlds also keeps its map and cluster. A full copy can use the source manager’s world settings. External cluster data needs its own transfer.
@@ -69,7 +71,17 @@ Before saving anything else, the Hub keeps the original settings in `config.unre
 - **Temporarily locked password.** The Hub keeps the protected value and retries at startup and on each save. It also retries server passwords about once a minute. If the recovered password differs from the active one, set the intended password on Overview.
 - **Pending INI edit.** An unreadable edit might be older than the server file, so the Hub skips it. Review the saved copy and re-enter the edit. Legacy plaintext needs a recognisable INI section or assignment. A blank file clears the contents. Re-enter an untagged file containing only comments.
 
-Use the Windows account that protected the settings or recover a readable history copy. **Forget unreadable secrets** in App settings clears inaccessible app keys and links. Restore passwords before opening settings with an older Hub that might start a server without them.
+Use the Windows account that protected the settings or recover a readable history copy. **Forget unreadable secrets** in **App settings → General** clears inaccessible app keys and links. Restore passwords before opening settings with an older Hub that might start a server without them.
+
+## World backups
+
+**Backups → Options** sets how often a running server is backed up and how many automatic backups stay. Manual backups are never deleted for you. Three things are kept on top of the limit:
+
+- **A world that shrank.** When a world comes back at under half the size of the backup before it, the Hub keeps every older backup and tells you once. It also looks each time a server starts, because the game can fill an empty map with wild dinos again before the next backup. If the world was lost, restore an older backup. If you started it over yourself outside the Hub, choose **Keep the new world**. The Hub asks once first, because later backups can then push out the older ones. A wipe or restore made in the Hub needs no answer. When the world is back at three quarters of its old size, the notice goes and the normal limits work again. A world found missing or small as its server started is the exception: that notice stays until you answer, for up to 30 days, whatever size the world grows to. The newest backup from before the change and the first one after it still stay for 30 days, because what grew back may be a different world. Without an answer, only those two are kept after 30 days, or neither once the world has grown back. The list of backups marks each copy kept for this as made before or after the world shrank, and each one from before an update. Restore one marked **before the world shrank** to get the old world back.
+- **Game updates.** The last three backups made before a game update stay, so you can go back to an earlier build. **Options** shows how much space they use.
+- **Low space.** Before each backup the Hub estimates the room it needs on the backup drive. When there is too little, it deletes the oldest automatic backups if that makes enough room. It never deletes the newest three or any kept for the reasons above. If there is still too little room, it skips the backup and tells you. A world that keeps shrinking and growing holds two backups each time, so delete old backups yourself when the drive runs short.
+
+Two worlds are backed up at a time. Others wait their turn, and **Cancel backup** on the Backups page takes one out of the line. The server can start, stop or update while its backup waits.
 
 ## Remote backups
 
@@ -77,7 +89,7 @@ Use the Windows account that protected the settings or recover a readable histor
 
 ## Shared Steam downloads and cluster storage
 
-On the computer running the servers, open **App settings → General → Storage locations**. Choose either folder independently, check the paths shown and select **Apply storage changes**. The local desktop checks the folders in the background. Remote clients cannot change these two host paths.
+On the computer running the servers, open **App settings → General → Advanced → Storage locations**. Choose either folder independently, check the paths shown and select **Apply storage changes**. The local desktop checks the folders in the background. Remote clients cannot change these two host paths.
 
 - **Steam cache parent** holds a dedicated `UpdateCache` subfolder. Leave it empty to follow the new server location. Choose a fast local drive with room for one extra server to keep the cache separate. Don't put personal files in the cache.
 - **Copy the completed build** is on by default when switching paths. If the destination is new, Hub copies a completed public download locally, checks the Steam manifest and keeps the original. An existing Hub cache takes priority. If the old download is incomplete, Steam fills the new cache on the next update. Cancel during a copy to keep the current settings.
@@ -91,7 +103,7 @@ If a map is waiting, check **Home** for its queue position and the reason. [Adju
 
 ### Startup limits
 
-Under **App settings → General → Starting servers**, **Manage startup load** is on by default. **Maximum maps loading at once** accepts **1 to 12**. New configurations and older configurations without a saved limit default to 12. An existing lower limit is preserved. Choose **1** to wait for each map to finish loading or exit. Turning management off removes the CPU, spacing and memory checks.
+Under **App settings → General → Advanced → Starting servers**, **Manage startup load** is on by default. **Maximum maps loading at once** accepts **1 to 12**. New configurations and older configurations without a saved limit default to 12. An existing lower limit is preserved. Choose **1** to wait for each map to finish loading or exit. Turning management off removes the CPU, spacing and memory checks.
 
 The limit applies across all clusters to manual starts, Start all, restarts and Keep running. The Hub allows one load per two logical processors, with at least one slot. It starts with up to three slots until it has two CPU readings. Above 80% CPU use it waits for current loads to finish or for utilization to fall to 70% or less. The limit drops to three if players are online, a running server stops responding, its console is down, a player list is missing, stale or incomplete, or CPU readings are unavailable. With RCON disabled on a running map, the Hub cannot confirm that it is empty. Existing loads keep running.
 
@@ -102,6 +114,10 @@ Starts resume automatically as maps finish or memory recovers. If the host canno
 ### Updates and rolling restarts
 
 **Update all** groups servers sharing an installation. It picks confirmed empty installations first and checks player counts again after preparing the download. A selected sibling still starting can finish loading while other installations proceed. An active sibling outside the request prevents the group from replacing its files. For public builds with a compatible shared cache, the Hub downloads and checks the build while players are still online. It retries temporary Steam checks after 2, 4, 8 and 16 seconds. A busy shared cache has a separate five-minute wait. If verification still cannot finish, that group stays online. A failed shared download cancels outstanding updates and leaves plain restarts in place. Direct downloads and private branches still use their own update path.
+
+With two or more installations to update, **Update one installation first** is ticked. The others wait until the first one is ready for players, as its log says. If it stays down, keeps crashing or takes far too long, Update all stops and the other servers keep the build they have. Automatic updates leave them on it too, until the first server comes up, Steam has a newer build or a day has passed. Untick it to update the way earlier versions did. With `ark-server-hubctl bulk update-all`, `--no-one-first` does the same.
+
+If the safety backup before an update fails, no game file has changed, so a server that was running starts again on the old build. With automatic updates on, the Hub tries again after three hours, and Start works meanwhile. It makes that backup while the server is still up, so nobody is warned or sent off until a backup works. Update all stops as well, since a full drive would fail the next backup too.
 
 With managed starts, **Restart all** and **Reinstall and restart all** leave later maps online until they can take their turn. A reinstall still runs on a current build. A plain restart can split up maps sharing files. An update that replaces those files must take the whole installation down together, even if it contains more maps than the startup limit.
 
@@ -137,6 +153,20 @@ After two healthy groups at the learned limit, the Hub tries one extra slot. If 
 
 If a server stays in **Starting**, check its console and log or stop it to let the queue continue. The host won't assume a slow map has finished just because time has passed.
 
+## When a server stops or does not start
+
+The bell at the top of the window names the server, says what happened and has a button for the next step. The web page shows a short reason on the server's card.
+
+| The bell says | What to do |
+| --- | --- |
+| It crashed and is stopped, or it didn't start | Choose **Open log** to read the log of that run, fix the cause and choose **Start**. On a connected desktop the button opens the server's current log. With **Keep running** on, the Hub starts a crashed server again by itself and lists the crash under **Recent**. |
+| It keeps crashing soon after it starts | The Hub waits longer between tries. Read the log. A mod or plugin that doesn't match the new game version is a common cause. |
+| Ark Server Hub closed during its restart or update | The Hub or the PC stopped at a bad moment, so nobody started the server again. Choose **Start**, or **Leave it stopped**. |
+| It loaded another map than the one you chose | Stop the server before players build there, then check the map's mod on the **Mods** page. The Hub usually sees this as soon as the server is ready. If not, it uses the public server list, which takes about five minutes. It only notices when the game loaded one of ARK's own maps. |
+| A settings file changed after you edited it | Choose **See waiting changes**, remove the edit, start the server and make the edit again. |
+
+If the PC's clock was wrong and is put right, timed restarts and messages follow the new time. A restart that would leave players less than their whole warning is skipped once, and the server's console says so.
+
 ## Check a cluster before a restart
 
 1. Select the map you want to use as a reference. Open **Game settings → Compare servers and check mods**. Review the next-start settings, mod order and available installed file IDs. On a connected desktop, check for warnings about an older host or missing file information.
@@ -153,22 +183,26 @@ For a single local **Start**, a change to the previously working mod list can op
 
 In a browser, open the server's **Server tools** and choose **Startup and mods** or **Compare**. The browser supports selected settings and configured mod lists. Available controls depend on the host version and your access.
 
-## Investigate a missing survivor
+<a id="investigate-a-missing-survivor"></a>
 
-1. In **Players → All servers**, search by name or EOS ID. Match the account ID before choosing **Find survivor**. Two players can share a name. An incomplete live roster leaves their online status uncertain. If a host cannot confirm the cluster, use the all-clusters view. A specific cluster filter excludes unknown memberships.
-2. Enter the expected source, destination and transfer time if you know them. In a browser, use **Server tools → Find player** and expand **Transfer details**. Check the timeline, transfer clues and archive ownership. A possible match is a lead until verified.
-3. Resolve missing folders, active transfers, unreadable archives or conflicting live copies. Stop every map in the scan and scan again. Scanning and testing leave the server files unchanged.
-4. Test the exact world ZIP tagged for the intended server. On the local desktop, choose **Verify archive** beside the candidate. From a connected desktop or browser, use the host test described below and repeat the investigation within five minutes of the pass. Keep affected maps stopped. An unclustered recovery can require stopping every map on the host.
-5. Choose **Review recovery** or **Review recovery on host**. Match the EOS ID, map, archive time and proposed creation or replacement. Keep a separate current backup. The next restore replaces the previous Undo point. Confirm only after checking the details. A change to the evidence can stop the restore even after confirmation. Only the reviewed `.arkprofile` changes. The `.profilebak` spare stays untouched.
-6. Wait for the job result. The connected desktop checks the host job and rescans if you still have the same search open. If you switched away, repeat **Find survivor**. If you lose the connection, check the original job on the host before retrying. If you need **Backups → Undo last restore**, keep the maps stopped and undo before playing. The Hub checks again for transfers and conflicting copies. It refuses to overwrite a profile that has changed since recovery. Once satisfied with the files, start the map and verify ownership in game.
+## Find and restore a player
+
+1. Open **Players → Find a player**, or choose **Restore a player** in **Backups → World backups**. Search by name or EOS ID, match the account ID and choose **Check and restore**. Two players can share a name. If a server didn't answer, its players may still be online. A cluster filter leaves out servers whose cluster isn't known. If nobody matches, paste the 32-character ID and choose **Check and restore**, or choose **Search this server's backups**, which also finds tribes.
+2. If the player vanished while moving between maps, open **Transfer details** and fill in **Came from**, **Went to** and the transfer time. In a browser, use **Server tools → Find a player**. Choose **Check now**. A check reads saves, cluster transfers and backups, and changes no files.
+3. Read **Result**. Fix what it lists, such as missing folders, active transfers, unreadable backups or conflicting live copies. Stop every map in the check and choose **Check again**. **What was checked** shows the files, transfer clues and timeline behind the result. A possible match is a lead until its owner is confirmed.
+4. Test the world backup. On the local desktop, choose **Test this backup**. From a connected desktop or browser, use the host test described below and check again within five minutes of the pass. Keep affected maps stopped. Restoring a player on a server without a cluster can require stopping every map on the host.
+5. After the test passes, the review opens. On a connected desktop or in a browser, choose **Review and restore**. Match the EOS ID, map, backup time and whether the profile is replaced or created. Keep a separate current backup. The next restore replaces the previous Undo point. A change to the files can stop the restore even after you confirm it. Only the reviewed `.arkprofile` changes. The `.profilebak` spare stays untouched.
+6. Choose **Restore this player** and wait for the result. The desktop then checks again by itself. On a connected desktop it does so if the same player is still open. If you switched away, open the player again. If you lose the connection, check the original job on the host before retrying. If you need **Backups → Undo last restore**, keep the maps stopped and undo before playing. The Hub checks again for transfers and conflicting copies. It refuses to overwrite a profile that has changed since the restore. Once satisfied with the files, start the map and check the player in game.
 
 On a connected desktop, open **Backups → World backups** and select **Test** beside a complete ZIP tagged for this server. The browser offers **Test backup**. Both check the archive on the host without stopping the server or restoring files. You need control access. If the file changes, refresh the list and test it again. For encrypted copies, network shares or older hosts without **Test**, download the archive to a local drive and open **Backups → Test a download**. The passphrase stays on your computer. A readable archive can still contain a world that fails to load in ASA.
 
-The guided restore is local only. For other cases follow [Restore one survivor](README.md#restore-one-survivor) and verify the account, map and backup time manually.
+If the check can't offer a restore, follow [Restore one survivor](README.md#restore-one-survivor) and check the account, map and backup time yourself.
 
 ## Plan events and share server rules
 
 Use **Restarts & Events → Calendar** to check upcoming restarts, wipes and events. Check the host time and any conditional entries before announcing downtime. In **Game settings → Breeding calculator**, compare estimated timings before reviewing rate changes. Confirm timing and imprint results in game before promising players an exact window.
+
+**Restarts & Events → Events** can add and remove the yearly ARK events for you. The usual dates are those of 2026. ARK moves most events a little each year, so check the announcement and change the dates if they differ. **Reset to the 2026 dates** puts them back.
 
 Open **Restarts & Events → Export guide** and check the public preview, especially any notes you added. In a browser, open **Server tools → Calendar and guide** to download Markdown or HTML. Review the file before sharing it with players.
 
@@ -186,7 +220,9 @@ On a connected desktop, check the draft status before closing the app. A draft k
 
 Search by what you want to change, such as **wood** or **hatching**. Select the information icon beside a setting for its effect, accepted input, default and reference where available. In **Raw files**, place the cursor on a setting and press **Ctrl+I**. The editor identifies settings by file, section and key.
 
-**Hub default** is the value Reset writes. Remove an override to use the game’s own default, which can vary by server version. Input limits describe what the editor accepts. Examples and recommended ranges are guidance. The built-in help works offline. Opening a reference uses your browser.
+**Game default** means the line isn’t in the file and the game decides, which can vary by server version. **Reset** removes the line. ARK can write its own value into the file when the server starts, so a line you reset may come back holding the game’s value. You can reset or change several settings while the server runs, and all of them wait for its next start. **Reset this page** needs a stopped server. Input limits describe what the editor accepts. Examples and recommended ranges are guidance. The built-in help works offline. Opening a reference uses your browser.
+
+To kick idle players, open **Launch options → Gameplay** and turn on **Kick idle players**. The time comes from **Idle time before a kick** in Game settings, which does nothing while that switch is off.
 
 ## Configure maps and DLCs
 
@@ -209,7 +245,7 @@ The **Genesis mission controls** card lists four options from the DevKit. Check 
 
 ### Configure Dragontopia
 
-Open **Game settings → Settings → Dragontopia**, or search for **Dragontopia**. The two shutdown multipliers use 1 for the normal schedule. Leave a limit at **Game default** to let ARK decide. Enter a whole number to override it, or choose **Remove** to return to the game default. **Reset this page** clears the six limits and resets changed multipliers to 1. For the store, open **Launch options → Gameplay** and turn on **Disable the Hexagon Store**. Restart the server to apply changes.
+Open **Game settings → Settings → Dragontopia**, or search for **Dragontopia**. Leave the two shutdown multipliers at **Game default** for the normal schedule. Since ARK 104.5 that is a shutdown every 3 in-game days instead of 5. **0 does not mean normal:** a duration of 0 keeps the island charged and dangerous all the time, and a frequency of 0 keeps it shut down and safe all the time. Leave a limit at **Game default** to let ARK decide. Enter a whole number to override it, or choose **Reset** to return to the game default. **Reset this page** does that for every setting in the group. For the store, open **Launch options → Gameplay** and turn on **Disable the Hexagon Store**. Restart the server to apply changes.
 
 ## Manage an ArkAPI plugin
 
@@ -293,11 +329,15 @@ Choose **Start once without plugins**, then **Start without plugins**. The next 
 
 A `Version.dll` in the server's `Win64` folder can load ArkAPI by itself. While it is there, the Hub can't start the server without plugins, and plugins can load even with the switch off.
 
+### Game updates ArkAPI doesn't support yet
+
+An automatic game update waits while ArkAPI has no files for the new build, so plugins don't stop working overnight. This needs ArkAPI 2.11 or later, **Load plugins when this server starts**, and **Download updates to a cache, then copy them to each server** in **App settings → General → Advanced**, which is on by default. The server stays on its build, Start works as usual, and the Hub looks again every 15 minutes. If the download sites can't be reached, the update waits three hours at most, or a day after they last said that the build isn't there yet. An update you start yourself never waits.
+
 ### Check the downloads
 
-With ArkAPI 2.11, choose **Check now** under **Download check**. The Hub checks the installed game build, validates both files saved on this server and tries to verify one full download from the known public download sites in ArkAPI's configuration. **Details** shows each result. If no download exists, the files for a new game build may not be published yet. Check again after a game update, as the earlier result no longer applies.
+With ArkAPI 2.11 or later, choose **Check now** under **Download check**. The Hub checks the installed game build, validates both files saved on this server and tries to verify one full download from the known public download sites in ArkAPI's configuration. **Details** shows each result. If no download exists, the files for a new game build may not be published yet. Check again after a game update, as the earlier result no longer applies.
 
-While plugins are on for an ArkAPI 2.11 server, the Hub also checks in the background, even when automatic recovery is off. Background checks usually read only the first bytes of each ZIP. Good results last five minutes. During an outage the Hub retries every minute and tells you when downloads return. Custom download addresses are skipped. These checks never install files, stop a server or start it without plugins.
+While plugins are on for a server with ArkAPI 2.11 or later, the Hub also checks in the background, even when automatic recovery is off. Background checks usually read only the first bytes of each ZIP. Good results last five minutes. During an outage the Hub retries every minute and tells you when downloads return. Custom download addresses are skipped. These checks never install files, stop a server or start it without plugins.
 
 ### Let the Hub recover by itself
 
@@ -313,7 +353,7 @@ If the recovery start fails too, **Keep running** pauses. Check Console, fix the
 
 ### On a connected host
 
-While this window is connected to a Windows host, **Server plugins** shows ArkAPI on that host. You can install, update or remove it, and change **Load plugins when this server starts** and **Update ArkAPI automatically**. To add or change the plugins themselves, open Ark Server Hub on that host. This page never touches plugin folders on this PC.
+While this window is connected to a Windows host, **Server plugins** shows whether ArkAPI is installed on that host and which version. To add, update or remove ArkAPI or plugins, or to change **Load plugins when this server starts** and **Update ArkAPI automatically**, open Ark Server Hub on that host. This page never touches plugin folders on this PC.
 
 The Hub only manages plugins on Windows hosts. On a Linux host you can still install, update or remove ArkAPI, but not manage plugins.
 
@@ -331,7 +371,7 @@ Resolve queued INI changes in **Game settings** before switching to an older Hub
 
 Finish any interrupted changes in **Server plugins**. The Hub checks local plugin stores and waiting INI changes again before it restarts. If a store is locked or unavailable, finish the operation or reconnect the drive before retrying. Keep the recovery files in place.
 
-Before reverting, stop local servers and make a separate copy of the Hub settings and data. An older Hub can drop unfamiliar settings and may lack recent security fixes. Choose **Review downgrade**, check the version, then download it. The Hub verifies the signature and package before offering **Restart now**. This changes the Hub program files only. It does not restore settings, worlds, plugins or game versions. To return from Beta 2, enable **Include test releases** and check for updates once the newer beta is public, or use your saved matching program and data.
+Before reverting, stop local servers and make a separate copy of the Hub settings and data. An older Hub can drop unfamiliar settings and may lack recent security fixes. Beta 5 and earlier also delete automatic backups that Beta 6 keeps beyond your limit, so copy those elsewhere first. Choose **Review downgrade**, check the version, then download it. The Hub verifies the signature and package before offering **Restart now**. This changes the Hub program files only. It does not restore settings, worlds, plugins or game versions. To return from Beta 2, enable **Include test releases** and check for updates once the newer beta is public, or use your saved matching program and data.
 
 **Include test releases** includes GitHub prereleases and versions with a suffix such as `-beta.1`. Fresh beta installations enable it. Your choice stays in effect after an upgrade, including a move to stable. Clear it to receive only stable releases. The Hub skips drafts and versions you already have. On Windows it prefers the newest eligible official release with the program ZIP, checksums and signature. GitHub must make the project and its releases public. Signing into a browser does not grant the Hub access.
 
@@ -347,7 +387,7 @@ The Hub verifies signed update checksums. Windows executables do not carry an Au
 
 | Feature | What leaves the machine |
 | --- | --- |
-| Public address | About every ten minutes the Hub asks ipify and Amazon Check IP for your public IPv4 address. If they cannot confirm it, the Hub also tries icanhazip and wtfismyip. These services see your source IP. **App settings** > **Tools** > **Hide my public address** masks the display and copied join addresses. New installations start with masking on. Lookups continue. |
+| Public address | About every ten minutes the Hub asks ipify and Amazon Check IP for your public IPv4 address. If they cannot confirm it, the Hub also tries icanhazip and wtfismyip. These services see your source IP. **App settings** > **General** > **Display** > **Hide my public address** masks the display and copied join addresses. New installations start with masking on. Lookups continue. |
 | Game and mod services | Installation and updates contact Steam and download providers. Searches and update checks send queries or mod IDs to CurseForge and may use CFWidget. Epic lookups use server or player identifiers. Custom connection details are private. |
 | Hub and graphics downloads | New desktop installations request public GitHub release metadata at startup and hourly. The project can be changed or cleared. Manual checks contact GitHub once per check. Updates download from GitHub and its asset hosts only on request. On machines that need software rendering, the Hub may download Mesa from GitHub. |
 | Alerts, bots and assistants | Enabled integrations can send server events, names or messages to the configured service. A connected assistant can receive results from the servers you share. Review its access and data handling before enabling it. |
@@ -356,7 +396,7 @@ The Hub verifies signed update checksums. Windows executables do not carry an Au
 
 ## Security
 
-CLI and MCP access is off by default and all servers start **Hidden**. When enabled, the hub accepts tool requests over a local Windows named pipe from the same Windows account. **Watch only** gives a tool read access. **Control** allows server changes. Risky actions such as force stop and wipe also require a separate switch and the server ID as confirmation. A tool can supply this itself without prompting you. The bell records risky requests and access refusals. Server consoles and the hub log show tool actions and refusals.
+CLI and MCP access is off by default and all servers start **Hidden**. When enabled, the hub accepts tool requests over a local Windows named pipe from the same Windows account. **Watch only** gives a tool read access. **Control** allows server changes. Risky actions such as force stop and wipe also require a separate switch and the server ID as confirmation. A tool can supply this itself without prompting you. The bell records risky requests and access refusals. Server consoles and the hub log show tool actions and refusals. They also show changes made over the web and in Discord, with the access key's name or the Discord user ID and whether each was accepted. **Recent activity** in **App settings** > **CLI and MCP** lists the latest. Commands, file contents and passwords are never written there, and repeated refusals are counted instead of listed.
 
 Restoring an earlier settings copy keeps your current web settings, password, API keys and Discord bot permissions. Server tool permissions and managed administrator lists stay with the matching server. The Hub clears them if it cannot identify a unique match. Restoring a single server’s settings from a backup keeps the destination’s administrators.
 
@@ -372,17 +412,45 @@ Choose **Watch only** or **Control** under **Access keys**. Check older keys bef
 | **Control** (including legacy keys) | Start, stop, update or wipe servers. Change mods, settings and schedules, send chat and broadcasts, or connect another Hub. |
 | Web password | Full dashboard control. |
 
-**Do not share the web password or a Control key to delegate access to just one map.** These credentials give broad dashboard access through `/api/v1` even if you hide a server from tools.
+**Do not share the web password or a Control key to delegate access to just one map.** These credentials give broad dashboard access even if you hide a server from tools. **Hidden** keeps a server from local CLI and MCP tools. It does not hide it from someone who signs in with the web password or a Control key. Give an AI assistant or script that connects over the web its own **Watch only** key.
 
-The host API at `/api/host/1` applies separate per-server tool permissions to legacy connections. A visible server allows listing and searching backups. Grant **Control** on the server to create or test a backup or preview a recovery action. Restore, Undo and wipe also require the risky actions switch and **Control** on any other server whose files the operation affects. You can leave the local CLI disabled.
+A connected Hub and `hubctl --host` use the host API at `/api/host/1`. The web password or a Control key can see every server there and run the everyday actions, such as start, stop, kick, console commands, mods and schedules, on a Hidden one too. These also depend on the access you give tools to that server, which you can only change on the server PC, under **App settings** > **CLI and MCP**. You can leave the local CLI disabled:
+
+| Tool access | What it adds on `/api/host/1` |
+| --- | --- |
+| **Watch only** | Player list and history, statistics, checks, settings files, shared cluster settings, and listing or searching backups. |
+| **Control** | Edit settings files, create, test or clean up backups, copy mods onto the server, and preview a restore, Undo or wipe. |
+| **Control** with risky actions on | Restore, Undo and wipe, and removing a server together with its files. Restore, Undo and wipe also need **Control** on any other server whose files they affect. |
+
+A server removed with its files leaves the list first, then its folder is deleted. The connected Hub's host page and `hubctl` say how that ended. If files are left, they name the folder to delete by hand on the server PC. A server installed straight onto a drive, such as `D:\`, can only be removed with its files kept. If the Hub closes while it deletes, what is left can be in a folder beside it with `.deleting-` in its name. Delete that one by hand.
 
 The web page is off by default, needs a password and only listens on this PC unless you allow your network. On this PC alone it uses plain HTTP; once your network is allowed it only answers HTTPS, with a self-signed certificate made for this install (its SHA-256 fingerprint is shown in the web settings so you can check it the first time your browser warns). Don't expose it to the internet. Saved keys and tokens are encrypted for your Windows user. Windows DPAPI protects server passwords in the app's settings. The game reads plaintext passwords from `GameUserSettings.ini`, so protect that file and any copies of it.
 
-The Discord bot accepts commands only from the Discord server you choose. The web page requires a long password for network access and locks out an address after repeated failed attempts.
+The Discord bot accepts commands only from the Discord server you choose. A role allowed to replace settings files can change ordinary settings. Only a Discord administrator can change passwords, private links or the admin list that way. The same goes for adding a line the game may read differently, such as one with `{` or `}`. Lines already in the file can stay. The web page requires a long password for network access and locks out an address after repeated failed attempts.
+
+### Connect another PC
+
+Ark Server Hub on one PC can manage the servers of another. On the PC that runs the servers, open **App settings → Web page**, set a password of at least 12 characters, and turn on the web page and **Let other devices on my network connect**. Under **Access keys**, make a key with **Control** access and copy it. Then open **App settings → CLI and MCP** and set each server to **Control** under **Servers tools can use**. Back on **Web page**, **Connect another Hub** shows the address and the connection fingerprint. On the other PC, choose the **Hosts** button in the title bar, enter the address and the access key, and choose **Add and connect**. It shows the fingerprint once, before it sends the key. Choose **It matches, connect** only if it is the same on both PCs.
+
+New servers start **Hidden**. Until you change that, the other PC can start and stop them and change most settings, but it can't show their checks, backups, stats, online players or settings files. **Watch only** shows those without letting the other PC change them. You don't have to turn on **Let AI assistants and scripts connect** for this. If it is on, they get the same access to each server. To restore backups, wipe a world or choose **Keep the new world** from the other PC, also turn on the setting under **Risky actions**.
+
+If the other PC can't reach the address, open **Windows Security → Firewall & network protection → Allow an app through firewall** on the PC that runs the servers. Choose **Change settings** and tick **Ark Server Hub** under **Private**. Then open **Settings → Network & internet**, choose **Wi-Fi** or **Ethernet**, and check **Network profile type**. The rule works only on a **Private network**. Choose that only if you trust the devices on it.
+
+The connection fingerprint stays the same when the web page's certificate is renewed. It is not the certificate fingerprint a browser shows.
+
+Some things can only be changed on the PC that runs the servers: install, backup and cluster folders, extra launch options, firewall rules, tool access, processor settings, ArkAPI and plugins. The other PC shows them greyed.
+
+On a Linux host, make the access key with this command:
+
+```sh
+sudo -u arkhub ark-server-hubctl key create --sets read,operate,configure,files,credentials,host,backuplist,backupdownload,backupverify,backuprestore,backupprune,backupwipe --days 365 --label second-pc
+```
+
+Leave out any permission the other PC shouldn't have.
 
 ### Linux backup permissions
 
-When creating a Linux operator key with `ark-server-hubctl key create`, use `--sets backuplist,backupverify` for an operator who needs to list and test backups. These permissions do not allow a restore, cleanup or wipe. A connected desktop may also need `read` to discover servers and show the dashboard.
+When creating a Linux access key with `ark-server-hubctl key create`, use `--sets backuplist,backupverify` for an operator who needs to list and test backups. These permissions do not allow a restore, cleanup or wipe. A connected desktop may also need `read` to discover servers and show the dashboard.
 
 These grants apply across the host. Choose only the operations the operator needs.
 

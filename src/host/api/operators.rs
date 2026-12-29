@@ -92,7 +92,7 @@ impl Key {
                 if binding.verify(&dir, &[Set::Operate], Utc::now()) {
                     Ok(())
                 } else {
-                    Err("This operator key is no longer authorized.".into())
+                    Err("This access key is no longer authorized.".into())
                 }
             },
             None,
@@ -112,6 +112,10 @@ impl Key {
 
     pub(super) fn sets(&self) -> &[Set] {
         &self.sets
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        &self.label
     }
 
     pub(crate) fn reads(&self) -> bool {
@@ -319,7 +323,7 @@ pub(super) fn mint(dir: &Path, id: String, sets: Vec<Set>, days: u64, label: Str
     });
     check_no_unknown(&store)?;
     if store.keys.iter().any(|existing| existing.id == id) {
-        return Err(error(ErrorCode::OperationRefused, "An operator key with that id already exists").with_fields(["id"]));
+        return Err(error(ErrorCode::OperationRefused, "An access key with that id already exists").with_fields(["id"]));
     }
     let token = crate::secure::random_bytes(32);
     let key = Key {
@@ -341,11 +345,10 @@ pub(super) fn mint(dir: &Path, id: String, sets: Vec<Set>, days: u64, label: Str
 
 pub(super) fn revoke(dir: &Path, id: &str) -> Result<Value> {
     let _writer = crate::engine::lock(&WRITER);
-    let mut store =
-        load(dir, true)?.ok_or_else(|| error(ErrorCode::OperationRefused, "No operator key has that id").with_fields(["id"]))?;
+    let mut store = load(dir, true)?.ok_or_else(|| error(ErrorCode::OperationRefused, "No access key has that id").with_fields(["id"]))?;
     check_no_unknown(&store)?;
     let Some(pos) = store.keys.iter().position(|key| key.id == id) else {
-        return Err(error(ErrorCode::OperationRefused, "No operator key has that id").with_fields(["id"]));
+        return Err(error(ErrorCode::OperationRefused, "No access key has that id").with_fields(["id"]));
     };
     let removed = store.keys.remove(pos);
     let mut reply = removed.reply();
@@ -363,11 +366,10 @@ pub(super) fn rotate(
     now: DateTime<Utc>,
 ) -> Result<(Value, String)> {
     let _writer = crate::engine::lock(&WRITER);
-    let mut store =
-        load(dir, true)?.ok_or_else(|| error(ErrorCode::OperationRefused, "No operator key has that id").with_fields(["id"]))?;
+    let mut store = load(dir, true)?.ok_or_else(|| error(ErrorCode::OperationRefused, "No access key has that id").with_fields(["id"]))?;
     check_no_unknown(&store)?;
     let Some(key) = store.keys.iter_mut().find(|key| key.id == id) else {
-        return Err(error(ErrorCode::OperationRefused, "No operator key has that id").with_fields(["id"]));
+        return Err(error(ErrorCode::OperationRefused, "No access key has that id").with_fields(["id"]));
     };
     let token = crate::secure::random_bytes(32);
     key.sha256 = crate::host::sha256_hex(&token);

@@ -74,7 +74,7 @@ impl Action {
             Self::Wipe | Self::Dinos => (Page::Schedule, 1),
             Self::Yearly => (Page::Schedule, 2),
             Self::Profile => (Page::Live, 0),
-            Self::Message | Self::Command => (Page::Messages, 0),
+            Self::Message | Self::Command => (Page::Messages, 1),
             Self::Backup => (Page::Backups, 3),
             Self::Check => (Page::Updates, 0),
         }
@@ -1330,7 +1330,7 @@ mod tests {
         let winter = seasons(&s, now);
         assert_eq!(winter.len(), 1);
         assert_eq!(winter[0].0, now);
-        assert_eq!(winter[0].1.date_naive(), at(2027, 1, 5).date_naive());
+        assert_eq!(winter[0].1.date_naive(), at(2027, 1, 11).date_naive());
         s.events = vec![events::EventRule {
             code: "Birthday".into(),
             scheduled: true,

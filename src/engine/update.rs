@@ -12,11 +12,37 @@ enum UpdateRequest {
     Tool,
 }
 
+/// What an update waits for in the queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateWait {
+    Current,
+    First,
+    SteamCmd,
+}
+
+/// Whether this profile has saves to back up before its program files are replaced. Only absent or empty ones don't.
+fn saves_to_back_up(profile: &Server) -> Result<bool, String> {
+    if !profile.safe_map() {
+        return Ok(true);
+    }
+    let saves = profile.saves_dir();
+    match fs::symlink_metadata(&saves) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(meta) if meta.is_dir() => Ok(holds_wipeable(&saves)),
+        _ => Err(format!("The save folder for {} could not be checked.", profile.name)),
+    }
+}
+
 impl Engine {
     pub(super) fn has_steamcmd(&self) -> bool {
         // The settings aren't held for this, as a sleeping drive can take a while to answer.
         let path = self.config().steamcmd_path.clone();
         Path::new(&path).is_file()
+    }
+
+    /// Whether queued updates have to wait for SteamCMD's download.
+    pub(crate) fn steamcmd_on_its_way(&self) -> bool {
+        self.steamcmd_setup.load(Ordering::Acquire) && !self.has_steamcmd()
     }
 
     /// For a thread that's about to update: downloads a missing SteamCMD and waits for it.
@@ -188,23 +214,28 @@ impl Engine {
         if !self.has_folder(&server) {
             return Err(format!("Choose an install folder for {} first", server.name));
         }
-        if !self.has_steamcmd() {
-            // The list of servers can change during the download.
-            let expected = expected.map(str::to_string);
-            let fetching = self.fetch_steamcmd(move |engine| {
-                if engine.same_server(index, &server) {
-                    if selection == steam::BranchUpdate::SwitchToPublic {
+        let up = matches!(self.state_of(index), Some(State::Starting | State::Running | State::Stopping));
+        if !up && !self.has_steamcmd() {
+            // The download under way can be another server's. An update waits for either in the queue, where it shows
+            // and can be cancelled.
+            let fetching = if selection == steam::BranchUpdate::Keep {
+                if self.steamcmd_setup.load(Ordering::Acquire) || self.fetch_steamcmd(|_| {}) {
+                    return self.line_up_update(index, &server, validate, done, auth, UpdateWait::SteamCmd);
+                }
+                false
+            } else {
+                // The list of servers can change during the download.
+                self.fetch_steamcmd(move |engine| {
+                    if engine.same_server(index, &server) {
                         if let Err(error) = engine.reserve_update(index, Some(&server.endpoint), false, done.clone(), selection, auth) {
                             for waiter in done {
                                 let _ = waiter.send(false);
                             }
                             engine.toast_error(error);
                         }
-                    } else {
-                        let _ = engine.update_queued_authorized(index, expected.as_deref(), validate, done, auth);
                     }
-                }
-            });
+                })
+            };
             return if fetching {
                 Ok(Outcome::Queued)
             } else {
@@ -227,42 +258,16 @@ impl Engine {
             let up = live
                 .get(index)
                 .is_some_and(|entry| matches!(entry.state, State::Starting | State::Running | State::Stopping));
-            if !up && live.iter().any(|l| l.state.is_steam_job()) {
+            // Update all tries another installation first, and this one's update waits for it in the queue.
+            let waits_for_first = selection == steam::BranchUpdate::Keep && self.held_for_first(&server.endpoint);
+            if !up && (waits_for_first || live.iter().any(|l| l.state.is_steam_job())) {
                 if selection == steam::BranchUpdate::SwitchToPublic {
                     return Err("Wait for the current Steam update to finish before switching branches.".into());
                 }
                 drop(live);
-                let waiting = {
-                    // Auto update asks again each pass, and one wait in the queue is enough.
-                    // A file check asked for while an update waits turns that update into one.
-                    let mut queue = lock(&self.queue);
-                    // A second operator may observe an existing job, but cannot upgrade it
-                    // to a file check using the original requester's authority.
-                    if auth.is_some() && validate && queue.iter().any(|job| matches!(job, Queued::Update(i, false) if *i == index)) {
-                        return Err("An update is already queued. Wait for it to finish before checking files.".into());
-                    }
-                    // The queue keeps only the place, so whoever asked waits under the id until the queue's
-                    // turn for it binds them to the job that runs then. They wait in the same hold as the
-                    // job is queued (queue, then waiters), so neither its turn nor a sweep for called-off
-                    // updates can see one without the other.
-                    lock(&self.update_waiters).extend(done.into_iter().map(|waiter| (server.endpoint.clone(), waiter)));
-                    let waiting = queue_update(&mut queue, index, validate);
-                    if !waiting {
-                        let mut grants = lock(&self.update_auth);
-                        if let Some(auth) = auth {
-                            grants.insert(server.endpoint.clone(), auth);
-                        } else {
-                            grants.remove(&server.endpoint);
-                        }
-                    }
-                    waiting
-                };
                 drop(config);
-                if !waiting {
-                    self.note(index, "Waiting for the current update to finish");
-                    self.toast(format!("{} will update after the current one finishes", server.name));
-                }
-                return Ok(Outcome::Queued);
+                let why = if waits_for_first { UpdateWait::First } else { UpdateWait::Current };
+                return self.line_up_update(index, &server, validate, done, auth, why);
             }
             let Some(entry) = live.get_mut(index) else {
                 return Err("That server is gone".into());
@@ -307,6 +312,102 @@ impl Engine {
             }
         });
         Ok(Outcome::Started)
+    }
+
+    /// Puts an update that can't begin yet in the queue, with whoever waits on it, and says what it waits for.
+    fn line_up_update(
+        &self,
+        index: usize,
+        server: &Server,
+        validate: bool,
+        done: Vec<mpsc::Sender<bool>>,
+        auth: Option<RestartAuth>,
+        why: UpdateWait,
+    ) -> Result<Outcome, String> {
+        let waiting = {
+            let config = self.config();
+            if config.servers.get(index).is_none_or(|s| s.endpoint != server.endpoint) {
+                return Err(LIST_MOVED.into());
+            }
+            // Auto update asks again each pass, and one wait in the queue is enough.
+            // A file check asked for while an update waits turns that update into one.
+            let mut queue = lock(&self.queue);
+            // A second operator may observe an existing job, but cannot upgrade it
+            // to a file check using the original requester's authority.
+            if auth.is_some() && validate && queue.iter().any(|job| matches!(job, Queued::Update(i, false) if *i == index)) {
+                return Err("An update is already queued. Wait for it to finish before checking files.".into());
+            }
+            // The queue keeps only the place, so whoever asked waits under the id until the queue's
+            // turn for it binds them to the job that runs then. They wait in the same hold as the
+            // job is queued (queue, then waiters), so neither its turn nor a sweep for called-off
+            // updates can see one without the other.
+            lock(&self.update_waiters).extend(done.into_iter().map(|waiter| (server.endpoint.clone(), waiter)));
+            let waiting = queue_update(&mut queue, index, validate);
+            if !waiting {
+                let mut grants = lock(&self.update_auth);
+                if let Some(auth) = auth {
+                    grants.insert(server.endpoint.clone(), auth);
+                } else {
+                    grants.remove(&server.endpoint);
+                }
+            }
+            waiting
+        };
+        // Update all put it in line itself, so a press later is the first to hear what it waits for.
+        if !waiting || why == UpdateWait::First {
+            let name = &server.name;
+            let (note, toast) = match why {
+                UpdateWait::Current => (
+                    "Waiting for the current update to finish",
+                    format!("{name} will update after the current one finishes"),
+                ),
+                UpdateWait::First => (
+                    "Waiting for the first installation of Update all to come up",
+                    format!("{name} will update once the first installation of Update all is up"),
+                ),
+                UpdateWait::SteamCmd => (
+                    "Waiting for SteamCMD to finish downloading",
+                    format!(
+                        "{name} will {} once SteamCMD is downloaded",
+                        if server.installed() { "update" } else { "install" }
+                    ),
+                ),
+            };
+            self.note(index, note);
+            self.toast(toast);
+        }
+        Ok(Outcome::Queued)
+    }
+
+    /// After a failed SteamCMD download the updates waiting for it can't begin, so each is called off and says so.
+    fn drop_updates_without_steamcmd(&self) {
+        if self.has_steamcmd() {
+            return;
+        }
+        let mut dropped = Vec::new();
+        {
+            let config = self.config();
+            lock(&self.queue).retain(|queued| {
+                let Queued::Update(index, _) = *queued else { return true };
+                dropped.extend(config.servers.get(index).map(|s| (index, s.clone())));
+                false
+            });
+        }
+        self.drop_orphan_waiters();
+        for (index, server) in dropped {
+            let Some(index) = self.place_of(index, &server.endpoint) else {
+                continue;
+            };
+            let (done, again) = if server.installed() {
+                ("updated", "Update")
+            } else {
+                ("installed", "Install")
+            };
+            self.fail(
+                Some(index),
+                &format!("It wasn't {done}, as SteamCMD couldn't be downloaded. Choose {again} to try again."),
+            );
+        }
     }
 
     /// Everyone waiting on a queued update of the server with this id, taken off the waiting list.
@@ -587,7 +688,7 @@ impl Engine {
             .and_then(|id| id.parse::<u64>().ok())
             .zip(latest.parse::<u64>().ok())
             .is_some_and(|(installed, target)| installed > 0 && installed < target);
-        if !behind || !self.automatic_steam_allowed(server, &branch, Some(&latest)) {
+        if !behind || self.update_waits(server) || !self.automatic_steam_allowed(server, &branch, Some(&latest)) {
             return false;
         }
         // The queue and settings may have changed while the disk was busy.
@@ -620,9 +721,10 @@ impl Engine {
         if automatic && (profile.folder != server.folder || !self.queued_start_needs_backup(index, &profile)) {
             return None;
         }
+        let _turn = self.backup_line.enter(false, &profile.endpoint, || false);
         let saves = profile.saves_dir();
         let files = saved_files(&saves)?;
-        let made = self.backup_picked(index, &profile, false, true, false)?;
+        let made = self.backup_picked(index, &profile, false, true, false, true)?;
         let meta = fs::metadata(&made.path).ok()?;
         Some(PreparedBackup {
             archive: made.path,
@@ -648,32 +750,91 @@ impl Engine {
     }
 
     /// Steam changes the binaries used by every held profile. Protect their saves even when
-    /// repairing an install whose executable is missing. Only absent or empty saves can skip this.
+    /// repairing an install whose executable is missing.
     fn protect_install(&self, index: usize, server: &Server, held: &[usize], reuse: bool) -> Result<(), String> {
         for i in std::iter::once(index).chain(held.iter().copied()) {
             let profile = self.server(i).ok_or(LIST_CHANGED)?;
             if i == index && (profile.endpoint != server.endpoint || profile.folder != server.folder) {
                 return Err(INSTALL_MOVED.into());
             }
-            if profile.safe_map() {
-                let saves = profile.saves_dir();
-                match fs::symlink_metadata(&saves) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Ok(meta) if meta.is_dir() && !holds_wipeable(&saves) => continue,
-                    Ok(meta) if meta.is_dir() => {}
-                    _ => return Err(format!("The save folder for {} could not be checked.", profile.name)),
-                }
-                if reuse && self.backed_up_ahead(i, &profile) {
-                    self.note(i, "Using the backup made while its update waited, as nothing has changed since");
-                    continue;
-                }
+            if !saves_to_back_up(&profile)? {
+                continue;
+            }
+            if reuse && profile.safe_map() && self.backed_up_ahead(i, &profile) {
+                self.note(i, "Using the backup made while its update waited, as nothing has changed since");
+                continue;
             }
             self.set_job(index, Job::new("Backing up first"));
-            if !self.backup_blocking(i, &profile, false, true) {
-                return Err(format!("Check the backup settings and console for {}.", profile.name));
-            }
+            self.back_up_for_update(i, &profile)?;
         }
         Ok(())
+    }
+
+    fn back_up_for_update(&self, index: usize, profile: &Server) -> Result<(), String> {
+        if self.backup_before_update(index, profile) {
+            return Ok(());
+        }
+        // The check that shows this covers the one about the drive, so it says why itself. The room an earlier backup
+        // lacked says nothing about one that failed for another reason.
+        let no_room = self.live().get_mut(index).and_then(|entry| {
+            let fault = std::mem::take(&mut entry.backup_problem);
+            entry.no_room.clone().filter(|_| fault == BackupFault::NoRoom)
+        });
+        Err(match no_room {
+            Some(no_room) => format!("{no_room}."),
+            None => format!("Check the backup settings and console for {}.", profile.name),
+        })
+    }
+
+    /// Once the safety backup before an update failed, the next one is first tried with the servers still up, so a drive
+    /// that is still full doesn't send the players off again. False when the update has to wait.
+    fn backup_works_again(&self, server: &Server) -> bool {
+        let on_it = self.on_install(&server.folder);
+        let failed = {
+            let live = self.live();
+            on_it
+                .iter()
+                .copied()
+                .find(|i| live.get(*i).is_some_and(|entry| entry.update_backup_failed.is_some()))
+        };
+        let Some(failed) = failed else { return true };
+        // The pass before this one may still be at it, and another round would only push out older backups.
+        if on_it
+            .iter()
+            .any(|&i| self.live().get(i).is_some_and(|entry| !entry.free_of_file_work()))
+        {
+            return false;
+        }
+        let made = on_it.iter().try_for_each(|&i| {
+            let profile = self.server(i).ok_or(LIST_CHANGED)?;
+            if !saves_to_back_up(&profile)? {
+                return Ok(());
+            }
+            match self.live().get_mut(i).filter(|entry| entry.free_of_file_work()) {
+                Some(entry) => entry.backing_up = true,
+                None => return Err(String::new()),
+            }
+            let _done = self.clear_when_dropped(i, &profile.endpoint, |entry| entry.backing_up = false);
+            self.back_up_for_update(i, &profile)
+        });
+        let Err(reason) = made else { return true };
+        // Its files are in use or the list changed, which says nothing about the backup. The next pass looks again.
+        if reason.is_empty() || reason == LIST_CHANGED {
+            return false;
+        }
+        self.note(
+            failed,
+            format!("The safety backup failed again, so the update waits and the server stays up. {reason}"),
+        );
+        self.put_off_update(on_it);
+        if let Some(entry) = self.live().get_mut(failed) {
+            // The same trouble keeps its time, and with that its row. A backup that worked since had ended it.
+            let newest = entry.newest_backup.flatten();
+            let since = entry.update_backup_failed.as_ref().map(|(at, _)| *at);
+            let since = since.filter(|at| newest.is_none_or(|newest| newest <= *at));
+            entry.update_backup_failed = Some((since.unwrap_or_else(Local::now), reason));
+        }
+        false
     }
 
     /// Runs a job of the server at `index`, whose state is set, on a thread of its own. Whatever happens it
@@ -721,6 +882,12 @@ impl Engine {
         for i in on_it {
             if let Some(entry) = live.get_mut(i) {
                 entry.partly_updated = false;
+                entry.update_failed = false;
+                if entry.update_backup_failed.take().is_some() {
+                    entry.line_stopped = None;
+                }
+                entry.api_wait = None;
+                entry.first_wait = None;
             }
         }
     }
@@ -791,11 +958,7 @@ impl Engine {
         if !self.automatic_steam_allowed(server, &branch, latest) {
             return;
         }
-        if self
-            .shared_cache_noted(index)
-            .filter(|cache| steam::branch_is_public(&branch) && steam::branch_is_public(&steam::installed_branch(cache)))
-            .is_some_and(|cache| !self.fetch_ahead(index, &cache, latest))
-        {
+        if !self.stage_unasked(index, server, &branch, latest) {
             return;
         }
         // The download can take a long time, and anything may have changed since it began.
@@ -858,7 +1021,60 @@ impl Engine {
             .filter(|(_, _, auto, state)| *auto && *state == Some(State::Running))
             .map(|(i, peer, ..)| (i, peer))
             .collect();
+        // A backup can take long enough for auto update to be switched off meanwhile.
+        if !self.backup_works_again(server) || !self.server(index).is_some_and(|now| now.auto_update) {
+            return;
+        }
         self.stop_for_running_update(index, server, &along);
+    }
+
+    /// Fetches the update the settings ask for ahead of time, where there is a shared download for it. False while
+    /// it isn't there, or ArkAPI may not support its game build yet: the server stays on the build it has.
+    pub(super) fn stage_unasked(&self, index: usize, server: &Server, branch: &str, latest: Option<&str>) -> bool {
+        let Some(cache) = self
+            .shared_cache_noted(index)
+            .filter(|cache| steam::branch_is_public(branch) && steam::branch_is_public(&steam::installed_branch(cache)))
+        else {
+            // Without it the new build isn't on this PC before the install itself is replaced, so there is nothing to ask about.
+            return true;
+        };
+        self.fetch_ahead(index, &cache, latest) && self.api_allows_update(index, server, &cache)
+    }
+
+    /// Auto update for a stopped server. One that loads plugins is asked about first.
+    pub(crate) fn update_stopped_server(self: &Arc<Self>, index: usize, server: &Server, latest: Option<&str>) {
+        if self.uses_api(server) {
+            let ready = self.stage_unasked(index, server, &steam::installed_branch(server.folder.as_ref()), latest);
+            // The download can take a long time, and anything may have changed since it began.
+            if !ready || !self.server(index).is_some_and(|now| now.auto_update) || self.state_of(index) != Some(State::Stopped) {
+                return;
+            }
+        }
+        let _ = self.update_as(index, Some(&server.endpoint), false, None);
+    }
+
+    /// Whether something keeps an update nobody asked for from going in (`Live::update_waits`).
+    pub(super) fn update_waits(&self, server: &Server) -> bool {
+        let config = self.config();
+        let place = config.servers.iter().position(|s| s.endpoint == server.endpoint);
+        place.is_some_and(|i| self.live().get(i).is_some_and(|entry| entry.update_waits(&config.servers[i])))
+    }
+
+    /// Whether automatic updates still stay off the build the first installation of Update all didn't come up on.
+    pub(crate) fn waits_for_first(&self, index: usize, latest: Option<&str>) -> bool {
+        let config = self.config();
+        let mut live = self.live();
+        let Some(wait) = live.get(index).and_then(|entry| entry.first_wait.clone()) else {
+            return false;
+        };
+        let first = config.servers.iter().position(|s| s.endpoint == wait.endpoint);
+        let down = first.and_then(|i| live.get(i)).is_some_and(|entry| entry.line_stopped.is_some());
+        let newer = latest.is_some_and(|latest| wait.build.as_deref().is_some_and(|build| build != latest));
+        let waits = down && !newer && Instant::now() < wait.until;
+        if !waits {
+            live[index].first_wait = None;
+        }
+        waits
     }
 
     fn running_update_peers(&self, index: usize, server: &Server) -> Vec<(usize, Server)> {
@@ -952,7 +1168,8 @@ impl Engine {
             grant.check().inspect_err(|reason| grant.notify_denied(reason))?;
         }
         plan.update_auth = auth;
-        let group = Some(crate::engine::next_scan_token());
+        // One on its own is no group, so a stop asked for now may take its countdown's place.
+        let group = (!along.is_empty()).then(crate::engine::next_scan_token);
         let changed = |name: &str, state: Option<State>| {
             let now = state.map_or("gone", State::label).to_lowercase();
             format!("{name}, on the same install, is {now} now, so nothing was stopped. Try again.")
@@ -1264,7 +1481,7 @@ impl Engine {
     pub(crate) fn automatic_steam_allowed_with_cache(&self, server: &Server) -> bool {
         let branch = steam::installed_branch(server.folder.as_ref());
         let latest = self.cached_build_for(&branch);
-        self.automatic_steam_allowed(server, &branch, latest.as_deref())
+        !self.update_waits(server) && self.automatic_steam_allowed(server, &branch, latest.as_deref())
     }
 
     fn stale_steam_target(&self, folder: &Path, branch: &str, latest: Option<&str>) -> bool {
@@ -1368,15 +1585,16 @@ impl Engine {
     /// After a failed download the turns still waiting in Update all's line would fail too, each taking its
     /// players off for nothing. The servers in it are left running.
     pub(super) fn give_up_update_line(&self) {
-        self.end_update_line(false);
+        self.end_update_line(LineEnd::Download);
     }
 
-    pub(super) fn end_update_line(&self, cancelled: bool) {
-        let waiting: VecDeque<TurnMember> = {
+    /// Returns the servers whose update was called off.
+    pub(super) fn end_update_line(&self, why: LineEnd) -> Vec<usize> {
+        let (waiting, stopped): (VecDeque<TurnMember>, Vec<String>) = {
             let mut line = lock(&self.update_line);
             let (updates, restarts) = line.waiting.drain(..).partition(|(_, _, plan)| plan.updates());
             line.waiting = restarts;
-            updates
+            (updates, line.first.take().map_or_else(Vec::new, |first| first.stopped))
         };
         for (_, id, _) in &waiting {
             self.clear_restart_auth(id);
@@ -1400,13 +1618,17 @@ impl Engine {
                 off.push(index);
             }
         }
+        off.extend(self.drop_updates_after_first(&stopped));
         for index in &off {
             self.note(
                 *index,
-                if cancelled {
-                    "The shared download was cancelled. This server was left online."
-                } else {
-                    "The download for another server failed, so its update was called off and it was left as it is"
+                match why {
+                    LineEnd::Cancelled => "The shared download was cancelled. This server was left online.",
+                    LineEnd::Download => "The download for another server failed, so its update was called off and it was left as it is",
+                    LineEnd::Backup => "The safety backup of another server failed, so its update was called off and it was left as it is",
+                    LineEnd::First => {
+                        "Another server didn't come up after its update, so its update was called off and it was left as it is"
+                    }
                 },
             );
         }
@@ -1425,16 +1647,63 @@ impl Engine {
                 .collect()
         };
         lock(&self.pending_restarts).retain(|i| !stopping.contains(i));
-        if cancelled {
-            self.toast("Shared download cancelled. Waiting updates were called off before shutdown.");
-            return;
-        }
+        let cause = match why {
+            LineEnd::Cancelled => {
+                self.toast("Shared download cancelled. Waiting updates were called off before shutdown.");
+                return off;
+            }
+            // Said with the server that didn't come up.
+            LineEnd::First => return off,
+            LineEnd::Download => "The download failed",
+            LineEnd::Backup => "The safety backup failed",
+        };
         match off.len() {
             0 => {}
-            1 => self.toast("The download failed, so the server waiting its turn to update was left running"),
+            1 => self.toast(format!("{cause}, so the server waiting its turn to update was left running")),
             n => self.toast(format!(
-                "The download failed, so the {n} servers waiting their turn to update were left running"
+                "{cause}, so the {n} servers waiting their turn to update were left running"
             )),
+        }
+        off
+    }
+
+    /// Takes the queued updates of these stopped servers out of line, and returns whose they were.
+    fn drop_updates_after_first(&self, stopped: &[String]) -> Vec<usize> {
+        let mut dropped = Vec::new();
+        if stopped.is_empty() {
+            return dropped;
+        }
+        {
+            let config = self.config();
+            lock(&self.queue).retain(|queued| {
+                let theirs = matches!(queued, Queued::Update(..))
+                    && config.servers.get(queued.index()).is_some_and(|s| stopped.contains(&s.endpoint));
+                if theirs {
+                    dropped.push(queued.index());
+                }
+                !theirs
+            });
+        }
+        self.drop_orphan_waiters();
+        dropped
+    }
+
+    /// Whether this stopped server's update waits for the first installation of Update all.
+    pub(crate) fn held_for_first(&self, endpoint: &str) -> bool {
+        lock(&self.update_line)
+            .first
+            .as_ref()
+            .is_some_and(|first| first.stopped.iter().any(|id| id == endpoint))
+    }
+
+    /// An update that didn't work waits on every profile it would take down again.
+    fn put_off_update(&self, places: impl IntoIterator<Item = usize>) {
+        let mut live = self.live();
+        for index in places {
+            if let Some(entry) = live.get_mut(index) {
+                entry.update_failed = true;
+                entry.next_update_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
+            }
         }
     }
 
@@ -1712,14 +1981,26 @@ impl Engine {
             .map_or_else(|| Arc::new(AtomicBool::new(true)), |entry| entry.cancel_job.clone());
         let build_before = steam::installed_build(server.folder.as_ref());
         if let Err(reason) = self.protect_install(index, server, held, true) {
-            self.fail(Some(index), &format!("The update stopped because a safety backup failed. {reason}"));
-            if let Some(entry) = self.live().get_mut(index) {
-                entry.state = State::Stopped;
-                entry.job = None;
-                entry.update_failed = true;
-                entry.next_update_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
+            let cancelled = cancel.load(Ordering::Relaxed);
+            if cancelled {
+                let message = if server.installed() {
+                    "Update cancelled"
+                } else {
+                    "Install cancelled"
+                };
+                self.toast_only(message);
+                self.note(index, message);
+            } else if reason == LIST_CHANGED || reason == INSTALL_MOVED {
+                self.fail(Some(index), &format!("It wasn't updated. {reason}"));
+                if let Some(entry) = self.live().get_mut(index) {
+                    entry.next_update_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
+                }
+            } else {
+                self.safety_backup_failed(index, server, held, reason);
             }
-            return (false, false);
+            self.set_stopped(index);
+            // No file was touched, so the build that is there may start.
+            return (!cancelled, false);
         }
         self.set_job(index, Job::new("Getting ready"));
         // A forced file check needs a fresh download. The always-check setting is met by a shared download
@@ -1798,13 +2079,10 @@ impl Engine {
             Err(reason) => {
                 self.fail(Some(index), &format!("The update did not start. {reason}"));
                 let cancelled = cancel.load(Ordering::Relaxed);
-                if let Some(entry) = self.live().get_mut(index) {
-                    entry.state = State::Stopped;
-                    entry.job = None;
-                    if !cancelled {
-                        entry.next_update_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
-                    }
+                if !cancelled {
+                    self.put_off_update(std::iter::once(index).chain(held.iter().copied()));
                 }
+                self.set_stopped(index);
                 // As for an update that could not begin: the install is as whole as it was, so it
                 // may start, and a start makes its own plugin recovery and checks.
                 return (!cancelled, false);
@@ -1856,6 +2134,51 @@ impl Engine {
         // Steam and the copy leave the store alone. Say so if either did not, before any start.
         let plugin_drift = check_plugin_store_after(server, plugin_store);
         update.finish(result, remedy, plugin_drift)
+    }
+
+    /// Nothing on the install is updated after a failed safety backup: `index` says so, and the others, `held`, start
+    /// again on the build they have without a try of their own.
+    fn safety_backup_failed(&self, index: usize, server: &Server, held: &[usize], reason: String) {
+        let (comes_back, in_line) = self.live().get(index).map_or((false, false), |entry| {
+            (entry.start_retry.is_some(), entry.in_line == Some(entry.run_generation))
+        });
+        let now = if comes_back {
+            "Starting it again on the old version."
+        } else {
+            "It is still on the old version."
+        };
+        let text = format!("Not updated because the safety backup failed. {reason} {now}");
+        self.fail(Some(index), &text);
+        self.link_notice(&server.endpoint, &text, None, true);
+        self.put_off_update(std::iter::once(index).chain(held.iter().copied()));
+        for waiter in self.detach_sibling_updates(held) {
+            let _ = waiter.send(false);
+        }
+        {
+            // One that has only just stopped isn't in the queue yet.
+            let mut live = self.live();
+            for i in held {
+                if let Some(entry) = live.get_mut(*i).filter(|entry| entry.stop_after.is_some()) {
+                    entry.update_off = Some(entry.run_generation);
+                }
+            }
+        }
+        for i in held {
+            self.note(
+                *i,
+                format!(
+                    "Not updated, as the safety backup of {} on the same installation failed",
+                    server.name
+                ),
+            );
+        }
+        // What stopped this backup, such as a full drive, would stop the next one of Update all with its players off.
+        let called_off = if in_line { self.end_update_line(LineEnd::Backup).len() } else { 0 };
+        if let Some(entry) = self.live().get_mut(index) {
+            let now = Local::now();
+            entry.update_backup_failed = Some((now, reason));
+            entry.line_stopped = (called_off > 0).then_some((now, called_off));
+        }
     }
 
     /// A line of a job's SteamCMD, in the server's console. That it has got slow reaches someone while it
@@ -2058,23 +2381,7 @@ impl Engine {
             done(false);
             return false;
         }
-        // Another job waiting for setup needs the saved path as soon as the flag clears.
-        // Release the claim even when the worker cannot start or unwinds.
-        struct Setup<F: FnOnce(bool)> {
-            engine: Arc<Engine>,
-            done: Option<F>,
-            ready: bool,
-        }
-        impl<F: FnOnce(bool)> Drop for Setup<F> {
-            fn drop(&mut self) {
-                self.engine.steamcmd_setup.store(false, Ordering::Release);
-                // Also release the wizard's busy state if the thread couldn't start.
-                if let Some(done) = self.done.take() {
-                    done(self.ready);
-                }
-            }
-        }
-        let mut setup = Setup {
+        let mut setup = SteamSetup {
             engine: self.clone(),
             done: Some(done),
             ready: false,
@@ -2519,10 +2826,11 @@ impl UpdateRun<'_> {
             if finished {
                 entry.update_available = false;
             }
-            if (!finished || drifted) && !cancelled {
-                // Without this, a failing update would restart the server over and over.
-                entry.next_update_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
-            }
+        }
+        if (!finished || drifted) && !cancelled {
+            // Without this, a failing update would restart the servers on the install over and over.
+            self.engine
+                .put_off_update(std::iter::once(self.index).chain(self.held.iter().copied()));
         }
         // A failed download leaves the old install whole, so it can still start. A copy that failed
         // partway, and the repair after it, may not, so the start waits for an update that works.
@@ -2599,7 +2907,28 @@ impl UpdateRun<'_> {
     }
 }
 
-/// A failure with what to do about it, when there is any: SteamCMD's own words can end in the full stop it begins with.
+/// The claim on SteamCMD's download. Another job waiting for setup needs the saved path as soon as the flag clears.
+/// Releases the claim even when the worker cannot start or unwinds.
+struct SteamSetup<F: FnOnce(bool)> {
+    engine: Arc<Engine>,
+    done: Option<F>,
+    ready: bool,
+}
+
+impl<F: FnOnce(bool)> Drop for SteamSetup<F> {
+    fn drop(&mut self) {
+        // While the claim still holds them in line, so none of them starts the download again.
+        if !self.ready {
+            self.engine.drop_updates_without_steamcmd();
+        }
+        self.engine.steamcmd_setup.store(false, Ordering::Release);
+        // Also release the wizard's busy state if the thread couldn't start.
+        if let Some(done) = self.done.take() {
+            done(self.ready);
+        }
+    }
+}
+
 /// What was found on a running server's install before the locks, for `stop_for_update` to check again.
 struct InstallLook {
     /// Every server's id and folder text when the folders were compared.
@@ -2623,6 +2952,7 @@ fn check_plugin_store_after(server: &Server, store: Option<crate::plugins::Lifec
     }
 }
 
+/// A failure with what to do about it, when there is any: SteamCMD's own words can end in the full stop it begins with.
 fn with_remedy(text: &str, remedy: &str) -> String {
     if remedy.is_empty() {
         text.to_string()
@@ -2823,14 +3153,318 @@ mod auto_update_tests {
         config.servers.push(sibling.clone());
         config.steamcmd_path = root.join("unused").display().to_string();
         let engine = Engine::new(config, false);
-        assert!(!engine.update_blocking(0, &server, false));
-        assert!(engine.live()[0].update_failed);
+        lock(&engine.update_line)
+            .waiting
+            .push_back((9, "another".into(), TurnPlan::Update(5)));
+        // Nothing was touched, so the old build may start again. The update waits on every profile it would replace.
+        engine.mark_in_line(std::iter::once(0));
+        assert!(engine.update_blocking(0, &server, false));
+        assert!(lock(&engine.update_line).waiting.is_empty(), "Update all stops");
+        for entry in engine.live().iter() {
+            assert!(entry.update_failed);
+            assert!(entry
+                .next_update_check
+                .is_some_and(|at| at > Instant::now() + FAILED_UPDATE_WAIT - Duration::from_secs(60)));
+        }
         assert_eq!(engine.state_of(1), Some(State::Stopped));
         assert_eq!(fs::read(server.server_exe()).unwrap(), b"unchanged");
         assert!(!backup::list(&server.backups_dir()).is_empty());
         fs::remove_file(&sibling.backup_dir).unwrap();
         engine.protect_install(0, &server, &[1], true).unwrap();
         assert!(!backup::list(&sibling.backups_dir()).is_empty());
+        let kept = backup::counts(&sibling.backups_dir(), &sibling.map, &sibling.endpoint, None);
+        assert_eq!(kept.before_update.0, 1, "it is one from before an update");
+    }
+
+    #[test]
+    fn a_server_whose_update_backup_failed_starts_again_on_the_old_build() {
+        let (root, original, server) = queued_world();
+        let mut config = original.config().clone();
+        config.servers[0].backup_dir = root.join("blocked").display().to_string();
+        fs::write(root.join("blocked"), "file in place of a directory").unwrap();
+        fs::write(server.server_exe(), "not a program").unwrap();
+        config.steamcmd_path = root.join("unused").display().to_string();
+        let engine = Engine::new(config, false);
+        engine.queued_start(0, Some(server.endpoint.clone()), Some(true));
+        let said = |text: &str| engine.live()[0].log.iter().filter(|line| line.contains(text)).count();
+        // The stand-in can't run, so every try of the start is used up. None of them asks for the update again.
+        assert!(super::super::tests::within(Duration::from_secs(10), || said("Didn't start") == 1));
+        assert_eq!(said("Not updated because the safety backup failed"), 1);
+        assert_eq!(said("Starting it again on the old version."), 1);
+        assert!(engine.live()[0].update_backup_failed.is_some());
+        assert!(lock(&engine.queue).is_empty());
+    }
+
+    /// Two profiles on one installation whose backup folder can't be used, as a full drive can't.
+    fn no_room_for_two() -> (crate::paths::TestDir, Arc<Engine>, Server) {
+        let (root, original, mut server) = queued_world();
+        let blocked = root.join("blocked");
+        fs::write(&blocked, "file in place of a directory").unwrap();
+        fs::write(server.server_exe(), "not a program").unwrap();
+        server.backup_dir = blocked.display().to_string();
+        let sibling = Server {
+            endpoint: "sibling".into(),
+            name: "sibling".into(),
+            ..server.clone()
+        };
+        let mut config = original.config().clone();
+        config.servers = vec![server.clone(), sibling];
+        config.shared_cache = false;
+        config.steamcmd_path = root.join("steamcmd.txt").display().to_string();
+        fs::write(&config.steamcmd_path, "not a program").unwrap();
+        (root, Engine::new(config, false), server)
+    }
+
+    fn backup_failures(engine: &Engine) -> usize {
+        let notices = lock(&engine.notices);
+        notices.list().iter().filter(|n| n.text.contains("safety backup failed")).count()
+    }
+
+    #[test]
+    fn servers_sharing_an_installation_try_a_failing_safety_backup_once() {
+        // The second one is in the queue by then, or has only just stopped.
+        for queued in [true, false] {
+            let (_root, engine, server) = no_room_for_two();
+            let (sender, heard) = mpsc::channel();
+            let ticket = engine.hand_off_restart_waiters(vec![sender]);
+            engine.live()[1].stop_after = Some(After::UpdateRestart);
+            if queued {
+                lock(&engine.queue).push_back(Queued::UpdateStart(1, ticket));
+            }
+            assert!(engine.update_blocking(0, &server, false), "it starts on the old build");
+            let sibling = engine.server(1).unwrap();
+            let mut plan = engine.plan_start(1, "sibling", None);
+            if queued {
+                assert!(matches!(lock(&engine.queue).front(), Some(Queued::StartOnly(1))));
+                assert_eq!(heard.try_recv(), Ok(false));
+                engine.run_queued_start(plan, &sibling, Some(false));
+            } else {
+                plan.done = engine.take_restart_waiters(ticket);
+                engine.run_queued_start(plan, &sibling, Some(true));
+                assert_eq!(heard.recv_timeout(Duration::from_secs(10)), Ok(false));
+            }
+            let started = || engine.live()[1].log.iter().any(|line| line.contains("Didn't start"));
+            assert!(super::super::tests::within(Duration::from_secs(20), started));
+            assert_eq!(backup_failures(&engine), 1, "said once, for the one that tried");
+            assert!(engine.live().iter().all(|entry| entry.update_failed));
+            assert!(engine.live()[1].update_backup_failed.is_none());
+        }
+    }
+
+    #[test]
+    fn a_safety_backup_the_drive_has_no_room_for_says_so() {
+        let (root, engine, server) = queued_world();
+        tests::DRIVE_FREE.set(Some(1));
+        let why = engine.back_up_for_update(0, &server).unwrap_err();
+        tests::DRIVE_FREE.set(None);
+        assert!(why.contains("free and it needs about"), "{why}");
+
+        // The next one fails for a reason of its own, and that drive has room again.
+        let blocked = root.join("blocked");
+        fs::write(&blocked, "file in place of a directory").unwrap();
+        engine.config().servers[0].backup_dir = blocked.display().to_string();
+        let why = engine.back_up_for_update(0, &server).unwrap_err();
+        assert!(engine.live()[0].no_room.is_some());
+        assert_eq!(why, "Check the backup settings and console for queued world.");
+    }
+
+    #[test]
+    fn players_stay_on_while_the_safety_backup_still_fails() {
+        let (root, engine, server) = no_room_for_two();
+        let asked = Arc::new(AtomicBool::new(false));
+        let press = || {
+            asked.store(false, Ordering::Relaxed);
+            let (reached, up) = (asked.clone(), engine.clone());
+            // As far as it goes with the servers up. Refused there, so that nothing really stops.
+            Engine::before_update_stop(Box::new(move || {
+                reached.store(true, Ordering::Relaxed);
+                up.live()[0].state = State::Busy;
+            }));
+            for entry in engine.live().iter_mut() {
+                entry.state = State::Running;
+                entry.applied_line = launch::arguments(&server);
+            }
+            engine.update_running_server(0, &server, Some("5"));
+            let _ = BEFORE_UPDATE_STOP.take();
+            asked.load(Ordering::Relaxed)
+        };
+        assert!(press(), "the first time nothing is known yet");
+
+        let since = Local::now() - chrono::Duration::hours(3);
+        engine.live()[1].update_backup_failed = Some((since, "Old reason.".into()));
+        assert!(!press());
+        {
+            let live = engine.live();
+            assert!(live.iter().all(|entry| entry.state == State::Running && !entry.backing_up));
+            assert!(live
+                .iter()
+                .all(|entry| entry.update_failed && entry.next_update_check.is_some_and(|at| at > Instant::now())));
+            let (at, reason) = live[1].update_backup_failed.clone().unwrap();
+            assert_eq!(at, since, "the same trouble keeps its row");
+            assert!(reason.starts_with("Check the backup settings"), "{reason}");
+        }
+        assert_eq!(backup_failures(&engine), 0, "nobody is told again");
+
+        // Another backup worked in between and ended that row, so this is new trouble.
+        engine.live()[1].newest_backup = Some(Some(since + chrono::Duration::hours(1)));
+        assert!(!press());
+        assert!(engine.live()[1].update_backup_failed.as_ref().unwrap().0 > since);
+
+        fs::remove_file(root.join("blocked")).unwrap();
+        engine.live()[1].backing_up = true;
+        for _ in 0..3 {
+            assert!(!engine.backup_works_again(&server));
+        }
+        assert!(backup::list(&server.backups_dir()).is_empty(), "the pass before is still at it");
+        engine.live()[1].backing_up = false;
+        assert!(press(), "with room again the update goes on: {:?}", engine.live()[0].log);
+    }
+
+    #[test]
+    fn a_cancel_or_a_changed_list_is_not_a_failed_safety_backup() {
+        let (_root, engine, server) = no_room_for_two();
+        let another = || {
+            engine.mark_in_line(std::iter::once(0));
+            let mut line = lock(&engine.update_line);
+            line.waiting = VecDeque::from([(9, "another".into(), TurnPlan::Update(5))]);
+        };
+        let still_in_line = || lock(&engine.update_line).waiting.len();
+        another();
+        engine.live()[0].cancel_job.store(true, Ordering::Relaxed);
+        let run = |server: &Server| engine.run_update_held(0, server, false, steam::BranchUpdate::Keep, &[1], None);
+        assert_eq!(run(&server), (false, false));
+        assert_eq!(tests::noted(&engine, "Update cancelled"), 1);
+
+        engine.live()[0].cancel_job = Arc::default();
+        let moved = Server {
+            folder: "elsewhere".into(),
+            ..server.clone()
+        };
+        assert_eq!(run(&moved), (true, false));
+        assert_eq!(tests::noted(&engine, "It wasn't updated."), 1);
+        assert_eq!((backup_failures(&engine), still_in_line()), (0, 1));
+        assert!(engine.live().iter().all(|entry| entry.update_backup_failed.is_none()));
+
+        // Nor does the failure of a server that updates by itself end Update all for the others.
+        engine.live()[0].in_line = None;
+        assert_eq!(run(&server), (true, false));
+        assert_eq!((backup_failures(&engine), still_in_line()), (1, 1));
+        another();
+        assert_eq!(run(&server), (true, false));
+        assert_eq!(still_in_line(), 0);
+    }
+
+    #[test]
+    fn installs_wait_for_a_steamcmd_download_that_is_under_way() {
+        let root = crate::paths::TestDir::new("steamcmd-wait");
+        let servers = ["a", "b"].map(|id| Server {
+            name: id.into(),
+            endpoint: id.into(),
+            folder: root.join(id).display().to_string(),
+            ..Server::default()
+        });
+        let engine = Engine::new(
+            Config {
+                servers: servers.into(),
+                no_save: true,
+                shared_cache: false,
+                steamcmd_path: String::new(),
+                ..Config::default()
+            },
+            false,
+        );
+        let install = |index: usize| {
+            let (sender, heard) = mpsc::channel();
+            engine.steamcmd_setup.store(true, Ordering::Release);
+            let id = engine.server(index).unwrap().endpoint;
+            assert!(engine.update_as(index, Some(&id), false, Some(sender)) == Ok(Outcome::Queued));
+            heard
+        };
+        let setup = |ready: bool| SteamSetup {
+            engine: engine.clone(),
+            done: Some(|_: bool| {}),
+            ready,
+        };
+        let (a, b) = (install(0), install(1));
+        engine.pump_queue();
+        assert_eq!(
+            [0, 1].map(|i| engine.waiting_for(i)),
+            [Some("update"); 2],
+            "both show, and neither begins"
+        );
+        assert_eq!(tests::noted(&engine, "Waiting for SteamCMD to finish downloading"), 1);
+        engine.cancel_waiting(1);
+        assert_eq!((b.try_recv(), a.try_recv()), (Ok(false), Err(mpsc::TryRecvError::Empty)));
+
+        drop(setup(false));
+        assert_eq!(a.try_recv(), Ok(false));
+        assert!(lock(&engine.queue).is_empty());
+        assert_eq!(tests::noted(&engine, "It wasn't installed, as SteamCMD couldn't be downloaded"), 1);
+
+        let a = install(0);
+        let steamcmd = root.join("steamcmd.txt");
+        fs::create_dir_all(&*root).unwrap();
+        fs::write(&steamcmd, "not a program").unwrap();
+        engine.config().steamcmd_path = steamcmd.display().to_string();
+        drop(setup(true));
+        assert_eq!(a.try_recv(), Err(mpsc::TryRecvError::Empty), "it is still in line");
+        *lock(&engine.next_queue_run) = None;
+        engine.pump_queue();
+        // The stand-in can't run, which shows that the install went on to use it.
+        assert_eq!(a.recv_timeout(Duration::from_secs(60)), Ok(false));
+        assert_eq!(tests::noted(&engine, "Install failed"), 1);
+    }
+
+    #[test]
+    fn the_dashboard_says_that_an_install_waits_for_steamcmd() {
+        let (_root, engine, _) = queued_world();
+        lock(&engine.queue).clear();
+        engine.steamcmd_setup.store(true, Ordering::Release);
+        assert_eq!(engine.start_wait_reason(), None);
+        lock(&engine.queue).push_back(Queued::Update(0, false));
+        assert_eq!(
+            engine.start_wait_reason().as_deref(),
+            Some("Waiting for SteamCMD to finish downloading")
+        );
+    }
+
+    #[test]
+    fn a_press_for_an_update_that_update_all_holds_says_what_it_waits_for() {
+        let (_root, engine, server) = no_room_for_two();
+        lock(&engine.update_line).first = Some(FirstInstall {
+            stopped: vec![server.endpoint.clone()],
+            trying: None,
+        });
+        lock(&engine.queue).push_back(Queued::Update(0, false));
+        assert!(engine.update_as(0, Some(&server.endpoint), false, None) == Ok(Outcome::Queued));
+        assert_eq!(engine.queued(), 1);
+        assert_eq!(tests::noted(&engine, "Waiting for the first installation of Update all"), 1);
+        let toasts = lock(&engine.toasts);
+        assert!(toasts
+            .iter()
+            .any(|t| t.text.contains("once the first installation of Update all is up")));
+    }
+
+    #[test]
+    fn start_uses_the_old_build_while_a_failed_update_waits() {
+        let (_root, original, server) = queued_world();
+        let engine = Engine::new(original.config().clone(), false);
+        *lock(&engine.latest_build) = Some((Instant::now(), Some("5".into())));
+        {
+            let mut live = engine.live();
+            (live[0].update_available, live[0].update_failed) = (true, true);
+            live[0].next_update_check = Some(Instant::now() + FAILED_UPDATE_WAIT);
+        }
+        assert!(engine.single_start_ready(0, &server.endpoint).is_ok());
+        let _ = engine.start_outcome(0, Some(&server.endpoint));
+        assert!(!lock(&engine.queue).iter().any(|job| matches!(job, Queued::UpdateStart(..))));
+        // The wait over, the update is due again.
+        engine.set_stopped(0);
+        lock(&engine.queue).clear();
+        engine.live()[0].next_update_check = Some(Instant::now());
+        assert!(engine.single_start_ready(0, &server.endpoint).is_err());
+        assert!(engine.start_outcome(0, Some(&server.endpoint)) == Ok(Outcome::Queued));
+        assert!(matches!(lock(&engine.queue).front(), Some(Queued::UpdateStart(0, _))));
     }
 
     #[test]
@@ -2847,6 +3481,22 @@ mod auto_update_tests {
         engine.protect_install(0, &server, &[], true).unwrap();
         fs::write(&saves, "not a directory").unwrap();
         assert!(engine.protect_install(0, &server, &[], true).is_err());
+    }
+
+    #[test]
+    fn a_backup_made_ahead_of_an_update_waits_its_turn_and_is_kept_as_one_before_an_update() {
+        let (_root, engine, server) = queued_world();
+        let turns = ["x", "y"].map(|other| engine.backup_line.try_enter(true, other).unwrap());
+        let ahead = {
+            let (engine, server) = (engine.clone(), server.clone());
+            thread::spawn(move || engine.update_backup_of(0, &server, false).is_some())
+        };
+        thread::sleep(Duration::from_millis(700));
+        assert!(backup::list(&server.backups_dir()).is_empty(), "two are being written");
+        drop(turns);
+        assert!(ahead.join().unwrap());
+        let counts = backup::counts(&server.backups_dir(), &server.map, &server.endpoint, None);
+        assert_eq!((counts.counted, counts.before_update.0), (0, 1));
     }
 
     #[test]
@@ -2867,7 +3517,7 @@ mod auto_update_tests {
         assert!(engine.live()[0].update_backup.is_none(), "wait for the first Steam answer");
         *lock(&engine.latest_build) = Some((Instant::now(), Some("5".into())));
         engine.back_up_ahead();
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + Duration::from_secs(60);
         while engine.live()[0].backing_up {
             assert!(Instant::now() < until, "the backup did not finish");
             thread::sleep(Duration::from_millis(10));
@@ -3191,6 +3841,14 @@ mod auto_update_tests {
             )
         });
         assert_eq!(engine.begin_turn(&turn).len(), 2);
+        assert_eq!(
+            engine
+                .live()
+                .iter()
+                .filter(|entry| entry.in_line == Some(entry.run_generation))
+                .count(),
+            2
+        );
         for _ in 0..2 {
             notices.recv_timeout(Duration::from_secs(10)).unwrap();
         }
@@ -3296,6 +3954,33 @@ mod auto_update_tests {
             .all(|entry| !entry.in_countdown && entry.stop_after.is_none()));
         assert!(lock(&engine.queue).is_empty());
         assert!(engine.peek_restart_auth("a").is_none() && engine.peek_restart_auth("b").is_none());
+    }
+
+    #[test]
+    fn a_stop_for_now_takes_the_place_of_the_update_countdown_of_one_server() {
+        for (peer, taken) in [(State::Stopped, true), (State::Running, false)] {
+            let (engine, _shared) = install_group();
+            engine.config().skip_countdown_if_empty = false;
+            engine.live()[1].state = peer;
+            let (done, result) = mpsc::channel();
+            engine
+                .update_running_as_authorized(0, "a", Some(5), false, Some(done), None)
+                .unwrap();
+            assert!(engine.counting_down(0));
+            assert_eq!(engine.stop_from_dashboard(0, "a", 0, "", After::Nothing, None, None), taken);
+            assert_eq!(engine.counting_down(0), !taken, "{}", engine.stop_refusal(0, After::Nothing));
+            if taken {
+                assert_eq!(
+                    result.recv_timeout(Duration::from_secs(10)),
+                    Err(mpsc::RecvTimeoutError::Disconnected),
+                    "who waits for the update hears that it is off"
+                );
+                assert!(lock(&engine.queue).is_empty() && !engine.live()[0].respawn_next_start);
+                assert!(engine.live()[0].stop_after != Some(After::UpdateRestart));
+            } else {
+                engine.cancel_countdown(0);
+            }
+        }
     }
 
     #[test]

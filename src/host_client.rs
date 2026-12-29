@@ -404,6 +404,63 @@ fn create_pin(path: &Path, pin: &str) -> io::Result<()> {
     result
 }
 
+/// Forgets the key and the Hub identity remembered for `address`, so the next connection compares them again.
+/// Kept while one of `others` is the same address under another name.
+pub fn forget(dir: &Path, address: &str, others: &[&str]) -> Result<(), Error> {
+    let pin = |address: &str| Client::new(address, None).map(|client| client.with_pin_dir(dir).pin_path);
+    let path = pin(address)?;
+    if others.iter().any(|other| pin(other).is_ok_and(|other| other == path)) {
+        return Ok(());
+    }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str())) else {
+        return Ok(());
+    };
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::pin_store(error)),
+    };
+    let identities = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(|file| file.starts_with(&format!("{name}."))))
+        .map(|entry| entry.path());
+    // The key last: while anything is left behind, the host still counts as known.
+    for file in identities.chain([path.clone()]) {
+        match fs::remove_file(file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(Error::pin_store(error)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The permission sets a Linux host's access key can hold, all of which another desktop needs.
+pub const KEY_SETS: &[&str] = &[
+    "read",
+    "operate",
+    "configure",
+    "files",
+    "credentials",
+    "host",
+    "backuplist",
+    "backupdownload",
+    "backupverify",
+    "backuprestore",
+    "backupprune",
+    "backupwipe",
+];
+
+/// How long the key made with `key_command` works: the longest a host allows.
+pub const KEY_DAYS: u64 = 365;
+
+/// The command that makes an access key for another desktop on a Linux host.
+pub fn key_command() -> String {
+    format!(
+        "sudo -u arkhub ark-server-hubctl key create --sets {} --days {KEY_DAYS} --label second-pc",
+        KEY_SETS.join(",")
+    )
+}
+
 fn valid_token(token: &str) -> Result<(), Error> {
     if token.is_empty() || token.len() > TOKEN_LIMIT || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(Error::invalid("The Hub token must contain only visible ASCII characters"));
@@ -727,6 +784,15 @@ impl Client {
         valid_token(token)?;
         self.token = Some(token.to_owned());
         Ok(self)
+    }
+
+    /// The two files a connection leaves behind: the accepted key and the identity of the Hub behind it.
+    #[cfg(all(test, feature = "desktop"))]
+    pub(crate) fn save_pin_for_test(&self) {
+        fs::create_dir_all(self.pin_path.parent().unwrap()).unwrap();
+        let pin = "a".repeat(64);
+        fs::write(&self.pin_path, &pin).unwrap();
+        fs::write(self.pin_path.with_extension(format!("{pin}.host-id")), "fixture").unwrap();
     }
 
     /// Keeps the pins in `dir/host-pins` instead of the per-user config folder, so a desktop with its own data

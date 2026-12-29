@@ -29,6 +29,65 @@ pub struct FileImportPreview {
     pub(crate) fingerprint: [u8; 32],
 }
 
+/// What a folder picked for an existing server turned out to hold.
+pub(crate) enum Inspected {
+    Review(Box<InstallReview>),
+    /// Several installs side by side. Its owner says which one.
+    Several(Vec<crate::import::Install>),
+    Taken {
+        name: String,
+        endpoint: String,
+    },
+}
+
+/// An install as its own files describe it.
+#[derive(Clone)]
+pub(crate) struct InstallReview {
+    /// Without a session name when the files held none. It then follows the name chosen.
+    pub server: Server,
+    pub fingerprint: [u8; 32],
+    pub notes: Vec<String>,
+    pub facts: crate::import::InstallFacts,
+}
+
+/// What the files are known by, what they hold, the notes on them, and whether they name the game and console port.
+type FoundInstall = ([u8; 32], crate::import::Settings, Vec<String>, [bool; 2]);
+
+impl InstallReview {
+    /// The server to add, once its name, map and save folder are settled. `save` is the folder of a world that is
+    /// kept elsewhere, which the launch options then name. An error rather than a server that starts a new world.
+    pub fn settled(&self, name: &str, map: &str, save: Option<&str>) -> Result<Server, String> {
+        let mut server = self.server.clone();
+        name.trim().clone_into(&mut server.name);
+        crate::import::set_map(&mut server, map);
+        if let Some(folder) = save {
+            if self.facts.world(map, save).is_none() {
+                return Err(format!("No {map} world was found in the save folder {folder}."));
+            }
+            server.extra_args = launch::with_save_folder(&server.extra_args, folder)
+                .ok_or_else(|| format!("The game can't be told to use the save folder {folder}. Rename that folder first."))?;
+        }
+        if server.session_name.trim().is_empty() {
+            server.session_name.clone_from(&server.name);
+        }
+        Ok(server)
+    }
+}
+
+/// The settings file of `server` that couldn't be read, when that is why it can't be imported.
+fn unreadable_settings(server: &Server) -> Option<String> {
+    let bad = ["GameUserSettings.ini", "Game.ini"].into_iter().find(|name| {
+        let read = crate::import::optional_bytes(&server.ini_dir().join(name), crate::import::MAX_INI);
+        // Game.ini only has to be readable, as nothing is taken from it here.
+        read.map_or(true, |bytes| {
+            *name != "Game.ini" && bytes.is_some_and(|bytes| crate::ini::decode_ansi(&bytes).is_err())
+        })
+    })?;
+    Some(format!(
+        "The server's settings couldn't be read, so nothing was added. {bad} may be in use or damaged."
+    ))
+}
+
 fn arkasm_source(path: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = path {
         crate::import::check_host_path(path)?;
@@ -126,7 +185,7 @@ fn with_skipped(mut message: String, skipped: &[&str]) -> String {
 /// Says which ports an import moved.
 fn with_moved(mut message: String, moved: &[String]) -> String {
     if !moved.is_empty() {
-        message += &format!(" Ports changed to keep clear of others: {}.", moved.join("; "));
+        message += &format!(" {}", moved.join(" "));
     }
     message
 }
@@ -836,35 +895,135 @@ impl Engine {
     pub fn preview_install_import(&self, server: Server) -> Result<Server, String> {
         self.review_install(server).map(|(server, _, _)| server)
     }
+
+    #[cfg(test)]
     pub(crate) fn review_install(&self, mut server: Server) -> Result<(Server, [u8; 32], Vec<String>), String> {
-        let path = Path::new(&server.folder);
-        crate::import::check_host_path(path)?;
-        let roots = crate::import::find_roots(path);
-        if roots.is_empty() {
-            return Err("No ARK server was found in that folder".into());
+        let (digest, _, notes, _) = self.read_found(&mut server)?;
+        Ok((server, digest, notes))
+    }
+
+    /// Finds the install or installs `picked` is in or holds, and reads the one it means. Nothing is written.
+    pub(crate) fn inspect_install(&self, picked: &Path) -> Result<Inspected, String> {
+        crate::import::check_host_path(picked)?;
+        let roots = crate::import::find_roots(picked)?;
+        let users: Vec<(String, String, String)> = self
+            .config()
+            .servers
+            .iter()
+            .map(|s| (s.folder.clone(), s.name.clone(), s.endpoint.clone()))
+            .collect();
+        let user = |root: &Path| users.iter().find(|(folder, ..)| overlaps(folder, root));
+        if let [root] = roots.as_slice() {
+            if let Some((_, name, endpoint)) = user(root) {
+                return Ok(Inspected::Taken {
+                    name: name.clone(),
+                    endpoint: endpoint.clone(),
+                });
+            }
+            return self.read_facts(root).map(|review| Inspected::Review(Box::new(review)));
         }
-        let root = roots
-            .into_iter()
-            .find(|root| !self.has_install(root))
-            .ok_or("Another server already uses that folder")?;
-        let settings = crate::import::Settings::read(&root, crate::import::Source::Auto)?;
+        let several = roots.iter().map(|root| crate::import::Install {
+            name: root
+                .file_name()
+                .map_or_else(|| "Server".into(), |name| name.to_string_lossy().into_owned()),
+            folder: root.to_string_lossy().into_owned(),
+            taken: user(root).is_some(),
+        });
+        Ok(Inspected::Several(several.collect()))
+    }
+
+    /// What the install at `root` says about itself, for its owner to look over.
+    fn read_facts(&self, root: &Path) -> Result<InstallReview, String> {
+        let mut server = Server {
+            // All of these come from the files, and must not seem to when the files hold none.
+            name: String::new(),
+            session_name: String::new(),
+            port: 0,
+            rcon_port: 0,
+            max_players: 0,
+            folder: root.to_string_lossy().into_owned(),
+            ..Server::default()
+        };
+        // The map stays as it is until the files are read, as they are read the same way again before the server is added.
+        let (fingerprint, settings, notes, [port_found, rcon_port_found]) = self.read_found(&mut server)?;
+        let worlds = crate::import::worlds(&server).map_err(|error| {
+            format!("The server's saves couldn't be read, so nothing was added. Check the permissions of its Saved folder. {error}")
+        })?;
+        let (map, map_note) = if settings.has_map() {
+            let manager = if settings.ark.is_some() { "ArkASM" } else { "ASADedicatedManager" };
+            (Some(server.map.clone()), format!("From {manager}"))
+        } else if let [crate::import::World {
+            map,
+            wanted: None,
+            save_folder: None,
+            ..
+        }] = worlds.as_slice()
+        {
+            crate::import::set_map(&mut server, map);
+            (Some(map.clone()), "Found from its world".into())
+        } else {
+            (None, String::new())
+        };
+        let players_found = server.max_players > 0;
+        if !players_found {
+            server.max_players = Server::default().max_players;
+        }
+        let facts = crate::import::InstallFacts {
+            map,
+            map_note,
+            worlds,
+            players_found,
+            port_found,
+            rcon_port_found,
+            ..crate::import::InstallFacts::of(&server)
+        };
+        if server.rcon_password.is_empty() {
+            server.rcon_password = crate::config::random_password();
+        }
+        Ok(InstallReview {
+            server,
+            fingerprint,
+            notes,
+            facts,
+        })
+    }
+
+    /// Reads the install `server` names over it, moving ports another server has. Also gives what the files are known
+    /// by until they change, what the owner should know, and whether the files name the game and console port. One
+    /// that is 0 when they don't becomes a free one.
+    fn read_found(&self, server: &mut Server) -> Result<FoundInstall, String> {
+        let settings = crate::import::Settings::read(Path::new(&server.folder), crate::import::Source::Auto)?;
         let paths = settings.unmapped();
         if !paths.is_empty() {
             return Err(mapping_message(&paths).trim().to_string());
         }
-        server.folder = root.to_string_lossy().into_owned();
-        let digest = crate::import::read_install(&mut server, &settings)?;
-        let mut notes = self.config().settle_ports(&mut server);
+        let digest = crate::import::read_install(server, &settings).map_err(|why| unreadable_settings(server).unwrap_or(why))?;
+        if server.name.is_empty() {
+            let root = Path::new(&server.folder);
+            // ArkASM keeps each server in a folder with its name, and the install in one inside it.
+            let folder = root.parent().filter(|_| settings.ark.is_some()).unwrap_or(root);
+            let folder = folder.file_name().unwrap_or_default().to_string_lossy();
+            let seen = Some(server.session_name.trim()).filter(|name| !name.is_empty());
+            let name = Self::free_name(&self.config(), seen.unwrap_or(&folder));
+            server.name = name;
+        }
+        // No launch option brought over names either, so these are what the server starts on.
+        let found = [server.port != 0, server.rcon_port != 0];
+        if server.port == 0 || server.rcon_port == 0 {
+            // Clear of its own data port too, which is the one the files do name.
+            let own: Vec<(bool, u16)> = server.udp_port.map(|port| (false, port)).into_iter().collect();
+            let (port, rcon_port, _) = self.config().copy_ports_besides(false, &own);
+            server.port = if server.port == 0 { port } else { server.port };
+            server.rcon_port = if server.rcon_port == 0 { rcon_port } else { server.rcon_port };
+        }
+        let mut notes = self.config().settle_ports(server);
         if settings.recovered {
             notes.push("Using the recovered Settings.config.lastgood file.".into());
         }
-        if !settings.has_map() {
-            notes.push("No manager map found. Check the selected map before starting.".into());
-        }
-        if server.mods.is_empty() && crate::mods::library_path(&server).is_file() {
+        if server.mods.is_empty() && crate::mods::library_path(server).is_file() {
             notes.push("Downloaded mods were found but none were selected. Check the Mods page before starting.".into());
         }
-        Ok((server, digest, notes))
+        Ok((digest, settings, notes, found))
     }
 
     #[cfg(test)]
@@ -1098,6 +1257,10 @@ impl Engine {
                 Err(_) if cancel.load(Ordering::Relaxed) => return Err(format!("Copy cancelled. Check files can repair anything half copied.{kept}")),
                 Err(error) => return Err(format!("Copy failed: {error}.{kept}")),
             };
+            let world = server.saves_dir().join(format!("{}.ark", server.map));
+            if !without_saves && world.strip_prefix(&server.folder).is_ok_and(|world| source.join(world).is_file()) {
+                engine.accept_world(&server);
+            }
             engine.persist_import()?;
             if whole {
                 engine.install_whole(&server.folder);
@@ -1189,6 +1352,300 @@ impl Engine {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use crate::paths::TestDir;
+
+    struct Fixture {
+        root: TestDir,
+        engine: Arc<Engine>,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            Self {
+                root: TestDir::new(name),
+                engine: Engine::new(crate::config::Config::default(), false),
+            }
+        }
+
+        /// An install in the folder `name` of the root, with these settings.
+        fn install(&self, name: &str, ini: &[u8]) -> Server {
+            let server = Server {
+                folder: self.root.join(name).to_string_lossy().into_owned(),
+                ..Server::default()
+            };
+            fs::create_dir_all(server.win64()).unwrap();
+            fs::write(server.server_exe(), "").unwrap();
+            fs::create_dir_all(server.ini_dir()).unwrap();
+            fs::write(server.ini_dir().join("GameUserSettings.ini"), ini).unwrap();
+            server
+        }
+
+        fn world(&self, server: &Server, folder: &str, map: &str) {
+            let folder = Path::new(&server.folder)
+                .join("ShooterGame")
+                .join("Saved")
+                .join("SavedArks")
+                .join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("{map}.ark")), "world").unwrap();
+        }
+
+        fn read(&self, folder: impl AsRef<Path>) -> InstallReview {
+            match self.engine.inspect_install(folder.as_ref()) {
+                Ok(Inspected::Review(review)) => *review,
+                Ok(Inspected::Several(all)) => panic!("{} installs", all.len()),
+                Ok(Inspected::Taken { name, .. }) => panic!("{name} has it"),
+                Err(why) => panic!("{why}"),
+            }
+        }
+
+        fn refused(&self, folder: impl AsRef<Path>) -> String {
+            self.engine.inspect_install(folder.as_ref()).err().expect("it is refused")
+        }
+    }
+
+    #[test]
+    fn the_files_say_what_a_server_is() {
+        let f = Fixture::new("install-facts");
+        // Names with spaces and accents, and a settings file as an old editor saves it.
+        let server = f.install(
+            "Mes îles",
+            b"[SessionSettings]\nSessionName=Caf\xe9 des dinos\nPort=7817\n[ServerSettings]\nServerPassword=s3cr\xe9t\nServerAdminPassword=adm1n\nRCONPort=27112\n[/Script/Engine.GameSession]\nMaxPlayers=40\n",
+        );
+        f.world(&server, "Ragnarok_WP", "Ragnarok_WP");
+        for picked in [PathBuf::from(&server.folder), server.win64(), f.root.to_path_buf()] {
+            let read = f.read(&picked);
+            assert_eq!(read.server.folder, server.folder, "from {}", picked.display());
+            assert_eq!(
+                (read.server.name.as_str(), read.server.map.as_str()),
+                ("Café des dinos", "Ragnarok_WP")
+            );
+            assert_eq!(read.server.server_password, "s3crét");
+            let facts = &read.facts;
+            assert_eq!(
+                (facts.map.as_deref(), facts.map_note.as_str()),
+                (Some("Ragnarok_WP"), "Found from its world")
+            );
+            assert_eq!(
+                (facts.port, facts.rcon_port, facts.players, facts.players_found),
+                (7817, 27112, 40, true)
+            );
+            assert!(facts.join_password && facts.admin_password);
+            let told = serde_json::to_string(&read.facts).unwrap();
+            assert!(!told.contains("s3cr") && !told.contains("adm1n"), "{told}");
+        }
+    }
+
+    #[test]
+    fn utf_16_settings_are_read_too() {
+        let f = Fixture::new("install-utf16");
+        let text = "[SessionSettings]\nSessionName=Île\n";
+        let bytes: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let server = f.install("A", &bytes);
+        assert_eq!(f.read(&server.folder).facts.session_name.as_deref(), Some("Île"));
+        // Without its mark, or full of zeros after a crash, it would read as a server with no name and no password.
+        let zeros = [0; 64];
+        for bad in [&bytes[2..], &zeros[..]] {
+            fs::write(server.ini_dir().join("GameUserSettings.ini"), bad).unwrap();
+            let said = f.refused(&server.folder);
+            assert!(
+                said.contains("GameUserSettings.ini") && said.contains("save it as UTF-8 and try again"),
+                "{said}"
+            );
+        }
+        // One that a crash only left zeros at the end of can still be read.
+        let mut padded = b"[SessionSettings]\nSessionName=Bay\n".to_vec();
+        padded.extend(zeros);
+        fs::write(server.ini_dir().join("GameUserSettings.ini"), padded).unwrap();
+        assert_eq!(f.read(&server.folder).facts.session_name.as_deref(), Some("Bay"));
+    }
+
+    #[test]
+    fn a_port_the_files_do_not_name_is_not_said_to_be_found() {
+        let f = Fixture::new("install-ports");
+        f.engine.add_server(Server {
+            name: "First".into(),
+            folder: f.root.join("First").to_string_lossy().into_owned(),
+            port: 7777,
+            rcon_port: 27020,
+            ..Server::default()
+        });
+        let ports = |ini: &[u8]| {
+            let server = f.install("Lot/A", ini);
+            let read = f.read(&server.folder);
+            assert_eq!((read.server.port, read.server.rcon_port), (read.facts.port, read.facts.rcon_port));
+            let facts = read.facts;
+            (
+                (facts.port, facts.port_found),
+                (facts.rcon_port, facts.rcon_port_found),
+                read.notes.len(),
+            )
+        };
+        assert_eq!(ports(b""), ((7778, false), (27021, false), 0));
+        assert_eq!(
+            ports(b"[SessionSettings]\nPort=7801\n[ServerSettings]\nRCONPort=27111\n"),
+            ((7801, true), (27111, true), 0)
+        );
+        assert_eq!(ports(b"[SessionSettings]\nPort=7777\n"), ((7778, true), (27021, false), 1));
+    }
+
+    #[test]
+    fn a_world_in_another_save_folder_is_asked_about_and_then_used() {
+        let f = Fixture::new("install-other-saves");
+        let server = f.install("A", b"[SessionSettings]\nSessionName=Bay\n");
+        f.world(&server, "../MyWorld/Ragnarok_WP", "Ragnarok_WP");
+        let read = f.read(&server.folder);
+        assert_eq!(read.facts.map, None, "only its owner knows whether it is the one played");
+        assert_eq!(read.facts.worlds.len(), 1);
+        let settled = read.settled("Bay", "Ragnarok_WP", Some("MyWorld")).unwrap();
+        assert!(
+            settled.saves_dir().join("Ragnarok_WP.ark").is_file(),
+            "{}",
+            settled.saves_dir().display()
+        );
+        assert!(
+            read.settled("Bay", "TheIsland_WP", Some("MyWorld")).is_err(),
+            "it holds no such world"
+        );
+        // An old world in the usual place is no longer taken for the one played.
+        f.world(&server, "TheIsland_WP", "TheIsland_WP");
+        let both = f.read(&server.folder);
+        assert_eq!((both.facts.map.clone(), both.facts.worlds.len()), (None, 2));
+        assert!(both.settled("Bay", "TheIsland_WP", None).unwrap().extra_args.is_empty());
+        // No launch option can name this one, so nothing is added that would start without its world.
+        f.world(&server, "../My World/Ragnarok_WP", "Ragnarok_WP");
+        let read = f.read(&server.folder);
+        assert!(read
+            .settled("Bay", "Ragnarok_WP", Some("My World"))
+            .is_err_and(|why| why.contains("Rename that folder first")));
+    }
+
+    #[test]
+    fn a_map_is_only_taken_from_a_world_when_there_is_no_doubt() {
+        let f = Fixture::new("install-map");
+        let server = f.install("A", b"");
+        let none = f.read(&server.folder);
+        assert_eq!((none.facts.map, none.facts.worlds.len()), (None, 0));
+        assert_eq!((none.facts.players, none.facts.players_found), (32, false));
+        assert!(
+            !none.facts.admin_password && !none.server.rcon_password.is_empty(),
+            "a new one is made, and said so"
+        );
+        // A copy kept beside the world is no second world.
+        f.world(&server, "Svartalfheim", "Svartalfheim_WP");
+        f.world(&server, "Before the wipe", "Svartalfheim_WP");
+        let custom = f.read(&server.folder);
+        assert_eq!(custom.facts.map.as_deref(), Some("Svartalfheim_WP"));
+        assert!(custom.server.custom_map);
+        f.world(&server, "TheIsland_WP", "TheIsland_WP");
+        let two = f.read(&server.folder);
+        assert_eq!((two.facts.map, two.facts.worlds.len()), (None, 2));
+        // A manager's own word comes before what lies on the disk.
+        fs::write(f.root.join("Settings.config"), r#"{"ServerMap":"Valguero_WP"}"#).unwrap();
+        let managed = f.read(&server.folder);
+        assert_eq!(
+            (managed.facts.map.as_deref(), managed.facts.map_note.as_str()),
+            (Some("Valguero_WP"), "From ArkASM")
+        );
+        assert!(managed.facts.asks_map(), "its world is not there while others are");
+        // One world, where the game would not look for it.
+        let stray = f.install("Other/B", b"");
+        f.world(&stray, "Old", "Ragnarok_WP");
+        let stray = f.read(&stray.folder);
+        assert_eq!(stray.facts.map, None);
+        assert_eq!(stray.facts.worlds[0].wanted.as_deref(), Some("Ragnarok_WP"));
+    }
+
+    #[test]
+    fn each_folder_that_cannot_be_used_says_why() {
+        let f = Fixture::new("install-refused");
+        let server = f.install("A", b"[SessionSettings]\nSessionName=One\n");
+        assert_eq!(
+            f.refused(f.root.join("Gone")),
+            "That folder can't be found. Check that its drive is connected."
+        );
+        // A folder of backups holds worlds and no server.
+        let backups = f.root.join("Backups");
+        fs::create_dir_all(backups.join("Ragnarok_WP")).unwrap();
+        fs::write(backups.join("Ragnarok_WP").join("Ragnarok_WP.ark"), "world").unwrap();
+        assert_eq!(
+            f.refused(&backups),
+            "No ARK server was found in that folder. Pick the folder that holds ShooterGame."
+        );
+        // A folder where the settings file belongs can't be read, like a file another program holds.
+        let ini = server.ini_dir().join("GameUserSettings.ini");
+        fs::remove_file(&ini).unwrap();
+        fs::create_dir(&ini).unwrap();
+        assert_eq!(
+            f.refused(&server.folder),
+            "The server's settings couldn't be read, so nothing was added. GameUserSettings.ini may be in use or damaged."
+        );
+        fs::remove_dir(&ini).unwrap();
+        fs::write(&ini, "[SessionSettings]\nPort=80\n").unwrap();
+        assert!(f
+            .refused(&server.folder)
+            .contains("Check the game port in GameUserSettings.ini. Use 1024 to 65535."));
+        fs::write(&ini, "").unwrap();
+        fs::write(
+            Path::new(&server.folder).join("ShooterGame").join("Saved").join("SavedArks"),
+            "not a folder",
+        )
+        .unwrap();
+        assert!(f.refused(&server.folder).starts_with("The server's saves couldn't be read"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_windows_will_not_open_is_not_called_empty() {
+        let f = Fixture::new("install-locked");
+        let locked = f.root.join("Locked");
+        fs::create_dir_all(&locked).unwrap();
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let icacls = |rule: &[&str]| std::process::Command::new("icacls").arg(&locked).args(rule).output();
+        let deny = icacls(&["/deny", &format!("{user}:(RD)")]);
+        let said = (deny.is_ok_and(|out| out.status.success()) && fs::read_dir(&locked).is_err()).then(|| f.refused(&locked));
+        let _ = icacls(&["/remove:d", &user]);
+        let Some(said) = said else {
+            eprintln!("skipped: couldn't make a folder that can't be read");
+            return;
+        };
+        assert_eq!(
+            said,
+            "Windows didn't let the Hub read that folder. Check its permissions, or open the Hub as administrator."
+        );
+    }
+
+    #[test]
+    fn a_folder_with_several_lists_them_and_one_in_use_names_its_server() {
+        let f = Fixture::new("install-several");
+        for name in ["C", "A", "B"] {
+            f.install(name, b"[SessionSettings]\nSessionName=Same\n");
+        }
+        let used = f.root.join("B").to_string_lossy().into_owned();
+        f.engine.add_server(Server {
+            name: "Same".into(),
+            endpoint: "same".into(),
+            folder: used.clone(),
+            ..Server::default()
+        });
+        let Ok(Inspected::Several(all)) = f.engine.inspect_install(&f.root) else {
+            panic!("it holds three")
+        };
+        let list: Vec<_> = all.iter().map(|one| (one.name.as_str(), one.taken)).collect();
+        assert_eq!(list, [("A", false), ("B", true), ("C", false)]);
+        assert!(matches!(f.engine.inspect_install(Path::new(&used)), Ok(Inspected::Taken { name, .. }) if name == "Same"));
+        let read = f.read(f.root.join("A"));
+        assert_eq!(read.server.name, "Same 2", "two servers never share a name here");
+        assert_eq!(read.server.session_name, "Same", "players see the name they know");
     }
 }
 

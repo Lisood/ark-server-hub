@@ -13,8 +13,8 @@ use crate::engine::{active_data_profile, same_folder, Live, State};
 use crate::launch;
 use crate::paths::{is_reparse, open_scan_dir, valid_transfer_component, ScanDir};
 use crate::ui::theme::{
-    banner, busy_line, card, card_title, chip, entry_row, map_name, no_faster, pill, plural, primary, scale, when_text, BAD, GOOD, LINK,
-    MUTED, TEXT, WARN,
+    banner, both_ways, busy_line, card, card_title, chip, entry_row, map_name, moment_text, no_faster, pill, plural, primary, scale,
+    when_text, BAD, GOOD, LINK, MUTED, TEXT, WARN,
 };
 use chrono::{DateTime, Local, NaiveDateTime};
 use eframe::egui::{self, RichText, Ui};
@@ -27,6 +27,14 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 mod recovery;
+#[cfg(test)]
+mod route_tests;
+mod screen;
+pub(in crate::ui) use recovery::{what_it_does, OTHERS_STAY};
+#[cfg(test)]
+pub(in crate::ui) use route_tests::ready_report;
+#[cfg(test)]
+pub(in crate::ui) use tests::{make_server, write_zip};
 
 /// Maximum world backup archives scanned per deduplicated backup root so slow shares stay bounded.
 const MAX_WORLD_ARCHIVES_PER_ROOT: usize = 200;
@@ -258,6 +266,16 @@ pub(in crate::ui) enum SourceIssueKind {
     RunningOrLocked,
     SaveJournal,
     Truncated,
+}
+
+impl SourceIssueKind {
+    /// A place that could not be looked into, so something of this player may be there.
+    fn hides_evidence(&self) -> bool {
+        matches!(
+            self,
+            Self::UnverifiedRun | Self::Unreachable | Self::SymlinkSkipped | Self::Unreadable
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -521,7 +539,7 @@ pub(super) fn run_investigation(
                 layer: IdentityLayer::Account,
                 server_name: profile.name.clone(),
                 summary: if profile.roster_uncertain {
-                    "Listed in an incomplete or stale roster. Current status unconfirmed.".into()
+                    "On the server's player list, which may be out of date. They may be online.".into()
                 } else {
                     "Currently online".into()
                 },
@@ -1407,7 +1425,7 @@ fn scan_backup_root(
                         scope: scope.clone(),
                         path: Some(player_dir.clone()),
                         kind: SourceIssueKind::Truncated,
-                        detail: "Reached the investigation candidate limit".into(),
+                        detail: "Reached the limit of backups to list".into(),
                     },
                 );
                 break;
@@ -1548,7 +1566,7 @@ fn scan_backup_root(
                     let (kind, detail) = if why.kind() == io::ErrorKind::WouldBlock {
                         (
                             SourceIssueKind::RunningOrLocked,
-                            "Another backup scan is using this volume; retry after it finishes".to_string(),
+                            "Another backup on this drive is being checked. Check again when that is done.".to_string(),
                         )
                     } else {
                         (
@@ -1598,7 +1616,7 @@ fn scan_backup_root(
                     scope: scope.clone(),
                     path: Some(group.path.clone()),
                     kind: SourceIssueKind::Truncated,
-                    detail: "Reached the investigation candidate limit".into(),
+                    detail: "Reached the limit of backups to list".into(),
                 },
             );
             break;
@@ -1626,7 +1644,7 @@ fn scan_backup_root(
                 let (kind, detail) = if why.kind() == io::ErrorKind::WouldBlock {
                     (
                         SourceIssueKind::RunningOrLocked,
-                        "Another backup scan is using this volume; retry after it finishes".to_string(),
+                        "Another backup on this drive is being checked. Check again when that is done.".to_string(),
                     )
                 } else {
                     (
@@ -2104,6 +2122,12 @@ fn inspect_zip_profile_with_bounds(
     })
 }
 
+/// What restoring a backup can't bring back.
+fn lost_after(at: Option<DateTime<Local>>) -> String {
+    let when = at.map_or_else(|| "this backup was made".to_owned(), |at| when_text(Some(at)));
+    format!("Anything the player did after {when} is not in this backup.")
+}
+
 /// Ranks verified candidates by map relevance, time relative to the incident (preferring the
 /// closest pre-incident backup when given), then recency and size, and fills in explanations.
 pub(super) fn rank_candidates(
@@ -2140,20 +2164,20 @@ pub(super) fn rank_candidates(
             .then_with(|| a.archive_path.cmp(&b.archive_path))
     });
 
-    for candidate in candidates.iter_mut() {
+    for (place, candidate) in candidates.iter_mut().enumerate() {
         candidate.elapsed_text = candidate
             .timestamp
             .map_or_else(|| "Unknown age".into(), |ts| format_elapsed(now, ts));
 
         let map_reason = match candidate.relevance {
-            MapRelevance::ExpectedSource => "Matches expected source map",
-            MapRelevance::ExpectedDestination => "Matches expected destination map",
-            MapRelevance::SameCluster => "On the same cluster",
+            MapRelevance::ExpectedSource => "From the first server chosen",
+            MapRelevance::ExpectedDestination => "From the second server chosen",
+            MapRelevance::SameCluster => "From the same cluster",
             MapRelevance::OtherMap => {
                 if source_endpoint.is_none() && destination_endpoint.is_none() {
-                    "Verified match on local profile"
+                    "From one of your servers"
                 } else {
-                    "On another local profile"
+                    "From another server"
                 }
             }
         };
@@ -2162,50 +2186,50 @@ pub(super) fn rank_candidates(
             (Some(incident), Some(ts)) => {
                 let diff = incident.signed_duration_since(ts.naive_local()).num_seconds();
                 if diff >= 0 {
-                    format!("predates incident time by {}", format_seconds(diff as u64))
+                    format!("made {} before the transfer", format_seconds(diff as u64))
                 } else {
-                    format!("recorded {} after incident time", format_seconds(diff.unsigned_abs()))
+                    format!("made {} after the transfer", format_seconds(diff.unsigned_abs()))
                 }
             }
-            (_, Some(_)) => format!("newest verified copy ({})", candidate.elapsed_text),
-            (_, None) => "timestamp unavailable".into(),
+            (_, Some(_)) if place == 0 => format!("the newest there ({})", candidate.elapsed_text),
+            (_, Some(_)) => format!("made {}", candidate.elapsed_text),
+            (_, None) => "its time isn't known".into(),
         };
 
         candidate.selection_reason = format!("{map_reason}, {time_reason}");
-        candidate.progress_note = match candidate.timestamp {
-            Some(ts) => format!(
-                "Progress saved after {} may be absent; actual gameplay changes cannot be inferred from the archive alone.",
-                when_text(Some(ts))
-            ),
-            None => "Progress saved after this archive was created may be absent.".into(),
-        };
+        candidate.progress_note = lost_after(candidate.timestamp);
     }
 }
+
+const STILL_RUNNING: &str = "Servers are still running";
 
 /// Evaluates whether the evidence is clean or blocked before any restore review.
 pub(super) fn assess_readiness(report: &InvestigationReport, request: &InvestigationRequest) -> RecoveryReadiness {
     let mut blockers = Vec::new();
 
-    if report.truncated || report.issues.iter().any(|issue| issue.kind == SourceIssueKind::Truncated) {
+    let unread = report.issues.iter().any(|issue| issue.kind.hides_evidence()) || report.unreadable_archives > 0 || report.cancelled;
+    // A place that can't be read leaves the check unfinished too, and is said for itself below.
+    if report.issues.iter().any(|issue| issue.kind == SourceIssueKind::Truncated) || (report.truncated && !unread) {
         blockers.push(RecoveryBlocker {
-            title: "Incomplete investigation".into(),
-            detail: "The scan reached a limit. Review the omitted evidence before considering a restore.".into(),
+            title: "Incomplete check".into(),
+            detail: "The check reached a limit, so some files weren't looked at. See what is listed below before you restore anything."
+                .into(),
         });
     }
 
     if !valid_id(&report.eos_id) {
         blockers.push(RecoveryBlocker {
-            title: "Unverified player identity".into(),
+            title: "The player ID isn't complete".into(),
             detail: ID_HELP.into(),
         });
     }
 
     if !report.transfer_clues.is_empty() {
         blockers.push(RecoveryBlocker {
-            title: "Possible in-flight transfer".into(),
+            title: "The player may be between servers".into(),
             detail: format!(
-                "Found {} in cluster transfer storage. Confirm transfer state before restoring any profile.",
-                plural(report.transfer_clues.len(), "transfer file clue")
+                "Found {} of theirs in the cluster. See if they can still join a server in game before you restore anything.",
+                plural(report.transfer_clues.len(), "transfer file")
             ),
         });
     }
@@ -2218,9 +2242,9 @@ pub(super) fn assess_readiness(report: &InvestigationReport, request: &Investiga
     if non_empty_active_copies.len() > 1 {
         let maps: Vec<String> = non_empty_active_copies.iter().map(|p| p.server_names.join(", ")).collect();
         blockers.push(RecoveryBlocker {
-            title: "Conflicting live survivor copies".into(),
+            title: "This player is on more than one server".into(),
             detail: format!(
-                "Non-empty .arkprofile files currently exist on multiple save roots: {}. Review which copy is authoritative before restoring.",
+                "Their character is saved on {}. Find out which one is right before you restore anything.",
                 maps.join("; ")
             ),
         });
@@ -2230,15 +2254,16 @@ pub(super) fn assess_readiness(report: &InvestigationReport, request: &Investiga
         || report.live_profiles.iter().any(|finding| finding.save_in_progress)
     {
         blockers.push(RecoveryBlocker {
-            title: "Save journal present".into(),
-            detail: "A save may still be in progress or may have been interrupted. Confirm the save is stable and rescan.".into(),
+            title: "A save may not be finished".into(),
+            detail: "A server may still be saving, or it stopped in the middle of a save. Make sure its save is finished and check again."
+                .into(),
         });
     }
 
     if request.profiles.iter().any(|profile| profile.online_now) {
         blockers.push(RecoveryBlocker {
-            title: "Survivor is online".into(),
-            detail: "Wait for the survivor to disconnect and rescan before reviewing a restore.".into(),
+            title: "The player is online".into(),
+            detail: "Wait until they have left and check again.".into(),
         });
     }
 
@@ -2260,50 +2285,46 @@ pub(super) fn assess_readiness(report: &InvestigationReport, request: &Investiga
         .collect();
     if !relevant_running.is_empty() {
         blockers.push(RecoveryBlocker {
-            title: "Relevant servers are still running".into(),
+            title: STILL_RUNNING.into(),
             detail: format!(
-                "{} still active or busy. Wait for file operations to finish, stop the affected cluster and rescan.",
+                "Still running or busy: {}. Stop every server in this check, wait until they are done and check again.",
                 relevant_running.join(", ")
             ),
         });
     }
 
-    let incomplete_issues: Vec<&SourceIssue> = report
-        .issues
-        .iter()
-        .filter(|issue| {
-            matches!(
-                issue.kind,
-                SourceIssueKind::UnverifiedRun
-                    | SourceIssueKind::Unreachable
-                    | SourceIssueKind::SymlinkSkipped
-                    | SourceIssueKind::Unreadable
-            )
-        })
-        .collect();
-    if !incomplete_issues.is_empty() || report.unreadable_archives > 0 || report.cancelled {
+    if unread {
         blockers.push(RecoveryBlocker {
-            title: "Incomplete or unreadable sources".into(),
+            title: "Some places couldn't be read".into(),
             detail: if report.cancelled {
-                "Investigation was cancelled before every location was checked. Run a full scan before reviewing a restore.".into()
+                "The check was cancelled before it had looked everywhere. Check again before you restore anything.".into()
             } else {
-                format!(
-                    "{} source warning(s) and {} unreadable archive(s) were encountered. Resolve offline or unreadable locations and rescan.",
-                    incomplete_issues.len(),
-                    report.unreadable_archives
-                )
+                "The list below says why for each. Put that right, for example by connecting a missing drive, and check again.".into()
             },
         });
     }
 
     if report.candidates.is_empty() {
         blockers.push(RecoveryBlocker {
-            title: "No verified backup candidate".into(),
-            detail: "No readable archive with matching ownership and a non-empty exact .arkprofile entry was found.".into(),
+            title: "No backup to restore from".into(),
+            detail: "No readable backup from your servers has this player. If you keep copies somewhere else, put one in the server's backup folder and check again.".into(),
         });
     }
 
     RecoveryReadiness { blockers }
+}
+
+/// How much was looked through, for the page and the copied summary.
+fn places_checked(report: &InvestigationReport) -> String {
+    format!(
+        "Checked {}, {}, {}, {} and {} ({} couldn't be read).",
+        plural(report.profiles_checked, "server"),
+        plural(report.save_roots_checked, "save folder"),
+        plural(report.cluster_roots_checked, "cluster folder"),
+        plural(report.backup_roots_checked, "backup folder"),
+        plural(report.archives_inspected, "backup file"),
+        report.unreadable_archives
+    )
 }
 
 /// Builds a safe, secret-free plain-text summary of the investigation report for copying.
@@ -2317,15 +2338,7 @@ pub(super) fn plain_summary(report: &InvestigationReport) -> String {
         lines.push(format!("Known survivor names: {}", report.survivor_names.join(", ")));
     }
     lines.push(format!("Scanned: {}", when_text(Some(report.scanned_at))));
-    lines.push(format!(
-        "Coverage: {} profiles, {} save roots, {} cluster folders, {} backup roots, {} archives inspected, {} unreadable",
-        report.profiles_checked,
-        report.save_roots_checked,
-        report.cluster_roots_checked,
-        report.backup_roots_checked,
-        report.archives_inspected,
-        report.unreadable_archives
-    ));
+    lines.push(places_checked(report));
     if report.readiness.is_blocked() {
         lines.push("Readiness: Blocked before restore review".into());
         for b in &report.readiness.blockers {
@@ -2424,7 +2437,7 @@ fn format_seconds(secs: u64) -> String {
     }
 }
 
-/// Rendering context for local desktop vs connected host O10 survivor investigation.
+/// Whether the check runs on this PC or on a connected host, and what that host allows.
 #[derive(Default)]
 pub(super) struct InvestigationUiContext<'a> {
     pub(super) remote_host: Option<&'a str>,
@@ -2435,10 +2448,16 @@ pub(super) struct InvestigationUiContext<'a> {
     pub(super) player_backups_refusal: Option<&'a str>,
     pub(super) can_verify_download: bool,
     pub(super) can_review_host: bool,
+    /// The connection is waiting to come back, so what was last found is shown but nothing can be asked.
+    pub(super) offline: bool,
 }
 
-/// Actions emitted by the O10 read-only UI for the parent `Players` page.
+/// What the screen asks of the `Players` page.
 pub(super) enum InvestigationAction {
+    /// Return to the search.
+    Back,
+    /// Look for this player in one server's backups, as the check found none.
+    SearchBackups,
     ConfirmRecovery,
     ReviewHost {
         endpoint: String,
@@ -2448,6 +2467,10 @@ pub(super) enum InvestigationAction {
         revision: String,
         crc: String,
         incident: String,
+        /// "Backup from ... (3d ago)", for the question before it.
+        made: String,
+        /// What to say once the host has done it.
+        restoring: String,
     },
     /// Start or rerun the read-only investigation with current inputs.
     RunScan,
@@ -2511,9 +2534,9 @@ fn is_unc_path(path: &Path) -> bool {
 
 fn format_verification_start_error(archive_path: &Path, why: &str) -> String {
     if is_unc_path(archive_path) || why.contains("local drive") {
-        format!("Could not start verification on a network/UNC path (archive not tested): {why}")
+        format!("This backup is on a network drive, so it wasn't tested. {why}")
     } else {
-        format!("Could not start verification (archive not tested): {why}")
+        format!("This backup wasn't tested. {why}")
     }
 }
 
@@ -2530,6 +2553,16 @@ struct PendingJob {
 #[derive(Default)]
 pub(super) struct InvestigationState {
     sidebar: Option<String>,
+    /// The ID came with a chosen player, so it is shown as text and not asked for.
+    given: bool,
+    /// Counts the players opened here, so each starts at the top with its sections closed.
+    visit: u64,
+    /// The last restore on this screen, in words. It stays through the check that follows.
+    pub(super) restored: Option<String>,
+    /// What to say once the restore reviewed last on a host is done.
+    pub(super) restoring: Option<String>,
+    /// The report whose result has had the focus.
+    announced: Option<DateTime<Local>>,
     scan_started: Option<std::time::Instant>,
     last_frame: Option<u64>,
     recovery: recovery::Recovery,
@@ -2538,6 +2571,12 @@ pub(super) struct InvestigationState {
     pub(super) known_names: Vec<String>,
     pub(super) source_endpoint: Option<String>,
     pub(super) destination_endpoint: Option<String>,
+    /// The two servers as they were filled in. Nobody has said yet that the player moved between them.
+    filled_in: (Option<String>, Option<String>),
+    /// They are where the search saw the player, the last one first.
+    pub(super) seen_there: bool,
+    /// Puts the focus on the first thing to do, once, when a player is opened here.
+    focus: bool,
     pub(super) incident_time_input: String,
     pub(super) scope: InvestigationScope,
     pub(super) report: Option<InvestigationReport>,
@@ -2612,6 +2651,7 @@ impl InvestigationState {
                 .is_some_and(|report| !report.eos_id.eq_ignore_ascii_case(&current.eos_id)),
         };
         if diverged {
+            self.restored = None;
             let eos_changed = self
                 .report_inputs
                 .as_ref()
@@ -2640,10 +2680,20 @@ impl InvestigationState {
         self.cancel_in_flight();
         self.eos_id_input = eos_id.trim().to_lowercase();
         self.known_names = names;
+        self.filled_in = (source_endpoint.clone(), destination_endpoint.clone());
+        self.seen_there = false;
+        self.focus = true;
         self.source_endpoint = source_endpoint;
         self.destination_endpoint = destination_endpoint;
+        // What was typed is about the player before this one.
+        self.incident_time_input.clear();
+        self.scope = InvestigationScope::default();
         self.input_error = None;
         self.show_timeline = true;
+        self.restored = None;
+        self.restoring = None;
+        self.given = valid_id(&self.eos_id_input);
+        self.visit += 1;
     }
 
     pub(super) fn cancel_in_flight(&mut self) {
@@ -2696,7 +2746,12 @@ impl InvestigationState {
         self.source_endpoint = None;
         self.destination_endpoint = None;
         self.incident_time_input.clear();
+        self.scope = InvestigationScope::default();
         self.input_error = None;
+        self.restored = None;
+        self.restoring = None;
+        self.given = false;
+        self.visit += 1;
     }
 
     /// Starts a read-only worker investigation for `request`.
@@ -2714,7 +2769,7 @@ impl InvestigationState {
             generation,
             cancel,
             rx,
-            phase: "Preparing read-only scan".into(),
+            phase: "Preparing the check".into(),
             done: 0,
             total: request.profiles.len(),
         });
@@ -2754,6 +2809,9 @@ impl InvestigationState {
                 ArchiveOutcome::Unavailable | ArchiveOutcome::Cancelled => None,
             };
             if let Some(result) = update {
+                if matches!(result, CandidateVerificationOutcome::Verified(..)) {
+                    self.recovery.open_review(&key);
+                }
                 self.verification_outcomes.insert(key, result);
             }
         }
@@ -2796,769 +2854,6 @@ impl InvestigationState {
             self.pending = None;
         }
     }
-
-    /// Draws the O10 "Find survivor" tab (local desktop default).
-    pub(super) fn show(
-        &mut self,
-        ui: &mut Ui,
-        profiles: &[(String, String, String)], // (endpoint, server_name, map)
-    ) -> Option<InvestigationAction> {
-        self.show_with_context(ui, profiles, &InvestigationUiContext::default())
-    }
-
-    /// Draws the O10 "Find survivor" tab for either local desktop or a connected host (read-only).
-    pub(super) fn show_with_context(
-        &mut self,
-        ui: &mut Ui,
-        profiles: &[(String, String, String)], // (endpoint, server_name, map)
-        ctx: &InvestigationUiContext<'_>,
-    ) -> Option<InvestigationAction> {
-        let is_remote = ctx.remote_host.is_some();
-        if !is_remote {
-            let frame = ui.ctx().cumulative_frame_nr();
-            if self.last_frame.replace(frame).is_some_and(|prior| frame.saturating_sub(prior) > 1) {
-                self.recovery.reset_review();
-            }
-            if let Some(action) = self.recovery_status(ui) {
-                return action;
-            }
-            self.poll();
-            if self.verification.is_some() {
-                ui.ctx().request_repaint_after(no_faster(Duration::from_millis(250)));
-            }
-        } else if ctx.remote_busy.is_some() {
-            // A remote scan is in flight: never show a prior report alongside it.
-            self.report = None;
-            self.cancel_verification();
-            self.verification_outcomes.clear();
-            if self.report_inputs.is_none() {
-                self.report_inputs = Some(self.current_inputs());
-            }
-        } else if ctx.remote_error.is_some() {
-            // A failed or timed-out remote scan must not leave a prior report on screen.
-            self.invalidate_report();
-        }
-
-        // Anchor inputs for a report delivered externally (e.g. remote Done) when its EOS ID matches;
-        // otherwise discard any mismatched report.
-        if self.report_inputs.is_none() {
-            if let Some(eos_matches) = self
-                .report
-                .as_ref()
-                .map(|report| report.eos_id.eq_ignore_ascii_case(self.eos_id_input.trim()))
-            {
-                if eos_matches {
-                    self.report_inputs = Some(self.current_inputs());
-                } else {
-                    self.invalidate_report();
-                }
-            }
-        }
-
-        // Keep source/destination selections valid if a profile was removed.
-        if let Some(ep) = &self.source_endpoint {
-            if !profiles.iter().any(|(p, _, _)| p == ep) {
-                self.source_endpoint = None;
-            }
-        }
-        if let Some(ep) = &self.destination_endpoint {
-            if !profiles.iter().any(|(p, _, _)| p == ep) {
-                self.destination_endpoint = None;
-            }
-        }
-
-        let mut action = None;
-        if self.invalidate_if_inputs_changed() && is_remote && ctx.remote_busy.is_some() {
-            action = Some(InvestigationAction::CancelScan);
-        }
-
-        egui::ScrollArea::vertical().id_salt("survivor-investigation").auto_shrink(false).show(ui, |ui| {
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                card_title(ui, "Survivor search");
-                pill(ui, "Read only", GOOD);
-                if let Some(host) = ctx.remote_host {
-                    ui.colored_label(MUTED, format!("On {host}"));
-                }
-            });
-            ui.colored_label(MUTED, "Check saves, cluster transfers and backups for a missing survivor. Scanning and verification leave files unchanged.");
-
-            if let Some(why) = ctx.capability_refusal {
-                ui.add_space(4.0);
-                banner(
-                    ui,
-                    MUTED,
-                    &format!("{why} Open Players -> Find survivor on the host computer, or update the host to enable remote survivor investigation."),
-                    None,
-                );
-            }
-
-            ui.add_space(4.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("EOS ID");
-                let edited = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.eos_id_input)
-                            .hint_text("Paste the 32-character account ID")
-                            .desired_width(ui.available_width().min(398.0))
-                    )
-                    .changed();
-                if edited {
-                    self.input_error = None;
-                }
-                let trimmed = self.eos_id_input.trim();
-                let id_ok = valid_id(trimmed);
-                if id_ok {
-                    pill(ui, "Valid format", GOOD);
-                } else if !trimmed.is_empty() {
-                    ui.label(RichText::new(ID_HELP).size(scale::SMALL).color(BAD));
-                }
-            });
-
-            if self.eos_id_input.is_empty() {
-                ui.colored_label(MUTED, "Missing the ID? Open All servers, find the player and choose Investigate survivor.");
-            }
-        });
-        card(ui, |ui| {
-            card_title(ui, "Transfer details");
-            ui.colored_label(MUTED, "Add what you know to help rank possible matches. Leave unknown servers set to Any server.");
-            ui.add_space(6.0);
-            let width = if ui.available_width() >= 550.0 {
-                (ui.available_width() - ui.spacing().item_spacing.x) / 2.0 - 1.0
-            } else { ui.available_width() };
-            ui.horizontal_wrapped(|ui| {
-                for (id, title, choice) in [
-                    ("o10-source-map", "Expected source", &mut self.source_endpoint),
-                    ("o10-dest-map", "Expected destination", &mut self.destination_endpoint),
-                ] {
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        ui.label(title);
-                        let label = choice.as_deref()
-                            .and_then(|ep| profiles.iter().find(|(p, _, _)| p == ep))
-                            .map_or_else(|| "Any server".to_string(), |(_, name, map)| format!("{name} ({})", map_name(map)));
-                        egui::ComboBox::from_id_salt(id).width(width).truncate().selected_text(label)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(choice, None, "Any server");
-                                for (ep, name, map) in profiles {
-                                    ui.selectable_value(choice, Some(ep.clone()), format!("{name} ({})", map_name(map)));
-                                }
-                            });
-                    });
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    ui.label("Transfer time (optional, local time)");
-                    if ui.add(egui::TextEdit::singleline(&mut self.incident_time_input)
-                        .hint_text("YYYY-MM-DD HH:MM").desired_width(f32::INFINITY)).changed() {
-                        self.input_error = None;
-                    }
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    ui.label("Search scope");
-                    egui::ComboBox::from_id_salt("o10-scope").width(width).truncate()
-                        .selected_text(self.scope.label(is_remote))
-                        .show_ui(ui, |ui| {
-                            for choice in [InvestigationScope::ClusterOrAll, InvestigationScope::AllLocalServers] {
-                                ui.selectable_value(&mut self.scope, choice, choice.label(is_remote));
-                            }
-                        });
-                });
-            });
-
-            if self.invalidate_if_inputs_changed() && is_remote && ctx.remote_busy.is_some() {
-                action = Some(InvestigationAction::CancelScan);
-            }
-
-            if let Some(err) = &self.input_error {
-                banner(ui, BAD, err, None);
-            }
-            if let Some(err) = ctx.remote_error {
-                banner(ui, BAD, err, None);
-            }
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let id_ok = valid_id(self.eos_id_input.trim());
-                let busy = if is_remote {
-                    ctx.remote_busy.is_some()
-                } else {
-                    self.pending.is_some()
-                };
-                if !busy {
-                    let can_run = id_ok && !profiles.is_empty() && ctx.capability_refusal.is_none();
-                    let disabled_why = if let Some(why) = ctx.capability_refusal {
-                        why
-                    } else if profiles.is_empty() {
-                        if is_remote {
-                            "No servers are listed on this host"
-                        } else {
-                            "Add a local server first"
-                        }
-                    } else {
-                        ID_HELP
-                    };
-                    let label = if self.report.is_some() { "Scan again" } else { "Investigate" };
-                    let run_btn = ui.add_enabled(can_run, crate::ui::theme::styled(label, crate::ui::theme::Look::Primary));
-                    if run_btn.on_disabled_hover_text(disabled_why).clicked() {
-                        self.begin_host_scan();
-                        action = Some(InvestigationAction::RunScan);
-                    }
-                } else {
-                    if primary(ui, "Cancel scan").clicked() {
-                        self.invalidate_report();
-                        if is_remote {
-                            action = Some(InvestigationAction::CancelScan);
-                        } else {
-                            self.cancel_in_flight();
-                        }
-                    }
-                    if let Some(status) = ctx.remote_busy {
-                        busy_line(ui, RichText::new(status).color(MUTED));
-                    } else if let Some(job) = &self.pending {
-                        let status = if job.total > 0 {
-                            format!("{} ({} of {})", job.phase, job.done.min(job.total), job.total)
-                        } else {
-                            job.phase.clone()
-                        };
-                        busy_line(ui, RichText::new(status).color(MUTED));
-                    }
-                }
-                if let Some(report) = &self.report {
-                    if ui.button("Copy summary").clicked() {
-                        ui.ctx().copy_text(plain_summary(report));
-                    }
-                }
-            });
-        });
-
-        let Some(report) = self.report.clone() else { return; };
-        ui.add_space(6.0);
-                if report.cancelled {
-                    banner(
-                        ui,
-                        WARN,
-                        "Investigation was cancelled before every location finished. Partial findings are shown below.",
-                        None,
-                    );
-                }
-                if report.timed_out {
-                    banner(
-                        ui,
-                        WARN,
-                        "The host scan reached its time limit before inspecting every location. Narrow the scope or rescan when the cluster is stopped.",
-                        None,
-                    );
-                }
-
-                // Readiness and identity summary card.
-                let rescan = if is_remote {
-                    None
-                } else if self.scan_started.is_some_and(|at| at.elapsed() > Duration::from_secs(300)) {
-                    Some("This scan is over five minutes old. Scan again before restoring a survivor.")
-                } else if self.scanned.as_ref().is_some_and(|r| r.profiles.iter().any(|p| p.live_state != State::Stopped)) {
-                    Some("Stop every map in this scan and scan again before restoring a survivor.")
-                } else {
-                    None
-                };
-                if rescan.is_some() {
-                    self.recovery.reset_review();
-                }
-                card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        card_title(ui, "Identity and recovery readiness");
-                        if report.readiness.is_blocked() {
-                            pill(ui, "Restore review blocked", WARN);
-                        } else if rescan.is_some() {
-                            pill(ui, "Rescan required", WARN);
-                        } else {
-                            pill(ui, "Ready for manual restore review", GOOD);
-                        }
-                        if report.truncated {
-                            pill(ui, "Results truncated", WARN);
-                        }
-                    });
-                    ui.label(RichText::new(format!("Account identity (EOS ID): {}", report.eos_id)).monospace().color(TEXT));
-                    if !report.account_names.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Account names: {}", report.account_names.join(", ")))
-                                .size(scale::SMALL)
-                                .color(MUTED),
-                        );
-                    }
-                    if !report.survivor_names.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Known survivor names: {}", report.survivor_names.join(", ")))
-                                .size(scale::SMALL)
-                                .color(MUTED),
-                        );
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            "Checked {} profiles, {} save roots, {} cluster folders, {} backup roots, {} archives ({} unreadable). Tribe files seen separately: {}.",
-                            report.profiles_checked,
-                            report.save_roots_checked,
-                            report.cluster_roots_checked,
-                            report.backup_roots_checked,
-                            report.archives_inspected,
-                            report.unreadable_archives,
-                            report.tribe_files_seen
-                        ))
-                        .size(scale::SMALL)
-                        .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Account identity, survivor .arkprofile files and tribe files are tracked separately. A missing .arkprofile file alone does not prove character loss.",
-                        )
-                        .size(scale::SMALL)
-                        .color(MUTED),
-                    );
-
-                    if report.readiness.is_blocked() {
-                        ui.add_space(4.0);
-                        for blocker in &report.readiness.blockers {
-                            banner(ui, WARN, &format!("{}: {}", blocker.title, blocker.detail), None);
-                        }
-                    } else if let Some(why) = rescan {
-                        banner(ui, WARN, why, None);
-                    } else {
-                        ui.add_space(4.0);
-                        banner(
-                            ui,
-                            GOOD,
-                            if report.remote_host.is_some() {
-                                "No scan blockers found. Test the archive in Backups before reviewing a restore on the host."
-                            } else {
-                                "No scan blockers found. Verify a world backup below to review recovery. After restoring, check the survivor in game."
-                            },
-                            None,
-                        );
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Source coverage warnings.
-                if !report.issues.is_empty() {
-                    card(ui, |ui| {
-                        card_title(ui, &format!("Coverage notices ({})", report.issues.len()));
-                        for issue in &report.issues {
-                            let colour = match issue.kind {
-                                SourceIssueKind::RunningOrLocked | SourceIssueKind::SaveJournal | SourceIssueKind::Truncated => WARN,
-                                SourceIssueKind::UnverifiedRun
-                                | SourceIssueKind::Unreachable
-                                | SourceIssueKind::SymlinkSkipped
-                                | SourceIssueKind::Unreadable => BAD,
-                            };
-                            let where_text = issue
-                                .path
-                                .as_ref()
-                                .map(|p| format!(" ({})", p.display()))
-                                .unwrap_or_default();
-                            ui.label(
-                                RichText::new(format!("{}: {}{where_text}", issue.scope, issue.detail))
-                                    .size(scale::SMALL)
-                                    .color(colour),
-                            );
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-
-                // Live profile files and cluster transfer clues.
-                card(ui, |ui| {
-                    card_title(ui, &format!("Current profile files ({})", report.live_profiles.len()));
-                    if report.live_profiles.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No matching .arkprofile or .profilebak file was found in the inspected save folders. The survivor may be uploaded in cluster storage or on another map.",
-                            )
-                            .color(MUTED),
-                        );
-                    } else {
-                        for live in &report.live_profiles {
-                            ui.push_id(("o10-live", &live.endpoints, &live.path), |ui| {
-                                entry_row(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(live.server_names.join(", ")).strong().color(TEXT));
-                                        ui.label(RichText::new(map_name(&live.map)).color(MUTED));
-                                        pill(
-                                            ui,
-                                            match live.kind {
-                                                LiveProfileKind::ActiveArkProfile => "Active .arkprofile",
-                                                LiveProfileKind::GameBackupProfileBak => ".profilebak",
-                                            },
-                                            if live.size > 0 { LINK } else { WARN },
-                                        );
-                                        if live.server_running {
-                                            pill(ui, "Server running", WARN);
-                                        }
-                                        if live.save_in_progress {
-                                            pill(ui, "Save in progress", WARN);
-                                        }
-                                    });
-                                    let file_label = if report.remote_host.is_some() { "file" } else { "path" };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Size: {}, modified: {}, {file_label}: {}",
-                                            format_size(live.size),
-                                            when_text(live.modified),
-                                            live.path.display()
-                                        ))
-                                        .size(scale::SMALL)
-                                        .color(MUTED),
-                                    );
-                                    if let Some(cfg_path) = &live.configured_differs {
-                                        ui.label(
-                                            RichText::new(format!("Configured path differs: {}", cfg_path.display()))
-                                                .size(scale::SMALL)
-                                                .color(WARN),
-                                        );
-                                    } else if let Some(note) = &live.path_differs_note {
-                                        ui.label(RichText::new(note).size(scale::SMALL).color(WARN));
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                        }
-                    }
-
-                    ui.add_space(6.0);
-                    card_title(ui, &format!("Cluster transfer clues ({})", report.transfer_clues.len()));
-                    if report.transfer_clues.is_empty() {
-                        ui.label(
-                            RichText::new("No files matching this EOS ID were found in the inspected cluster transfer folders.")
-                                .color(MUTED),
-                        );
-                    } else {
-                        for clue in &report.transfer_clues {
-                            entry_row(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(format!("Cluster {}", clue.cluster_id)).strong().color(TEXT));
-                                    pill(ui, "Transfer clue only", WARN);
-                                    if clue.any_server_running {
-                                        pill(ui, "Cluster server running", WARN);
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(format!(
-                                        "File: {}, size: {}, modified: {}, servers: {}",
-                                        clue.file_name,
-                                        format_size(clue.size),
-                                        when_text(clue.modified),
-                                        clue.server_names.join(", ")
-                                    ))
-                                    .size(scale::SMALL)
-                                    .color(MUTED),
-                                );
-                                if let Some(cfg_path) = &clue.configured_differs {
-                                    ui.label(
-                                        RichText::new(format!("Configured cluster path differs: {}", cfg_path.display()))
-                                            .size(scale::SMALL)
-                                            .color(WARN),
-                                    );
-                                } else if let Some(note) = &clue.path_differs_note {
-                                    ui.label(RichText::new(note).size(scale::SMALL).color(WARN));
-                                }
-                            });
-                            ui.add_space(4.0);
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Verified backup candidates.
-                card(ui, |ui| {
-                    card_title(ui, &format!("Verified backup candidates ({})", report.candidates.len()));
-                    if report.candidates.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No verified backup candidates matched this EOS ID with readable archive integrity and matching server ownership.",
-                            )
-                            .color(MUTED),
-                        );
-                    } else {
-                        for (idx, candidate) in report.candidates.iter().enumerate() {
-                            let ver_key = CandidateVerificationKey {
-                                archive_path: candidate.archive_path.clone(),
-                                endpoint: candidate.endpoint.clone(),
-                                map: candidate.map.clone(),
-                            };
-                            let ver_running_here = self.verification.as_ref().is_some_and(|v| v.key == ver_key);
-                            let ver_outcome_here = self.verification_outcomes.get(&ver_key).cloned();
-                            let ver_running_any = self.verification.is_some();
-                            let ver_failed_here = matches!(ver_outcome_here, Some(CandidateVerificationOutcome::ArchiveFailed(_)));
-
-                            ui.push_id(("o10-candidate", idx, &candidate.archive_path), |ui| {
-                                entry_row(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("#{} {}", idx + 1, candidate.server_name))
-                                                .strong()
-                                                .color(TEXT),
-                                        );
-                                        ui.label(RichText::new(map_name(&candidate.map)).color(MUTED));
-                                        if !candidate.cluster_id.trim().is_empty() {
-                                            pill(ui, &format!("Cluster {}", candidate.cluster_id), LINK);
-                                        }
-                                        pill(ui, candidate.source.label(), LINK);
-                                        if candidate.manual {
-                                            pill(ui, "Manual", GOOD);
-                                        }
-                                        if let Some(crc) = &candidate.profile_crc32 {
-                                            pill(ui, &format!("CRC {crc}"), GOOD);
-                                        }
-                                        match &ver_outcome_here {
-                                            Some(CandidateVerificationOutcome::Verified(..)) if !ver_running_here => {
-                                                pill(ui, "Archive verified", GOOD);
-                                            }
-                                            Some(CandidateVerificationOutcome::ArchiveFailed(_)) => {
-                                                pill(ui, "Verification failed", BAD);
-                                            }
-                                            Some(CandidateVerificationOutcome::Unavailable(_)) if !ver_running_here => {
-                                                pill(ui, "Verification unavailable", WARN);
-                                            }
-                                            _ => {}
-                                        }
-
-                                        if candidate.source == CandidateSource::WorldBackup {
-                                            if !is_remote {
-                                                if ver_running_here {
-                                                    if ui.button("Cancel verification").clicked() {
-                                                        self.cancel_verification();
-                                                    }
-                                                } else {
-                                                    let verify_btn = ui.add_enabled(
-                                                        !ver_running_any,
-                                                        egui::Button::new("Verify archive"),
-                                                    );
-                                                    if verify_btn
-                                                        .on_disabled_hover_text("Wait for the current archive verification to finish")
-                                                        .on_hover_text(
-                                                            "Runs a read-only full-archive integrity check without writing files or starting a restore",
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        action = Some(InvestigationAction::VerifyLocalArchive {
-                                                            endpoint: candidate.endpoint.clone(),
-                                                            map: candidate.map.clone(),
-                                                            archive_path: candidate.archive_path.clone(),
-                                                        });
-                                                    }
-                                                }
-                                            } else {
-                                                if ctx.can_review_host && !report.readiness.is_blocked() {
-                                                    if let (Some(revision),Some(crc))=(&candidate.recovery_revision,&candidate.profile_crc32) {
-                                                        if ui.button("Review recovery on host").clicked() {
-                                                            action=Some(InvestigationAction::ReviewHost {
-                                                                endpoint:candidate.endpoint.clone(), map:candidate.map.clone(),
-                                                                archive:candidate.archive_path.to_string_lossy().into_owned(), entry:candidate.entry_name.clone(),
-                                                                revision:revision.clone(), crc:crc.clone(),incident:self.incident_time_input.clone(),
-                                                            });
-                                                        }
-                                                    } else {
-                                                        ui.label(RichText::new("For guided recovery, stop the cluster, clear transfer blockers, test this ZIP in Backups and rescan within five minutes. You need recovery access on every affected map.").color(MUTED).size(scale::SMALL));
-                                                    }
-                                                }
-                                                let download_why = if !ctx.can_verify_download {
-                                                    ctx.backups_refusal.unwrap_or("Backup verification is unavailable for this host")
-                                                } else {
-                                                    ""
-                                                };
-                                                let btn = ui.add_enabled(
-                                                    ctx.can_verify_download,
-                                                    egui::Button::new("Verify downloaded copy"),
-                                                );
-                                                if btn
-                                                    .on_disabled_hover_text(download_why)
-                                                    .on_hover_text(
-                                                        "Opens Backups -> Test a download to verify a downloaded copy offline on this computer",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    action = Some(InvestigationAction::OpenDownloadVerifier {
-                                                        endpoint: candidate.endpoint.clone(),
-                                                        map: candidate.map.clone(),
-                                                    });
-                                                }
-                                            }
-                                        }
-
-                                        let player_tab = candidate.source == CandidateSource::PlayerBackup;
-                                        let tab_refusal = if player_tab {
-                                            ctx.player_backups_refusal
-                                        } else {
-                                            ctx.backups_refusal
-                                        };
-                                        let blocked = report.readiness.is_blocked() || tab_refusal.is_some() || ver_failed_here;
-                                        let disabled_why = if ver_failed_here {
-                                            "This archive failed verification"
-                                        } else if report.readiness.is_blocked() {
-                                            "Resolve the readiness blockers above before opening restore review"
-                                        } else {
-                                            tab_refusal.unwrap_or_default()
-                                        };
-                                        let btn = ui.add_enabled(!blocked, egui::Button::new("Open Backups to review"));
-                                        if btn
-                                            .on_disabled_hover_text(disabled_why)
-                                            .on_hover_text("Opens the Backups page read-only so you can review and confirm restore")
-                                            .clicked()
-                                        {
-                                            action = Some(InvestigationAction::OpenServerBackups {
-                                                endpoint: candidate.endpoint.clone(),
-                                                map: candidate.map.clone(),
-                                                player_tab,
-                                            });
-                                        }
-                                    });
-                                    if ver_running_here {
-                                        busy_line(ui, RichText::new("Running read-only archive verification...").color(MUTED));
-                                    } else if let Some(outcome) = &ver_outcome_here {
-                                        let (detail, colour) = match outcome {
-                                            CandidateVerificationOutcome::Verified(detail, _) => (detail.as_str(), GOOD),
-                                            CandidateVerificationOutcome::ArchiveFailed(detail) => (detail.as_str(), BAD),
-                                            CandidateVerificationOutcome::Unavailable(detail) => (detail.as_str(), WARN),
-                                        };
-                                        ui.label(RichText::new(detail).size(scale::SMALL).color(colour));
-                                        if let (false, false, Some(request), CandidateVerificationOutcome::Verified(_, Some(stamp))) =
-                                            (is_remote, ver_running_any, &self.scanned, outcome)
-                                        {
-                                            if rescan.is_none() && self.recovery.review(ui, request, &report, candidate, stamp) {
-                                                action = Some(InvestigationAction::ConfirmRecovery);
-                                            }
-                                        }
-                                    }
-                                    let archive_name = candidate
-                                        .archive_path
-                                        .file_name()
-                                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}, {}, entry {} ({}), archive {} ({})",
-                                            when_text(candidate.timestamp),
-                                            candidate.elapsed_text,
-                                            candidate.entry_name,
-                                            format_size(candidate.entry_size),
-                                            archive_name,
-                                            format_size(candidate.archive_size)
-                                        ))
-                                        .size(scale::SMALL)
-                                        .color(TEXT),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("Why selected: {}", candidate.selection_reason))
-                                            .size(scale::SMALL)
-                                            .color(GOOD),
-                                    );
-                                    ui.label(
-                                        RichText::new(&candidate.progress_note)
-                                            .size(scale::SMALL)
-                                            .color(MUTED),
-                                    );
-                                });
-                            });
-                            ui.add_space(4.0);
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Uncertain leads (separate from verified candidates).
-                if !report.uncertain_leads.is_empty() {
-                    card(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            card_title(ui, &format!("Uncertain leads ({})", report.uncertain_leads.len()));
-                            if chip(
-                                ui,
-                                self.show_uncertain,
-                                if self.show_uncertain { "Hide leads" } else { "Show leads" },
-                            ) {
-                                self.show_uncertain = !self.show_uncertain;
-                            }
-                        });
-                        ui.label(
-                            RichText::new(
-                                "These matches lack verified archive ownership, map match, completeness or exact .arkprofile identity and are never ranked as verified restore candidates.",
-                            )
-                            .size(scale::SMALL)
-                            .color(MUTED),
-                        );
-                        if self.show_uncertain {
-                            ui.add_space(4.0);
-                            for lead in &report.uncertain_leads {
-                                let name = lead
-                                    .archive_path
-                                    .file_name()
-                                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} ({}) {}: {} in {name}: {}",
-                                        lead.server_name,
-                                        map_name(&lead.map),
-                                        when_text(lead.timestamp),
-                                        lead.entry_name,
-                                        lead.reason
-                                    ))
-                                    .size(scale::SMALL)
-                                    .color(WARN),
-                                );
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-
-                // Unified chronological timeline.
-                card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        card_title(ui, &format!("Timeline ({})", report.timeline.len()));
-                        if chip(
-                            ui,
-                            self.show_timeline,
-                            if self.show_timeline { "Hide timeline" } else { "Show timeline" },
-                        ) {
-                            self.show_timeline = !self.show_timeline;
-                        }
-                    });
-                    if self.show_timeline {
-                        if report.timeline.is_empty() {
-                            ui.label(RichText::new("No timeline events recorded for this EOS ID.").color(MUTED));
-                        } else {
-                            ui.add_space(4.0);
-                            for event in &report.timeline {
-                                entry_row(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(&event.time_text).strong().color(TEXT));
-                                        pill(
-                                            ui,
-                                            event.layer.label(),
-                                            match event.layer {
-                                                IdentityLayer::Account => LINK,
-                                                IdentityLayer::Survivor => GOOD,
-                                                IdentityLayer::TransferClue => WARN,
-                                            },
-                                        );
-                                        ui.label(RichText::new(&event.server_name).color(MUTED));
-                                    });
-                                    ui.label(RichText::new(&event.summary).size(scale::SMALL).color(TEXT));
-                                    ui.label(RichText::new(&event.detail).size(scale::SMALL).color(MUTED));
-                                });
-                                ui.add_space(4.0);
-                            }
-                        }
-                    }
-                });
-            });
-
-        action
-    }
 }
 
 #[cfg(test)]
@@ -3570,7 +2865,7 @@ mod tests {
     pub(super) const EOS_ID: &str = "000e11a3b2c4d5e6f708192a3b4c5d6e";
     pub(super) const OTHER_ID: &str = "111e11a3b2c4d5e6f708192a3b4c5d6e";
 
-    pub(super) fn make_server(root: &Path, endpoint: &str, name: &str, map: &str, cluster: &str) -> Server {
+    pub(in crate::ui) fn make_server(root: &Path, endpoint: &str, name: &str, map: &str, cluster: &str) -> Server {
         Server {
             endpoint: endpoint.into(),
             name: name.into(),
@@ -3582,7 +2877,7 @@ mod tests {
         }
     }
 
-    pub(super) fn write_zip(path: &Path, owner: Option<&str>, entries: &[(&str, &[u8])]) {
+    pub(in crate::ui) fn write_zip(path: &Path, owner: Option<&str>, entries: &[(&str, &[u8])]) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -3699,7 +2994,7 @@ mod tests {
         fs::write(island.saves_dir().join("TheIsland_WP.ark-journal"), b"pending").unwrap();
         let journal = scan(&request);
         assert!(journal.live_profiles.is_empty());
-        assert!(journal.readiness.blockers.iter().any(|b| b.title == "Save journal present"));
+        assert!(journal.readiness.blockers.iter().any(|b| b.title == "A save may not be finished"));
     }
 
     #[test]
@@ -3798,16 +3093,16 @@ mod tests {
 
         // Top candidate is the closest pre-incident verified backup (14:10 player backup before 14:00 world backup).
         assert_eq!(report.candidates[0].source, CandidateSource::PlayerBackup);
-        assert!(report.candidates[0].selection_reason.contains("predates incident time"));
+        assert!(report.candidates[0].selection_reason.contains("before the transfer"));
 
         // Readiness must be blocked because of the transfer clue and unreadable archive.
         assert!(report.readiness.is_blocked());
-        assert!(report.readiness.blockers.iter().any(|b| b.title == "Possible in-flight transfer"));
         assert!(report
             .readiness
             .blockers
             .iter()
-            .any(|b| b.title == "Incomplete or unreadable sources"));
+            .any(|b| b.title == "The player may be between servers"));
+        assert!(report.readiness.blockers.iter().any(|b| b.title == "Some places couldn't be read"));
 
         // Read-only invariant: every file on disk is untouched.
         assert_eq!(fs::read(&live_profile).unwrap(), b"live-profile-bytes");
@@ -3885,11 +3180,7 @@ mod tests {
             requested_at: Local::now(),
         };
         let report = run_investigation(&request, &AtomicBool::new(false), |_, _, _| {});
-        assert!(report
-            .readiness
-            .blockers
-            .iter()
-            .any(|b| b.title == "Relevant servers are still running"));
+        assert!(report.readiness.blockers.iter().any(|b| b.title == "Servers are still running"));
         // Even if stopped, two live copies on two maps block review.
         let stopped_req = InvestigationRequest {
             profiles: vec![
@@ -3903,7 +3194,7 @@ mod tests {
             .readiness
             .blockers
             .iter()
-            .any(|b| b.title == "Conflicting live survivor copies"));
+            .any(|b| b.title == "This player is on more than one server"));
     }
 
     #[test]
@@ -4099,11 +3390,15 @@ mod tests {
         let cancelled = run_investigation(&request, &AtomicBool::new(true), |_, _, _| {});
         assert!(cancelled.cancelled);
         assert!(cancelled.readiness.is_blocked());
-        assert!(cancelled
-            .readiness
-            .blockers
-            .iter()
-            .any(|b| b.title == "Incomplete or unreadable sources"));
+        let said: Vec<_> = cancelled.readiness.blockers.iter().map(|b| b.title.as_str()).collect();
+        assert!(said.contains(&"Some places couldn't be read"), "{said:?}");
+        assert!(!said.contains(&"Incomplete check"), "no limit was reached: {said:?}");
+        // A limit nothing else speaks for still blocks a restore.
+        let mut limited = cancelled.clone();
+        (limited.cancelled, limited.truncated) = (false, true);
+        limited.issues.clear();
+        let said = assess_readiness(&limited, &request).blockers;
+        assert!(said.iter().any(|b| b.title == "Incomplete check"), "{said:?}");
 
         // Local O4 archive verification handoff succeeds for matching owner/map and leaves disk untouched.
         let mut state = InvestigationState::default();
@@ -4229,7 +3524,7 @@ mod tests {
         assert!(state.verification.is_none(), "UNC start rejection spawns no worker");
         match state.verification_outcomes.get(&unc_key) {
             Some(CandidateVerificationOutcome::Unavailable(detail)) => {
-                assert!(detail.contains("network/UNC"), "expected UNC start notice: {detail}");
+                assert!(detail.contains("on a network drive"), "expected UNC start notice: {detail}");
             }
             other => panic!("expected Unavailable for UNC archive, got {other:?}"),
         }
@@ -4241,6 +3536,57 @@ mod tests {
             state.verification_outcomes.get(&good_key),
             Some(CandidateVerificationOutcome::Verified(..))
         ));
+    }
+
+    #[test]
+    fn another_player_starts_without_what_was_said_of_the_last_one() {
+        let mut state = InvestigationState::default();
+        state.prefill(EOS_ID.into(), vec!["Rex".into()], Some("island".into()), None);
+        state.incident_time_input = "2026-12-21 14:02".into();
+        state.scope = InvestigationScope::AllLocalServers;
+        state.restored = Some("Rex was restored".into());
+        state.restoring = Some("Rex was restored".into());
+        state.prefill(OTHER_ID.into(), Vec::new(), Some("island".into()), None);
+        assert_eq!(state.incident_time_input, "");
+        assert!(state.scope == InvestigationScope::default());
+        assert!(state.restored.is_none() && state.restoring.is_none());
+        // The same for an ID typed over the last one.
+        state.begin_host_scan();
+        state.restored = Some("Rex was restored".into());
+        assert!(!state.invalidate_if_inputs_changed() && state.restored.is_some());
+        state.eos_id_input = EOS_ID.into();
+        assert!(state.invalidate_if_inputs_changed() && state.restored.is_none());
+    }
+
+    #[test]
+    fn only_the_first_backup_is_called_the_newest() {
+        let root = own_dir("o10-newest");
+        let island = make_server(&root, "island", "Island", "TheIsland_WP", "alpha");
+        fs::create_dir_all(island.saves_dir()).unwrap();
+        for day in ["19", "20", "21"] {
+            write_zip(
+                &island.backups_dir().join(format!("TheIsland_WP_{day}.12.2026_14.02.00.zip")),
+                Some("island"),
+                &[("TheIsland_WP.ark", b"world"), (&format!("{EOS_ID}.arkprofile"), b"player")],
+            );
+        }
+        let request = InvestigationRequest {
+            eos_id: EOS_ID.into(),
+            known_names: vec![],
+            source_endpoint: Some("island".into()),
+            destination_endpoint: None,
+            incident_time: None,
+            profiles: vec![ProfileTarget::capture(&island, None, EOS_ID)],
+            backup_claims: backup_claims(&[island], &[]),
+            requested_at: Local::now(),
+        };
+        let report = run_investigation(&request, &AtomicBool::new(false), |_, _, _| {});
+        let newest = report
+            .candidates
+            .iter()
+            .map(|c| c.selection_reason.contains("newest"))
+            .collect::<Vec<_>>();
+        assert_eq!(newest, [true, false, false]);
     }
 
     #[test]
@@ -4380,7 +3726,7 @@ mod tests {
         state.report_inputs = Some(state.current_inputs());
         let busy_ctx = InvestigationUiContext {
             remote_host: Some("Box"),
-            remote_busy: Some("Investigating on Box..."),
+            remote_busy: Some("Checking on Box..."),
             ..InvestigationUiContext::default()
         };
         let _ = run_frame(&mut state, &busy_ctx);

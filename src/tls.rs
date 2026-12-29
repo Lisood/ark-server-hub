@@ -1,6 +1,7 @@
 //! The web page's own certificate, so a password sent across the network is encrypted. It is made
 //! once, kept beside the settings with its private key sealed by DPAPI, and made again only when it
-//! can't be read here, is close to running out, or doesn't name an address this PC now has.
+//! can't be read here, is close to running out, or doesn't name an address this PC now has. One made again
+//! keeps the private key, because another Hub remembers this one by its key.
 use crate::secure::to_hex;
 use chrono::{Datelike, TimeZone, Utc};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -45,6 +46,9 @@ pub struct Identity {
     names: Vec<String>,
     /// SHA-256 of the certificate as browsers show it, so the user can check what their browser was given.
     pub fingerprint: String,
+    /// SHA-256 of the public key, in lowercase hex. It stays the same when the certificate is made again, and
+    /// is what another Hub compares and remembers. Empty when the certificate can't be read.
+    pub connection_fingerprint: String,
 }
 
 impl Identity {
@@ -52,12 +56,14 @@ impl Identity {
     /// also corrects a time saved before it was kept that way.
     fn new(certificate: Vec<u8>, key: Vec<u8>, expires: i64, names: Vec<String>) -> Self {
         let fingerprint = fingerprint_of(&certificate);
+        let connection_fingerprint = connection_fingerprint_of(&certificate).unwrap_or_default();
         Self {
             certificate,
             key,
             expires: midnight(expires),
             names,
             fingerprint,
+            connection_fingerprint,
         }
     }
 
@@ -84,8 +90,10 @@ impl Identity {
         Ok(Arc::new(config))
     }
 
+    /// Whether it is in date for a while yet. One that ends later than any made today was made while the clock
+    /// was ahead, so it hasn't started yet and browsers refuse it.
     fn fresh(&self, now: i64) -> bool {
-        self.expires - RENEW_DAYS * DAY > now
+        self.expires - RENEW_DAYS * DAY > now && self.expires <= midnight(now + (VALID_DAYS + 1) * DAY)
     }
 
     /// Whether browsers would now refuse it as out of date, or are within `EXPIRY_MARGIN` of it.
@@ -106,6 +114,13 @@ impl Drop for Identity {
 fn fingerprint_of(certificate: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, certificate);
     digest.as_ref().iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+}
+
+fn connection_fingerprint_of(certificate: &[u8]) -> Option<String> {
+    let certificate = CertificateDer::from(certificate);
+    let certificate = rustls::server::ParsedCertificate::try_from(&certificate).ok()?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, certificate.subject_public_key_info().as_ref());
+    Some(to_hex(digest.as_ref()))
 }
 
 fn from_hex(text: &str) -> Option<Vec<u8>> {
@@ -228,9 +243,13 @@ fn load(path: &Path) -> io::Result<Option<Identity>> {
     let saved = serde_json::from_value::<Saved>(raw);
     crate::secure::take_unreadable();
     let identity = saved.ok().and_then(|saved| {
-        let identity = Identity::new(from_hex(&saved.certificate)?, from_hex(&saved.key)?, saved.expires, saved.names);
-        let readable = !identity.certificate.is_empty() && !identity.key.is_empty() && identity.server_config().is_ok();
-        readable.then_some(identity)
+        let certificate = from_hex(&saved.certificate).unwrap_or_default();
+        let mut identity = Identity::new(certificate, from_hex(&saved.key)?, saved.expires, saved.names);
+        if identity.server_config().is_err() {
+            // Only the certificate may be damaged. Counted as run out, it is made again with the same key.
+            identity.expires = 0;
+        }
+        Some(identity)
     });
     Ok(identity)
 }
@@ -286,18 +305,15 @@ fn load_or_create_at(path: &Path, now: i64, required: &[String], extra: &[String
             all.push(name.clone());
         }
     }
-    #[cfg(target_os = "linux")]
-    let identity = match &saved {
-        Some(old) => {
-            let private = PrivatePkcs8KeyDer::from(old.key.as_slice());
-            let key = rcgen::KeyPair::try_from(&private).map_err(io::Error::other)?;
-            issue(&all, now, key)
-        }
+    // The key stays, as another Hub that connected before refuses a different one. A damaged key can't be used.
+    let kept = saved
+        .as_ref()
+        .and_then(|old| rcgen::KeyPair::try_from(&PrivatePkcs8KeyDer::from(old.key.as_slice())).ok());
+    let identity = match kept {
+        Some(key) => issue(&all, now, key),
         None => create(&all, now),
     }
     .map_err(io::Error::other)?;
-    #[cfg(not(target_os = "linux"))]
-    let identity = create(&all, now).map_err(io::Error::other)?;
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
@@ -329,15 +345,6 @@ fn load_or_create_at(path: &Path, now: i64, required: &[String], extra: &[String
     crate::config::atomic_write(path, &text)?;
     crate::engine::write_app_log("app", "Made a new certificate for the web page's encrypted connection");
     Ok(identity)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn spki_sha256() -> io::Result<String> {
-    let identity = identity()?;
-    let der = CertificateDer::from(identity.certificate.as_slice());
-    let cert = rustls::server::ParsedCertificate::try_from(&der).map_err(io::Error::other)?;
-    let spki = cert.subject_public_key_info();
-    Ok(to_hex(ring::digest::digest(&ring::digest::SHA256, spki.as_ref()).as_ref()))
 }
 
 /// The certificate in use. Only ever held long enough to copy or swap the handle, never while one is made.
@@ -375,20 +382,34 @@ pub fn identity() -> io::Result<Arc<Identity>> {
 
 thread_local! {
     /// What the last look found, for a frame that lands while the handle is being swapped.
-    static LAST_FINGERPRINT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static LAST_FINGERPRINTS: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The fingerprint of the certificate in use, once the page has loaded one. Never waits and never
 /// touches the disk, as the settings page asks every frame.
 pub fn fingerprint() -> Option<String> {
+    fingerprints().map(|(certificate, _)| certificate)
+}
+
+/// The fingerprint another Hub compares before it connects, found the same way.
+pub fn connection_fingerprint() -> Option<String> {
+    fingerprints().map(|(_, connection)| connection).filter(|found| !found.is_empty())
+}
+
+fn fingerprints() -> Option<(String, String)> {
+    let of = |current: &Option<Arc<Identity>>| {
+        current
+            .as_ref()
+            .map(|identity| (identity.fingerprint.clone(), identity.connection_fingerprint.clone()))
+    };
     match CURRENT.try_lock() {
         Ok(current) => {
-            let found = current.as_ref().map(|identity| identity.fingerprint.clone());
-            LAST_FINGERPRINT.with(|last| last.borrow_mut().clone_from(&found));
+            let found = of(&current);
+            LAST_FINGERPRINTS.with(|last| last.borrow_mut().clone_from(&found));
             found
         }
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().as_ref().map(|identity| identity.fingerprint.clone()),
-        Err(std::sync::TryLockError::WouldBlock) => LAST_FINGERPRINT.with(|last| last.borrow().clone()),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => of(&poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => LAST_FINGERPRINTS.with(|last| last.borrow().clone()),
     }
 }
 
@@ -508,12 +529,26 @@ pub(crate) mod tests {
         // Close to running out.
         let later = load_or_create_at(&path, now + (VALID_DAYS - RENEW_DAYS + 1) * DAY, &test_names(), &[]).unwrap();
         assert_ne!(later.fingerprint, first.fingerprint);
+        assert_eq!(
+            later.connection_fingerprint, first.connection_fingerprint,
+            "a paired Hub is not locked out"
+        );
+        // Only the certificate is damaged, so the key stays.
+        for damaged in ["", "00ff", "not hex"] {
+            let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            saved["certificate"] = damaged.into();
+            std::fs::write(&path, saved.to_string()).unwrap();
+            let mended = load_or_create_at(&path, now, &test_names(), &[]).unwrap();
+            assert!(mended.server_config().is_ok());
+            assert_eq!(mended.connection_fingerprint, first.connection_fingerprint, "{damaged:?}");
+        }
         // Damaged data without a DPAPI envelope can be replaced.
         let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         saved["key"] = "00112233445566778899aabbccddeeff".into();
         std::fs::write(&path, saved.to_string()).unwrap();
         let replaced = load_or_create_at(&path, now, &test_names(), &[]).unwrap();
         assert_ne!(replaced.fingerprint, later.fingerprint);
+        assert_ne!(replaced.connection_fingerprint, later.connection_fingerprint);
         std::fs::write(&path, "not json").unwrap();
         assert!(load_or_create_at(&path, now, &test_names(), &[]).unwrap().server_config().is_ok());
     }
@@ -530,6 +565,11 @@ pub(crate) mod tests {
             second.fingerprint, first.fingerprint,
             "a browser using the new address would refuse the old one"
         );
+        assert_eq!(first.connection_fingerprint.len(), 64);
+        assert_eq!(second.connection_fingerprint, first.connection_fingerprint);
+        assert!(second.key == first.key, "a paired Hub is not locked out");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&to_hex(&second.key)), "a key used again is sealed again");
         assert!(
             second.usable_for(now, &moved) && second.usable_for(now, &test_names()),
             "the old names stay in"
@@ -593,6 +633,21 @@ pub(crate) mod tests {
             let identity = load_or_create_at(&path, now, &used, &[]).unwrap();
             assert!(identity.usable_for(now, &used), "what is needed now always stays");
             assert!(identity.names.len() <= 64, "{} names after {n} changes", identity.names.len());
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_certificate_made_while_the_clock_was_ahead_is_made_again() {
+        let path = folder("clock-ahead").join(FILE);
+        let now = Utc::now().timestamp();
+        let ahead = load_or_create_at(&path, now + 40 * DAY, &test_names(), &[]).unwrap();
+        let right = load_or_create_at(&path, now, &test_names(), &[]).unwrap();
+        assert!(right.expires < ahead.expires, "browsers refuse one that hasn't started yet");
+        assert_eq!(right.connection_fingerprint, ahead.connection_fingerprint);
+        // One made today, earlier or by a clock an hour ahead, stays.
+        for made in [now - 5 * 60 * 60, now + 60 * 60] {
+            assert!(create(&test_names(), made).unwrap().fresh(now));
         }
     }
 

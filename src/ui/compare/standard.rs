@@ -191,7 +191,7 @@ impl Sample {
             let actual = self.values.get(key).and_then(|cells| cells.get(index)).and_then(Option::as_deref);
             let shown = match actual {
                 Some(value) if value == wanted => continue,
-                Some("") => "not set",
+                Some("") => "Game default",
                 Some(value) => value,
                 None => "unavailable or ambiguous",
             };

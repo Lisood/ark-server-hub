@@ -30,9 +30,18 @@ impl Target {
         }
     }
 
-    fn available(self, local: bool) -> bool {
+    pub(super) fn available(self, local: bool) -> bool {
         local || !matches!(self, Self::General("Storage locations" | "App updates"))
     }
+}
+
+/// The sections of General that Help points to.
+#[cfg(test)]
+pub(super) fn general_targets() -> impl Iterator<Item = &'static str> {
+    GUIDES.iter().flat_map(|guide| guide.targets).filter_map(|target| match target {
+        Target::General(name) => Some(*name),
+        _ => None,
+    })
 }
 
 struct Guide {
@@ -66,7 +75,7 @@ const GUIDES: &[Guide] = &[
         lead: "Bring an existing installation into the Hub without two managers writing to the same files.",
         steps: &[
             "Stop the server and disable scheduled starts in the old manager. Back up its settings, the installation and any external cluster files.",
-            "Under Import, select the ArkASM file or the ASADedicatedManager folder. For a single installation, use the existing server option.",
+            "Under Import, select the ArkASM file or the ASADedicatedManager folder. For a single installation, choose Use a server already on this PC and pick its folder.",
             "Review paths, ports, passwords and mods. Check the backup folder and make a manual backup before the first start.",
         ],
         note: "Check the map, characters and transfers in game before retiring the old setup.",
@@ -75,16 +84,44 @@ const GUIDES: &[Guide] = &[
     },
     Guide {
         group: "Getting started",
+        title: "Arranging the window",
+        lead: "Keep the Hub in view and make it easy to read.",
+        steps: &[
+            "To keep the window on top of others, click the pin in the title bar. Click it again to let go.",
+            "To make the text larger or smaller, open Display in General.",
+            "To keep your public address off the screen, turn on Hide my public address in Display.",
+            "To change what the server tabs and the title bar show, open Server list and title bar under Advanced in General.",
+        ],
+        note: "These settings are for this computer. They are not sent to a connected host.",
+        keywords: "always on top pin pinned zoom size",
+        targets: &[Target::General("Display"), Target::General("Server list and title bar")],
+    },
+    Guide {
+        group: "Getting started",
         title: "Saving your changes",
         lead: "Most local settings save as you edit. Game and launch changes usually take effect at the next start.",
         steps: &[
             "Use Save for edits in Raw files and Game data. Resolve any validation messages before switching servers.",
             "When connected to another host, save your drafts to that host.",
-            "For folder changes on the host, review the destinations in General and choose Apply storage changes.",
+            "For folder changes on the host, open Storage locations under Advanced in General, check the folders and choose Apply storage changes.",
         ],
         note: "Use Ctrl+K to find a page or setting by name. Check the selected server before editing.",
         keywords: "ini configuration preferences apply editor draft",
         targets: &[Target::General("Editor")],
+    },
+    Guide {
+        group: "Getting started",
+        title: "Changing game settings",
+        lead: "See which values are yours and which the game decides, and give one back to the game.",
+        steps: &[
+            "Open Game settings and search for what you want to change, such as taming or harvest. Turn on Only what I changed to see just your own values.",
+            "Game default means you haven’t set it, so the game decides. Type a value or use the switch to set your own. Choose Reset to go back to the game default.",
+            "You can change or reset settings while the server runs. They wait for the next start. Choose See waiting changes to check them.",
+            "To kick idle players, open Gameplay in Launch options and turn on Kick idle players. Idle time before a kick in Game settings does nothing without it.",
+        ],
+        note: "ARK can write its own values into the files when it starts, so a line you reset may come back with the game’s value.",
+        keywords: "game default reset rates restart running wait undo afk idle kick",
+        targets: &[Target::Server(Page::GameSettings, 0), Target::Server(Page::Launch, 0)],
     },
     Guide {
         group: "Getting started",
@@ -118,8 +155,8 @@ const GUIDES: &[Guide] = &[
         title: "Configuring Dragontopia",
         lead: "In Game settings, select Dragontopia or search for it by name.",
         steps: &[
-            "Set the duration and frequency of elemental island shutdowns. A multiplier of 1 keeps the normal timing.",
-            "Enter whole numbers for the island, outpost and sky platform limits you want to change. Use Remove to restore a game limit.",
+            "Set the duration and frequency of elemental island shutdowns. Leave them at Game default for the normal timing. Duration 0 keeps the island dangerous all the time, and frequency 0 keeps it safe.",
+            "Enter whole numbers for the island, outpost and sky platform limits you want to change. Use Reset to go back to the game’s own limit.",
             "To prevent purchases and access to the Hexagon Store, open Gameplay in Launch options and turn on Disable the Hexagon Store.",
         ],
         note: "Game default leaves the limit out of Game.ini. Restart the server to apply changes.",
@@ -148,7 +185,7 @@ const GUIDES: &[Guide] = &[
         title: "Startup queue and load limits",
         lead: "Start all can load several maps together. The maximum is a ceiling. The Hub decides when the next map can start.",
         steps: &[
-            "In General, leave Manage startup load on. Maximum maps loading at once defaults to 12. Set it to 1 for strictly sequential loads.",
+            "In General, open Starting servers under Advanced and leave Manage startup load on. Maximum maps loading at once defaults to 12. Set it to 1 for strictly sequential loads.",
             "Leave room for Windows or Linux and other apps. Minimum available memory defaults to 4 GiB. Setting it to zero disables the memory check and keeps managed starts sequential.",
             "Check the dashboard for queue positions and the reason for a pause. While a map loads, the Hub spaces launches by at least 10 seconds and checks memory and CPU.",
             "In Logs, search for Start all to see elapsed time including queue waits, backups and downloads. Console shows each map’s own launch time.",
@@ -162,34 +199,37 @@ const GUIDES: &[Guide] = &[
         title: "Restarting without a long outage",
         lead: "With managed starts on, Restart all works in groups so later maps can stay online until their turn.",
         steps: &[
-            "Check the warning countdown under Stopping servers. Allow players time to save and leave.",
+            "In General, check the warning countdown in Stopping servers under Advanced. Allow players time to save and leave.",
             "Under Restarting servers, choose Restart one server at a time if you need to limit disruption further.",
             "Use Restart for one map or Restart all for the group. Watch the dashboard to see which maps are still waiting.",
         ],
         note: "Each group can have its own warning period. Total maintenance time includes countdowns, saves and loads. Maps that share an installation must stop together for file updates.",
         keywords: "rolling downtime warning maintenance players stop",
-        targets: &[Target::General("Restarting servers"), Target::Server(Page::Warnings, 0)],
+        targets: &[Target::General("Restarting servers"), Target::Server(Page::Messages, 0)],
     },
     Guide {
         group: "Running a cluster",
         title: "Automatic server updates",
         lead: "The Hub can install game updates as it finds them and restart a running server.",
         steps: &[
-            "Select a server and open Updates under Automation.",
+            "Select a server and open Updates and crashes under Automation.",
             "Turn on Install game updates automatically and choose how often to check.",
-            "Choose how long to warn players before the restart. Open Player warnings to review shared countdowns.",
+            "Choose how long to warn players before the restart. Open Player messages, then Warnings, to review the countdowns for all servers.",
+            "If the server loads plugins, an automatic update waits until ArkAPI supports the new game build. The bell says so and offers Update anyway.",
         ],
-        note: "For updates only during scheduled restarts, leave automatic updates off and open Restarts & Events, then Restarts. Set mod behaviour separately under Updates, then Mod updates.",
-        keywords: "auto update countdown interval steam patch mods",
-        targets: &[Target::Server(Page::Updates, 0), Target::Server(Page::Updates, 1)],
+        note: "For updates only during scheduled restarts, leave automatic updates off and open Restarts & Events, then Restarts. Set what a mod update does under Mods.",
+        keywords: "auto update countdown interval steam patch mods arkapi waiting",
+        targets: &[Target::Server(Page::Updates, 0), Target::Server(Page::Mods, super::quick_nav::MOD_UPDATES)],
     },
     Guide {
         group: "Running a cluster",
         title: "Updating server files",
-        lead: "Update all checks which maps need a newer build and gives priority to installations confirmed empty.",
+        lead: "Update all checks which maps need a newer build and gives priority to installations with nobody online.",
         steps: &[
-            "Review the update settings in General. If you use a shared download cache, make sure its drive has free space.",
+            "In General, review Server updates under Advanced. If you use a shared download cache, make sure its drive has free space.",
             "Choose Update all on the dashboard. The Hub can prepare a compatible shared download for a public build while maps are still running.",
+            "With Update one installation first ticked, the other servers wait until that one is ready for players.",
+            "If the safety backup fails or the first installation doesn’t come up, Update all stops and the rest keep the old version. The bell says why.",
             "If an update is skipped, check Logs and Console. Look for another map using the same install folder before trying again.",
         ],
         note: "A shared download cache stores a copy of the game files. Sharing the actual install folder means every map using those files must be stopped to replace them.",
@@ -204,10 +244,25 @@ const GUIDES: &[Guide] = &[
             "Open Backups for the selected map and choose Back up now. Check that the new entry appears.",
             "Before restoring, check the map and backup time. Save a separate copy of anything you want to keep.",
             "Stop the server, choose the backup and review Restore. Start the map and verify the world in game.",
+            "If the bell says a world shrank, its older backups are being kept. Restore one if the world was lost, or choose Keep the new world if you started it over.",
         ],
         note: "Back up external cluster transfer files separately. Restoring one world can leave shared transfer data out of sync.",
-        keywords: "rollback save lost recover storage locations disk",
+        keywords: "rollback save lost recover storage locations disk shrank",
         targets: &[Target::Server(Page::Backups, 0), Target::General("Storage locations")],
+    },
+    Guide {
+        group: "Players and gameplay",
+        title: "Bringing back a lost player",
+        lead: "Find out what happened to a character and put it back from a backup.",
+        steps: &[
+            "Open Players, then Find a player. Search by name or ID and choose Check and restore. If the player vanished between maps, open Transfer details and fill in Came from and Went to.",
+            "Choose Check now. It changes no files. Read Result, stop every server in the check, fix what is listed and choose Check again.",
+            "Choose Test this backup. Review the player, server and backup time, then choose Restore this player.",
+            "Start the server and check the player in game.",
+        ],
+        note: "To take the restore back, keep the servers stopped and choose Undo last restore in Backups before the player plays again. For a connected host, test the backup on its Backups page.",
+        keywords: "survivor character missing vanished transfer restore profile",
+        targets: &[Target::Server(Page::Players, 5), Target::Server(Page::Backups, 0)],
     },
     Guide {
         group: "Players and gameplay",
@@ -247,6 +302,21 @@ const GUIDES: &[Guide] = &[
         note: "Give monitoring tools Watch only access. Use a VPN away from home and keep the web port closed on the router.",
         keywords: "https browser remote password network phone certificate context menu",
         targets: &[Target::Tab(WEB_TAB)],
+    },
+    Guide {
+        group: "Connections",
+        title: "Connecting another PC",
+        lead: "Manage this PC's servers from Ark Server Hub on another PC.",
+        steps: &[
+            "On the PC that runs the servers, open Web page. Set a password of at least 12 characters, then turn on the web page and Let other devices on my network connect.",
+            "Under Access keys on the same tab, make a key with Control access and copy it.",
+            "In App settings, CLI and MCP, set each server to Control. New servers start Hidden, so their backups, stats and settings files stay closed to the other PC.",
+            "On the other PC, choose the Hosts button in the title bar. Enter the address shown on the Web page tab and the access key, then choose Add and connect.",
+            "Compare the connection fingerprint on both PCs. If it is the same, choose It matches, connect.",
+        ],
+        note: "Install folders, backup and cluster folders, extra launch options, firewall rules, tool access, ArkAPI and plugins stay on the PC that runs the servers. On a Linux host, make the access key with the command shown in Hosts.",
+        keywords: "second pc remote host access key operator key fingerprint pair connect",
+        targets: &[Target::Tab(WEB_TAB), Target::Tab(CLI_TAB)],
     },
     Guide {
         group: "Connections",
@@ -306,12 +376,12 @@ const GUIDES: &[Guide] = &[
         title: "Updating the Hub",
         lead: "App updates change the manager. Use Server updates for game files.",
         steps: &[
-            "On the host, open General and find App updates. Check which release channel you are using.",
-            "Choose Check now. Read the release notes before installing an available update.",
-            "For private betas, download the verified Windows package from the project release page. Quit the Hub from the tray before replacing the app.",
+            "On the host, open General and find App updates. To get beta versions, turn on Include test releases.",
+            "Choose Check now. Read the release notes before you download an update, then choose when to restart. Game servers keep running.",
+            "To go back to an earlier version, select Choose version. Stop the servers on this PC and copy your settings and backups first.",
         ],
-        note: "Private releases require a GitHub account with access. The built-in public update check cannot fetch them.",
-        keywords: "version upgrade github beta download manager",
+        note: "If you manage servers on another PC, update the Hub on both.",
+        keywords: "version upgrade downgrade github beta download manager",
         targets: &[Target::General("App updates")],
     },
     Guide {
@@ -518,7 +588,7 @@ mod tests {
             draw_headless(&ctx, size, Vec::new(), &mut draw);
         }
         click_named(&ctx, size, "Ragnarok Cluster, Server", &mut draw);
-        assert!(app.view == View::Server(1) && app.page == Page::Updates && app.tab == 1);
+        assert!(app.view == View::Server(1) && app.page == Page::Mods && app.tab == 0);
     }
 
     #[test]
@@ -535,6 +605,9 @@ mod tests {
         let found = matches("  maximum   QUEUE  ");
         assert_eq!(found.len(), 1);
         assert_eq!(GUIDES[found[0]].targets[0].name(), "Starting servers");
+        for words in ["on top", "pin"] {
+            assert!(matches(words).iter().any(|&i| GUIDES[i].title == "Arranging the window"), "{words}");
+        }
         assert!(matches("not-a-real-setting").is_empty());
         for (i, guide) in GUIDES.iter().enumerate() {
             assert!(matches(guide.title).contains(&i));
