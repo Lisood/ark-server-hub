@@ -1446,10 +1446,8 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
-        assert!(
-            said.contains("Map, Ragnarok, from ArkASM") && said.contains("Players, Up to 70"),
-            "{said}"
-        );
+        let imported_map = "Map, Ragnarok, from ArkASM";
+        assert!(said.contains(imported_map) && said.contains("Players, Up to 70"), "{said}");
         assert!(said.contains("Join password, Set") && !said.contains("locked"), "{said}");
     }
 

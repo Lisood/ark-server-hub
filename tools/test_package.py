@@ -105,7 +105,10 @@ class DocumentationTests(unittest.TestCase):
     def test_documentation_links(self):
         docs = ("README.md", "GUIDE.md", "SECURITY.md", "CONTRIBUTING.md", "packaging/RELEASING.md",
                 "CHANGELOG.md", "DISASTER_RECOVERY.md", "REMOTE_BACKUP_UX.md")
-        package.check_import_references([(name, (package.APP / name).read_bytes()) for name in docs])
+        # What packaging reads, so a line it refuses fails here and not after a release build.
+        tracked = package.git(package.APP, "ls-files", "-z").decode().split("\0")[:-1]
+        package.check_import_references([(name, (package.APP / name).read_bytes()) for name in tracked
+                                         if not package.excluded(name.split("/"))])
         for name in docs:
             path = package.APP / name
             text = path.read_text("utf-8")
