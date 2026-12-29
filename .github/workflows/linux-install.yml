@@ -50,6 +50,10 @@ jobs:
           sudo grep -E 'bwrap|unprivileged_userns' /sys/kernel/security/apparmor/profiles || echo "No bwrap profile is loaded yet"
           # Ubuntu's own default. With it off the sandbox test would prove nothing.
           sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=1
+          # GitHub's 24.04 machine had 262144, which doctor refuses. This is the value and the command doctor gives.
+          sudo sysctl vm.max_map_count
+          grep -rs max_map_count /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d || echo "No file sets vm.max_map_count"
+          sudo sysctl --write vm.max_map_count=1048576
       - name: Build two versions and sign them with a throwaway key
         timeout-minutes: 65
         env:
