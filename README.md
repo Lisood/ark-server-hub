@@ -129,6 +129,7 @@ This update makes restores safer and saves you some repeated work. A restore fro
 - Old backups are no longer deleted when only part of the backup folder could be read.
 - After you upload a settings file on Discord, the reply names the waiting changes it replaced. The settings backup made just before keeps them.
 - The Hub waits until ARK has finished both parts of a save before it says the world is saved.
+- An update no longer fails when Windows holds on to the program for a moment after the Hub closes. The Hub now waits up to ten seconds.
 
 ### Known limits
 

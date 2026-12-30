@@ -934,6 +934,23 @@ fn held_sharing(path: &Path, share: u32) -> File {
     OpenOptions::new().read(true).share_mode(share).open(path).unwrap()
 }
 
+/// Windows can hold the old program for a moment after it closed, and a virus scanner may read any of the six.
+#[cfg(windows)]
+#[test]
+fn a_file_held_for_a_moment_is_still_replaced() {
+    for name in [CLI, PROGRAM] {
+        let setup = Setup::new();
+        let held_file = in_use(&setup.install.0.join(name));
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            drop(held_file);
+        });
+        assert_eq!(setup.run(&|| Ok(()), &none), None, "{name}");
+        reader.join().unwrap();
+        assert_eq!(setup.files(), set("new"), "{name}");
+    }
+}
+
 #[test]
 fn reg_f4_a_file_in_use_is_never_needed_to_put_the_old_set_back() {
     // A CLI session runs arkhub.exe, or a reader has it open allowing writes but not deletion: either way it can't

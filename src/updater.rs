@@ -48,6 +48,9 @@ pub(crate) const DOCUMENTS_ARG: &str = "--documents-sha256";
 /// How long the updater waits for the app to close: far above what a close takes (`host_runtime::CLOSE_WRITE` and
 /// the bot's goodbye), so it never gives up on a close that is going normally.
 const EXIT_WAIT: Duration = Duration::from_secs(180);
+/// How long the updater waits for a file another program holds. Windows can keep the old program for a moment after it
+/// closed, and a virus scanner may read any of them.
+const HELD_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 /// What a file someone else holds open says when it is to be replaced.
 const IN_USE: &str = "is in use. Close any arkhub command or MCP session";
 
@@ -299,6 +302,17 @@ fn held_open(error: &io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION))
 }
 
+/// Renames `from` over `to`, again for up to `HELD_WAIT` while another program holds either.
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    let began = Instant::now();
+    loop {
+        match fs::rename(from, to) {
+            Err(error) if held_open(&error) && began.elapsed() < HELD_WAIT => std::thread::sleep(Duration::from_millis(100)),
+            done => return done,
+        }
+    }
+}
+
 /// The first shipped file beside the program that another program holds open, so it couldn't be replaced. The
 /// program itself is left out: it is this app, replaced only once the app has closed.
 pub(crate) fn held(install: &Path) -> Option<String> {
@@ -468,7 +482,7 @@ fn swap_in(
     }
     let mut done = 0;
     let replaced = ORDER.iter().try_for_each(|name| {
-        step(faults, "replaced", name, || fs::rename(new.join(name), install.join(name)))?;
+        step(faults, "replaced", name, || rename_over(&new.join(name), &install.join(name)))?;
         done += 1;
         Ok(())
     });
@@ -518,7 +532,7 @@ fn swap_in(
 /// file, and nothing it never touched can stop it. Then the backups go; any left behind match what is installed.
 fn undo(install: &Path, old: &Path, replaced: &[&str], faults: &Faults) -> Result<(), Stop> {
     for name in replaced.iter().rev() {
-        step(faults, "put back", name, || fs::rename(old.join(name), install.join(name)))?;
+        step(faults, "put back", name, || rename_over(&old.join(name), &install.join(name)))?;
     }
     // Set the unused copies aside for allowlisted cleanup. Never recursively remove
     // an unexpected file that appeared during the rollback.
