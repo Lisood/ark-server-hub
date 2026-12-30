@@ -10918,6 +10918,48 @@ fn a_save_that_ends_after_the_wait_gets_its_second_look() {
     assert_eq!(saved, Ok(()));
 }
 
+/// The looks past the wait are few, so a world file that never settles can't hold up a save or a backup.
+#[cfg(windows)]
+#[test]
+fn a_world_file_that_never_settles_does_not_outlast_the_wait() {
+    let root = TestDir::new("hub-restless-save");
+    let server = Server {
+        folder: root.to_string_lossy().into_owned(),
+        map: "TheIsland_WP".into(),
+        ..Server::default()
+    };
+    fs::create_dir_all(server.saves_dir()).unwrap();
+    let world = server.saves_dir().join("TheIsland_WP.ark");
+    fs::write(&world, "old").unwrap();
+    let before = world_stamp(&world);
+    let engine = Engine::new(
+        Config {
+            servers: vec![server.clone()],
+            ..Config::default()
+        },
+        false,
+    );
+    let run = fixture_run(&engine, &server, State::Running);
+    let over = Arc::new(AtomicBool::new(false));
+    let game = {
+        let over = over.clone();
+        thread::spawn(move || {
+            // Ends by itself, so a wait without a limit fails the test and doesn't hang it.
+            let began = Instant::now();
+            while !over.load(Ordering::Relaxed) && began.elapsed() < Duration::from_secs(15) {
+                let _ = fs::write(&world, "changing");
+                thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    let saved = engine.wait_for_world(&run, before, Instant::now(), Duration::from_millis(300), &|l| {
+        l.state == State::Running
+    });
+    over.store(true, Ordering::Relaxed);
+    game.join().unwrap();
+    assert_eq!(saved, Err(0));
+}
+
 #[cfg(windows)]
 #[test]
 fn save_world_says_saved_only_once_the_world_is_written() {

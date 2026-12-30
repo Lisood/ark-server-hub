@@ -2063,6 +2063,7 @@ impl Engine {
         // ARK writes one save in two goes. For a moment between them the time has changed and no journal is there, so only
         // a second look that finds the same counts.
         let mut looked_done = None;
+        let mut late_looks = 0;
         loop {
             if !self.run_current(run, allowed) {
                 return Err(waiting.elapsed().as_secs());
@@ -2094,9 +2095,13 @@ impl Engine {
             } else {
                 wait
             };
-            // One that looks done gets its second look, however late it ended.
-            if done.is_none() && waiting.elapsed() >= limit {
-                return Err(limit.as_secs());
+            // One that looks done gets its second look, however late it ended, and one more in case the first fell
+            // between the two goes. A file that still changes after those has had its time.
+            if waiting.elapsed() >= limit {
+                if done.is_none() || late_looks == 2 {
+                    return Err(limit.as_secs());
+                }
+                late_looks += 1;
             }
             thread::sleep(SAVE_POLL);
         }
