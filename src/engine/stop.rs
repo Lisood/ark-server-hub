@@ -2058,7 +2058,6 @@ impl Engine {
             }
             return Err(began.elapsed().as_secs());
         };
-        let journal = world.with_extension("ark-journal");
         let waiting = Instant::now();
         // ARK writes one save in two goes. For a moment between them the time has changed and no journal is there, so only
         // a second look that finds the same counts.
@@ -2069,15 +2068,16 @@ impl Engine {
                 return Err(waiting.elapsed().as_secs());
             }
             let now = world_stamp(world);
-            let writing = fs::metadata(&journal).map_or_else(|e| e.kind() != io::ErrorKind::NotFound, |_| true);
+            let writing = save_under_way(world);
             let done = now.filter(|_| now != before && !writing);
-            if done.is_some() && done == looked_done {
+            if let Some(saved) = done.filter(|_| done == looked_done) {
                 if self
                     .with_session(&run.key, |entry| {
                         if !Self::current_process(run, entry, allowed) {
                             return false;
                         }
                         entry.note_logged(&run.key.name, format!("World saved in {} s", began.elapsed().as_secs()));
+                        entry.run_saves().confirm(saved, SystemTime::now());
                         true
                     })
                     .unwrap_or(false)

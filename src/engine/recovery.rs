@@ -1577,7 +1577,7 @@ mod tests {
                 engine.reserve_restore("server", Some(&backup::Pick::World), false).is_err(),
                 "{alt}"
             );
-            assert!(engine.backup_picked(0, &server, true, false, false, false).is_none(), "{alt}");
+            assert!(engine.backup_picked(0, &server, true, false, false, false, None).is_none(), "{alt}");
         }
     }
 
@@ -1816,7 +1816,7 @@ mod tests {
             }
             assert!(engine.wipe_now(0).unwrap_err().contains("?AltSaveDirectoryName"));
             assert!(engine
-                .backup_picked(0, &engine.server(0).unwrap(), true, false, false, false)
+                .backup_picked(0, &engine.server(0).unwrap(), true, false, false, false, None)
                 .is_none());
             assert!(engine.live()[0]
                 .log
@@ -1943,6 +1943,6 @@ mod tests {
         fs::create_dir_all(&world_dir).unwrap();
         fs::write(world_dir.join("TheIsland_WP.ark"), "world").unwrap();
         let engine = root.engine(vec![evil.clone()]);
-        assert!(engine.backup_picked(0, &evil, true, false, false, false).is_none());
+        assert!(engine.backup_picked(0, &evil, true, false, false, false, None).is_none());
     }
 }

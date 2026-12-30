@@ -81,6 +81,8 @@ Use the Windows account that protected the settings or recover a readable histor
 - **Game updates.** The last three backups made before a game update stay, so you can go back to an earlier build. **Options** shows how much space they use.
 - **Low space.** Before each backup the Hub estimates the room it needs on the backup drive. When there is too little, it deletes the oldest automatic backups if that makes enough room. It never deletes the newest three or any kept for the reasons above. If there is still too little room, it skips the backup and tells you. A world that keeps shrinking and growing holds two backups each time, so delete old backups yourself when the drive runs short.
 
+When your backup interval is a multiple of ARK's autosave, such as 15 or 30 minutes, the Hub makes timed backups just after ARK's own save and doesn't ask for another, so there are fewer save hitches. To get in step with ARK, a backup may now and then come sooner than the interval you set.
+
 Two worlds are backed up at a time. Others wait their turn, and **Cancel backup** on the Backups page takes one out of the line. The server can start, stop or update while its backup waits.
 
 ## Remote backups

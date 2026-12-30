@@ -587,6 +587,8 @@ pub struct Live {
     /// The timed settings backup is reading its settings files, so no upload may write them meanwhile.
     pub(crate) settings_zip: bool,
     pub next_backup: Option<Instant>,
+    /// By its `run_generation`, what `run_saves` gives.
+    pub(crate) saves: (u64, backups::RunSaves),
     /// How timed backups are failing or being lost, as reported in the last day. Until one works again.
     /// Each kind is in it once, so it stays short.
     pub(crate) backups_failing: Vec<(BackupFault, DateTime<Local>)>,
@@ -853,6 +855,14 @@ impl FirstWait {
 }
 
 impl Live {
+    /// What is remembered of this run's saves, and nothing of an earlier run's.
+    pub(crate) fn run_saves(&mut self) -> &mut backups::RunSaves {
+        if self.saves.0 != self.run_generation {
+            self.saves = (self.run_generation, backups::RunSaves::default());
+        }
+        &mut self.saves.1
+    }
+
     /// The waiting update waits for something. Until that is over the server starts on the build it has, and only
     /// an update somebody asks for goes in.
     pub(crate) fn update_waits(&self, server: &Server) -> bool {
@@ -1927,6 +1937,11 @@ fn rcon_addr(binds: &launch::Effective) -> Option<SocketAddr> {
 
 fn world_stamp(world: &Path) -> Option<SystemTime> {
     fs::metadata(world).and_then(|m| m.modified()).ok()
+}
+
+/// Whether the game keeps its journal beside `world`, as it does while it saves. One that can't be read counts.
+fn save_under_way(world: &Path) -> bool {
+    fs::metadata(world.with_extension("ark-journal")).map_or_else(|e| e.kind() != io::ErrorKind::NotFound, |_| true)
 }
 
 /// Which binds a server's console is reached by: those of the run being followed, while its process

@@ -7,6 +7,75 @@ pub(crate) type StartedWipe = (String, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(crate) static STARTED_WIPES: Mutex<Vec<StartedWipe>> = Mutex::new(Vec::new());
 
+/// What is remembered of the saves of one run.
+#[derive(Default)]
+pub(crate) struct RunSaves {
+    /// The world file's time at the last save seen confirmed. None while such times don't match this PC's clock.
+    confirmed: Option<SystemTime>,
+    /// When a backup that had to ask for its save last moved the next one.
+    moved: Option<Instant>,
+}
+
+impl RunSaves {
+    pub(super) fn confirm(&mut self, saved: SystemTime, now: SystemTime) {
+        let apart = now.duration_since(saved).unwrap_or_else(|ahead| ahead.duration());
+        self.confirmed = (apart <= Duration::from_secs(10)).then_some(saved);
+    }
+
+    /// How long after `now` the next timed backup comes, if it can follow the game's own saves. Without a fresh save that
+    /// may make this interval shorter, so only once in ten.
+    fn next_wait(&mut self, own: &OwnSave, now: Instant, period: Duration) -> Option<Duration> {
+        let rested = self.moved.is_none_or(|at| now.duration_since(at) >= period * 10);
+        if self.confirmed.is_none() || !own.fresh() && !rested {
+            return None;
+        }
+        let age = own.age + now.duration_since(own.seen);
+        let took = now.duration_since(own.began);
+        let wait = own_save_wait(age, took, period, own.every?)?;
+        if own.fresh() {
+            // Keeps the rhythm and makes up for a late start, but saves of somebody else's can't bring backups ever closer.
+            return Some(wait.max((period - took).saturating_sub(Duration::from_secs(10))));
+        }
+        self.moved = Some(now);
+        Some(wait)
+    }
+}
+
+/// A save the game made by itself, `age` old when it was `seen` by the timed backup that `began` then.
+pub(super) struct OwnSave {
+    age: Duration,
+    seen: Instant,
+    began: Instant,
+    run: u64,
+    /// What the run was started with, which can say how often it saves.
+    line: String,
+    /// How often it saves, once looked up.
+    every: Option<Duration>,
+}
+
+impl OwnSave {
+    /// Whether it is new enough to back up without asking for another.
+    fn fresh(&self) -> bool {
+        self.age < Duration::from_secs(90)
+    }
+}
+
+/// How old a save of the game's own is. None when it is no newer than the last one confirmed, or is still to come.
+fn own_age(saved: SystemTime, confirmed: SystemTime, now: SystemTime) -> Option<Duration> {
+    now.duration_since(saved).ok().filter(|_| saved > confirmed)
+}
+
+/// How long until just after the last save the game makes within `period`, when it made one `age` ago and makes one
+/// `every` so often. None when the two don't fit, or the backup `took` so long that the server needs the rest.
+fn own_save_wait(age: Duration, took: Duration, period: Duration, every: Duration) -> Option<Duration> {
+    let (age, span, every) = (age.as_nanos(), period.as_nanos(), every.as_nanos());
+    if every == 0 || span % every != 0 || took > period * 3 / 4 {
+        return None;
+    }
+    let next = (age + span) / every * every + Duration::from_secs(30).as_nanos();
+    u64::try_from(next - age).ok().map(Duration::from_nanos)
+}
+
 impl Engine {
     /// Wipes in the background and reports the result in the console and log.
     pub fn wipe(self: &Arc<Self>, index: usize) {
@@ -862,6 +931,7 @@ impl Engine {
         }
         let engine = self.clone();
         thread::spawn(move || {
+            let began = Instant::now();
             // A panic counts as a failed backup, so `backing_up` is always cleared.
             let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _files = match Self::backup_file_claim(&server) {
@@ -886,12 +956,21 @@ impl Engine {
                 // `waits().save_wait`, or `waits().save_journal_wait` once it is under way, and the backup is made all the same.
                 let unasked = "the game couldn't be asked to save";
                 let mut unsaved = run.as_ref().map(|_| unasked.to_string());
+                let mut own = None;
                 if let Some(run) = run
                     .as_ref()
                     .filter(|run| run.binds.rcon_enabled && !run.binds.guessed && (!manual || run.password.is_some()))
                 {
                     unsaved = None;
-                    if let Err(waited) = engine.save_confirmed(run, waits().save_wait, false, &|entry| entry.state == State::Running) {
+                    if kind == BackupKind::Timed {
+                        own = engine.own_save(run, began);
+                    }
+                    if own.as_ref().is_some_and(OwnSave::fresh) {
+                        let note = "ARK had just saved, so no extra save is needed for this backup";
+                        engine.with_session(&run.key, |entry| entry.note_logged(&server.name, note.to_string()));
+                    } else if let Err(waited) = engine.save_confirmed(run, waits().save_wait, false, &|entry| entry.state == State::Running)
+                    {
+                        own = None;
                         unsaved = Some(waited.map_or_else(
                             || unasked.to_string(),
                             |waited| format!("the world save was not confirmed ({waited} s)"),
@@ -909,12 +988,9 @@ impl Engine {
                 }
                 // Only the timer's backups make way for newer ones. A full backup takes every save
                 // file whatever the backup settings pick.
-                Ok((
-                    engine
-                        .backup_picked(index, &server, kind != BackupKind::Timed, kind == BackupKind::Full, false, false)
-                        .is_some(),
-                    unsaved,
-                ))
+                let (kept, full) = (kind != BackupKind::Timed, kind == BackupKind::Full);
+                let made = engine.backup_picked(index, &server, kept, full, false, false, own);
+                Ok((made.is_some(), unsaved))
             }))
             .unwrap_or(Ok((false, None)));
             drop(turn);
@@ -1575,7 +1651,7 @@ impl Engine {
         let _files = Self::backup_file_claim(server)
             .map_err(|why| self.note(index, why.to_string()))
             .ok()?;
-        self.backup_picked(index, server, manual, all_saves, everything, before_update)
+        self.backup_picked(index, server, manual, all_saves, everything, before_update, None)
             .or_else(|| self.backup_place_failed(index, server))
     }
 
@@ -1612,7 +1688,27 @@ impl Engine {
         }
     }
 
-    /// Makes the selected backup, taking all save files for a wipe.
+    /// Looks twice for a save of the game's own since the last one confirmed in `run`. None too when none was, as the
+    /// file's time can't be trusted yet.
+    fn own_save(&self, run: &ActiveRun, began: Instant) -> Option<OwnSave> {
+        let (confirmed, line) = self.with_session(&run.key, |entry| (entry.run_saves().confirmed, entry.applied_line.clone()))?;
+        let (confirmed, world) = (confirmed?, run.world.as_deref()?);
+        let look = || world_stamp(world).filter(|_| !save_under_way(world));
+        let first = look()?;
+        thread::sleep(SAVE_POLL);
+        let saved = look().filter(|saved| *saved == first)?;
+        Some(OwnSave {
+            age: own_age(saved, confirmed, SystemTime::now())?,
+            seen: Instant::now(),
+            began,
+            run: run.key.generation,
+            line,
+            every: None,
+        })
+    }
+
+    /// Makes the selected backup, taking all save files for a wipe. The next timed one is planned after `own` where it can be.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn backup_picked(
         &self,
         index: usize,
@@ -1621,6 +1717,7 @@ impl Engine {
         all_saves: bool,
         everything: bool,
         before_update: bool,
+        own: Option<OwnSave>,
     ) -> Option<backup::Made> {
         if !server.safe_map() || !Path::new(&server.folder).is_absolute() {
             self.backup_problem(index, BackupFault::Location, LogLevel::Info, Self::no_backup_place(server));
@@ -1806,6 +1903,11 @@ impl Engine {
                         format!("Removed {removed} of the game's dated world copies, as the backup holds the world"),
                     );
                 }
+                // Only the plan needs this, so a disk slow to give it holds up neither the save nor the copy.
+                let own = own.map(|own| OwnSave {
+                    every: launch::autosave_period(&own.line, server),
+                    ..own
+                });
                 // Any good backup, manual too, starts the timed backup's interval over, unless the
                 // map or backup folder changed meanwhile and the schedule now follows another.
                 if let Some(entry) = self.live().get_mut(index) {
@@ -1818,7 +1920,10 @@ impl Engine {
                         .is_some_and(|(map, at)| *map == server.map && *at == folder)
                     {
                         entry.newest_backup = Some(Some(Local::now()));
-                        entry.next_backup = Some(Instant::now() + Duration::from_secs(u64::from(server.backup_period()) * 60));
+                        let (now, period) = (Instant::now(), Duration::from_secs(u64::from(server.backup_period()) * 60));
+                        let own = own.filter(|own| own.run == entry.run_generation);
+                        let wait = own.and_then(|own| entry.run_saves().next_wait(&own, now, period));
+                        entry.next_backup = Some(now + wait.unwrap_or(period));
                     }
                 }
                 self.worked(&server.endpoint, BACKUP_ROOM);
@@ -1943,5 +2048,180 @@ fn resolve_server_index(servers: &[Server], lookup: ServerLookup<'_>) -> Option<
         ServerLookup::Endpoint(endpoint) => (!endpoint.is_empty())
             .then(|| servers.iter().position(|s| s.endpoint == endpoint))
             .flatten(),
+    }
+}
+
+#[cfg(test)]
+mod own_save_tests {
+    use super::*;
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn the_next_backup_comes_just_after_the_last_save_within_its_interval() {
+        for (period, every, age, took, wait) in [
+            (900, 900, 5, 0, Some(925)),
+            (900, 900, 40, 0, Some(890)),
+            (900, 900, 420, 0, Some(510)),
+            (900, 900, 890, 0, Some(40)),
+            (900, 900, 900, 0, Some(930)),
+            // The save after it never came, and the rhythm stays the same.
+            (900, 900, 1320, 0, Some(510)),
+            (1800, 900, 5, 0, Some(1825)),
+            (1800, 900, 420, 0, Some(1410)),
+            (1800, 900, 890, 0, Some(940)),
+            (900, 450, 460, 0, Some(920)),
+            (900, 360, 5, 0, None),
+            (900, 1800, 5, 0, None),
+            (900, 0, 5, 0, None),
+            (900, 900, 675, 675, Some(255)),
+            (900, 900, 676, 676, None),
+        ] {
+            let got = own_save_wait(secs(age), secs(took), secs(period), secs(every));
+            assert_eq!(got, wait.map(secs), "{period}/{every}, {age} s old, took {took} s");
+        }
+        assert_eq!(
+            own_save_wait(secs(5), secs(0), secs(900), Duration::from_nanos(1)),
+            Some(secs(930)),
+            "a tiny period of the game's own is no trouble"
+        );
+        for period in [900, 1800, 3600, 6 * 3600, DAY] {
+            for every in [60, 300, 450, 900, 1800] {
+                for age in (0..2 * DAY).step_by(7) {
+                    if let Some(wait) = own_save_wait(secs(age), secs(0), secs(period), secs(every)) {
+                        assert!(
+                            wait > secs(30) && wait <= secs(period + 30),
+                            "{period}/{every}, {age} s old: {wait:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_files_time_only_counts_when_it_matches_this_pcs_clock() {
+        let now = SystemTime::now();
+        let mut saves = RunSaves::default();
+        for (saved, counts) in [
+            (now - secs(10), true),
+            (now - secs(11), false),
+            (now + secs(10), true),
+            (now + secs(11), false),
+        ] {
+            saves.confirmed = Some(now - secs(900));
+            saves.confirm(saved, now);
+            assert_eq!(saves.confirmed, counts.then_some(saved));
+        }
+        let confirmed = now - secs(900);
+        assert_eq!(own_age(now - secs(5), confirmed, now), Some(secs(5)));
+        assert_eq!(own_age(now, confirmed, now), Some(secs(0)));
+        assert_eq!(own_age(now + secs(1), confirmed, now), None, "the clock ran backwards");
+        assert_eq!(own_age(confirmed, confirmed, now), None);
+        assert_eq!(own_age(confirmed - secs(1), confirmed, now), None);
+    }
+
+    #[test]
+    fn saves_of_somebody_else_do_not_bring_the_backups_ever_closer() {
+        let (now, period) = (Instant::now() + secs(DAY), secs(900));
+        for (age, took, wait) in [
+            // 30 s old when it began, as planned, and one that began 8 s late.
+            (30, 0, 900),
+            (30, 60, 840),
+            (38, 60, 832),
+            // The newest is always a script's, 80 s old when its backup begins.
+            (80, 0, 890),
+            (80, 60, 830),
+            (89, 675, 215),
+            // ARK's came later than thought, so the next backup waits for it.
+            (5, 0, 925),
+        ] {
+            let mut saves = RunSaves {
+                confirmed: Some(SystemTime::now()),
+                moved: None,
+            };
+            let own = OwnSave {
+                age: secs(age),
+                seen: now - secs(took),
+                began: now - secs(took),
+                run: 0,
+                line: String::new(),
+                every: Some(period),
+            };
+            assert_eq!(saves.next_wait(&own, now, period), Some(secs(wait)), "{age} s old, took {took} s");
+            assert!(saves.moved.is_none());
+        }
+    }
+
+    /// The timed backups of the 24 hours from the first one on, and how many of them asked for a save, by the engine's own rules. The game saves
+    /// `every` so often from `first` on, each time `late` seconds later than that, and somebody else has it saved every `other`.
+    fn day(period: u64, every: u64, first: u64, late: u64, other: Option<u64>, takes: u64) -> (u64, u64) {
+        let (clock, start) = (SystemTime::UNIX_EPOCH, Instant::now());
+        let last = |gap: u64, first: u64, now: u64| now.checked_sub(first).map_or(0, |past| first + past / gap * gap);
+        let mut saves = RunSaves::default();
+        let (mut now, mut hub, mut made, mut asked) = (900, 0, 0, 0);
+        while now < 900 + DAY {
+            let began = now;
+            let file = last(every + late, first, now)
+                .max(other.map_or(0, |other| last(other, 100, now)))
+                .max(hub);
+            let own = saves
+                .confirmed
+                .and_then(|confirmed| own_age(clock + secs(file), confirmed, clock + secs(now)))
+                .map(|age| OwnSave {
+                    age,
+                    seen: start + secs(now),
+                    began: start + secs(began),
+                    run: 0,
+                    line: String::new(),
+                    every: Some(secs(every)),
+                });
+            if !own.as_ref().is_some_and(OwnSave::fresh) {
+                asked += 1;
+                now += 5;
+                hub = now;
+                saves.confirm(clock + secs(hub), clock + secs(now));
+            }
+            made += 1;
+            now += takes;
+            let wait = own.and_then(|own| saves.next_wait(&own, start + secs(now), secs(period)));
+            now += wait.unwrap_or(secs(period)).as_secs();
+        }
+        (made, asked)
+    }
+
+    #[test]
+    fn a_day_of_timed_backups_hardly_asks_for_a_save_and_makes_no_more_than_set() {
+        for first in (0..900).step_by(13) {
+            for takes in [2, 60, 200] {
+                for late in [0, 1] {
+                    let (made, asked) = day(900, 900, first, late, None, takes);
+                    assert!((96..=97).contains(&made), "{first} {takes} {late}: {made}");
+                    assert!(asked <= 2, "{first} {takes} {late}: {asked} of {made} asked");
+                    let (made, asked) = day(1800, 900, first, late, None, takes);
+                    assert!((48..=49).contains(&made), "{first} {takes} {late}: {made}");
+                    assert!(asked <= 2, "{first} {takes} {late}: {asked} of {made} asked");
+                }
+                // No rhythm to follow, somebody else's saves in between, or a backup that takes most of its interval.
+                for (period, every, other, takes) in [
+                    (900, 360, None, takes),
+                    (900, 900, Some(420), takes),
+                    (1800, 900, Some(420), takes),
+                    (900, 360, Some(420), takes),
+                    (900, 900, None, 700),
+                ] {
+                    let (made, _) = day(period, every, first, 0, other, takes);
+                    let set = DAY / period;
+                    assert!(
+                        made <= set + set / 10,
+                        "{period}/{every} {other:?} {first} {takes}: {made} instead of {set}"
+                    );
+                }
+            }
+        }
     }
 }

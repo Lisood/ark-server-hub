@@ -724,7 +724,7 @@ impl Engine {
         let _turn = self.backup_line.enter(false, &profile.endpoint, || false);
         let saves = profile.saves_dir();
         let files = saved_files(&saves)?;
-        let made = self.backup_picked(index, &profile, false, true, false, true)?;
+        let made = self.backup_picked(index, &profile, false, true, false, true, None)?;
         let meta = fs::metadata(&made.path).ok()?;
         Some(PreparedBackup {
             archive: made.path,
