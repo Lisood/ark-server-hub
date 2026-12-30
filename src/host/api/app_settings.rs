@@ -9,7 +9,7 @@
 //! | Host, configure set | alert links `hooks` (names; each link is write-only), shared rate profiles `shared_profiles`, `global_messages`, `global_messages_enabled` (RCON global messages also require operate), the countdown, stop, start, update and restart policies (`restart_countdown`, `stop_countdown`, `stop_minutes`, `stop_update`, `stop_texts`, `shutdown_reason`, `countdown_broadcast`, `countdown_chat`, `skip_countdown_if_empty`, `skip_messages_if_empty`, `one_start_at_a_time`, `start_memory_gib`, `one_restart_at_a_time`, `update_on_start_all`, `update_retries`, `auto_start_pause_minutes`, `always_validate`, `redownload_mods_after_update`, `restart_after_ip_change`, `allow_force_kill`, `server_timeout_minutes`, `check_duplicate_sessions`, `update_test_releases`), the mod cache (`shared_cache`, `smart_copy`), INI handling (`repeatable_settings`, `display_ini_changes`, `ini_change_warning`), `show_console_on_start`, bot display flags (`bot_folder_names`, `bot_folder_and_name`), `eos_client_id`, `eos_deployment` | group `app` |
 //! | Host, credentials set, write-only | `curseforge_key`, `discord_token`, `eos_client_secret`, `web_password`, and each alert link's URL | group `passwords`: set, unset or unreadable |
 //! | Host only, not over this route | `api_keys` (web page keys, shown once where made), `rcon_profiles`/`rcon_commands` of the host's own window | none |
-//! | Host-written, outside every group | `restarts_handled`, `world_marks`, `lost_worlds`, `dinos_cleared`, `worlds_watched_since`, `one_shot_runs`, `down_marks`, `load_problem`, `skipped_wipes`, `countdowns_were_silent`, `recovery`, `no_save`, `lost_secrets`, `kept` | none |
+//! | Host-written, outside every group | `restarts_handled`, `world_marks`, `lost_worlds`, `dinos_cleared`, `worlds_watched_since`, `one_shot_runs`, `down_marks`, `held_builds`, `load_problem`, `skipped_wipes`, `countdowns_were_silent`, `recovery`, `no_save`, `lost_secrets`, `kept` | none |
 //! | This client only | `window_size`, `window_pos`, `window_maximized`, `window_state`, `last_server`, `ui_scale`, `always_on_top`, `rail_wide`, `tabs_locked`, `lock_while_running`, `tab_style`, `title_style`, `editor_path`, `editor_args`, `editor_mode`, `mod_page_size`, `mod_compact`, `favourite_mods`, `mod_searches`, `hide_public_ip`, `directx`, `mesa_tip_hidden`, and the remote console's `rcon_profiles`/`rcon_commands` (it connects from the client) | stays in the client's own settings |
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,6 +110,7 @@ plain_fields!(
     allow_force_kill,
     server_timeout_minutes,
     check_duplicate_sessions,
+    check_alert_links,
     update_test_releases,
     shared_cache,
     smart_copy,

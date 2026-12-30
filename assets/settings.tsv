@@ -77,7 +77,7 @@ creatures	Combat after release	both	ServerSettings	CryopodNerfDuration	float	0
 creatures	Combat after release	both	ServerSettings	CryopodNerfIncomingDamageMultPercent	float	0
 creatures	Combat after release	both	ServerSettings	CryopodNerfDamageMult	float	
 creatures	Abandoned tames	pve	ServerSettings	DisableDinoDecayPvE	bool	False
-creatures	Abandoned tames	pvp	ServerSettings	DisableDinoDecayPvP	bool	
+creatures	Abandoned tames	pvp	ServerSettings	PvPDinoDecay	bool	False
 creatures	Abandoned tames	pve	ServerSettings	PvEDinoDecayPeriodMultiplier	float	1
 creatures	Abandoned tames	both	ServerSettings	AutoDestroyDecayedDinos	bool	False
 creatures	Abandoned tames	both	/script/shootergame.shootergamemode	bDisableDinoDecayClaiming	bool	
@@ -126,12 +126,11 @@ building	Damage and repairs	pvp	/script/shootergame.shootergamemode	PvPZoneStruc
 building	Offline raid protection	both	ServerSettings	PreventOfflinePvP	bool	False
 building	Offline raid protection	both	ServerSettings	PreventOfflinePvPInterval	float	0
 building	Structure lifetime	pve	ServerSettings	DisableStructureDecayPvE	bool	False
-building	Structure lifetime	pvp	ServerSettings	DisableStructureDecayPvP	bool	
+building	Structure lifetime	pvp	ServerSettings	PvPStructureDecay	bool	False
 building	Structure lifetime	pve	ServerSettings	PvEStructureDecayPeriodMultiplier	float	1
 building	Structure lifetime	both	ServerSettings	OnlyDecayUnsnappedCoreStructures	bool	false
 building	Structure lifetime	both	ServerSettings	FastDecayUnsnappedCoreStructures	bool	false
 building	Structure lifetime	both	/script/shootergame.shootergamemode	FastDecayInterval	int	43200
-building	Automatic demolition	both	ServerSettings	AutoDestroyStructures	bool	
 building	Automatic demolition	both	ServerSettings	AutoDestroyOldStructuresMultiplier	float	0
 building	Automatic demolition	both	ServerSettings	OnlyAutoDestroyCoreStructures	bool	False
 building	Generator limits	both	/script/shootergame.shootergamemode	LimitGeneratorsNum	int	3

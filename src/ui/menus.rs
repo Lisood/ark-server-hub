@@ -53,6 +53,9 @@ fn menu_folders(server: &Server) -> [(&'static str, PathBuf); 6] {
     ]
 }
 
+/// The one action that copies a server's game settings to others.
+pub(super) const COPY_GAME_SETTINGS: &str = "Copy game settings to other servers...";
+
 /// Why a copy to the other servers is greyed out.
 pub(super) const NO_OTHERS: &str = "There are no other servers to copy to";
 
@@ -280,7 +283,7 @@ impl App {
         self.engine.config().servers.len() > 1
     }
 
-    fn copy_items(&mut self, ui: &mut Ui, index: usize, server: &Server) {
+    pub(super) fn copy_items(&mut self, ui: &mut Ui, index: usize, server: &Server) {
         let ip = lock(&self.engine.public_ip).clone();
         let hide = self.engine.config().hide_public_ip;
         let others = self.other_servers(index);
@@ -313,20 +316,15 @@ impl App {
             }
             if !others.is_empty() {
                 menu_line(ui);
-                menu_more(ui, "Game settings to", |ui| {
-                    // Scrolls when there are many servers, so the list never runs off the screen.
-                    eframe::egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        for (other, name) in &others {
-                            if menu_item(ui, name) {
-                                self.dialog = Some(Dialog::CopySettings { from: index, to: *other });
-                            }
-                        }
-                    });
-                });
+                let has_folder = !server.folder.trim().is_empty();
+                if menu_item_if(ui, has_folder, COPY_GAME_SETTINGS, "Choose an install folder on Overview first") {
+                    self.ask_copy_game_settings(index);
+                }
                 if server.mods.is_empty() {
                     menu_item_if(ui, false, "Mods to", "This server has no mods to copy");
                 } else {
                     menu_more(ui, "Mods to", |ui| {
+                        // Scrolls when there are many servers, so the list never runs off the screen.
                         eframe::egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                             for (other, name) in &others {
                                 if menu_item(ui, name) {
@@ -702,7 +700,7 @@ mod tests {
         let s0 = app.engine.server(0).unwrap();
         let s1 = app.engine.server(1).unwrap();
 
-        // Source server has Copy -> Mods to (enabled) and Game settings to.
+        // Source server has Copy -> Mods to (enabled) and the copy of game settings.
         let drawn = super::super::tests::draw_headless(&ctx, super::super::tests::TALL, Vec::new(), &mut |ui| {
             app.copy_items(ui, 0, &s0);
         });

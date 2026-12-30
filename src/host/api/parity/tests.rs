@@ -591,6 +591,33 @@ fn a_new_server_that_cannot_be_saved_is_not_added() {
 }
 
 #[test]
+fn a_new_server_takes_who_can_join_and_stays_on_pc_without_it() {
+    let root = own_dir("host-parity-create-platforms");
+    with_api(Vec::new(), |api, engine| {
+        engine.config().no_save = false;
+        engine.use_test_settings_target(&root.join("settings.json"));
+        let caps = expect(api.dispatch(engine, "GET", "/api/host/capabilities", "", AUTH, None), "200 OK");
+        assert_eq!(caps["operations"]["profileCreatePlatforms"], 1, "{caps}");
+        let create = |name: &str, platforms: Value| {
+            let mut body = json!({"hostId": HOST_ID, "requestId": name, "name": name, "folder": root.join(name)});
+            if !platforms.is_null() {
+                body["platforms"] = platforms;
+            }
+            post(api, engine, "/profiles/create", body)
+        };
+        for wrong in [json!([]), json!(["PC -exec"]), json!("PC"), json!([1])] {
+            expect_error(create("wrong", wrong), "400 Bad Request", "invalid_request");
+        }
+        assert!(engine.config().servers.is_empty());
+        expect(create("older", Value::Null), "202 Accepted");
+        expect(create("every", json!(["PC", "PS5", "XSX", "WINGDK"])), "202 Accepted");
+        let config = engine.config();
+        assert_eq!(config.servers[0].platforms, ["PC"], "an older desktop's request");
+        assert_eq!(config.servers[1].platforms, ["PC", "PS5", "XSX", "WINGDK"]);
+    });
+}
+
+#[test]
 fn profile_creation_rejects_read_only_settings_then_returns_the_persisted_id() {
     let root = own_dir("host-parity-create-retry");
     let target = root.join("settings.json");

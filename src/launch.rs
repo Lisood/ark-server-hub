@@ -522,6 +522,26 @@ pub fn effective_line(line: &str, s: &Server) -> Effective {
     found
 }
 
+/// How often the game started with `line` saves by itself: as its settings file or that line says, the shorter if both do,
+/// or its own 15 minutes. None when it can't be told, or is no time at all.
+pub(crate) fn autosave_period(line: &str, s: &Server) -> Option<std::time::Duration> {
+    const KEY: &str = "AutoSavePeriodMinutes";
+    let text = crate::ini::read_existing(&s.ini_dir().join("GameUserSettings.ini")).ok()?;
+    let on_line = line
+        .split(['?', ' ', '"'])
+        .filter_map(|option| option.split_once('='))
+        .filter(|(key, _)| key.eq_ignore_ascii_case(KEY))
+        .map(|(_, minutes)| minutes.to_string());
+    let minutes = on_line
+        .chain(crate::ini::get(&text, "ServerSettings", KEY))
+        .map(|minutes| minutes.trim().parse().unwrap_or(0.0))
+        .reduce(f64::min)
+        .unwrap_or(15.0);
+    std::time::Duration::try_from_secs_f64(minutes * 60.0)
+        .ok()
+        .filter(|every| !every.is_zero())
+}
+
 /// A folder from the launch line without a closing backslash, which would escape the quote after
 /// it. A drive's root keeps its own, as D: alone means the current folder on that drive.
 /// A blank one stays blank: no folder set, not the drive's root.
@@ -2278,6 +2298,35 @@ mod tests {
             );
         }
         assert!(option_warnings(&s).is_empty());
+    }
+
+    #[test]
+    fn the_games_own_save_period_comes_from_its_file_and_line() {
+        let root = crate::paths::TestDir::new("hub-autosave");
+        let s = Server {
+            folder: root.to_string_lossy().into_owned(),
+            ..Server::default()
+        };
+        let every = |line: &str| autosave_period(line, &s).map(|every| every.as_secs());
+        assert_eq!(every(""), None, "no file to tell by");
+        std::fs::create_dir_all(s.ini_dir()).unwrap();
+        for (ini, line, secs) in [
+            ("", "TheIsland_WP?Port=7777", Some(900)),
+            ("AutoSavePeriodMinutes=15.000000", "TheIsland_WP", Some(900)),
+            ("AutoSavePeriodMinutes=7.5", "TheIsland_WP", Some(450)),
+            (
+                "AutoSavePeriodMinutes=30",
+                "\"TheIsland_WP?listen?autosaveperiodminutes=6\" -log",
+                Some(360),
+            ),
+            ("AutoSavePeriodMinutes=0", "TheIsland_WP", None),
+            ("AutoSavePeriodMinutes=-1", "TheIsland_WP", None),
+            ("AutoSavePeriodMinutes=never", "TheIsland_WP", None),
+            ("AutoSavePeriodMinutes=inf", "TheIsland_WP", None),
+        ] {
+            std::fs::write(s.ini_dir().join("GameUserSettings.ini"), format!("[ServerSettings]\n{ini}\n")).unwrap();
+            assert_eq!(every(line), secs, "{ini} {line}");
+        }
     }
 
     #[test]

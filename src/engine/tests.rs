@@ -2731,6 +2731,65 @@ fn steamcmd_working_in_the_install_marks_it_first() {
 }
 
 #[test]
+fn an_update_somebody_asks_for_ends_the_wait_for_a_failed_build_once_it_is_in() {
+    let (root, _, folder, server, _) = update_fixture("held-build-update");
+    let named = |id: &str, folder: &Path| Server {
+        name: id.into(),
+        endpoint: id.into(),
+        folder: folder.to_string_lossy().into_owned(),
+        ..server.clone()
+    };
+    let held = crate::config::HeldBuild {
+        first: "first".into(),
+        build: "5".into(),
+        at: Local::now().timestamp(),
+    };
+    let ids = ["asked", "twin", "other"];
+    let config = Config {
+        servers: vec![
+            named("asked", &folder),
+            named("twin", &folder),
+            named("other", &root.join("other")),
+            named("first", &root.join("first")),
+        ],
+        held_builds: ids.map(|id| (id.to_string(), held.clone())).into(),
+        servers_folder: root.to_string_lossy().into_owned(),
+        shared_cache: true,
+        update_retries: 1,
+        steamcmd_path: root.join("missing.exe").to_string_lossy().into_owned(),
+        no_save: true,
+        ..Config::default()
+    };
+    let engine = Engine::new(config, false);
+    let waiting = || {
+        let kept: Vec<_> = engine.config().held_builds.keys().cloned().collect();
+        assert_eq!(kept.len(), engine.live().iter().filter(|entry| entry.first_wait.is_some()).count());
+        kept
+    };
+    engine.remember_download(&engine.config().update_cache());
+    *lock(&engine.steam_app_info) = Some((Instant::now(), TEST_STEAM_APP_INFO.into()));
+    let asked = engine.server(0).unwrap();
+    assert!(!engine.update_blocking(0, &asked, false), "a file is in the way");
+    assert_eq!(waiting(), ["asked", "other", "twin"], "an update that failed ends nothing");
+    fs::remove_dir_all(folder.join("Engine").join("blocked")).unwrap();
+    assert!(engine.update_blocking(0, &asked, false));
+    assert_eq!(steam::installed_build(&folder).as_deref(), Some("5"));
+    assert_eq!(waiting(), ["other"]);
+    // A run that leaves build 5 there says nothing about build 6.
+    for build in ["6", "5"] {
+        let failed = crate::config::HeldBuild {
+            build: build.into(),
+            ..held.clone()
+        };
+        engine.live()[0].first_wait = Some(FirstWait::of(&failed, Instant::now(), failed.at));
+        engine.config().held_builds.insert("asked".into(), failed);
+        assert!(engine.update_blocking(0, &asked, false));
+        assert_eq!(waiting().contains(&"asked".to_string()), build == "6", "{build} failed");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn an_update_on_a_shared_install_still_clears_the_mod_files() {
     let (root, _, folder, server, _) = update_fixture("shared-mod-reset");
     fs::remove_dir_all(folder.join("Engine").join("blocked")).unwrap();
@@ -6567,7 +6626,7 @@ fn a_full_backup_that_fails_is_recorded_for_tools_but_never_alerts() {
     engine.config().servers[0].folder = saves.to_string_lossy().into_owned();
     engine.live()[0].last_full_backup = Some((room, None));
     let there = engine.server(0).unwrap();
-    assert!(engine.backup_picked(0, &there, true, true, false, false).is_none());
+    assert!(engine.backup_picked(0, &there, true, true, false, false, None).is_none());
     engine.backup_ended(0, &there, BackupKind::Full, room, Ok((false, None)));
     let told = crate::web::full_backup_status(&engine.live()[0]);
     assert!(
@@ -10777,6 +10836,390 @@ fn an_answer_before_the_world_is_written_is_not_a_save() {
         "saved before the write: {:?}",
         began.elapsed()
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_save_in_two_goes_is_not_done_between_them() {
+    let root = TestDir::new("hub-two-writes");
+    let mut server = Server {
+        folder: root.to_string_lossy().into_owned(),
+        map: "TheIsland_WP".into(),
+        rcon_enabled: true,
+        rcon_password: "pw".into(),
+        ..Server::default()
+    };
+    fs::create_dir_all(server.saves_dir()).unwrap();
+    let world = server.saves_dir().join("TheIsland_WP.ark");
+    fs::write(&world, "old").unwrap();
+    // The look half a second after the command falls between the two.
+    let (addr, _heard) = fake_console(world.clone(), Duration::from_millis(350));
+    server.rcon_port = addr.port();
+    Rcon::connect(addr, "pw").unwrap().command("ListPlayers").unwrap();
+    let engine = Engine::new(
+        Config {
+            servers: vec![server.clone()],
+            ..Config::default()
+        },
+        false,
+    );
+    let run = fixture_run(&engine, &server, State::Running);
+    let game = {
+        let world = world.clone();
+        thread::spawn(move || {
+            assert!(within(Duration::from_secs(5), || fs::read(&world).is_ok_and(|text| text == b"saved")));
+            thread::sleep(Duration::from_millis(250));
+            let journal = world.with_extension("ark-journal");
+            fs::write(&journal, "").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            fs::write(&world, "whole").unwrap();
+            fs::remove_file(&journal).unwrap();
+        })
+    };
+    let saved = engine.save_confirmed(&run, Duration::from_secs(5), false, &|l| l.state == State::Running);
+    let text = fs::read(&world).unwrap();
+    game.join().unwrap();
+    assert_eq!((saved, text.as_slice()), (Ok(()), &b"whole"[..]));
+}
+
+/// A save under way may take longer than the wait, and its end is seen only after that wait is over.
+#[cfg(windows)]
+#[test]
+fn a_save_that_ends_after_the_wait_gets_its_second_look() {
+    let root = TestDir::new("hub-late-save");
+    let server = Server {
+        folder: root.to_string_lossy().into_owned(),
+        map: "TheIsland_WP".into(),
+        ..Server::default()
+    };
+    fs::create_dir_all(server.saves_dir()).unwrap();
+    let world = server.saves_dir().join("TheIsland_WP.ark");
+    let journal = world.with_extension("ark-journal");
+    fs::write(&world, "old").unwrap();
+    let before = world_stamp(&world);
+    fs::write(&journal, "").unwrap();
+    let engine = Engine::new(
+        Config {
+            servers: vec![server.clone()],
+            ..Config::default()
+        },
+        false,
+    );
+    let run = fixture_run(&engine, &server, State::Running);
+    let game = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(1200));
+        fs::write(&world, "whole").unwrap();
+        fs::remove_file(&journal).unwrap();
+    });
+    let saved = engine.wait_for_world(&run, before, Instant::now(), Duration::from_millis(300), &|l| {
+        l.state == State::Running
+    });
+    game.join().unwrap();
+    assert_eq!(saved, Ok(()));
+}
+
+#[cfg(windows)]
+type Heard = Arc<Mutex<Vec<String>>>;
+
+/// A running server backed up every 15 minutes, its world, and the console that hears what it is asked.
+#[cfg(windows)]
+fn self_saving(root: &TestDir) -> (Server, PathBuf, Arc<Engine>, Heard) {
+    let mut server = Server {
+        name: "Island".into(),
+        endpoint: "a".into(),
+        folder: root.to_string_lossy().into_owned(),
+        map: "TheIsland_WP".into(),
+        rcon_enabled: true,
+        rcon_password: "pw".into(),
+        backup_minutes: 15,
+        ..Server::default()
+    };
+    fs::create_dir_all(server.saves_dir()).unwrap();
+    fs::create_dir_all(server.ini_dir()).unwrap();
+    let ini = server.ini_dir().join("GameUserSettings.ini");
+    fs::write(ini, "[ServerSettings]\nAutoSavePeriodMinutes=15\n").unwrap();
+    let world = server.saves_dir().join("TheIsland_WP.ark");
+    fs::write(&world, "old").unwrap();
+    let (addr, heard) = fake_console(world.clone(), Duration::from_millis(100));
+    server.rcon_port = addr.port();
+    let config = Config {
+        servers: vec![server.clone()],
+        no_save: true,
+        ..Config::default()
+    };
+    let engine = Engine::new(config, false);
+    fixture_run(&engine, &server, State::Running);
+    let mut live = engine.live();
+    live[0].applied_line = launch::arguments(&server);
+    live[0].backup_target = Some((server.map.clone(), server.backups_dir()));
+    live[0].next_backup = Some(Instant::now() + Duration::from_secs(900));
+    drop(live);
+    (server, world, engine, heard)
+}
+
+/// The world as the game itself saved it at `at`.
+#[cfg(windows)]
+fn saved_itself(world: &Path, at: SystemTime) {
+    fs::write(world, "itself").unwrap();
+    fs::File::options().write(true).open(world).unwrap().set_modified(at).unwrap();
+}
+
+/// Makes the backup and says how often the game was asked to save for it.
+#[cfg(windows)]
+fn asked_for(engine: &Arc<Engine>, heard: &Heard, kind: BackupKind) -> usize {
+    let asked = || lock(heard).iter().filter(|line| *line == "SaveWorld").count();
+    let before = asked();
+    engine.backup_as(0, Some("a"), kind).unwrap();
+    assert!(within(Duration::from_secs(40), || !engine.live()[0].backing_up));
+    asked() - before
+}
+
+#[cfg(windows)]
+fn world_in(zip: &Path) -> String {
+    let mut archive = zip::ZipArchive::new(fs::File::open(zip).unwrap()).unwrap();
+    let at = (0..archive.len())
+        .find(|at| archive.by_index(*at).unwrap().name().unwrap().ends_with("TheIsland_WP.ark"))
+        .unwrap();
+    io::read_to_string(archive.by_index(at).unwrap()).unwrap()
+}
+
+/// What the game did before a backup.
+#[cfg(windows)]
+type Before = Box<dyn Fn(&Arc<Engine>, &Path) + Send>;
+
+#[cfg(windows)]
+#[test]
+fn a_timed_backup_uses_a_save_the_game_just_made_and_no_other() {
+    let ago = |secs: u64| SystemTime::now() - Duration::from_secs(secs);
+    // `age`: of the save the game made. `follows`: whether the next backup is planned after it.
+    let check = |case: &str, kind: BackupKind, age: u64, asks: usize, follows: bool, before: &dyn Fn(&Arc<Engine>, &Path)| {
+        let root = TestDir::new("hub-own-save");
+        let (server, world, engine, heard) = self_saving(&root);
+        engine.live()[0].run_saves().confirm(ago(600), ago(600));
+        let began = Instant::now();
+        saved_itself(&world, ago(age));
+        before(&engine, &world);
+        assert_eq!(asked_for(&engine, &heard, kind), asks, "{case}");
+        let live = engine.live();
+        let said = live[0].log.iter().find(|line| line.contains("ARK had just saved"));
+        assert_eq!(said.is_some(), asks == 0, "{case}");
+        assert!(
+            said.is_none_or(|line| applog::level_of(line) == applog::LogLevel::Info),
+            "it is no trouble"
+        );
+        let zips = zips_in(&server);
+        assert_eq!(zips.len(), 1, "{case}");
+        if case != "changing" {
+            assert_eq!(world_in(&zips[0]), if asks == 0 { "itself" } else { "saved" }, "{case}");
+        }
+        let next = live[0].next_backup.unwrap();
+        let after_save = next.duration_since(began).as_secs_f64() + age as f64;
+        assert_eq!((after_save - 930.0).abs() < 0.8, follows, "{case}: {after_save}");
+        let left = next.saturating_duration_since(Instant::now()).as_secs();
+        assert!(follows || (850..=900).contains(&left), "{case}: {left}");
+    };
+    thread::scope(|scope| {
+        let run = |case: &'static str, kind: BackupKind, age: u64, asks: usize, follows: bool, before: Before| {
+            scope.spawn(move || check(case, kind, age, asks, follows, &*before));
+        };
+        let nothing = || -> Before { Box::new(|_, _| ()) };
+        run("just saved", BackupKind::Timed, 35, 0, true, nothing());
+        run("too old", BackupKind::Timed, 90, 1, true, nothing());
+        run("by hand", BackupKind::Manual, 60, 1, false, nothing());
+        run("full", BackupKind::Full, 60, 1, false, nothing());
+        let newest = Box::new(move |engine: &Arc<Engine>, world: &Path| {
+            let saved = world_stamp(world).unwrap();
+            engine.live()[0].run_saves().confirm(saved, saved);
+        });
+        run("the Hub's own", BackupKind::Timed, 60, 1, false, newest);
+        let forgotten = Box::new(move |engine: &Arc<Engine>, _: &Path| {
+            engine.live()[0].run_saves().confirm(ago(600), SystemTime::now());
+        });
+        run("first of the run", BackupKind::Timed, 60, 1, false, forgotten);
+        let restarted = Box::new(|engine: &Arc<Engine>, _: &Path| engine.live()[0].run_generation += 1);
+        run("restarted since", BackupKind::Timed, 60, 1, false, restarted);
+        let ahead = Box::new(move |_: &Arc<Engine>, world: &Path| {
+            saved_itself(world, SystemTime::now() + Duration::from_secs(60));
+        });
+        run("still to come", BackupKind::Timed, 60, 1, false, ahead);
+        let gone = Box::new(|_: &Arc<Engine>, world: &Path| fs::remove_file(world).unwrap());
+        run("unreadable", BackupKind::Timed, 60, 1, false, gone);
+        let journal = Box::new(|_: &Arc<Engine>, world: &Path| {
+            let journal = world.with_extension("ark-journal");
+            fs::write(&journal, "").unwrap();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1500));
+                fs::remove_file(journal).unwrap();
+            });
+        });
+        run("journal", BackupKind::Timed, 60, 1, false, journal);
+        let changing = Box::new(move |_: &Arc<Engine>, world: &Path| {
+            let world = world.to_path_buf();
+            thread::spawn(move || {
+                for n in 0..15 {
+                    let _ = fs::File::options()
+                        .write(true)
+                        .open(&world)
+                        .and_then(|file| file.set_modified(ago(59 - n)));
+                    thread::sleep(Duration::from_millis(100));
+                }
+            });
+        });
+        run("changing", BackupKind::Timed, 60, 1, false, changing);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_run_learns_from_its_first_backup_when_the_game_saves() {
+    let root = TestDir::new("hub-own-save-run");
+    let (server, world, engine, heard) = self_saving(&root);
+    let mut left = Vec::new();
+    // The game saved by itself half a minute before each of them. Only the first may not know.
+    for (age, asks) in [(30, 1), (0, 0), (0, 0)] {
+        thread::sleep(Duration::from_millis(1100));
+        saved_itself(&world, SystemTime::now() - Duration::from_secs(age));
+        assert_eq!(asked_for(&engine, &heard, BackupKind::Timed), asks);
+        left.push(
+            engine.live()[0]
+                .next_backup
+                .unwrap()
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+        );
+    }
+    assert!(left[0] <= 900 && left[1..].iter().all(|left| (915..930).contains(left)), "{left:?}");
+    assert_eq!(zips_in(&server).len(), 3);
+    engine.live()[0].run_generation += 1;
+    saved_itself(&world, SystemTime::now());
+    assert_eq!(
+        asked_for(&engine, &heard, BackupKind::Timed),
+        1,
+        "another run knows nothing of this one"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_late_save_moves_the_next_backup_once_in_ten_intervals() {
+    let root = TestDir::new("hub-own-save-moves");
+    let (_server, world, engine, heard) = self_saving(&root);
+    let moves = |age: u64| {
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        engine.live()[0].run_saves().confirm(long_ago, long_ago);
+        saved_itself(&world, SystemTime::now() - Duration::from_secs(age));
+        assert_eq!(asked_for(&engine, &heard, BackupKind::Timed), usize::from(age >= 90));
+        engine.live()[0]
+            .next_backup
+            .unwrap()
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+    };
+    assert!(moves(400) < 600);
+    assert!((880..=900).contains(&moves(400)));
+    assert!(moves(5) > 905, "a fresh one keeps the rhythm all the same");
+    assert!(moves(80) >= 880, "but doesn't bring the next one closer");
+}
+
+/// With a save of the game's own at hand or not: one that couldn't begin is tried again in a minute, and one that left a file
+/// out warns at once and waits for the time the timer set.
+#[cfg(windows)]
+#[test]
+fn a_backup_that_fails_with_the_games_own_save_is_tried_again_as_any_other() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let check = |age: u64, blocked: bool| {
+        let case = format!("{age} {blocked}");
+        let root = TestDir::new("hub-own-save-fails");
+        let (mut server, world, engine, heard) = self_saving(&root);
+        let folder = root.join("backups");
+        if blocked {
+            fs::write(&folder, "").unwrap();
+        }
+        server.backup_dir = folder.to_string_lossy().into_owned();
+        engine.config().servers[0].backup_dir.clone_from(&server.backup_dir);
+        let profile = server.saves_dir().join("1.arkprofile");
+        fs::write(&profile, "player").unwrap();
+        let held = (!blocked).then(|| fs::File::options().read(true).share_mode(0).open(&profile).unwrap());
+        let planned = Instant::now() + Duration::from_secs(900);
+        {
+            let mut live = engine.live();
+            live[0].backup_target = Some((server.map.clone(), server.backups_dir()));
+            live[0].next_backup = Some(planned);
+            let long_ago = SystemTime::now() - Duration::from_secs(3600);
+            live[0].run_saves().confirm(long_ago, long_ago);
+        }
+        let whole = || {
+            backup::list(&server.backups_dir())
+                .iter()
+                .filter(|(path, _)| !backup::is_incomplete(path, &server.map))
+                .count()
+        };
+        saved_itself(&world, SystemTime::now() - Duration::from_secs(age));
+        let asks = usize::from(!blocked && age >= 90);
+        assert_eq!(asked_for(&engine, &heard, BackupKind::Timed), asks, "{case}");
+        let next = engine.live()[0].next_backup.unwrap();
+        if blocked {
+            assert!(next <= Instant::now() + Duration::from_secs(60), "{case}");
+        } else {
+            assert_eq!(next, planned, "{case}");
+        }
+        assert_eq!(bad_notices(&engine).len(), usize::from(!blocked), "{case}");
+        assert_eq!(whole(), 0, "{case}");
+        drop(held);
+        if blocked {
+            fs::remove_file(&folder).unwrap();
+        }
+        asked_for(&engine, &heard, BackupKind::Timed);
+        assert_eq!(whole(), 1, "{case}");
+        assert_ne!(engine.live()[0].next_backup, Some(next), "{case}");
+    };
+    thread::scope(|scope| {
+        for (age, blocked) in [(5, true), (600, true), (5, false), (600, false)] {
+            scope.spawn(move || check(age, blocked));
+        }
+    });
+}
+
+/// The looks past the wait are few, so a world file that never settles can't hold up a save or a backup.
+#[cfg(windows)]
+#[test]
+fn a_world_file_that_never_settles_does_not_outlast_the_wait() {
+    let root = TestDir::new("hub-restless-save");
+    let server = Server {
+        folder: root.to_string_lossy().into_owned(),
+        map: "TheIsland_WP".into(),
+        ..Server::default()
+    };
+    fs::create_dir_all(server.saves_dir()).unwrap();
+    let world = server.saves_dir().join("TheIsland_WP.ark");
+    fs::write(&world, "old").unwrap();
+    let before = world_stamp(&world);
+    let engine = Engine::new(
+        Config {
+            servers: vec![server.clone()],
+            ..Config::default()
+        },
+        false,
+    );
+    let run = fixture_run(&engine, &server, State::Running);
+    let over = Arc::new(AtomicBool::new(false));
+    let game = {
+        let over = over.clone();
+        thread::spawn(move || {
+            // Ends by itself, so a wait without a limit fails the test and doesn't hang it.
+            let began = Instant::now();
+            while !over.load(Ordering::Relaxed) && began.elapsed() < Duration::from_secs(15) {
+                let _ = fs::write(&world, "changing");
+                thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    let saved = engine.wait_for_world(&run, before, Instant::now(), Duration::from_millis(300), &|l| {
+        l.state == State::Running
+    });
+    over.store(true, Ordering::Relaxed);
+    game.join().unwrap();
+    assert_eq!(saved, Err(0));
 }
 
 #[cfg(windows)]
@@ -15421,7 +15864,7 @@ fn a_backup_with_no_room_is_reported_once_and_cleared_by_one_that_works() {
     let run = |kind: BackupKind| {
         engine.live()[0].backing_up = true;
         let made = engine
-            .backup_picked(0, &server, kind != BackupKind::Timed, false, false, false)
+            .backup_picked(0, &server, kind != BackupKind::Timed, false, false, false, None)
             .is_some();
         engine.backup_ended(0, &server, kind, Local::now(), Ok((made, None)));
         made
@@ -15661,7 +16104,7 @@ fn what_the_bell_still_says_of_backups_is_not_told_again_after_a_restart_of_the_
     let skipped = |engine: &Engine| {
         DRIVE_FREE.set(Some(1 << 20));
         engine.live()[0].backing_up = true;
-        assert!(engine.backup_picked(0, &server, false, false, false, false).is_none());
+        assert!(engine.backup_picked(0, &server, false, false, false, false, None).is_none());
         engine.backup_ended(0, &server, BackupKind::Timed, Local::now(), Ok((false, None)));
         DRIVE_FREE.set(None);
     };

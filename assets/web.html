@@ -132,6 +132,9 @@ h2 { font-size: 17px; font-weight: 600; }
 .extras, .players, .history, .feedback { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
 .extras { border-top: 1px solid var(--line); padding: 10px 0 2px; margin-top: 10px; flex-wrap: wrap; }
 .extras span { margin-right: auto; }
+.why { grid-column: 1 / -1; flex-basis: 100%; min-width: 0; margin: 8px 0 2px; font-size: 13px; overflow-wrap: anywhere; }
+.why small { margin-left: 8px; font-size: 12px; color: var(--subtle); white-space: nowrap; }
+.why p { margin: 2px 0 0; color: var(--subtle); }
 .feedback ul { margin: 0; padding-left: 1.25em; color: #ffb9b7; }
 .feedback div:not(:empty), .feedback li, .players li { margin-top: 6px; }
 .feedback li button, .players li button { margin-inline-start: 8px; white-space: nowrap; }
@@ -253,6 +256,7 @@ kbd { font: inherit; color: var(--subtle); }
   h1 { font-size: 19px; }
   #views { display: grid; grid-template-columns: repeat(5, 1fr); }
   #views button { padding-inline: 2px; font-size: 12px; }
+  #views button:nth-child(6) { grid-column: 1 / -1; }
   #stats { grid-template-columns: 1.25fr 1fr .9fr .9fr; }
   #stats div { padding: 0 7px; font-size: 11px; }
   #stats strong { font-size: 15px; }
@@ -273,6 +277,7 @@ kbd { font: inherit; color: var(--subtle); }
 @media (max-width: 360px) {
   #titlebar strong { display: none; }
   #views { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #views button:nth-child(6) { grid-column: auto; }
   #stats { grid-template-columns: repeat(2, 1fr); row-gap: 12px; }
   #stats div:nth-child(3) { border-left: 0; }
   .state { max-width: 8em; }
@@ -614,6 +619,7 @@ find.onkeydown = event => {
 const views = {
   All: () => true, Running: s => s.state === 'Running', Starting: s => s.state === 'Starting',
   Waiting: s => queued(s), Updates: s => s.updateAvailable === true,
+  'Needs attention': s => !!s.attention && s.attentionDetail?.level !== 'advice',
 };
 let selected = 'All';
 const viewButtons = Object.keys(views).map(label => {
@@ -640,6 +646,8 @@ function filterServers() {
   const query = find.value.trim().toLowerCase();
   const filtered = selected !== 'All';
   for (const b of viewButtons) b.setAttribute('aria-pressed', String(b.textContent === selected));
+  const troubled = viewButtons.find(b => b.textContent === 'Needs attention');
+  troubled.hidden = selected !== 'Needs attention' && ![...cards.values()].some(entry => views['Needs attention'](entry.snapshot));
   // Leave a way to clear an active filter even if the host's server count drops.
   filter.hidden = !!active || (cards.size < 4 && !filtered && !find.value && document.activeElement !== find);
   reset.hidden = !find.value;
@@ -933,6 +941,15 @@ function infoLine(s) {
   if (updateShown(s)) parts.push('Update available');
   if (s.state === 'Stopping' && Number.isSafeInteger(s.countdownSeconds)) parts.push(`Stopping in ${clock(s.countdownSeconds)}`);
   return parts.join(' · ');
+}
+
+// What to do about a server that needs attention, when its text doesn't already say it.
+function nextStep(s) {
+  const next = s.attentionDetail?.next;
+  if (next === 'log') return 'Its log on the server PC shows why.';
+  if (next !== 'start' || !actionsFor(s).includes('start')) return '';
+  return watchOnly ? 'Start it again on the server PC, where its log shows why it stopped.'
+    : 'Choose Start to try again. If it stops again, its log on the server PC shows why.';
 }
 
 // The actions a server's state allows. A countdown that is under way can be called off.
@@ -1262,6 +1279,11 @@ function render(servers) {
       more.setAttribute('aria-controls', 'server-menu');
       more.setAttribute('aria-expanded', 'false');
       actionsBar.append(open, more);
+      const why = cell('div', 'why');
+      const whyText = document.createElement('span');
+      const whyAgo = document.createElement('small');
+      const whyNext = document.createElement('p');
+      why.append(whyText, whyAgo, whyNext);
       const extras = cell('div', 'extras');
       const facts = cell('div', 'facts');
       const fields = {};
@@ -1295,12 +1317,12 @@ function render(servers) {
       const roster = document.createElement('ul');
       players.append(summary, roster);
       stateBox.append(stateLabel, info);
-      card.append(heading, stateBox, onlineCount, cpu, memory, actionsBar, extras, feedback, facts, players);
+      card.append(heading, stateBox, onlineCount, cpu, memory, actionsBar, why, extras, feedback, facts, players);
       const history = historyDetails(s.id);
       const operations = operationDetails(s.id);
       card.append(history, operations);
       entry = { card, name, stateLabel, onlineCount, feedback, status, errors, info, players, summary, roster, history, buttons: new Map(), actions: '', playerCount: 0, kicks: new Map() };
-      Object.assign(entry, { heading, map, uptime, queueTag, cpu, memory, actionsBar, open, extras, fields, operations });
+      Object.assign(entry, { why, whyText, whyAgo, whyNext, heading, map, uptime, queueTag, cpu, memory, actionsBar, open, extras, fields, operations });
       open.onclick = () => navigate(currentServer === s.id ? undefined : s.id);
       const tab = document.createElement('button');
       const caption = document.createElement('span');
@@ -1384,6 +1406,14 @@ function render(servers) {
     entry.info.setAttribute('data-update', String(updateShown(s)));
     if (entry.info.textContent !== line) entry.info.textContent = line;
     if (entry.info.hidden !== !line) entry.info.hidden = !line;
+    const detail = s.attention && s.attentionDetail;
+    const ago = detail && Number.isSafeInteger(detail.secondsAgo) ? detail.secondsAgo : null;
+    setText(entry.whyText, detail ? detail.text : '');
+    setText(entry.whyAgo, ago === null ? '' : ago < 60 ? 'Just now' : `${upFor(ago)} ago`);
+    setText(entry.whyNext, detail ? nextStep(s) : '');
+    entry.why.hidden = !detail;
+    entry.whyAgo.hidden = ago === null;
+    entry.whyNext.hidden = !entry.whyNext.textContent;
     const online = `Players (${s.playerCount})`;
     if (entry.summary.textContent !== online) entry.summary.textContent = online;
     const hidePlayers = entry.extras.hidden || (s.playerCount === 0 && !entry.players.open);

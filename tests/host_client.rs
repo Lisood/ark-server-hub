@@ -217,7 +217,10 @@ impl Peer {
         let results = calls
             .iter()
             .enumerate()
-            .map(|(index, (name, arguments))| exchange(index + 1, "tools/call", json!({"name": name, "arguments": arguments})))
+            .map(|(index, (name, arguments))| match *name {
+                "tools/list" => exchange(index + 1, name, json!({})),
+                _ => exchange(index + 1, "tools/call", json!({"name": name, "arguments": arguments})),
+            })
             .collect();
         drop(stdin);
         assert!(child.wait().unwrap().success());
@@ -256,7 +259,8 @@ impl Drop for Peer {
 }
 
 fn check(output: Output, code: i32) -> Value {
-    assert_eq!(output.status.code(), Some(code), "{}", String::from_utf8_lossy(&output.stderr));
+    let said = [&output.stdout, &output.stderr].map(|text| String::from_utf8_lossy(text));
+    assert_eq!(output.status.code(), Some(code), "{said:?}");
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
@@ -304,6 +308,211 @@ fn remote_pre_port_v1_is_read_only() {
         "unsupported"
     );
     assert_requests(&mut peer, &[PROBE, HELP, STATUS]);
+}
+
+const WATCH_ONLY: &str = r#"{"error":"watch_only","message":"This key is set to Watch only, which can read this Hub's servers but not use its host API.","fields":[]}"#;
+/// The routes of a current Hub that these tests ask for.
+const NEW_HELP: &str = r#"{"endpoints":[
+    {"method":"GET","path":"/api/v1/help"},{"method":"GET","path":"/api/v1/status"},{"method":"GET","path":"/api/v1/servers"},
+    {"method":"GET","path":"/api/v1/servers/{id}/backups"},{"method":"GET","path":"/api/v1/servers/{id}/checks"},
+    {"method":"GET","path":"/api/v1/servers/{id}/players"},{"method":"GET","path":"/api/v1/servers/{id}/bans"},
+    {"method":"GET","path":"/api/v1/servers/{id}/whitelist"},{"method":"GET","path":"/api/v1/servers/{id}/mods"},
+    {"method":"GET","path":"/api/v1/servers/{id}/settings?file=game|gus"},{"method":"GET","path":"/api/v1/servers/{id}/schedule"},
+    {"method":"GET","path":"/api/v1/servers/{id}/history"},{"method":"GET","path":"/api/v1/servers/{id}"},{"method":"POST","path":"/api/v1/servers/{id}/stop"},
+    {"method":"POST","path":"/api/v1/servers/{id}/{rcon|saveworld|fullbackup|destroy|kill}"}]}"#;
+
+fn watching() -> [Reply; 2] {
+    [Reply::new(403, WATCH_ONLY), Reply::new(200, NEW_HELP)]
+}
+
+#[test]
+fn remote_watch_only_key_reads_over_v1() {
+    let mut peer = Peer::new(watching().into_iter().chain([Reply::new(200, "[]")]).collect());
+    check(peer.run(Some(&peer.pin), &["servers"]), 0);
+    assert_requests(&mut peer, &[PROBE, HELP, SERVERS]);
+    for (command, path, body) in [
+        (&["players", "one"][..], "players", r#"{"players":[]}"#),
+        (&["checks", "one"], "checks", r#"{"checks":[]}"#),
+        (&["check", "list", "one"], "checks", r#"{"checks":[]}"#),
+        (&["bans", "one"], "bans", r#"{"bans":[]}"#),
+        (&["whitelist", "one"], "whitelist", r#"{"whitelist":[]}"#),
+        (&["mods", "one"], "mods", r#"{"mods":[]}"#),
+        (&["settings", "one", "--file", "game"], "settings?file=game", r#"{"settings":[]}"#),
+        (&["schedule", "one"], "schedule", r#"{"schedule":{}}"#),
+        (&["stats", "one"], "history", r#"{"points":[]}"#),
+    ] {
+        let mut peer = Peer::new(watching().into_iter().chain([Reply::new(200, body)]).collect());
+        check(peer.run(Some(&peer.pin), command), 0);
+        assert_requests(&mut peer, &[PROBE, HELP, &format!("GET /api/v1/servers/one/{path} HTTP/1.1")]);
+    }
+    for (command, path) in [(&["status"][..], "status"), (&["status", "one"], "servers/one")] {
+        let mut peer = Peer::new(watching().into_iter().chain([Reply::new(200, r#"{"status":"ok"}"#)]).collect());
+        check(peer.run(Some(&peer.pin), command), 0);
+        assert_requests(&mut peer, &[PROBE, HELP, &format!("GET /api/v1/{path} HTTP/1.1")]);
+    }
+    // This one asks for the host's fuller list first, then starts again.
+    let replies = watching()
+        .into_iter()
+        .chain(watching())
+        .chain([Reply::new(200, r#"{"backups":[]}"#)]);
+    let mut peer = Peer::new(replies.collect());
+    check(peer.run(Some(&peer.pin), &["backups", "one"]), 0);
+    let read = "GET /api/v1/servers/one/backups HTTP/1.1";
+    assert_requests(&mut peer, &[PROBE, HELP, PROBE, HELP, read]);
+}
+
+#[test]
+fn remote_check_list_stays_unsupported_for_a_control_key_on_a_hub_without_it() {
+    for replies in [
+        vec![Reply::new(200, NEW)],
+        vec![Reply::new(404, MISSING), Reply::new(200, NEW_HELP), Reply::new(200, OLD_STATUS)],
+    ] {
+        let asked = replies.len();
+        let mut peer = Peer::new(replies);
+        let body = check(peer.run(Some(&peer.pin), &["check", "list", "one"]), 1);
+        assert_eq!(body["error"], "unsupported");
+        assert_requests(&mut peer, &[PROBE, HELP, STATUS][..asked]);
+    }
+}
+
+#[test]
+fn remote_watch_only_key_is_told_why_and_sends_no_change() {
+    for command in [
+        &["stop", "one"][..],
+        &["stop", "one", "--minutes", "3"],
+        &["kill", "one", "--yes"],
+        &["backup", "one"],
+        &["stop", "one", "--minutes", "0", "--yes"],
+        // Before asking for a confirmation that wouldn't help.
+        &["stop", "one", "--minutes", "0"],
+        &["kill", "one"],
+        &["bulk", "stop-all"],
+        &["whitelist", "edit", "one", "--add", r#"["0123456789abcdef0123456789abcdef"]"#],
+        // Reads that only the host API has.
+        &["logs", "one"],
+        &["log", "one"],
+        &["facts"],
+        &["capabilities"],
+        &["backup", "settings", "one"],
+        // Reads that no route the Hub lists has.
+        &["health", "one"],
+        &["log", "--all"],
+        &["events"],
+    ] {
+        let mut peer = Peer::new(watching().into());
+        let body = check(peer.run(Some(&peer.pin), command), 4);
+        assert_eq!(body["error"], "watch_only", "{command:?}: {body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("Watch only") && message.contains("Control"),
+            "{command:?}: {message}"
+        );
+        let (seen, _) = peer.end();
+        assert!(seen.iter().all(|request| request.line.starts_with("GET ")), "{command:?}: {seen:?}");
+        assert!(seen.len() <= 2, "{command:?}: {seen:?}");
+    }
+    // Another refusal is still only that.
+    let mut peer = Peer::new(vec![Reply::new(403, r#"{"error":"forbidden","message":"No"}"#)]);
+    assert_eq!(check(peer.run(Some(&peer.pin), &["servers"]), 4)["error"], "forbidden");
+    assert_requests(&mut peer, &[PROBE]);
+}
+
+#[test]
+fn remote_watch_only_key_neither_needs_nor_loses_the_saved_host_id() {
+    let changed = NEW.replace("\"fixture\"", "\"other-fixture\"");
+    let mut replies = vec![Reply::new(200, NEW), Reply::new(200, "[]")];
+    replies.extend(watching());
+    replies.extend([Reply::new(200, "[]"), Reply::new(200, changed)]);
+    let mut peer = Peer::new(replies);
+    check(peer.run(Some(&peer.pin), &["servers"]), 0);
+    check(peer.run(None, &["servers"]), 0);
+    let body = check(peer.run(None, &["stop", "one", "--minutes", "1"]), 10);
+    assert_eq!(body["error"], "host_changed");
+    assert_requests(&mut peer, &[PROBE, SERVERS, PROBE, HELP, SERVERS, PROBE]);
+
+    // One that was never paired with a Control key leaves no ID behind.
+    let mut peer = Peer::new(watching().into_iter().chain([Reply::new(200, "[]")]).collect());
+    check(peer.run(Some(&peer.pin), &["servers"]), 0);
+    let mut folders = vec![peer.config.clone()];
+    let mut files = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()) {
+            if entry.is_dir() {
+                folders.push(entry);
+            } else {
+                files.push(entry);
+            }
+        }
+    }
+    assert_eq!(files.len(), 1, "only the pin: {files:?}");
+    peer.end();
+}
+
+#[test]
+fn remote_mcp_with_a_watch_only_key_reads_and_refuses_changes() {
+    let mut replies: Vec<_> = watching().into();
+    replies.push(Reply::new(200, "[]"));
+    let mut peer = Peer::new(replies);
+    let pin = peer.pin.clone();
+    let results = peer.mcp(
+        Some(&pin),
+        &[
+            ("list_servers", json!({})),
+            ("stop_server", json!({"id": "one"})),
+            ("kill_server", json!({"id": "one", "confirm": "one"})),
+            ("get_events", json!({})),
+            ("server_health", json!({"id": "one"})),
+            ("tools/list", json!({})),
+        ],
+    );
+    assert_ne!(results[0]["isError"], true, "{}", results[0]);
+    let listed: Vec<_> = results[5]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    for (tool, offered) in [
+        ("list_servers", true),
+        ("list_checks", true),
+        ("get_settings", true),
+        ("read_server_log", false),
+        ("server_health", false),
+        ("get_events", false),
+        ("wait_for_event", false),
+        ("stop_server", false),
+    ] {
+        assert_eq!(listed.contains(&tool), offered, "{tool}: {listed:?}");
+    }
+    for result in &results[1..5] {
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["error"], "watch_only", "{result}");
+    }
+    assert_requests(&mut peer, &[PROBE, HELP, SERVERS]);
+}
+
+#[test]
+fn remote_mcp_says_watch_only_before_it_asks_to_confirm() {
+    let calls = [
+        ("stop_server", json!({"id": "one", "minutes": 0})),
+        ("restart_server", json!({"id": "one", "minutes": 0})),
+        ("kill_server", json!({"id": "one"})),
+    ];
+    let mut peer = Peer::new(watching().into());
+    let pin = peer.pin.clone();
+    for result in peer.mcp(Some(&pin), &calls) {
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["error"], "watch_only", "{result}");
+    }
+    assert_requests(&mut peer, &[PROBE, HELP]);
+    // A Control key is still asked, and no change is sent.
+    let mut peer = Peer::new(vec![Reply::new(200, NEW)]);
+    let pin = peer.pin.clone();
+    for result in peer.mcp(Some(&pin), &calls) {
+        assert_eq!(result["structuredContent"]["error"], "invalid_arguments", "{result}");
+    }
+    let (seen, _) = peer.end();
+    assert!(seen.iter().all(|request| request.line.starts_with("GET ")), "{seen:?}");
 }
 
 #[test]

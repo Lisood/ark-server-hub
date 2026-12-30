@@ -707,11 +707,45 @@ impl Route {
 pub struct Peer {
     legacy_routes: Option<Vec<Route>>,
     legacy_read_only: bool,
+    /// The Hub keeps its host API from this access key, which can only read.
+    watch_only: bool,
     countdown: Option<Value>,
     capabilities: Option<Value>,
 }
 
 impl Peer {
+    /// A Hub reached over `/api/v1` alone, by the routes its help lists.
+    fn from_help(help: &Value) -> Result<Self, Error> {
+        let routes = serde_json::from_value(help["endpoints"].clone())
+            .map_err(|error| Error::protocol(format!("Invalid remote HELP response: {error}")))?;
+        Ok(Self {
+            legacy_routes: Some(routes),
+            legacy_read_only: false,
+            watch_only: false,
+            countdown: None,
+            capabilities: None,
+        })
+    }
+
+    /// The same for an access key set to Watch only.
+    pub(crate) fn watching(help: &Value) -> Result<Self, Error> {
+        Ok(Self {
+            watch_only: true,
+            ..Self::from_help(help)?
+        })
+    }
+
+    /// Why this key gets no change and nothing of the host API, or None for a key that does.
+    pub fn watch_only_refusal(&self) -> Option<Error> {
+        self.watch_only.then(|| {
+            Error::new(
+                4,
+                "watch_only",
+                "This access key is set to Watch only, so it can read servers but not do this. Use a key set to Control. Keys are made on the server PC in App settings, Web page, Access keys.",
+            )
+        })
+    }
+
     pub fn capabilities(&self) -> Option<&Value> {
         self.capabilities.as_ref()
     }
@@ -725,6 +759,14 @@ impl Peer {
     }
 
     pub fn check(&self, method: &str, path: &str) -> Result<(), Error> {
+        let listed = path.starts_with("/api/v1/")
+            && self
+                .legacy_routes
+                .as_ref()
+                .is_none_or(|routes| routes.iter().any(|route| route.matches(method, path)));
+        if let Some(refusal) = self.watch_only_refusal().filter(|_| method != "GET" || !listed) {
+            return Err(refusal);
+        }
         if self.legacy_read_only && method != "GET" {
             return Err(Error::new(
                 1,
@@ -732,12 +774,7 @@ impl Peer {
                 "The remote Hub API uses position-based IDs and only supports reads from this client",
             ));
         }
-        if !path.starts_with("/api/v1/")
-            || self
-                .legacy_routes
-                .as_ref()
-                .is_some_and(|routes| !routes.iter().any(|route| route.matches(method, path)))
-        {
+        if !listed {
             return Err(Error::new(
                 1,
                 "unsupported",
@@ -753,6 +790,41 @@ impl Peer {
             .and_then(Value::as_u64)
             .filter(|minutes| *minutes <= 120)
             .ok_or_else(|| Error::invalid("This Hub does not provide restartCountdownMinutes. Supply --minutes"))
+    }
+}
+
+/// What the reply to a player search in a host's backups says besides its hits, in the words of the desktop's own search.
+pub struct SearchNotes {
+    /// Why not every backup was searched. A host from before `folder` was sent doesn't say.
+    pub folder: Option<&'static str>,
+    /// Said instead of hits.
+    pub nobody: Option<&'static str>,
+    pub unreadable: Option<String>,
+}
+
+impl SearchNotes {
+    /// `older` is said when nothing was found by a host that doesn't tell how much it looked at.
+    pub fn of(reply: &Value, older: &'static str) -> Self {
+        let looked = reply["folder"].as_str().unwrap_or_default();
+        let unreadable = reply["unreadableArchives"].as_u64().filter(|count| *count > 0);
+        let empty = reply["results"].as_array().is_none_or(Vec::is_empty);
+        Self {
+            folder: match looked {
+                "closed" => Some("The backup folder on the server PC can't be opened, so no backup was searched. Connect its drive or network share there, then search again."),
+                "partly" => Some("Part of the backup folder on the server PC couldn't be read, so some backups weren't searched. Check its drive or network share there, then search again."),
+                _ => None,
+            },
+            nobody: match looked {
+                _ if !empty => None,
+                "closed" => None,
+                "none" => Some("This server has no backups yet."),
+                "partly" => Some("No backup that could be read has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID."),
+                "whole" if unreadable.is_some() => Some("No backup that could be read has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID."),
+                "whole" => Some("No backup has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID."),
+                _ => Some(older),
+            },
+            unreadable: unreadable.map(|count| format!("{count} backup{} couldn't be read.", if count == 1 { "" } else { "s" })),
+        }
     }
 }
 
@@ -861,20 +933,31 @@ impl Client {
     }
 
     pub fn probe(&self, need_countdown: bool) -> Result<Peer, Error> {
+        self.probe_peer(need_countdown, true)
+    }
+
+    /// For a caller that works through the host API alone: a Watch only key is refused at once.
+    pub fn probe_host(&self) -> Result<Peer, Error> {
+        self.probe_peer(false, false)
+    }
+
+    fn probe_peer(&self, need_countdown: bool, over_v1: bool) -> Result<Peer, Error> {
         let (reply, pin) = self.request("GET", PROBE, &Value::Null, IO_LIMIT)?;
         // The sidecar belongs to the key that authenticated this probe. Existing pin files stay readable.
         let id_path = self.pin_path.with_extension(format!("{pin}.host-id"));
-        if reply.status == 404 && reply.body["error"] == "not found" {
-            check_host_id(&id_path, None)?;
+        let watching = over_v1 && reply.status == 403 && reply.body["error"] == "watch_only";
+        if watching || reply.status == 404 && reply.body["error"] == "not found" {
+            // This key isn't told the host ID, so there is none to compare. The saved one stays for a key that is, and
+            // the TLS key it belongs to was matched above.
+            if !watching {
+                check_host_id(&id_path, None)?;
+            }
             let help = self.request("GET", HELP, &Value::Null, IO_LIMIT)?.0.require_ok()?;
-            let routes = serde_json::from_value(help["endpoints"].clone())
-                .map_err(|error| Error::protocol(format!("Invalid remote HELP response: {error}")))?;
-            let mut peer = Peer {
-                legacy_routes: Some(routes),
-                legacy_read_only: false,
-                countdown: None,
-                capabilities: None,
-            };
+            if watching {
+                // The version and the countdown matter only to a change, which this key can't make.
+                return Peer::watching(&help);
+            }
+            let mut peer = Peer::from_help(&help)?;
             peer.check("GET", STATUS)?;
             let status = self.request("GET", STATUS, &Value::Null, IO_LIMIT)?.0.require_ok()?;
             peer.legacy_read_only = match status["apiVersion"].as_str() {
@@ -901,6 +984,7 @@ impl Client {
         Ok(Peer {
             legacy_routes: None,
             legacy_read_only: false,
+            watch_only: false,
             countdown,
             capabilities: Some(body),
         })
@@ -942,6 +1026,9 @@ impl Client {
         body: &Value,
         wait: Duration,
     ) -> Result<Reply, Error> {
+        if let Some(refusal) = peer.watch_only_refusal() {
+            return Err(refusal);
+        }
         if !peer.has_operation(operation) || !path.starts_with("/api/host/1/") {
             return Err(Error::new(
                 1,
@@ -979,6 +1066,7 @@ mod tests {
         let mut peer = Peer {
             legacy_routes: None,
             legacy_read_only: false,
+            watch_only: false,
             countdown: None,
             capabilities: Some(document.clone()),
         };

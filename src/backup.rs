@@ -163,17 +163,23 @@ pub(crate) fn listing_base(server: &crate::config::Server) -> &Path {
 }
 
 /// Keep readable archives visible when part of a listing fails. A missing map
-/// subfolder is normal before the first backup, but a missing base is not.
+/// subfolder is normal before the first backup, but a missing base or a link that leads nowhere is not.
 pub(crate) fn list_sized_reporting(dir: &Path, base: &Path, mut report: impl FnMut(io::Error)) -> Vec<(PathBuf, DateTime<Local>, u64)> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && base.is_dir() => return Vec::new(),
+        Err(_) if base.is_dir() && never_made(dir, base) => return Vec::new(),
         Err(e) => {
             report(e);
             return Vec::new();
         }
     };
     sized(dir, entries, report)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The backup a listing fails at, as no real folder can be made to fail halfway.
+    pub(crate) static UNLISTED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The backups among `entries` of `dir`, newest first.
@@ -185,6 +191,11 @@ fn sized(
     let mut found: Vec<_> = entries
         .into_iter()
         .filter_map(|entry| {
+            #[cfg(test)]
+            let entry = entry.and_then(|e| match UNLISTED.with_borrow(|name| e.file_name().to_str() == name.as_deref()) {
+                true => Err(io::Error::other("the share went away")),
+                false => Ok(e),
+            });
             let e = entry.map_err(&mut report).ok()?;
             let path = dir.join(e.file_name());
             let at = stamp_of(&path)?;
@@ -2510,11 +2521,27 @@ pub struct Found {
     pub who: String,
 }
 
+/// How much of the backup folder a search could look at.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Looked {
+    #[default]
+    Whole,
+    /// Some of the listing failed, so there may be backups nobody searched.
+    Partly,
+    /// The folder, or the drive or share it is on, couldn't be opened.
+    Closed,
+    /// No backup folder was ever made.
+    NoFolder,
+}
+
 #[derive(Default)]
 pub struct Search {
     pub found: Vec<Found>,
     pub unreadable: usize,
     pub cut_short: bool,
+    pub looked: Looked,
+    /// The system's reason, when the folder couldn't be read or only in part.
+    pub why: String,
 }
 
 fn matches_search(name: &str, words: &[String]) -> bool {
@@ -2525,20 +2552,56 @@ fn matches_search(name: &str, words: &[String]) -> bool {
 
 /// Looks through every backup, newest first, for player and tribe files named with these lower case words,
 /// until `stop` is set.
-pub fn find_player(dir: &Path, words: &[String], stop: &std::sync::atomic::AtomicBool) -> Search {
-    find_player_among(dir, words, stop, |_| true)
+pub fn find_player(dir: &Path, base: &Path, words: &[String], stop: &std::sync::atomic::AtomicBool) -> Search {
+    find_player_among(dir, base, words, stop, |_| true)
+}
+
+/// Whether nothing is at `dir` because it was never made, and not because its drive or share is away. `base` is the
+/// folder it goes in (`listing_base`).
+fn never_made(dir: &Path, base: &Path) -> bool {
+    let missing = |path: &Path| matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    // Only a Windows path names its drive or share. Elsewhere a missing base can be a drive that isn't mounted.
+    let drive_is_there = || {
+        let named = matches!(base.components().next(), Some(std::path::Component::Prefix(_)));
+        named && base.ancestors().last().is_some_and(Path::is_dir)
+    };
+    // A link to a drive that is away is there itself, unlike a folder nobody made.
+    let broken_link = dir.ancestors().find(|path| !missing(path)).is_some_and(|path| !path.is_dir());
+    missing(dir) && !broken_link && (base.as_os_str().is_empty() || base.is_dir() || (missing(base) && drive_is_there()))
 }
 
 /// As `find_player`, but only in backups whose recorded owner `permitted` accepts. The others are skipped before
 /// their names are read, so they neither fill the result limit nor count as unreadable.
 pub fn find_player_among(
     dir: &Path,
+    base: &Path,
+    words: &[String],
+    stop: &std::sync::atomic::AtomicBool,
+    permitted: impl Fn(Option<&str>) -> bool,
+) -> Search {
+    match fs::read_dir(dir) {
+        Ok(entries) => find_player_in(dir, entries, words, stop, permitted),
+        Err(error) => Search {
+            looked: if never_made(dir, base) { Looked::NoFolder } else { Looked::Closed },
+            why: error.to_string(),
+            ..Search::default()
+        },
+    }
+}
+
+fn find_player_in(
+    dir: &Path,
+    entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
     words: &[String],
     stop: &std::sync::atomic::AtomicBool,
     permitted: impl Fn(Option<&str>) -> bool,
 ) -> Search {
     let mut search = Search::default();
-    for (backup, when) in list(dir) {
+    let backups = sized(dir, entries, |error| {
+        search.looked = Looked::Partly;
+        search.why = error.to_string();
+    });
+    for (backup, when, _) in backups {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             search.cut_short = true;
             return search;
@@ -3239,6 +3302,23 @@ fn restore_open_archive(
     }
     crate::config::QueuedEdits::protect_foreign_note(&note)?;
     fs::create_dir_all(&targets.saves)?;
+    // Damage inside the archive only shows when it's read. Found while files are replaced, it would leave a mix and
+    // cost the undo of the last real restore.
+    let mut largest = (0, &targets.saves);
+    for (i, path) in &chosen {
+        let read = archive.by_index(*i).map_err(io::Error::from).and_then(|mut entry| {
+            if entry.size() > largest.0 {
+                largest = (entry.size(), path);
+            }
+            io::copy(&mut entry, &mut io::sink())
+        });
+        if let Err(error) = read {
+            return Err(io::Error::other(format!(
+                "This backup is damaged: {} can't be read from it ({error}). No files were restored. Choose another backup",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )));
+        }
+    }
     // After the worlds, so an undo puts each world back before the journal that goes with it.
     let replaced: Vec<&PathBuf> = chosen.iter().map(|(_, path)| path).chain(&beside).collect();
     let settings: Vec<_> = ["Game.ini", "GameUserSettings.ini"]
@@ -3249,6 +3329,12 @@ fn restore_open_archive(
         })
         .collect();
     let made = write_undo(&replaced, targets, &unfinished, guided).and_then(|()| {
+        // Each file is written beside the one it replaces, so the largest needs its room on top of the undo. The
+        // undo that this one takes the place of gives its own back first.
+        // shortcut: a first file that can't be replaced for another reason still costs the undo before this one,
+        // until undos are kept in a way a crash between two renames can't mix up.
+        let freed = fs::metadata(&undo_file).map_or(0, |old| old.len());
+        room_for(largest.1, largest.0.saturating_sub(freed))?;
         if settings.is_empty() {
             fs::rename(&unfinished, &undo_file)?;
             let _ = fs::remove_file(&note);
@@ -3294,6 +3380,27 @@ fn restore_open_archive(
         }
     }
     Ok(chosen.len())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refuses when the drive has less than `needed` left for `path`.
+fn room_for(path: &Path, needed: u64) -> io::Result<()> {
+    let free = crate::process::disk_free(path);
+    #[cfg(test)]
+    let free = FREE.get().or(free);
+    match free.filter(|free| *free < needed) {
+        None => Ok(()),
+        Some(free) => Err(io::Error::other(format!(
+            "There isn't enough free space for {}: it needs {} and {} is free. No files were restored. Make room on the drive, then try again",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            crate::mods::size_text(needed),
+            crate::mods::size_text(free)
+        ))),
+    }
 }
 
 /// Keep the preceding Undo and its note together until the new queue is on disk. Both moves

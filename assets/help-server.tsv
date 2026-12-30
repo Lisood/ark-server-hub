@@ -15,13 +15,12 @@ StructureResistanceMultiplier	Scale incoming damage to structures. Lower values 
 StructureDamageRepairCooldown	Set the wait after a structure takes damage before a player can repair it.	Measured in seconds. Set 0 to allow immediate repairs.	https://ark.wiki.gg/wiki/Server_configuration
 PvPZoneStructureDamageMultiplier	Scale damage to structures in designated PvP areas such as caves.	1× means normal damage. At 6× a hit does six times the damage.	https://ark.wiki.gg/wiki/Server_configuration
 DisableStructureDecayPvE	Stop structures from decaying due to inactivity on PvE servers.	-	https://ark.wiki.gg/wiki/Server_configuration
-DisableStructureDecayPvP	Unverified PvP decay key. The documented PvPStructureDecay enables decay with offline raid prevention and has the opposite meaning.	-	https://ark.wiki.gg/wiki/Server_configuration
+PvPStructureDecay	Lets abandoned structures decay on a PvP server while offline raid protection is active.	-	https://ark.wiki.gg/wiki/Server_configuration
 PvEStructureDecayPeriodMultiplier	Scale the time before abandoned PvE structures decay. Higher values give owners longer to return.	1× keeps the usual decay time.	https://ark.wiki.gg/wiki/Server_configuration
 OnlyDecayUnsnappedCoreStructures	Restrict decay to isolated core pieces such as lone pillars and foundations.	-	https://ark.wiki.gg/wiki/Server_configuration
 FastDecayUnsnappedCoreStructures	Use FastDecayInterval for isolated core pieces, such as foundations that do not snap to another piece.	-	https://ark.wiki.gg/wiki/Server_configuration
 FastDecayInterval	Set the lifetime of isolated core pieces when fast decay is enabled.	Seconds. 43,200 seconds equals 12 hours.	https://ark.wiki.gg/wiki/Server_configuration
-AutoDestroyStructures	Automatically remove expired structures. The server reference documents the launch flag -AutoDestroyStructures. Verify support for this INI key.	-	https://ark.wiki.gg/wiki/Server_configuration
-AutoDestroyOldStructuresMultiplier	Scale the abandonment period before automatic demolition.	0 turns this off. 1× uses the standard claim period.	https://ark.wiki.gg/wiki/Server_configuration
+AutoDestroyOldStructuresMultiplier	Scale the abandonment period before automatic demolition. It does nothing until Destroy abandoned structures (-AutoDestroyStructures) is on under Gameplay in Launch options.	0 turns this off. 1× uses the standard claim period.	https://ark.wiki.gg/wiki/Server_configuration
 OnlyAutoDestroyCoreStructures	Target only core pieces for automatic demolition. Anything they support may still collapse.	-	https://ark.wiki.gg/wiki/Server_configuration
 MaxNumberOfPlayersInTribe	Cap the number of players who can belong to a single tribe.	Player count. Use 0 for no cap.	https://ark.wiki.gg/wiki/Server_configuration
 PreventTribeAlliances	Stop tribes from forming alliances.	-	https://ark.wiki.gg/wiki/Server_configuration

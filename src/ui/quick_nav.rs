@@ -258,7 +258,7 @@ impl App {
                     {
                         let extra = match page {
                             Page::Backups => "zip undo",
-                            Page::Launch => "rcon hexagon store DisableHexagonStore kick idle players EnableIdlePlayerKick",
+                            Page::Launch => "rcon hexagon store DisableHexagonStore kick idle players EnableIdlePlayerKick destroy abandoned structures AutoDestroyStructures",
                             Page::Overview => "join address folder",
                             Page::Updates => {
                                 "install game automatically look for interval steam patch crash recovery keep running auto start startup timeout stuck"

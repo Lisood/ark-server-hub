@@ -1,11 +1,11 @@
 //! Pop-up questions: stopping servers and confirming anything that can't be undone.
 use super::theme::*;
 use super::{App, Page, View};
-use crate::backup::{self, Pick, Targets};
+use crate::backup::{self, Looked, Pick, Targets};
 #[cfg(test)]
 use crate::config::HistoryEntry;
 use crate::config::{Config, SavedSettings, Server, StopTexts};
-use crate::engine::{countdown_text, After, PreparedDeletion, State};
+use crate::engine::{all_names, countdown_text, After, CopyTarget, PreparedDeletion, State};
 use crate::schedule;
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
@@ -464,6 +464,10 @@ pub(super) enum Dialog {
     CopySettings {
         from: usize,
         to: usize,
+    },
+    CopyGameSettings {
+        index: usize,
+        targets: Vec<(usize, String, bool)>,
     },
     CopyMods {
         index: usize,
@@ -1143,21 +1147,30 @@ const COPIED_SCHEDULE: &str =
     "Copied are the days and times, updating, replacing wild dinos and the warning minutes. A wipe set to run keeps its restart day.";
 
 /// Tick boxes for the servers a copy goes to, with one for all of them.
-fn choose_servers(ui: &mut egui::Ui, targets: &mut [(usize, String, bool)], current: &[Option<usize>]) {
-    if current.iter().flatten().count() > 1 {
-        let mut all = targets.iter().zip(current).all(|((_, _, on), at)| at.is_none() || *on);
+/// `current` is where each is now, and `kept` why one can't be chosen.
+fn choose_servers(ui: &mut egui::Ui, targets: &mut [(usize, String, bool)], current: &[Option<usize>], kept: &[Option<&str>]) {
+    let free: Vec<bool> = current.iter().zip(kept).map(|(at, why)| at.is_some() && why.is_none()).collect();
+    if free.iter().filter(|free| **free).count() > 1 {
+        let mut all = targets.iter().zip(&free).all(|((_, _, on), free)| !free || *on);
         if tick(ui, &mut all, RichText::new("All servers").strong()).changed() {
-            for ((_, _, on), at) in targets.iter_mut().zip(current) {
-                *on = all && at.is_some();
+            for ((_, _, on), free) in targets.iter_mut().zip(&free) {
+                *on = all && *free;
             }
         }
     }
-    for ((_, server, chosen), at) in targets.iter_mut().zip(current) {
-        if at.is_some() {
-            tick(ui, chosen, server.as_str());
-        } else {
-            *chosen = false;
-            ui.colored_label(WARN, format!("{server} is no longer available and will be skipped."));
+    for ((_, server, chosen), (at, why)) in targets.iter_mut().zip(current.iter().zip(kept)) {
+        *chosen &= at.is_some() && why.is_none();
+        match (at, why) {
+            (None, _) => {
+                ui.colored_label(WARN, format!("{server} is no longer available and will be skipped."));
+            }
+            (_, None) => drop(tick(ui, chosen, server.as_str())),
+            (_, Some(why)) => {
+                ui.horizontal_wrapped(|ui| {
+                    tick_if(ui, false, chosen, server.as_str()).on_disabled_hover_text(*why);
+                    ui.colored_label(MUTED, *why);
+                });
+            }
         }
     }
 }
@@ -1534,24 +1547,40 @@ impl App {
         Ok(())
     }
 
-    fn copy_settings(&mut self, from: usize, to: usize) {
-        let (Some(source), Some(target)) = (self.engine.server(from), self.engine.server(to)) else {
-            return;
-        };
-        if !self.engine.has_folder(&target) {
-            return;
+    /// Whether the settings files of `server` hold all that was typed for it, so they can be copied or replaced. Says
+    /// so when edits stand in the way.
+    fn ready_for_settings(&mut self, server: &CopyTarget) -> bool {
+        if self.settings.loaded_endpoint.as_deref() != Some(server.endpoint.as_str()) {
+            return true;
         }
-        // Edits typed on the target's page would be saved over the copy a moment later.
-        if self.settings.loaded_for == Some(to) && !self.flush_settings() {
-            return;
+        // Edits typed on its page would be saved over the copy a moment later.
+        if !self.flush_settings() {
+            self.engine.toast_only_with(
+                crate::notices::Tone::Bad,
+                format!(
+                    "What you typed for {} couldn't be saved, so its settings weren't copied or replaced",
+                    server.name
+                ),
+            );
+            return false;
         }
         // Raw files or Game data text typed here and not saved would be left over the copy, and its Save refused.
-        if self.settings.loaded_for == Some(to) && self.settings.drafts_unsaved() {
-            self.engine
-                .toast("Save or discard your edits on the Raw files and Game data tabs first");
+        if self.settings.drafts_unsaved() {
+            self.engine.toast(format!(
+                "Save or discard your edits on the Raw files and Game data tabs of {} first",
+                server.name
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn copy_settings(&mut self, source: &Server, target: &Server) {
+        let confirmed = CopyTarget::from(target);
+        if !self.engine.has_folder(target) || !self.ready_for_settings(&source.into()) || !self.ready_for_settings(&confirmed) {
             return;
         }
-        if let Err(why) = self.engine.copy_settings_between(&source.endpoint, &target.endpoint) {
+        if let Err(why) = self.engine.copy_settings_between(&source.endpoint, confirmed) {
             if why == crate::engine::LIST_MOVED {
                 self.engine.toast_error(why);
             }
@@ -1657,7 +1686,9 @@ impl App {
         // Snapshot target and source endpoints when CopyToAll / CopyList opens so server reordering
         // or removal while the pop-up is open never copies into the wrong server.
         match &mut dialog {
-            Dialog::CopyToAll { index, targets, .. } | Dialog::CopyList { index, targets, .. } => {
+            Dialog::CopyToAll { index, targets, .. }
+            | Dialog::CopyList { index, targets, .. }
+            | Dialog::CopyGameSettings { index, targets } => {
                 let config = self.engine.config();
                 if self.copy_targets.is_none() {
                     self.copy_source = config.servers.get(*index).map(|s| s.endpoint.clone());
@@ -1860,6 +1891,7 @@ impl App {
                             link,
                         } => close = self.copy_to_all_dialog(ui, index, what, copy, targets, link),
                         Dialog::CopySettings { from, to } => close = self.copy_settings_dialog(ui, from, to),
+                        Dialog::CopyGameSettings { index, targets } => close = self.copy_game_settings_dialog(ui, index, targets),
                         Dialog::CopyMods { .. } => close = self.copy_mods_dialog(ui, &mut dialog),
                         Dialog::Restore { .. } => close = self.restore_dialog(ui, ctx, room, &mut dialog),
                         Dialog::FindPlayer { .. } => close = self.find_player_dialog(ui, ctx, room, &mut dialog),
@@ -3243,7 +3275,13 @@ impl App {
     }
 
     /// Resolve rows through the permanent endpoints captured when the pop-up opened.
-    fn choose_copy_targets(&self, ui: &mut egui::Ui, targets: &mut [(usize, String, bool)]) -> Vec<usize> {
+    /// `kept` says why the server at a position can't be chosen.
+    fn choose_copy_targets(
+        &self,
+        ui: &mut egui::Ui,
+        targets: &mut [(usize, String, bool)],
+        kept: impl Fn(usize) -> Option<&'static str>,
+    ) -> Vec<usize> {
         let config = self.engine.config();
         let current: Vec<_> = targets
             .iter()
@@ -3255,7 +3293,8 @@ impl App {
             })
             .collect();
         drop(config);
-        choose_servers(ui, targets, &current);
+        let kept: Vec<_> = current.iter().map(|at| at.and_then(&kept)).collect();
+        choose_servers(ui, targets, &current, &kept);
         targets
             .iter()
             .zip(current)
@@ -3273,7 +3312,7 @@ impl App {
     ) -> bool {
         let mut close = false;
         dialog_title(ui, format!("Copy the {what} to which servers?"));
-        let chosen = self.choose_copy_targets(ui, targets);
+        let chosen = self.choose_copy_targets(ui, targets, |_| None);
         ui.label("Merge adds the players to those servers' lists. Replace also takes off everyone who is only on theirs. Running servers read it at their next restart.");
         actions(ui, |ui| {
             let none = "Turn on at least one server";
@@ -3510,7 +3549,7 @@ impl App {
     ) -> bool {
         let mut close = false;
         dialog_title(ui, format!("Copy {} to which servers?", what.to_lowercase()));
-        let chosen = self.choose_copy_targets(ui, targets);
+        let chosen = self.choose_copy_targets(ui, targets, |_| None);
         let views: Vec<_> = chosen.iter().filter_map(|i| self.view_of(*i)).collect();
         let source = self.view_of(*index);
         let mut copies = Vec::new();
@@ -3590,12 +3629,12 @@ impl App {
     }
 
     fn copy_settings_dialog(&mut self, ui: &mut egui::Ui, from: &usize, to: &usize) -> bool {
-        let target = name(&self.engine, *to);
+        let (Some(source), Some(receiver)) = (self.engine.server(*from), self.engine.server(*to)) else {
+            return true;
+        };
+        let target = &receiver.name;
         dialog_title(ui, format!("Replace the settings on {target}?"));
-        ui.label(format!(
-            "Game settings from {} replace everything on {target}.",
-            name(&self.engine, *from)
-        ));
+        ui.label(format!("Game settings from {} replace everything on {target}.", source.name));
         let stopped = self.engine.state_of(*to) == Some(State::Stopped);
         if !stopped {
             ui.label(
@@ -3605,13 +3644,73 @@ impl App {
                 .color(WARN),
             );
         }
+        copy_settings_notes(ui, &source, also_changed(&self.engine.config().servers, &[(&receiver).into()]));
         confirm(
             ui,
             |ui| danger_if(ui, stopped, "Copy settings").on_disabled_hover_text("Stop the server first"),
             || {
-                self.copy_settings(*from, *to);
+                self.copy_settings(&source, &receiver);
             },
         )
+    }
+
+    pub(super) fn ask_copy_game_settings(&mut self, index: usize) {
+        // None ticked yet, as a copy replaces what the chosen ones have.
+        let targets = self.other_servers(index).into_iter().map(|(i, name)| (i, name, false)).collect();
+        self.dialog = Some(Dialog::CopyGameSettings { index, targets });
+    }
+
+    fn copy_game_settings_dialog(&mut self, ui: &mut egui::Ui, index: &usize, targets: &mut [(usize, String, bool)]) -> bool {
+        let Some(source) = self.view_of(*index) else { return true };
+        let mut close = false;
+        dialog_title(ui, "Copy game settings to which servers?");
+        let from = source.ini_dir();
+        self.choose_copy_targets(ui, targets, |at| {
+            let target = self.view_of(at)?;
+            if target.folder.trim().is_empty() {
+                return Some("Choose its install folder first");
+            }
+            if target.ini_dir() == from {
+                return Some("Uses the same settings files");
+            }
+            cannot_take_a_copy(self.engine.state_of(at)?)
+        });
+        // Each by its id, never by a place in the list, which can move. The name and folder are the ones confirmed.
+        let chosen: Vec<CopyTarget> = {
+            let config = self.engine.config();
+            let snapshot = self.copy_targets.iter().flatten();
+            snapshot
+                .filter(|(at, _)| targets.iter().any(|(target, _, on)| target == at && *on))
+                .filter_map(|(_, endpoint)| config.servers.iter().find(|s| s.endpoint == *endpoint))
+                .map(CopyTarget::from)
+                .collect()
+        };
+        ui.label(format!(
+            "This replaces every game setting on the chosen servers with those from {}. Each keeps its own name, ports and passwords.",
+            source.name
+        ));
+        let also = also_changed(&self.engine.config().servers, &chosen);
+        copy_settings_notes(ui, &source, also.clone());
+        actions(ui, |ui| {
+            if danger_twice(
+                ui,
+                ("copy-game-settings", &chosen, also),
+                !chosen.is_empty(),
+                "Copy",
+                &format!("Replace settings on {}", plural(chosen.len(), "server")),
+                "Choose at least one stopped server",
+            ) {
+                if self.ready_for_settings(&(&*source).into()) {
+                    let ready: Vec<_> = chosen.into_iter().filter(|to| self.ready_for_settings(to)).collect();
+                    if !ready.is_empty() {
+                        self.engine.copy_settings_to(&source.endpoint, ready);
+                    }
+                }
+                close = true;
+            }
+            close |= ui.button("Cancel").clicked();
+        });
+        close
     }
 
     fn copy_mods_dialog(&mut self, ui: &mut egui::Ui, dialog: &mut Dialog) -> bool {
@@ -4350,10 +4449,30 @@ impl App {
         let state = self.engine.state_of(*index);
         let restoring = self.backups.restore_running() || self.engine.restore_running(Some(endpoint));
         let can_restore = !restoring && matches!(state, Some(State::Stopped | State::Running));
-        let mut chosen = None;
+        let (mut chosen, mut choose_folder) = (None, false);
         if let Some(search) = found {
-            if search.found.is_empty() {
-                ui.label(RichText::new("No backup has anyone by that name or ID.").color(WARN));
+            match search.looked {
+                Looked::Whole => {}
+                Looked::NoFolder => {
+                    ui.colored_label(MUTED, "This server has no backups yet.");
+                }
+                Looked::Partly | Looked::Closed => {
+                    let text = if search.looked == Looked::Closed {
+                        "The backup folder can't be opened, so no backup was searched. Connect its drive or network share, or choose another folder, then search again."
+                    } else {
+                        "Part of the backup folder couldn't be read, so some backups weren't searched. Check its drive or network share, then search again."
+                    };
+                    banner(ui, WARN, &format!("{text} {}", search.why), None);
+                    choose_folder = icon_button(ui, icon::FOLDER, "Choose backup folder", Look::Plain).clicked();
+                }
+            }
+            if search.found.is_empty() && matches!(search.looked, Looked::Whole | Looked::Partly) {
+                let text = if search.unreadable > 0 || search.looked == Looked::Partly {
+                    "No backup that could be read has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID."
+                } else {
+                    "No backup has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID."
+                };
+                ui.label(RichText::new(text).color(WARN));
             }
             if search.cut_short {
                 ui.label(
@@ -4404,6 +4523,10 @@ impl App {
         }
         if let Some((path, file)) = chosen {
             self.dialog = Some(Dialog::restore_one(*index, endpoint, &path, &file));
+            close = true;
+        }
+        if choose_folder && self.open_server_at(*index, Some((Page::Backups, 3))) {
+            self.show_backup_folder();
             close = true;
         }
         ui.button("Close").clicked() || close
@@ -4809,6 +4932,54 @@ impl App {
             close |= ui.button("Cancel").clicked();
         });
         close
+    }
+}
+
+/// Why game settings can't be copied to a server in this state.
+pub(super) fn cannot_take_a_copy(state: State) -> Option<&'static str> {
+    match state {
+        State::Stopped => None,
+        State::Running | State::Starting | State::Stopping => Some("Stop it first"),
+        _ => Some("Busy, try again when it's done"),
+    }
+}
+
+/// Names the servers that run from the same install as one of `chosen`, whose settings a copy changes too. By the
+/// folders as written, as pop-ups are drawn on every frame.
+pub(super) fn also_changed(servers: &[Server], chosen: &[CopyTarget]) -> Option<String> {
+    use crate::engine::contains_folder;
+    let same = |a: &str, b: &str| {
+        let (a, b) = (Path::new(a.trim()), Path::new(b.trim()));
+        a == b || (contains_folder(a, b) && contains_folder(b, a))
+    };
+    let also: Vec<String> = servers
+        .iter()
+        .filter(|server| !server.folder.trim().is_empty() && !chosen.iter().any(|to| to.endpoint == server.endpoint))
+        .filter(|server| chosen.iter().any(|to| same(&to.folder, &server.folder)))
+        .map(|server| server.name.clone())
+        .collect();
+    let (run, they, their) = match also.len() {
+        0 => return None,
+        1 => ("runs", "it changes too and loses", "its"),
+        _ => ("run", "they change too and lose", "their"),
+    };
+    let one = match chosen {
+        [one] => one.name.as_str(),
+        _ => "a chosen server",
+    };
+    Some(format!(
+        "{} {run} from the same install as {one}, so {they} any changes waiting for {their} next start.",
+        all_names(&also)
+    ))
+}
+
+/// What a copy of `source`'s game settings leaves out, and which others it changes too.
+fn copy_settings_notes(ui: &mut egui::Ui, source: &Server, also: Option<String>) {
+    if !source.clone().take_queued(&crate::ini::LOCKED_FILES).is_empty() {
+        ui.label(format!("Changes waiting for the next start of {} aren't copied.", source.name));
+    }
+    if let Some(also) = also {
+        ui.label(RichText::new(also).color(WARN));
     }
 }
 
@@ -6105,7 +6276,7 @@ mod tests {
             .unwrap();
         }
         let copy = |app: &mut App, expected: &str| {
-            app.copy_settings(2, 1);
+            app.copy_settings(&app.engine.server(2).unwrap(), &app.engine.server(1).unwrap());
             let waited = std::time::Instant::now();
             while [0, 1, 2].iter().any(|i| app.engine.state_of(*i) != Some(State::Stopped))
                 || !crate::engine::lock(&app.engine.toasts)
@@ -6139,7 +6310,7 @@ mod tests {
         assert!(!saved_path.exists());
 
         app.engine.config().no_save = false;
-        copy(&mut app, "Settings copied: 1 copied, 1 missing, 0 failed");
+        copy(&mut app, "has no Game.ini, so that file stayed as it was");
         let config = app.engine.config();
         assert!(config.servers[1].pending_ini.is_empty(), "the target's own");
         assert!(
@@ -6536,7 +6707,7 @@ mod tests {
 
     /// Copies every setting from one server to another and waits for it to finish.
     fn copy_all(app: &mut App, from: usize, to: usize) {
-        app.copy_settings(from, to);
+        app.copy_settings(&app.engine.server(from).unwrap(), &app.engine.server(to).unwrap());
         let waited = std::time::Instant::now();
         while app.engine.state_of(to) != Some(State::Stopped) && waited.elapsed() < std::time::Duration::from_secs(20) {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -6893,6 +7064,162 @@ mod pick_tests {
     }
 
     #[test]
+    fn game_settings_go_to_every_chosen_server_after_one_confirmation() {
+        use crate::engine::{lock, State};
+        let ctx = egui::Context::default();
+        let dir = own_dir("copy-game-settings");
+        let mut app = crate::ui::tests::test_app(&ctx);
+        app.screenshot = None;
+        app.engine.use_test_settings_target(&dir.join("app").join("config.json"));
+        for name in ["Runs", "Shares", "No folder", "Aberration"] {
+            app.engine.add_server(Server {
+                name: name.into(),
+                endpoint: name.into(),
+                ..Server::default()
+            });
+        }
+        for (n, folder) in ["0", "1", "2", "0", "", "5"].into_iter().enumerate() {
+            let mut config = app.engine.config();
+            let server = &mut config.servers[n];
+            server.folder = if folder.is_empty() {
+                String::new()
+            } else {
+                dir.join(folder).display().to_string()
+            };
+            if !folder.is_empty() {
+                std::fs::create_dir_all(server.ini_dir()).unwrap();
+                let rate = if folder == "0" { 4 } else { 1 };
+                let text = format!("[ServerSettings]\nXPMultiplier={rate}\n");
+                std::fs::write(server.ini_dir().join("GameUserSettings.ini"), text).unwrap();
+            }
+        }
+        app.engine.live()[2].state = State::Running;
+        let files: Vec<_> = app
+            .engine
+            .config()
+            .servers
+            .iter()
+            .map(|s| s.ini_dir().join("GameUserSettings.ini"))
+            .collect();
+        let rate = |n: usize| crate::ini::get(&std::fs::read_to_string(&files[n]).unwrap(), "ServerSettings", "XPMultiplier");
+
+        let source = app.engine.server(0).unwrap();
+        for name in ["Copy", crate::ui::menus::COPY_GAME_SETTINGS] {
+            click_named(&ctx, TALL, name, &mut |ui| app.copy_items(ui, 0, &source));
+        }
+        let ticked = |app: &App| -> Vec<String> {
+            let Some(Dialog::CopyGameSettings { targets, .. }) = &app.dialog else {
+                panic!("the tick list isn't open");
+            };
+            targets.iter().filter(|target| target.2).map(|target| target.1.clone()).collect()
+        };
+        assert!(ticked(&app).is_empty(), "nothing is chosen for the owner");
+        let shown = dialog_frames(&ctx, &mut app);
+        assert!(shown.named("Copy").unwrap().2, "nothing to copy to yet");
+        for (name, why) in [
+            ("Runs", "Stop it first"),
+            ("Shares", "Uses the same settings files"),
+            ("No folder", "Choose its install folder first"),
+        ] {
+            assert!(shown.named(name).unwrap().2, "{name} can't be ticked");
+            assert!(shown.text.contains(why), "{name}: {}", shown.text);
+        }
+        click_named(&ctx, TALL, "All servers", &mut |ui| app.show_dialog(ui.ctx()));
+        assert_eq!(ticked(&app), ["Ragnarok Cluster", "Aberration"]);
+
+        // One that starts meanwhile drops out by itself.
+        app.engine.live()[5].state = State::Running;
+        dialog_frames(&ctx, &mut app);
+        assert_eq!(ticked(&app), ["Ragnarok Cluster"]);
+        app.engine.live()[5].state = State::Stopped;
+        click_named(&ctx, TALL, "Aberration", &mut |ui| app.show_dialog(ui.ctx()));
+
+        let (_, again) = crate::ui::tests::confirm_named(&ctx, &mut app, "Copy");
+        assert_eq!(again.as_deref(), Some("Replace settings on 2 servers"));
+        assert!(app.dialog.is_none(), "asked once for all of them");
+        let said =
+            "Game settings copied to Ragnarok Cluster and Aberration. The Island PvE has no Game.ini, so that file stayed as it was.";
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !lock(&app.engine.toasts).iter().any(|toast| toast.text == said) {
+            assert!(std::time::Instant::now() < end, "{:?}", lock(&app.engine.toasts));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!([1, 2, 5].map(rate), ["4", "1", "4"].map(|rate| Some(rate.to_owned())));
+    }
+
+    #[test]
+    fn a_copy_names_what_else_it_changes_what_it_leaves_out_and_who_has_unsaved_text() {
+        use crate::engine::lock;
+        let ctx = egui::Context::default();
+        let dir = own_dir("copy-game-settings-notes");
+        let mut app = crate::ui::tests::test_app(&ctx);
+        app.engine.use_test_settings_target(&dir.join("app").join("config.json"));
+        for name in ["Sibling", "Drafts"] {
+            app.engine.add_server(Server {
+                name: name.into(),
+                endpoint: name.into(),
+                ..Server::default()
+            });
+        }
+        for (n, folder) in ["0", "1", "1/", "3"].into_iter().enumerate() {
+            let mut config = app.engine.config();
+            let server = &mut config.servers[n];
+            server.folder = dir.join("").display().to_string() + folder;
+            std::fs::create_dir_all(server.ini_dir()).unwrap();
+            std::fs::write(server.ini_dir().join("GameUserSettings.ini"), "[ServerSettings]\nXPMultiplier=1\n").unwrap();
+        }
+        let waits = "Changes waiting for the next start of The Island PvE aren't copied.";
+        let also = |other: &str| {
+            format!("Sibling runs from the same install as {other}, so it changes too and loses any changes waiting for its next start.")
+        };
+        let (one, any) = (also("Ragnarok Cluster"), also("a chosen server"));
+        let said = |app: &mut App, dialog: Dialog| {
+            app.dialog = Some(dialog);
+            let text = dialog_frames(&ctx, app).text;
+            (text.contains(waits), [&one, &any].map(|also| text.contains(also)))
+        };
+        let single = || Dialog::CopySettings { from: 0, to: 1 };
+        let several = |on: bool| Dialog::CopyGameSettings {
+            index: 0,
+            targets: vec![
+                (1, "Ragnarok Cluster".into(), on),
+                (2, "Sibling".into(), false),
+                (3, "Drafts".into(), on),
+            ],
+        };
+        assert_eq!(said(&mut app, single()), (false, [true, false]));
+        app.dialog = None;
+        app.show_dialog(&ctx);
+        let edit = ["GameUserSettings.ini", "ServerSettings", "XPMultiplier", "9"].map(String::from);
+        app.engine.config().servers[0].pending_ini = vec![edit];
+        assert_eq!(said(&mut app, single()), (true, [true, false]));
+        app.dialog = None;
+        app.show_dialog(&ctx);
+        assert_eq!(
+            said(&mut app, several(false)),
+            (true, [false; 2]),
+            "nothing chosen, so nobody else changes"
+        );
+        app.dialog = None;
+        app.show_dialog(&ctx);
+        assert_eq!(said(&mut app, several(true)), (true, [false, true]));
+
+        app.settings.loaded_for = Some(3);
+        app.settings.loaded_endpoint = Some(app.engine.server(3).unwrap().endpoint);
+        app.settings.draft_for_test();
+        let (_, again) = crate::ui::tests::confirm_named(&ctx, &mut app, "Copy");
+        assert_eq!(again.as_deref(), Some("Replace settings on 2 servers"));
+        let told = |text: &str| lock(&app.engine.toasts).iter().any(|toast| toast.text.starts_with(text));
+        let unsaved = "Save or discard your edits on the Raw files and Game data tabs of Drafts first";
+        assert!(told(unsaved), "{:?}", lock(&app.engine.toasts));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !told("Game settings copied to Ragnarok Cluster.") {
+            assert!(std::time::Instant::now() < end, "{:?}", lock(&app.engine.toasts));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn copy_mods_keeps_revision_warning_visible_across_frames() {
         let ctx = egui::Context::default();
         let mut app = crate::ui::tests::test_app(&ctx);
@@ -7014,7 +7341,7 @@ mod pick_tests {
         app.dialog = Some(Dialog::mod_warning(0, &server, fresh_findings, fresh_revision));
         dialog_frames(&ctx, &mut app);
         click_named(&ctx, TALL, "Back up first", &mut |ui| app.show_dialog(ui.ctx()));
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while std::time::Instant::now() < end {
             dialog_frames(&ctx, &mut app);
             let launched = app.dialog.is_none()

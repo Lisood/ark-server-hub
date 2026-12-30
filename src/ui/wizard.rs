@@ -17,6 +17,10 @@ const INSTALL_ROOM: u64 = 15 * 1024 * 1024 * 1024;
 /// Said of a new server's folder that holds one. The server in it can be added instead.
 const HOLDS_ONE: &str = "This folder already holds an ARK server. Go back and choose Use a server already on this PC.";
 
+/// The answers to who can join a new server.
+const EVERY_PLATFORM: &str = "Every platform";
+const STEAM_ONLY: &str = "Steam only";
+
 /// The most folder checks left waiting on a drive that doesn't answer. Windows can hold one for a while, and it can't
 /// be called off.
 const MOST_CHECKS: usize = 3;
@@ -64,6 +68,8 @@ pub struct Wizard {
     suggested: (String, String),
     password: String,
     join_password: String,
+    /// Whether a new server lets every platform join, as the game itself does, or Steam only.
+    every_platform: bool,
     /// The game port free when the last step was reached.
     port: Option<u16>,
     error: String,
@@ -215,6 +221,7 @@ impl Default for Wizard {
             suggested: (String::new(), String::new()),
             password: random_password(),
             join_password: String::new(),
+            every_platform: true,
             port: None,
             error: String::new(),
             way_out: None,
@@ -248,10 +255,38 @@ fn new_install_problem(engine: &Engine, folder: &str) -> Option<&'static str> {
     }
 }
 
+/// Said while every platform is chosen.
+pub(super) const CONSOLE_MODS: &str = "Console players can only join if every mod on the server supports consoles.";
+
+/// The platforms of a new server that everyone can join.
+pub(super) fn every_platform() -> Vec<String> {
+    super::launch_options::PLATFORMS.map(|(code, _)| code.to_owned()).into()
+}
+
+/// The row that asks who can join a new server, here or on a host.
+pub(super) fn who_can_join(ui: &mut Ui, every_platform: &mut bool) {
+    let help = "Every platform means Steam, PlayStation 5, Xbox and the Microsoft Store. You can change this later in Launch options.";
+    field(ui, "Who can join", help, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (every, label) in [(true, EVERY_PLATFORM), (false, STEAM_ONLY)] {
+                if chip(ui, *every_platform == every, label) {
+                    *every_platform = every;
+                }
+            }
+        });
+    });
+}
+
 impl App {
     /// The server as the wizard has it.
     fn wizard_server(&self, wizard: &Wizard, game: u16, rcon: u16) -> Server {
+        let platforms = if wizard.every_platform && !wizard.import {
+            every_platform()
+        } else {
+            Server::default().platforms
+        };
         Server {
+            platforms,
             name: wizard.name.trim().to_string(),
             session_name: wizard.name.trim().to_string(),
             map: wizard.map.clone(),
@@ -395,7 +430,11 @@ impl App {
             field(ui, "Join password", "Leave empty to let anyone join.", |ui| {
                 password_hinted(ui, &mut wizard.join_password, "Optional", "Join password");
             });
+            who_can_join(ui, &mut wizard.every_platform);
         });
+        if wizard.every_platform {
+            ui.colored_label(MUTED, CONSOLE_MODS);
+        }
     }
 
     fn step_folder(&mut self, ui: &mut Ui, wizard: &mut Wizard) {
@@ -485,6 +524,7 @@ impl App {
             } else {
                 pill(ui, "Join password required", GOOD);
             }
+            pill(ui, if wizard.every_platform { EVERY_PLATFORM } else { STEAM_ONLY }, MUTED);
         });
         ui.label(RichText::new(wizard.folder.as_str()).color(MUTED));
         ui.add_space(4.0);
@@ -785,6 +825,21 @@ mod tests {
         crate::ui::tests::click_named(&ctx, crate::ui::tests::TALL, "Discard them", &mut |ui| app.show_dialog(ui.ctx()));
         assert!(app.view == View::Server(1) && app.page == Page::Overview && app.tab == 0);
         assert!(!app.settings.drafts_unsaved());
+    }
+
+    #[test]
+    fn a_new_server_lets_every_platform_join_unless_steam_only_is_chosen() {
+        use crate::ui::tests::{click_named, test_app, TALL};
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let mut wizard = Wizard::default();
+        wizard.start(false);
+        assert_eq!(app.wizard_server(&wizard, 7777, 27020).platforms, ["PC", "PS5", "XSX", "WINGDK"]);
+        click_named(&ctx, TALL, "Steam only", &mut |ui| app.step_details(ui, &mut wizard));
+        assert_eq!(app.wizard_server(&wizard, 7777, 27020).platforms, ["PC"]);
+        // One that is already here, and settings saved without the field, stay as they were.
+        assert_eq!(app.wizard_server(&Wizard::existing(), 7777, 27020).platforms, ["PC"]);
+        assert_eq!(serde_json::from_str::<Server>("{}").unwrap().platforms, ["PC"]);
     }
 
     #[test]

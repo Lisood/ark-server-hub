@@ -757,7 +757,7 @@ fn a_player_is_found_across_backups_newest_first() {
     }
     fs::write(dir.join("TheIsland_WP_04.01.2026_10.00.00.zip"), b"not a zip").unwrap();
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let search = find_player(&dir, &["abc123".to_string()], &stop);
+    let search = find_player(&dir, &dir, &["abc123".to_string()], &stop);
     assert_eq!(search.unreadable, 1);
     assert_eq!(
         search.found.iter().map(|f| f.when.format("%d").to_string()).collect::<Vec<_>>(),
@@ -765,16 +765,104 @@ fn a_player_is_found_across_backups_newest_first() {
         "the .profilebak copy can't be picked"
     );
     assert_eq!(search.found[0].size, 4);
-    assert_eq!(find_player(&dir, &["555".to_string()], &stop).found[0].file, "555.arktribe");
+    assert_eq!(find_player(&dir, &dir, &["555".to_string()], &stop).found[0].file, "555.arktribe");
     assert!(
-        find_player(&dir, &[String::new()], &stop).found.is_empty(),
+        find_player(&dir, &dir, &[String::new()], &stop).found.is_empty(),
         "a player with no ID mustn't match everything"
     );
     // A search whose pop-up has gone reads no more backups.
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let stopped = find_player(&dir, &["abc123".to_string()], &stop);
+    let stopped = find_player(&dir, &dir, &["abc123".to_string()], &stop);
     assert!(stopped.found.is_empty() && stopped.cut_short);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_search_tells_a_folder_it_cannot_read_from_an_empty_one() {
+    let dir = scratch("find-unreadable");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let look = |dir: &Path, base: &Path| find_player(dir, base, &["abc123".to_string()], &stop);
+
+    assert_eq!(look(&dir, &dir).looked, Looked::Whole, "read, with nothing in it");
+    assert_eq!(
+        look(&dir.join("TheIsland_WP"), &dir).looked,
+        Looked::NoFolder,
+        "no backup was made yet"
+    );
+    assert_eq!(
+        look(Path::new("Backups"), Path::new("")).looked,
+        Looked::NoFolder,
+        "no folder chosen"
+    );
+    // Windows says which drive a folder is on, so one that is there tells a folder never made from a drive that is away.
+    let chosen = dir.join("chosen");
+    let never = if cfg!(windows) { Looked::NoFolder } else { Looked::Closed };
+    assert_eq!(look(&chosen.join("TheIsland_WP"), &chosen).looked, never);
+    #[cfg(windows)]
+    {
+        let free = (b'D'..=b'Z')
+            .map(|letter| format!("{}:\\", letter as char))
+            .find(|root| !Path::new(root).exists());
+        let away = PathBuf::from(free.expect("a free drive letter")).join("Backups");
+        assert_eq!(look(&away.join("TheIsland_WP"), &away).looked, Looked::Closed, "its drive is away");
+    }
+
+    // Its Saved folder was put on another drive, which is away.
+    let (install, moved) = (dir.join("install"), dir.join("moved"));
+    fs::create_dir_all(&install).unwrap();
+    fs::create_dir_all(&moved).unwrap();
+    let saved = install.join("Saved");
+    #[cfg(windows)]
+    assert!(crate::paths::junction(&saved, &moved));
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(&moved, &saved).unwrap();
+    let backups = saved.join("SavedArks").join("TheIsland_WP");
+    assert_eq!(look(&backups, &install).looked, Looked::NoFolder, "none made there yet");
+    fs::remove_dir(&moved).unwrap();
+    assert_eq!(look(&backups, &install).looked, Looked::Closed, "the link leads nowhere");
+
+    let file = dir.join("file");
+    fs::write(&file, b"no folder").unwrap();
+    let closed = look(&file, &dir);
+    assert!(closed.looked == Looked::Closed && !closed.why.is_empty() && closed.found.is_empty());
+    assert_eq!(look(&file, Path::new("")).looked, Looked::Closed);
+
+    let zip = dir.join("TheIsland_WP_01.01.2026_10.00.00.zip");
+    zip_of(&zip, [("abc123.arkprofile", b"data")], None, zip_options());
+    let entries = fs::read_dir(&dir).unwrap().chain([Err(io::Error::other("the share went away"))]);
+    let partly = find_player_in(&dir, entries, &["abc123".to_string()], &stop, |_| true);
+    assert_eq!(
+        (partly.found.len(), partly.looked, partly.why.as_str()),
+        (1, Looked::Partly, "the share went away")
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_backup_list_tells_a_link_that_leads_nowhere_from_a_folder_never_made() {
+    let dir = scratch("list-broken-link");
+    let (install, moved) = (dir.join("install"), dir.join("moved"));
+    fs::create_dir_all(&install).unwrap();
+    fs::create_dir_all(&moved).unwrap();
+    let saved = install.join("Saved");
+    #[cfg(windows)]
+    assert!(crate::paths::junction(&saved, &moved));
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(&moved, &saved).unwrap();
+    let failures = |folder: &Path| {
+        let mut said = 0;
+        assert!(list_sized_reporting(folder, &install, |_| said += 1).is_empty());
+        said
+    };
+    let backups = saved.join("SavedArks").join("TheIsland_WP");
+    assert_eq!(failures(&backups), 0, "none made there yet");
+    fs::remove_dir(&moved).unwrap();
+    assert_eq!(failures(&backups), 1, "its drive is away");
+    assert_eq!(failures(&saved), 1, "the link itself");
+    // Nor does it say that a world noted as the server started was never backed up.
+    assert!(look(&backups, &install, "TheIsland_WP", "alpha", None, None.into()).is_none());
+    assert_eq!(failures(&install.join("Other").join("TheIsland_WP")), 0, "never made");
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

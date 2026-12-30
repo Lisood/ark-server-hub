@@ -2058,21 +2058,26 @@ impl Engine {
             }
             return Err(began.elapsed().as_secs());
         };
-        let journal = world.with_extension("ark-journal");
         let waiting = Instant::now();
+        // ARK writes one save in two goes. For a moment between them the time has changed and no journal is there, so only
+        // a second look that finds the same counts.
+        let mut looked_done = None;
+        let mut late_looks = 0;
         loop {
             if !self.run_current(run, allowed) {
                 return Err(waiting.elapsed().as_secs());
             }
             let now = world_stamp(world);
-            let writing = fs::metadata(&journal).map_or_else(|e| e.kind() != io::ErrorKind::NotFound, |_| true);
-            if now.is_some() && now != before && !writing {
+            let writing = save_under_way(world);
+            let done = now.filter(|_| now != before && !writing);
+            if let Some(saved) = done.filter(|_| done == looked_done) {
                 if self
                     .with_session(&run.key, |entry| {
                         if !Self::current_process(run, entry, allowed) {
                             return false;
                         }
                         entry.note_logged(&run.key.name, format!("World saved in {} s", began.elapsed().as_secs()));
+                        entry.run_saves().confirm(saved, SystemTime::now());
                         true
                     })
                     .unwrap_or(false)
@@ -2081,6 +2086,7 @@ impl Engine {
                 }
                 return Err(waiting.elapsed().as_secs());
             }
+            looked_done = done;
             // A journal means the save is under way, which gets longer than `wait` to finish.
             let limit = if writing {
                 waits().save_journal_wait.max(wait)
@@ -2089,8 +2095,13 @@ impl Engine {
             } else {
                 wait
             };
+            // One that looks done gets its second look, however late it ended, and one more in case the first fell
+            // between the two goes. A file that still changes after those has had its time.
             if waiting.elapsed() >= limit {
-                return Err(limit.as_secs());
+                if done.is_none() || late_looks == 2 {
+                    return Err(limit.as_secs());
+                }
+                late_looks += 1;
             }
             thread::sleep(SAVE_POLL);
         }

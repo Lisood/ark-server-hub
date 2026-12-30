@@ -768,6 +768,7 @@ def report(name, function):
     except Exception as error:
         status, value = "FAIL", f"{type(error).__name__}: {error}"
     print(json.dumps(dict(case=name, status=status, seconds=round(time.monotonic() - began, 1), observed=value)), flush=True)
+    return status
 
 
 def main(cases):

@@ -129,6 +129,19 @@ pub(crate) fn safe_while_running(file: &str) -> bool {
     !file.contains(['/', '\\']) && (file.ends_with(".arkprofile") || file.ends_with(".arktributetribe"))
 }
 
+pub(crate) const PLAYER_ONLINE: &str =
+    "This player is online. Restoring their profile now would crash the server. Wait until they have logged out, or stop the server first.";
+
+impl Engine {
+    /// Whether the profile `file` belongs to a player on the server at `index` now.
+    pub(crate) fn player_online(&self, index: usize, file: &str) -> bool {
+        let id = file.split('.').next().unwrap_or_default();
+        self.live()
+            .get(index)
+            .is_some_and(|live| live.players.iter().any(|p| p.id.eq_ignore_ascii_case(id)))
+    }
+}
+
 /// What a restore says it did, and what Undo can put back: the files it replaced, never the mod list.
 /// With no files restored, an older restore's undo is kept, so Undo isn't offered for this one.
 pub(crate) fn restored_message(files: usize, mod_list: bool) -> String {
@@ -515,11 +528,12 @@ impl Engine {
                 let hold = hold;
                 let search = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let dir = server.backups_dir();
+                    let base = backup::listing_base(&server);
                     let mut search = match permitted {
                         Some(visible) => {
-                            backup::find_player_among(&dir, &words, &stopped, |owner| owner.is_none_or(|id| visible.contains(id)))
+                            backup::find_player_among(&dir, base, &words, &stopped, |owner| owner.is_none_or(|id| visible.contains(id)))
                         }
-                        None => backup::find_player(&dir, &words, &stopped),
+                        None => backup::find_player(&dir, base, &words, &stopped),
                     };
                     for item in &mut search.found {
                         item.who = found_label(&item.file, &server.history);

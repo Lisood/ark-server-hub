@@ -622,6 +622,8 @@ pub struct HostCaps {
     pub capabilities: Option<Value>,
     /// A peer this client may only read from, such as an `apiVersion` v1 Hub.
     pub read_only: bool,
+    /// The tools an access key set to Watch only never gets an answer from. Empty for any other peer.
+    pub refused: Vec<&'static str>,
 }
 
 impl HostCaps {
@@ -751,9 +753,9 @@ pub fn remote_exchange(remote: &mut dyn RemoteHost, mut request: PipeRequest) ->
         return match parts.as_slice() {
             ["ipc", "hello"] => Ok(reply(
                 200,
-                json!({"controlServers": u8::from(!caps.read_only), "allowRisky": !caps.read_only}),
+                json!({"controlServers": u8::from(!caps.read_only), "allowRisky": !caps.read_only, "refused": caps.refused}),
             )),
-            ["ipc", "events"] => Ok(reply(
+            ["ipc", "events"] if caps.refused.is_empty() => Ok(reply(
                 404,
                 json!({"error": "unsupported", "message": "Events are only available over the local socket or pipe"}),
             )),
@@ -764,6 +766,10 @@ pub fn remote_exchange(remote: &mut dyn RemoteHost, mut request: PipeRequest) ->
     let ["api", "v1", "servers", id, tail @ ..] = parts.as_slice() else {
         return remote.v1(request.method, &request.path, &request.body, request.timeout);
     };
+    // Refused there with the reason, before asking for minutes or a confirmation that wouldn't help.
+    if caps.read_only {
+        return remote.v1(request.method, &request.path, &request.body, request.timeout);
+    }
     let server = decode(id);
     if matches!(*id, "." | "..") || matches!(server.as_str(), "" | "." | "..") {
         return Err(ClientError::Invalid("Invalid server id".into()));
@@ -824,6 +830,7 @@ pub fn remote_exchange(remote: &mut dyn RemoteHost, mut request: PipeRequest) ->
 pub struct Session {
     client: Option<String>,
     initialized: bool,
+    remote: bool,
 }
 
 pub enum Incoming {
@@ -842,7 +849,8 @@ pub struct Call {
 
 enum Work {
     List,
-    Tool(&'static Tool, Value, Option<Value>),
+    /// The last part is the reply that asks for a confirmation, on a remote call that lacks only that.
+    Tool(&'static Tool, Value, Option<Value>, Option<Value>),
 }
 
 pub fn error(id: &Value, code: i32, message: &str) -> Value {
@@ -879,6 +887,14 @@ fn client_name(data: &Value) -> String {
 }
 
 impl Session {
+    /// A session with a Hub on another PC, whose access key may not be allowed to make changes.
+    pub fn remote() -> Self {
+        Self {
+            remote: true,
+            ..Self::default()
+        }
+    }
+
     pub fn prepare(&mut self, message: Value) -> Incoming {
         let id = message.get("id");
         let Some(method) = message["method"]
@@ -966,12 +982,19 @@ impl Session {
                     return invalid("Invalid progressToken");
                 }
                 // A tool error rather than -32602, so the model sees the reason and can correct its call.
+                let mut unconfirmed = None;
                 if let Err(message) = tool.validate(&args) {
                     let text = format!("invalid_arguments: {message}");
                     let body = json!({"error": "invalid_arguments", "message": message});
-                    return Incoming::Reply(result(id, modern, tool_result(body, Some(text), modern, false)));
+                    let refusal = tool_result(body, Some(text), modern, false);
+                    let mut confirmed = args.clone();
+                    confirmed["confirm"] = args["id"].clone();
+                    if !self.remote || tool.validate(&confirmed).is_err() {
+                        return Incoming::Reply(result(id, modern, refusal));
+                    }
+                    unconfirmed = Some(refusal);
                 }
-                Work::Tool(tool, args, token.cloned())
+                Work::Tool(tool, args, token.cloned(), unconfirmed)
             }
             _ => return Incoming::Reply(error(id, -32601, "Unknown method")),
         };
@@ -989,6 +1012,13 @@ impl Session {
     }
 }
 
+/// Whether `hello` says that the access key never gets an answer from `tool`.
+fn refused(hello: &PipeReply, tool: &Tool) -> bool {
+    hello.body["refused"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name == tool.name))
+}
+
 fn list_tools(client: &str, modern: bool, transport: &mut Transport<'_>) -> Value {
     let hello = transport(get(HELLO, "mcp", client)).ok().filter(PipeReply::ok);
     let tools: Vec<_> = TOOLS
@@ -997,7 +1027,7 @@ fn list_tools(client: &str, modern: bool, transport: &mut Transport<'_>) -> Valu
             let Some(hello) = &hello else { return true };
             let control = hello.body["controlServers"].as_u64().unwrap_or(0) > 0;
             match tool.safety {
-                Safety::Read => true,
+                Safety::Read => !refused(hello, tool),
                 Safety::Control => control,
                 Safety::Risky => control && hello.body["allowRisky"] == true,
             }
@@ -1061,7 +1091,13 @@ impl Call {
         }
         let outcome = match self.work {
             Work::List => Ok(list_tools(&self.client, self.modern, transport)),
-            Work::Tool(tool, args, token) => {
+            // A key that never gets this is told so below, as a confirmation wouldn't help it.
+            Work::Tool(tool, _, _, Some(refusal))
+                if !transport(get(HELLO, "mcp", &self.client)).is_ok_and(|hello| refused(&hello, tool)) =>
+            {
+                Ok(refusal)
+            }
+            Work::Tool(tool, args, token, _) => {
                 let mut progress = Progress::new(sink, token.as_ref());
                 match invoke(tool, &args, ("mcp", &self.client), transport, &mut progress) {
                     Ok(reply) => {
@@ -1709,6 +1745,7 @@ mod tests {
             caps: HostCaps {
                 capabilities: Some(json!({"hostId": "host-1", "operations": operations})),
                 read_only: false,
+                refused: Vec::new(),
             },
             countdown: Some(7),
             ..FakeHost::default()

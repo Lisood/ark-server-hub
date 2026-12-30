@@ -245,6 +245,25 @@ impl CopyServer {
     }
 }
 
+/// The launch option a setting does nothing without, and what is said while that is off and on.
+fn needed_flag(key: &str) -> Option<(&'static str, [&'static str; 2])> {
+    use super::launch_options::{DESTROY_STRUCTURES, IDLE_KICK};
+    match key {
+        "KickIdlePlayersPeriod" => Some((
+            IDLE_KICK,
+            ["This time does nothing while Kick idle players is off.", "Kick idle players is on."],
+        )),
+        "AutoDestroyOldStructuresMultiplier" => Some((
+            DESTROY_STRUCTURES,
+            [
+                "The multiplier does nothing while Destroy abandoned structures is off.",
+                "Destroy abandoned structures is on.",
+            ],
+        )),
+        _ => None,
+    }
+}
+
 struct PickCache {
     file: usize,
     stamp: u64,
@@ -299,7 +318,7 @@ pub struct SettingsState {
     /// Which files changed on screen since they were last staged with the host.
     changed: [bool; 2],
     pub(super) group: usize,
-    filter: String,
+    pub(super) filter: String,
     only_changed: bool,
     /// For each setting in the catalog, whether it differs from its default, kept while the files' text stays the same.
     changed_cache: Option<(u64, Vec<bool>)>,
@@ -2663,17 +2682,13 @@ impl App {
                             _ => "Game.ini    Set how many can be active at once. Leave at Game default to use the game’s limits.",
                         };
                         ui.colored_label(MUTED, note);
-                    } else if block[0].key == "KickIdlePlayersPeriod" {
+                    } else if let Some((flag, notes)) = needed_flag(block[0].key) {
                         let on = self
                             .engine
                             .server(index)
-                            .is_some_and(|server| super::launch_options::idle_kick_on(&server.extra_args));
+                            .is_some_and(|server| super::launch_options::flag_on(&server.extra_args, flag));
                         ui.horizontal_wrapped(|ui| {
-                            let note = match on {
-                                true => "Kick idle players is on.",
-                                false => "This time does nothing while Kick idle players is off.",
-                            };
-                            ui.colored_label(MUTED, note);
+                            ui.colored_label(MUTED, notes[usize::from(on)]);
                             if ui.button("Open Launch options").clicked() {
                                 self.open_page(super::Page::Launch);
                             }
@@ -3456,6 +3471,16 @@ impl App {
             |ui| {
                 if others.is_empty() {
                     ui.label(RichText::new("Add another server to use this.").color(MUTED));
+                } else {
+                    let why = if needs_folder {
+                        "Choose an install folder on Overview first"
+                    } else {
+                        "Unlock to change this"
+                    };
+                    let button = ui.add_enabled(!self.locked, egui::Button::new(super::menus::COPY_GAME_SETTINGS).wrap());
+                    if button.on_disabled_hover_text(why).clicked() {
+                        self.ask_copy_game_settings(index);
+                    }
                 }
                 // A copy goes to a stopped server only, as a running one writes over its files when it shuts down.
                 let stopped = |at: usize| self.engine.state_of(at) == Some(State::Stopped);
@@ -3474,20 +3499,6 @@ impl App {
                 for other in &others {
                     let name = &other.name;
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.locked && other.can_receive(),
-                                egui::Button::new(format!("Copy to {name}")).wrap(),
-                            )
-                            .on_hover_text(format!("Replace the settings on {name} with the current server's settings"))
-                            .on_disabled_hover_text(why(other.stopped, other.configured))
-                            .clicked()
-                        {
-                            self.dialog = Some(Dialog::CopySettings {
-                                from: index,
-                                to: other.index,
-                            });
-                        }
                         if ui
                             .add_enabled(
                                 !self.locked && other.configured && here,
@@ -4235,6 +4246,54 @@ mod tests {
 
     fn line(path: &std::path::Path, setting: &Setting) -> Option<String> {
         ini::get(&std::fs::read_to_string(path).unwrap(), setting.section, setting.key)
+    }
+
+    #[test]
+    fn what_was_just_typed_for_the_source_is_in_a_copy_of_its_settings() {
+        use crate::ui::dialogs::Dialog;
+        use crate::ui::tests::confirm_named;
+        let ctx = egui::Context::default();
+        let rate = catalog::all().iter().find(|s| s.key == "XPMultiplier").unwrap();
+        for several in [false, true] {
+            let (mut app, root, _) = app_with_files(&ctx, &format!("copy-typed-{several}"));
+            app.engine.use_test_settings_target(&root.join("app").join("config.json"));
+            app.engine.config().servers[1].folder = root.join("other").to_string_lossy().into_owned();
+            app.change(0, rate, "7");
+            app.dialog = Some(if several {
+                Dialog::CopyGameSettings {
+                    index: 0,
+                    targets: vec![(1, "Other".into(), true)],
+                }
+            } else {
+                Dialog::CopySettings { from: 0, to: 1 }
+            });
+            confirm_named(&ctx, &mut app, if several { "Copy" } else { "Copy settings" });
+            let copy = app.engine.server(1).unwrap().ini_dir().join(rate.file);
+            let end = Instant::now() + Duration::from_secs(20);
+            while !copy.exists() || app.engine.file_work_running() {
+                assert!(Instant::now() < end, "{:?}", crate::engine::lock(&app.engine.toasts));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(line(&copy, rate).as_deref(), Some("7"), "several: {several}");
+        }
+    }
+
+    #[test]
+    fn a_source_whose_typed_edits_cant_be_saved_is_not_copied() {
+        let ctx = egui::Context::default();
+        let rate = catalog::all().iter().find(|s| s.key == "XPMultiplier").unwrap();
+        let (mut app, root, dir) = app_with_files(&ctx, "copy-typed-conflict");
+        app.engine.config().servers[1].folder = root.join("other").to_string_lossy().into_owned();
+        app.change(0, rate, "7");
+        write_outside(&dir.join(rate.file), "[ServerSettings]\nXPMultiplier=5\n");
+        app.dialog = Some(crate::ui::dialogs::Dialog::CopySettings { from: 0, to: 1 });
+        crate::ui::tests::confirm_named(&ctx, &mut app, "Copy settings");
+        let told = "What you typed for The Island PvE couldn't be saved, so its settings weren't copied or replaced";
+        let toasts = crate::engine::lock(&app.engine.toasts);
+        assert!(toasts.iter().any(|toast| toast.text == told), "{toasts:?}");
+        drop(toasts);
+        assert_eq!(app.engine.state_of(1), Some(State::Stopped), "no copy began");
+        assert!(!app.engine.server(1).unwrap().ini_dir().exists());
     }
 
     #[test]
@@ -5299,7 +5358,7 @@ mod tests {
         super::super::theme::apply(&ctx);
         let (mut app, _root, _) = app_with_files(&ctx, "default-widths");
         let (known, switch, unknown) = (find("XPMultiplier"), find("AllowThirdPersonPlayer"), find("DifficultyOffset"));
-        let undecided = find("AutoDestroyStructures");
+        let undecided = find("ForceAllowCaveFlyers");
         let draw =
             |app: &mut App, width: f32, row| draw_headless(&ctx, egui::vec2(width, 200.), vec![], &mut |ui| app.setting_row(ui, 0, row));
         for written in [false, true] {
@@ -5463,6 +5522,26 @@ mod tests {
         assert!(!draw_headless(&ctx, TALL, vec![], &mut |ui| app.settings_list(ui, 0))
             .text
             .contains(off));
+        click_named(&ctx, TALL, "Open Launch options", &mut |ui| app.settings_list(ui, 0));
+        assert!(app.page == crate::ui::Page::Launch);
+    }
+
+    #[test]
+    fn a_search_for_automatic_demolition_leads_to_its_launch_option() {
+        use crate::ui::tests::{click_named, draw_headless, TALL};
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let (mut app, _root, _) = app_with_files(&ctx, "demolition-note");
+        app.settings.filter = "AutoDestroyStructures".into();
+        let off = "does nothing while Destroy abandoned structures is off";
+        let text = draw_headless(&ctx, TALL, vec![], &mut |ui| app.settings_list(ui, 0)).text;
+        assert!(text.contains(off), "{text}");
+        app.engine.config().servers[0].extra_args = "-NoAI -autodestroystructures".into();
+        let text = draw_headless(&ctx, TALL, vec![], &mut |ui| app.settings_list(ui, 0)).text;
+        assert!(
+            !text.contains(off) && text.contains("Destroy abandoned structures is on."),
+            "{text}"
+        );
         click_named(&ctx, TALL, "Open Launch options", &mut |ui| app.settings_list(ui, 0));
         assert!(app.page == crate::ui::Page::Launch);
     }

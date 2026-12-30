@@ -398,13 +398,13 @@ pub fn keep_one(text: &str, section: &str, key: &str, value: &str) -> (String, u
 }
 
 #[derive(Default)]
-struct Assignments<'a> {
-    repeated: bool,
+pub(crate) struct Assignments<'a> {
+    pub(crate) repeated: bool,
     // Operator, trimmed value, and display line. Unreal list operators act on the same key.
-    values: Vec<(&'a str, &'a str, &'a str)>,
+    pub(crate) values: Vec<(&'a str, &'a str, &'a str)>,
 }
 
-fn assignments<'a>(text: &'a str, repeatable: &[String]) -> BTreeMap<(String, String), Assignments<'a>> {
+pub(crate) fn assignments<'a>(text: &'a str, repeatable: &[String]) -> BTreeMap<(String, String), Assignments<'a>> {
     let mut found = BTreeMap::<_, Assignments<'_>>::new();
     let mut section = String::new();
     for line in lines_of(text).map(str::trim) {
@@ -875,6 +875,9 @@ pub(crate) fn reset_all_with(
     Ok(backup)
 }
 
+/// Ends the error of `rollback_on_error` that couldn't put everything back.
+pub(crate) const CHECK_BACKUP: &str = "; check the safety backup";
+
 /// Undo a partial replacement (including files that did not exist) if its write or queue commit
 /// fails. Reading the originals is mandatory; an unreadable one must never be treated as absent.
 pub(crate) fn rollback_on_error<T>(dir: &Path, files: &[&str], replace: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -906,7 +909,7 @@ pub(crate) fn rollback_on_error<T>(dir: &Path, files: &[&str], replace: impl FnO
     }
     if failed {
         Err(io::Error::other(format!(
-            "{error}. Not every original settings file could be put back; check the safety backup"
+            "{error}. Not every original settings file could be put back{CHECK_BACKUP}"
         )))
     } else {
         Err(error)

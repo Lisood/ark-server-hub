@@ -2000,6 +2000,23 @@ mod tests {
                 "202 Accepted",
             );
             assert!(fs::read_to_string(ini_path(engine, 1, "Game.ini")).unwrap().contains("Rate=42"));
+            fs::remove_file(ini_path(engine, 0, "Game.ini")).unwrap();
+            let again = expect(
+                call(
+                    api,
+                    engine,
+                    "/profiles/alpha/settings-copy",
+                    json!({"hostId": HOST_ID, "requestId": "settings-copy-2", "targetProfileId": "beta"}),
+                ),
+                "202 Accepted",
+            );
+            assert_eq!(
+                again["summary"],
+                "Game settings copied to Center. Island has no Game.ini, so that file stayed as it was."
+            );
+            assert!(fs::read_to_string(ini_path(engine, 1, "Game.ini")).unwrap().contains("Rate=42"));
+            let kept = engine.config().servers[1].backups_dir().join(crate::backup::SETTINGS_FOLDER);
+            assert_eq!(fs::read_dir(kept).unwrap().count(), 2, "what each copy replaced");
 
             let copy_folder = root.join("copy-target").to_string_lossy().into_owned();
             let copied = expect(

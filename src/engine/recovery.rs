@@ -582,6 +582,7 @@ impl Engine {
             || !lock(&self.mod_imports).is_empty()
             || self.cache_busy.load(Ordering::Acquire)
             || self.settings_zip_running()
+            || self.copy_jobs.load(Ordering::Acquire) > 0
             || self.restore_running(None)
             || self.live().iter().any(|live| {
                 // A backup somebody asked for that waits for its turn is still made. The timer's isn't waited for.
@@ -795,6 +796,9 @@ impl Engine {
         let active = active.clone()?;
         if active.is_some() && !allow_running {
             return Err("Stop the server before restoring".into());
+        }
+        if active.is_some() && matches!(pick, Some(backup::Pick::One(file)) if self.player_online(*index, file)) {
+            return Err(restore::PLAYER_ONLINE.into());
         }
         let server = active.clone().unwrap_or_else(|| planned.clone());
         if !server.safe_map_name() || !Path::new(&server.folder).is_absolute() {
@@ -1486,6 +1490,35 @@ mod tests {
     }
 
     #[test]
+    fn a_player_who_is_online_is_never_restored() {
+        let root = Fixture::new();
+        let server = root.server("server");
+        fs::create_dir_all(server.saves_dir()).unwrap();
+        let engine = root.engine(vec![server.clone()]);
+        {
+            let mut live = engine.live();
+            live[0].state = State::Running;
+            live[0].run_binds = Some(launch::effective(&server));
+            live[0].applied_line = launch::arguments(&server);
+            live[0].recovery_run = RunFiles::capture(&server, &live[0].applied_line);
+            live[0].players.push(crate::logwatch::Player {
+                name: "Rex".into(),
+                id: "0002ABCD".into(),
+                profile: String::new(),
+            });
+        }
+        let one = |file: &str| {
+            engine
+                .reserve_restore(&server.endpoint, Some(&backup::Pick::One(file.into())), true)
+                .err()
+        };
+        assert_eq!(one("0002abcd.arkprofile").as_deref(), Some(restore::PLAYER_ONLINE));
+        assert_eq!(one("0002abce.arkprofile"), None, "somebody else, who is logged out");
+        engine.live()[0].players.clear();
+        assert_eq!(one("0002abcd.arkprofile"), None);
+    }
+
+    #[test]
     fn removal_previews_the_external_backup_as_retained() {
         let root = Fixture::new();
         let server = Server {
@@ -1544,7 +1577,7 @@ mod tests {
                 engine.reserve_restore("server", Some(&backup::Pick::World), false).is_err(),
                 "{alt}"
             );
-            assert!(engine.backup_picked(0, &server, true, false, false, false).is_none(), "{alt}");
+            assert!(engine.backup_picked(0, &server, true, false, false, false, None).is_none(), "{alt}");
         }
     }
 
@@ -1783,7 +1816,7 @@ mod tests {
             }
             assert!(engine.wipe_now(0).unwrap_err().contains("?AltSaveDirectoryName"));
             assert!(engine
-                .backup_picked(0, &engine.server(0).unwrap(), true, false, false, false)
+                .backup_picked(0, &engine.server(0).unwrap(), true, false, false, false, None)
                 .is_none());
             assert!(engine.live()[0]
                 .log
@@ -1910,6 +1943,6 @@ mod tests {
         fs::create_dir_all(&world_dir).unwrap();
         fs::write(world_dir.join("TheIsland_WP.ark"), "world").unwrap();
         let engine = root.engine(vec![evil.clone()]);
-        assert!(engine.backup_picked(0, &evil, true, false, false, false).is_none());
+        assert!(engine.backup_picked(0, &evil, true, false, false, false, None).is_none());
     }
 }

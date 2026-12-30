@@ -216,6 +216,77 @@ fn backup_of(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
     backup
 }
 
+/// Changes a byte of the stored `text`, which only its checksum gives away.
+fn damage(zip: &Path, text: &str) {
+    let mut bytes = fs::read(zip).unwrap();
+    let at = bytes.windows(text.len()).position(|w| w == text.as_bytes()).unwrap();
+    bytes[at] ^= 1;
+    fs::write(zip, bytes).unwrap();
+}
+
+#[test]
+fn a_failed_restore_keeps_the_undo_of_the_one_before_it() {
+    let root = crate::paths::TestDir::new("failed-restore-undo");
+    let targets = layout(&root.join("server"), "Map");
+    fs::create_dir_all(&targets.saves).unwrap();
+    let (one, two) = (targets.saves.join("1.arkprofile"), targets.saves.join("2.arkprofile"));
+    let stored = zip_options()
+        .compression_method(zip::CompressionMethod::Stored)
+        .compression_level(None);
+    let zip = root.join("Map_01.01.2026_00.00.00.zip");
+    let big = "x".repeat(10_000);
+    let files = [("1.arkprofile", "older one"), ("2.arkprofile", "older two"), ("3.arkprofile", &big)];
+    zip_of(&zip, files, None, stored);
+    let good = fs::read(&zip).unwrap();
+    // Damaged inside, in the file asked for or in a later one, or no room on the drive.
+    for (case, pick) in [
+        ("first", Pick::One("1.arkprofile".into())),
+        ("last", Pick::Profiles),
+        ("room", Pick::One("3.arkprofile".into())),
+    ] {
+        fs::write(&zip, &good).unwrap();
+        fs::write(&one, "newest one").unwrap();
+        fs::write(&two, "newest two").unwrap();
+        assert_eq!(restore(&zip, &targets, &Pick::One("1.arkprofile".into())).unwrap(), 1);
+        fs::write(targets.queue_note(), "waiting").unwrap();
+        let undo = fs::read(targets.undo_file()).unwrap();
+        match case {
+            "first" => damage(&zip, "older one"),
+            "last" => damage(&zip, "older two"),
+            _ => FREE.set(Some(3)),
+        }
+        let error = restore(&zip, &targets, &pick).unwrap_err().to_string();
+        let why = if case == "room" {
+            "enough free space"
+        } else {
+            "This backup is damaged"
+        };
+        assert!(error.contains(why), "{case}: {error}");
+        assert_eq!(fs::read(targets.undo_file()).unwrap(), undo, "{case}");
+        assert_eq!(fs::read_to_string(targets.queue_note()).unwrap(), "waiting", "{case}");
+        assert_eq!(fs::read_to_string(&one).unwrap(), "older one", "{case}: nothing was replaced");
+        assert_eq!(fs::read_to_string(&two).unwrap(), "newest two", "{case}: nothing was replaced");
+        assert!(!targets.undo_file().with_extension("part").exists(), "{case}");
+        undo_restore(&targets).unwrap();
+        assert_eq!(fs::read_to_string(&one).unwrap(), "newest one", "{case}");
+        // With no restore before it, a failed one leaves nothing to undo.
+        assert!(restore(&zip, &targets, &pick).is_err());
+        assert!(targets.found_undo().is_none(), "{case}");
+        FREE.set(None);
+    }
+    // One that works takes its place.
+    fs::write(&zip, &good).unwrap();
+    fs::write(&two, "newest two").unwrap();
+    assert_eq!(restore(&zip, &targets, &Pick::Profiles).unwrap(), 3);
+    // It fits once the undo it takes the place of is gone.
+    FREE.set(Some(9_990));
+    assert_eq!(restore(&zip, &targets, &Pick::Profiles).unwrap(), 3);
+    FREE.set(None);
+    assert!(!targets.queue_note().exists());
+    undo_restore(&targets).unwrap();
+    assert_eq!(fs::read_to_string(&two).unwrap(), "older two");
+}
+
 #[test]
 fn undo_preserves_old_cluster_files_even_when_cluster_lives_in_saved() {
     let dir = scratch("d09-undo-saved");

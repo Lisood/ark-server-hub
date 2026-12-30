@@ -657,15 +657,8 @@ mod tests {
         assert_eq!(p.evidence_date_label(), "Not documented");
 
         let no_default: Vec<_> = all().iter().filter(|s| !s.provenance().documented_default).collect();
-        assert_eq!(no_default.len(), 29);
-        for key in [
-            "MaxDifficulty",
-            "bDisableDinoDecayClaiming",
-            "ForceAllowCaveFlyers",
-            "DisableDinoDecayPvP",
-            "DisableStructureDecayPvP",
-            "AutoDestroyStructures",
-        ] {
+        assert_eq!(no_default.len(), 26);
+        for key in ["MaxDifficulty", "bDisableDinoDecayClaiming", "ForceAllowCaveFlyers"] {
             assert!(
                 no_default.iter().any(|s| s.key == key),
                 "{key}: no server file, DevKit page or wiki gives one"
@@ -731,7 +724,7 @@ mod tests {
     #[test]
     fn catalogue_has_unique_keys_and_typed_defaults() {
         let mut keys = std::collections::HashSet::new();
-        assert_eq!(all().len(), 221);
+        assert_eq!(all().len(), 220);
         for row in all() {
             assert!(!row.title.is_empty() && !row.key.is_empty());
             assert!(keys.insert(row.key.to_ascii_lowercase()), "duplicate {}", row.key);
@@ -792,7 +785,7 @@ mod tests {
     #[test]
     fn the_play_filter_excludes_only_the_other_modes_settings() {
         let find = |key: &str| all().iter().find(|s| s.key == key).unwrap();
-        for key in ["bDisableFriendlyFire", "EnablePvPGamma", "DisableStructureDecayPvP"] {
+        for key in ["bDisableFriendlyFire", "EnablePvPGamma", "PvPStructureDecay"] {
             assert!(suits(find(key), Play::Pvp) && !suits(find(key), Play::Pve), "{key}");
         }
         for key in ["bPvEDisableFriendlyFire", "AllowFlyerCarryPvE", "DisableStructureDecayPvE"] {
@@ -806,6 +799,24 @@ mod tests {
         ] {
             assert!(suits(find(key), Play::Pve) && suits(find(key), Play::Pvp), "{key}");
         }
+    }
+
+    #[test]
+    fn pvp_decay_uses_the_keys_the_game_reads() {
+        for key in ["PvPDinoDecay", "PvPStructureDecay"] {
+            let setting = find("GameUserSettings.ini", "ServerSettings", key).expect(key);
+            assert!(setting.kind == Kind::Bool && setting.default == "False", "{key}");
+            assert!(suits(setting, Play::Pvp) && !suits(setting, Play::Pve), "{key}");
+        }
+        for key in ["DisableDinoDecayPvP", "DisableStructureDecayPvP", "AutoDestroyStructures"] {
+            assert!(all().iter().all(|s| s.key != key), "the game reads no {key} line");
+        }
+        let found: Vec<_> = all()
+            .iter()
+            .filter(|s| s.matches_search("autodestroystructures"))
+            .map(|s| s.key)
+            .collect();
+        assert_eq!(found, ["AutoDestroyOldStructuresMultiplier"], "its help says where the switch is");
     }
 
     #[test]

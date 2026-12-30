@@ -1406,6 +1406,19 @@ pub struct OneShotRun {
     pub cleared: bool,
 }
 
+/// A game build the first installation of Update all didn't come up on, kept on disk so the others stay off it after this
+/// app closed or crashed.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub struct HeldBuild {
+    /// The id of the server that didn't come up.
+    pub first: String,
+    /// Empty when its Steam record couldn't be read.
+    pub build: String,
+    /// When it was given up on, in seconds since 1970.
+    pub at: i64,
+}
+
 /// Why a stopped server is down, kept on disk so it can be told after this app closed or crashed.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -2845,6 +2858,9 @@ pub struct Config {
     /// Per server id, why it is down. Gone once it runs again.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub down_marks: BTreeMap<String, DownMark>,
+    /// Per server id, the game build automatic updates stay off, as it failed on the first installation of Update all.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub held_builds: BTreeMap<String, HeldBuild>,
     pub auto_start_pause_minutes: u32,
     pub countdown_broadcast: bool,
     pub countdown_chat: bool,
@@ -2913,6 +2929,8 @@ pub struct Config {
     /// Minutes without an answer before a running server counts as not responding. 0 is off.
     pub server_timeout_minutes: u32,
     pub check_duplicate_sessions: bool,
+    /// Says when alerts are on but have no working link. Off for good once that is told not to show again.
+    pub check_alert_links: bool,
     /// Shows stars instead of this PC's public address, for streaming or screenshots.
     pub hide_public_ip: bool,
     pub display_ini_changes: bool,
@@ -3002,6 +3020,7 @@ impl Default for Config {
             worlds_watched_since: None,
             one_shot_runs: BTreeMap::new(),
             down_marks: BTreeMap::new(),
+            held_builds: BTreeMap::new(),
             auto_start_pause_minutes: 20,
             window_size: None,
             window_maximized: false,
@@ -3053,6 +3072,7 @@ impl Default for Config {
             lock_while_running: true,
             server_timeout_minutes: 0,
             check_duplicate_sessions: true,
+            check_alert_links: true,
             hide_public_ip: false,
             display_ini_changes: false,
             ini_change_warning: false,
@@ -3541,6 +3561,18 @@ impl Config {
         }
     }
 
+    /// Lets go of the held builds that are over at `now`, and says whether anything changed. One dated later than now is
+    /// from before the clock was corrected, and counts from now on, or it could be held for as long as the clock was off.
+    pub(crate) fn settle_held_builds(&mut self, now: i64, most: i64) -> bool {
+        let before = self.held_builds.clone();
+        let there = |id: &str| self.servers.iter().any(|server| server.endpoint == id);
+        self.held_builds.retain(|id, held| {
+            held.at = held.at.min(now);
+            there(id) && there(&held.first) && now.saturating_sub(held.at) < most
+        });
+        self.held_builds != before
+    }
+
     pub(crate) fn startup_parallelism(&self) -> u32 {
         if self.one_start_at_a_time && self.start_memory_gib > 0 {
             self.max_parallel_starts.clamp(1, MAX_PARALLEL_STARTS)
@@ -3957,10 +3989,14 @@ impl Config {
                 config.refill_lost(target);
             }
         }
-        let access_changed = copy.keep_access(&current.unwrap_or_else(Self::closed_access));
+        let current = current.unwrap_or_else(Self::closed_access);
+        let access_changed = copy.keep_access(&current);
+        // A build that failed since the copy was made is still one to stay off.
+        let held_changed = copy.held_builds != current.held_builds && !unreadable;
+        copy.held_builds.clone_from(&current.held_builds);
         // They tell of servers as they were then, and are no reason to refuse a copy that can't be written again.
         let old_marks = !std::mem::take(&mut copy.down_marks).is_empty() && !unreadable;
-        if !skipped.is_empty() || access_changed || old_marks {
+        if !skipped.is_empty() || access_changed || old_marks || held_changed {
             // Written again without the secrets it can't read, it would lose them.
             if unreadable {
                 let (note, kept) = keep_unreadable(&staged, target);
@@ -6314,6 +6350,23 @@ mod tests {
         assert!(Config::take_staged(&target, at(0)).unwrap().starts_with(EARLIER_BACK));
         let back = Config::parse(&target).unwrap();
         assert_eq!((back.dynamic_port, back.down_marks.len()), (2222, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chosen_copy_neither_ends_nor_brings_back_a_held_build() {
+        let (dir, target) = settings_in("staged-held");
+        fs::write(&target, "{\"held_builds\":{\"b\":{\"first\":\"a\",\"build\":\"5\",\"at\":1000}}}").unwrap();
+        let old = "{\"dynamic_port\":2222,\"held_builds\":{\"c\":{\"first\":\"a\",\"build\":\"3\",\"at\":1}}}";
+        fs::write(dir.join(STAGED_FILE), old).unwrap();
+        assert!(Config::take_staged(&target, at(0)).unwrap().starts_with(EARLIER_BACK));
+        let back = Config::parse(&target).unwrap();
+        let held = HeldBuild {
+            first: "a".into(),
+            build: "5".into(),
+            at: 1000,
+        };
+        assert_eq!((back.dynamic_port, back.held_builds), (2222, BTreeMap::from([("b".into(), held)])));
         let _ = fs::remove_dir_all(&dir);
     }
 

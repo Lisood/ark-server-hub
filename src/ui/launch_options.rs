@@ -66,7 +66,7 @@ struct LaunchLineCache {
     shown: Arc<String>,
 }
 
-const PLATFORMS: [(&str, &str); 4] = [
+pub(super) const PLATFORMS: [(&str, &str); 4] = [
     ("PC", "PC"),
     ("PS5", "PlayStation 5"),
     ("XSX", "Xbox"),
@@ -203,10 +203,13 @@ fn hexagon_store_option(ui: &mut Ui, extra: &mut String, held: Option<&str>) -> 
 
 /// The game kicks nobody for idling without this flag, whatever KickIdlePlayersPeriod says:
 /// https://ark.wiki.gg/wiki/Server_configuration
-const IDLE_KICK: &str = "-EnableIdlePlayerKick";
+pub(super) const IDLE_KICK: &str = "-EnableIdlePlayerKick";
+/// The game reads this from the command line only, never from an INI file:
+/// https://ark.wiki.gg/wiki/Server_configuration
+pub(super) const DESTROY_STRUCTURES: &str = "-AutoDestroyStructures";
 
-pub(super) fn idle_kick_on(extra: &str) -> bool {
-    launch::argument_tokens(extra).any(|arg| is_flag(arg, IDLE_KICK))
+pub(super) fn flag_on(extra: &str, flag: &str) -> bool {
+    launch::argument_tokens(extra).any(|arg| is_flag(arg, flag))
 }
 
 fn is_flag(arg: &str, flag: &str) -> bool {
@@ -217,6 +220,11 @@ fn is_flag(arg: &str, flag: &str) -> bool {
 fn idle_kick_option(ui: &mut Ui, extra: &mut String, held: Option<&str>) -> bool {
     let hover = "From the next start, players who don't move or use anything are kicked after 1 hour, or after the Idle time before a kick set in Game settings. This updates -EnableIdlePlayerKick in Extra arguments.";
     flag_option(ui, extra, IDLE_KICK, ["Kick idle players", hover], held)
+}
+
+fn destroy_structures_option(ui: &mut Ui, extra: &mut String, held: Option<&str>) -> bool {
+    let hover = "From the next start, structures whose tribe has been away too long are destroyed. Set how long with Auto Destroy Old Structures Multiplier in Game settings. This updates -AutoDestroyStructures in Extra arguments.";
+    flag_option(ui, extra, DESTROY_STRUCTURES, ["Destroy abandoned structures", hover], held)
 }
 
 /// A switch for a flag in Extra arguments.
@@ -671,6 +679,7 @@ impl App {
                 changed |= tick(ui, &mut s.no_wild_babies, "No wild babies").changed();
                 changed |= hexagon_store_option(ui, &mut s.extra_args, extra_held.as_deref());
                 changed |= idle_kick_option(ui, &mut s.extra_args, extra_held.as_deref());
+                changed |= destroy_structures_option(ui, &mut s.extra_args, extra_held.as_deref());
                 let mut colours = s.event_colour_chance.is_some();
                 if tick(ui, &mut colours, "Change how often event colours appear on dinos").changed() {
                     s.event_colour_chance = colours.then_some(0.5);
@@ -1353,11 +1362,32 @@ mod tests {
                 idle_kick_option(ui, &mut server.extra_args, None);
             });
             assert_eq!(server.extra_args, expected);
-            assert_eq!(idle_kick_on(&server.extra_args), expected.contains("Idle"));
+            assert_eq!(flag_on(&server.extra_args, IDLE_KICK), expected.contains("Idle"));
             let started = launch::arguments(&server);
             let kicks = launch::argument_tokens(&started).any(|arg| arg == "-EnableIdlePlayerKick");
             assert_eq!(kicks, expected.contains("Idle"), "{started}");
         }
+    }
+
+    #[test]
+    fn destroying_abandoned_structures_is_a_launch_option_and_off_removes_every_copy() {
+        let ctx = egui::Context::default();
+        let mut server = crate::config::Server::default();
+        let click = |extra: &mut String| {
+            crate::ui::tests::click_named(&ctx, TALL, "Destroy abandoned structures", &mut |ui| {
+                destroy_structures_option(ui, extra, None);
+            });
+        };
+        click(&mut server.extra_args);
+        let started = launch::arguments(&server);
+        assert!(
+            launch::argument_tokens(&started).any(|arg| arg == "-AutoDestroyStructures"),
+            "{started}"
+        );
+        // As an import or the owner may have written it.
+        server.extra_args = "-autodestroystructures -NoAI -AutoDestroyStructures".into();
+        click(&mut server.extra_args);
+        assert_eq!(server.extra_args, "-NoAI");
     }
 
     #[test]

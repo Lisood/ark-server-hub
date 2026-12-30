@@ -97,6 +97,7 @@ pub(crate) fn store_ini_with(
         // Held, with the other servers on its install, for the whole write and queue, so a restore, update
         // or move can't run underneath it. Refused while one of those is under way.
         let (held, running) = engine.hold_for_settings(index, &endpoint)?;
+        let mut note = String::new();
         let stored = write_held_ini(
             engine,
             index,
@@ -109,6 +110,7 @@ pub(crate) fn store_ini_with(
             wrote,
             &|| {},
             |old, written| {
+                let readable = old.is_ok();
                 // An unreadable file was never sent as a download, so an upload is its replacement.
                 let old = old.unwrap_or_else(|_| crate::ini::decode(written));
                 let next = keep_passwords(text, &old).map_err(|why| format!("{file} was not replaced: {why}"))?;
@@ -120,12 +122,137 @@ pub(crate) fn store_ini_with(
                         return Err(format!("{file} was not replaced. Line {line} of the upload {why}, and only a Discord administrator can add that here. Take that line out and try once more, or ask an administrator to upload the file."));
                     }
                 }
+                if let Some(server) = engine.server(index).filter(|server| waiting_for(server, file)) {
+                    let repeatable = engine.config().repeatable_settings.clone();
+                    note = replaced_note(&server, file, readable.then_some(old.as_str()), written, &next, &repeatable);
+                }
                 Ok(next)
             },
         );
         engine.release_settings(&held);
-        stored
+        if !note.is_empty() && !kept.files.is_empty() {
+            note.push_str(" The settings backup made just before this upload keeps what was replaced.");
+        }
+        stored.map(|done| done + &note)
     })
+}
+
+/// What an upload's reply adds about the changes that waited for `file` and that it replaced, or nothing. `waiting` is
+/// the file as the next start would have found it, None when that couldn't be read, and `next` the upload. It never
+/// holds a value, nor the name of a setting that could be private.
+fn replaced_note(server: &Server, file: &str, waiting: Option<&str>, disk: &[u8], next: &str, repeatable: &[String]) -> String {
+    use crate::ini::Assignments;
+    use std::collections::{BTreeMap, BTreeSet};
+    const NAMED: usize = 5;
+    type Setting = (String, String);
+    /// What the game takes from a setting's lines: the last one, or all of a list, where these two marks only add.
+    fn used<'a>(all: &BTreeMap<Setting, Assignments<'a>>, setting: &Setting, list: bool) -> Vec<(&'a str, &'a str)> {
+        let values = all.get(setting).map_or(&[][..], |held| &held.values);
+        let from = if list { 0 } else { values.len().saturating_sub(1) };
+        values[from..]
+            .iter()
+            .map(|(mark, value, _)| (mark.trim_matches(['+', '.']), *value))
+            .collect()
+    }
+    let Some(waiting) = waiting else {
+        return " Changes that were waiting for the next start were replaced too. They could not be read, so they are not named.".into();
+    };
+    let disk = crate::ini::decode(disk);
+    let [disk, waiting, next] = [disk.as_str(), waiting, next].map(|text| crate::ini::assignments(text, repeatable));
+    let singles: BTreeMap<Setting, &str> = server
+        .pending_ini
+        .iter()
+        .filter(|row| row[0] == file)
+        .map(|[_, section, key, value]| {
+            let key = key.trim().trim_start_matches(['+', '-', '.', '!']);
+            ((section.trim().to_ascii_lowercase(), key.to_ascii_lowercase()), value.trim())
+        })
+        .collect();
+    let (mut names, mut unnamed) = (Vec::new(), 0);
+    // Whether the waiting file, apart from the single changes, is on disk already, and differs from the upload.
+    let (mut on_disk, mut differs) = (true, false);
+    let settings: BTreeSet<_> = disk.keys().chain(waiting.keys()).chain(next.keys()).collect();
+    for setting in settings {
+        let (section, key) = setting;
+        // A start never uses these.
+        if crate::config::ManagedPassword::for_ini(file, section, key).is_some() {
+            continue;
+        }
+        let held: Vec<_> = [&waiting, &disk, &next].into_iter().filter_map(|all| all.get(setting)).collect();
+        let list = held.iter().any(|held| held.repeated);
+        let [before, after, now] = [&disk, &waiting, &next].map(|all| used(all, setting, list));
+        let single = singles.get(setting);
+        if single.is_none() {
+            on_disk &= before == after;
+            differs |= after != now;
+        }
+        let replaced = if list {
+            // An entry that waited to be added is gone, or one that waited to be taken out is back.
+            let added = |entry: &(&str, &str)| !before.contains(entry) || single == Some(&entry.1);
+            after.iter().any(|entry| added(entry) && !now.contains(entry))
+                || before.iter().any(|entry| !after.contains(entry) && now.contains(entry))
+        } else {
+            (single.is_some() || before != after) && after != now
+        };
+        if !replaced {
+            continue;
+        }
+        let mut lines = held.iter().flat_map(|held| &held.values);
+        // As the file writes it, for a name the catalogue doesn't know.
+        let key = lines
+            .clone()
+            .next()
+            .and_then(|(_, _, line)| line.split_once('='))
+            .map_or("", |(key, _)| key.trim().trim_start_matches(['+', '-', '.', '!']));
+        let plain = (1..=60).contains(&key.len()) && key.chars().all(|c| c.is_ascii_alphanumeric() || "_-.[]".contains(c));
+        // By the name alone too, as a switch under a private name is no secret itself.
+        let private = is_secret(key, "") || lines.any(|(_, value, _)| is_secret(key, value));
+        if let Some(known) = crate::catalog::find(file, section, key) {
+            names.push(known.label.clone());
+        } else if plain && !private {
+            names.push(key.to_owned());
+        } else {
+            unnamed += 1;
+        }
+    }
+    // Saved while the game ran, it is on disk as well as waiting, so which lines were new can't be told.
+    let earlier = on_disk && differs && server.pending_files.iter().any(|[name, _]| name == file);
+    let earlier = |also: &str| {
+        if earlier {
+            format!(" {also} replaced an earlier version of the file that was waiting for the next start.")
+        } else {
+            String::new()
+        }
+    };
+    let total = names.len() + unnamed;
+    if total == 0 {
+        return earlier("This upload also");
+    }
+    let more = names.len() > NAMED;
+    names.truncate(NAMED);
+    if more {
+        names.push(format!("{} more", total - NAMED));
+    } else if unnamed > 0 {
+        names.push(format!(
+            "{unnamed} private or unknown setting{}",
+            if unnamed == 1 { "" } else { "s" }
+        ));
+    }
+    let last = names.pop().unwrap_or_default();
+    let list = if names.is_empty() {
+        last
+    } else {
+        format!("{} and {last}", names.join(", "))
+    };
+    let changes = if total == 1 {
+        "1 change that was".to_owned()
+    } else {
+        format!("{total} changes that were")
+    };
+    format!(
+        " This upload also replaced {changes} waiting for the next start: {list}.{}",
+        earlier("It also")
+    )
 }
 
 /// The settings files and what waits for them, as an edit's safety copy keeps them.

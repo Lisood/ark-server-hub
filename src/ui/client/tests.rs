@@ -772,14 +772,14 @@ fn controls_the_host_keeps_to_itself_are_greyed_with_the_reason_and_unchanged_he
     lock(&app.client.as_ref().unwrap().session.view).refused_fields = ["firewall_rule".to_owned()].into();
     assert!(greyed(&mut app));
     assert_eq!(app.client_field_refusal("firewall_rule").as_deref(), Some("Do this on Box itself."));
-    // Both switches change Extra arguments.
+    // These switches change Extra arguments.
     for held in [false, true] {
         let fields: &[String] = if held { &["extra_args".to_owned()] } else { &[] };
         lock(&app.client.as_ref().unwrap().session.view).refused_fields = fields.iter().cloned().collect();
         let ctx = egui::Context::default();
         draw_headless(&ctx, TALL, vec![], &mut |ui| app.draw_page(ui, 0));
         let drawn = draw_headless(&ctx, TALL, vec![], &mut |ui| app.draw_page(ui, 0));
-        for name in ["Disable the Hexagon Store", "Kick idle players"] {
+        for name in ["Disable the Hexagon Store", "Kick idle players", "Destroy abandoned structures"] {
             assert_eq!(drawn.named(name).expect(name).2, held, "{name}");
         }
     }

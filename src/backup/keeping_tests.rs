@@ -30,6 +30,59 @@ fn lost(dir: &Path, made: &Path, mark: Option<WorldMark>) -> Option<Shrank> {
 }
 
 #[test]
+fn nothing_is_pruned_by_part_of_a_folder() {
+    let dir = TestDir::new("prune-partly");
+    fs::create_dir_all(&dir).unwrap();
+    let before: Vec<PathBuf> = (10..14).map(|hours| aged(&dir, "", hours, BIG)).collect();
+    let lost = aged(&dir, "", 9, SMALL);
+    let made = aged(&dir, "", 1, BIG / 8 * 5);
+    assert_eq!(prune(&dir, &Limit::Newest(2), &made, None), 0, "all from before the loss stay");
+    // Without the small one the world never shrank by half, and those from before it are only old.
+    UNLISTED.set(lost.file_name().map(|name| name.to_string_lossy().into_owned()));
+    let pruned = prune_complete(&dir, "Map", &Limit::Newest(2), &made, Some("me"), None, |_| {});
+    UNLISTED.take();
+    assert!(before.iter().all(|path| path.exists()));
+    assert!(pruned.is_err());
+}
+
+#[test]
+fn neither_incomplete_backups_nor_room_for_a_new_one_are_taken_from_part_of_a_folder() {
+    let missing = |path: &Path| UNLISTED.set(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+    let grown = BIG / 8 * 5;
+    for made in ["", INCOMPLETE] {
+        let dir = TestDir::new("limit-partly");
+        fs::create_dir_all(&dir).unwrap();
+        let before: Vec<PathBuf> = (3..16).map(|hours| aged(&dir, INCOMPLETE, hours, BIG)).collect();
+        let lost = aged(&dir, INCOMPLETE, 2, SMALL);
+        let limit = |path: &Path| match made {
+            "" => prune_incomplete(&dir, "Map", &Limit::Newest(1), path, "me", None),
+            _ => limit_incomplete(&dir, "Map", Some(1), path, "me", None).map(|(gone, ..)| gone),
+        };
+        let made = aged(&dir, made, 1, grown);
+        missing(&lost);
+        let part = limit(&made);
+        UNLISTED.take();
+        assert!(before.iter().all(|path| path.exists()) && part.is_err(), "{part:?}");
+        limit(&made).unwrap();
+        assert!(before.iter().all(|path| path.exists()), "all from before the loss stay");
+    }
+
+    let dir = TestDir::new("room-partly");
+    let (saves, out, what) = (saves(&dir, BIG), dir.join("out"), only_world("Map"));
+    fs::create_dir_all(&out).unwrap();
+    let before: Vec<PathBuf> = (10..14).map(|hours| aged(&out, "", hours, BIG)).collect();
+    let lost = aged(&out, "", 9, SMALL);
+    (1..4).for_each(|hours| drop(aged(&out, "", hours, grown)));
+    let plan = room(&saves, &out, &what);
+    let error = make_room(&plan, false, || Some(1)).unwrap_err();
+    let need = error.get_ref().unwrap().downcast_ref::<NoRoom>().unwrap().need;
+    missing(&lost);
+    let part = make_room(&plan, true, || Some(need - 1));
+    UNLISTED.take();
+    assert!(before.iter().all(|path| path.exists()) && part.is_err(), "{part:?}");
+}
+
+#[test]
 fn a_world_that_shrank_by_more_than_half_keeps_every_backup_from_before_it() {
     let tiers = || {
         Limit::Tiers(
