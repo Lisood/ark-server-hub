@@ -292,7 +292,10 @@ enable_bwrap_profile() {
         echo "AppArmor isn't enabled in this kernel, so bwrap-userns-restrict was installed but not loaded. It loads at the next boot with AppArmor."
         return 0
     fi
-    apparmor_parser --replace -- "$profile"
+    if ! apparmor_parser --replace -- "$profile"; then
+        rm -f -- "$profile" # or the next try finds it here and takes it as loaded
+        die "AppArmor didn't load bwrap-userns-restrict, so no game could start. Fix what apparmor_parser says above, then run this again."
+    fi
     echo "Enabled the AppArmor profile bwrap-userns-restrict"
 }
 
@@ -397,7 +400,9 @@ install_hub() {
         fi
     fi
 
-    # Checks are done: from here on the installer changes the system.
+    # Checks are done: from here on the installer changes the system. The profile goes first, as loading it can
+    # fail: the Hub that runs now is then left alone.
+    enable_bwrap_profile
     if [ "$stop_unit" = 1 ]; then
         systemctl stop ${SOCKETS[@]+"${SOCKETS[@]}"} "$HUB_UNIT"
         echo "Stopped $HUB_UNIT"
@@ -467,7 +472,6 @@ install_hub() {
         tmpfiles_root=(--root="$ROOT")
     fi
     systemd-tmpfiles --create --boot --prefix=/tmp/.X11-unix "${tmpfiles_root[@]}" - < "$SRC/ark-server-hub.tmpfiles"
-    enable_bwrap_profile
 
     systemctl daemon-reload
     systemctl enable "$HUB_UNIT"
@@ -610,7 +614,7 @@ uninstall_hub() {
         find "$ROOT/usr/local/share" -type l -lname "$OPT_REAL/current/share/*" -delete
     fi
     systemctl daemon-reload
-    rm -rf -- "$OPT"
+    rm -rf -- "$OPT" "$ROOT/run/ark-server-hub" # the unit keeps its runtime folder when it stops
     echo "Removed Ark Server Hub. Kept $STATE, $GAMES, the account $SERVICE_USER and the group $SOCKET_GROUP."
 }
 

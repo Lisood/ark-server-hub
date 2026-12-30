@@ -303,12 +303,21 @@ impl Engine {
             let issue = current.iter().find(|issue| issue.id == id)?;
             let later = issue.later()?;
             let down = issue.down_servers();
-            lock(&self.notices).put_away(&notice_key(id));
+            // With the check off there is nothing to keep away, and switched on again it is to show at once.
+            if later == checks::Later::StopShowing {
+                lock(&self.notices).settle(&notice_key(id));
+            } else {
+                lock(&self.notices).put_away(&notice_key(id));
+            }
             *current = current.iter().filter(|issue| issue.id != id).cloned().collect();
             (later, down)
         };
         if !down.is_empty() {
             self.forget_down(&down);
+        }
+        if later == checks::Later::StopShowing {
+            self.config().check_alert_links = false;
+            self.save_soon();
         }
         let config = self.config();
         for (server, entry) in config.servers.iter().zip(self.live().iter_mut()) {
@@ -453,7 +462,8 @@ impl Engine {
             | Fix::OpenBackupOptions(_)
             | Fix::OpenRemoteCopies
             | Fix::OpenMods(_)
-            | Fix::OpenWaiting(_) => return Err(FixError::Failed(checks::OPENS_A_PAGE.into())),
+            | Fix::OpenWaiting(_)
+            | Fix::OpenAlerts(_) => return Err(FixError::Failed(checks::OPENS_A_PAGE.into())),
             Fix::Start(endpoints) => {
                 for endpoint in endpoints {
                     self.check_target(endpoint).map_err(FixError::NotFound)?;
@@ -847,6 +857,37 @@ mod tests {
     }
 
     #[test]
+    fn the_alert_notice_put_away_never_comes_back_by_itself() {
+        let engine = two_servers();
+        let shown = |engine: &Arc<Engine>| {
+            let found = engine.refresh_check_issues();
+            let config = engine.config().clone();
+            engine.publish_checks(&config, found.to_vec(), false);
+            let told = lock(&engine.notices).keys().filter(|key| *key == "check:alert-links").count();
+            (found.iter().filter(|issue| issue.id == "alert-links").count(), told)
+        };
+        assert_eq!(shown(&engine), (1, 1), "one for both servers");
+        assert_eq!(engine.check_later("alert-links"), Some(checks::Later::StopShowing));
+        assert!(
+            !lock(&engine.notices).is_put_away("check:alert-links"),
+            "the switch alone keeps it away"
+        );
+        engine.config().check_alert_links = true;
+        assert_eq!(shown(&engine), (1, 1), "switched on again at once, it is back at once");
+        engine.check_later("alert-links");
+        assert_eq!(shown(&engine), (0, 0));
+        let engine = reopened(&engine);
+        engine.add_server(Server {
+            name: "New".into(),
+            endpoint: "new".into(),
+            ..Server::default()
+        });
+        assert_eq!(shown(&engine), (0, 0), "nor for a server added later");
+        engine.config().check_alert_links = true;
+        assert_eq!(shown(&engine), (1, 1), "App settings bring it back");
+    }
+
+    #[test]
     fn a_row_dismissed_stays_away_after_reopening_until_its_fact_had_time_to_be_found() {
         let engine = two_servers();
         let map = |engine: &Engine, generation: u64| {
@@ -933,6 +974,7 @@ mod tests {
             Fix::OpenRemoteCopies,
             Fix::OpenMods("a".into()),
             Fix::OpenWaiting("a".into()),
+            Fix::OpenAlerts("a".into()),
         ] {
             assert_eq!(fix.permission(), None);
             assert_eq!(apply(&fix, Confirmation::None), Err(checks::OPENS_A_PAGE.into()));

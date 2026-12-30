@@ -53,6 +53,7 @@ DLG-049	dialog	Recovery	src/ui/dialogs.rs	ported			pending
 DLG-050	dialog	CopyMods	src/ui/dialogs.rs	ported	Review selected mods and replacement options before copying.		pending
 DLG-051	dialog	ModWarning	src/ui/dialogs.rs	ported			pending
 DLG-052	dialog	KeepWorld	src/ui/dialogs.rs	ported			pending
+DLG-053	dialog	CopyGameSettings	src/ui/dialogs.rs	ported	Tick list that copies one server's game settings to several stopped servers of this host.	game_settings_go_to_every_chosen_server_after_one_confirmation	pending
 NAV-001	nav-page	Overview	src/ui/mod.rs	ported			pending
 NAV-002	nav-page	Console	src/ui/mod.rs	ported	game console comes from the host's log and RCON; no game window on Linux		pending
 NAV-003	nav-page	Players	src/ui/mod.rs	ported			pending
@@ -93,6 +94,7 @@ FIX-013	fix	OpenBackupOptions	src/checks.rs	ported			pending
 FIX-014	fix	OpenRemoteCopies	src/checks.rs	ported			pending
 FIX-015	fix	OpenMods	src/checks.rs	ported			pending
 FIX-016	fix	OpenWaiting	src/checks.rs	ported			pending
+FIX-017	fix	OpenAlerts	src/checks.rs	ported	Opens the Alerts page of the first server whose alerts have no working link.	alerts_with_nowhere_to_go_are_one_row_for_every_server	pending
 AFT-001	after	Nothing	src/engine.rs	ported			pending
 AFT-002	after	Restart	src/engine.rs	ported			pending
 AFT-003	after	UpdateRestart	src/engine.rs	ported			pending
@@ -136,7 +138,6 @@ MENU-030	menu	menus::copy_items Copy	src/ui/menus.rs	ported			pending
 MENU-031	menu	menus::copy_items Join address	src/ui/menus.rs	ported			pending
 MENU-032	menu	menus::copy_items Name in the server list	src/ui/menus.rs	ported			pending
 MENU-033	menu	menus::copy_items Folder path	src/ui/menus.rs	ported	the host's path text, copied as is		pending
-MENU-034	menu	menus::copy_items Game settings to	src/ui/menus.rs	ported			pending
 MENU-035	menu	menus::copy_items {name}	src/ui/menus.rs	ported			pending
 MENU-036	menu	menus::arrange_items Arrange	src/ui/menus.rs	ported			pending
 MENU-037	menu	menus::arrange_items Lock server order	src/ui/menus.rs	ported			pending
@@ -253,7 +254,6 @@ MENU-152	menu	menus::copy_items Mods to	src/ui/menus.rs	ported	Copy mods between
 MENU-153	menu	menus::copy_items Mods to #2	src/ui/menus.rs	ported	Copy mods between profiles through a reviewed plan.		pending
 MENU-154	menu	menus::copy_items {name} #2	src/ui/menus.rs	ported	Copy mods between profiles through a reviewed plan.		pending
 MENU-155	menu	menus::copy_items Mods from	src/ui/menus.rs	ported	Copy mods between profiles through a reviewed plan.		pending
-MENU-156	menu	menus::copy_items {name} #3	src/ui/menus.rs	ported	Copy mods between profiles through a reviewed plan.		pending
 MENU-157	menu	client::client_server_menu Cancel queued work	src/ui/client.rs	ported			pending
 MENU-158	menu	game_settings::presets Close	src/ui/game_settings.rs	ported			pending
 MENU-159	menu	menus::power_items Cancel queued work	src/ui/menus.rs	ported			pending
@@ -274,6 +274,7 @@ MENU-173	menu	updates::automatic_item Check every hour	src/ui/plugins/updates.rs
 MENU-174	menu	updates::version_items {if locked { "Unlock version" } else { "Lock version" }}	src/ui/plugins/updates.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
 MENU-175	menu	updates::version_items Stop skipping a version	src/ui/plugins/updates.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
 MENU-176	menu	updates::version_items Use these files	src/ui/plugins/updates.rs	windows-only	Plugins are managed on Windows hosts only; a Linux host says so.		pending
+MENU-177	menu	menus::copy_items {COPY_GAME_SETTINGS}	src/ui/menus.rs	ported	Opens the tick list of servers to copy game settings to.	game_settings_go_to_every_chosen_server_after_one_confirmation	pending
 PICK-001	picker	app_settings::name_lists_section name-list	src/ui/app_settings.rs	ported	client: rfd off the UI thread with a typed path; the file's contents go to the host		pending
 PICK-002	picker	app_settings::general_tab steamcmd-exe	src/ui/app_settings.rs	replaced	host: chosen in the in-app browser that lists folders through the host, typed path accepted (spec Dialogs); Linux uses the Hub's own SteamCMD home		pending
 PICK-003	picker	app_settings::general_tab servers-folder	src/ui/app_settings.rs	ported	host: chosen in the in-app browser that lists folders through the host, typed path accepted (spec Dialogs)		pending
@@ -980,6 +981,9 @@ ENG-445	engine-op	seen_worlds	src/engine/backups.rs	ported			pending
 ENG-446	engine-op	note_world	src/engine/backups.rs	ported			pending
 ENG-447	engine-op	wild_dinos_cleared	src/engine/backups.rs	ported			pending
 ENG-448	engine-op	start_wipe	src/engine/backups.rs	ported			pending
+ENG-449	engine-op	copy_settings_to	src/engine/settings_copy.rs	ported	Copy game INI files, read once, to each confirmed server on a host worker; the old ones are kept first.	a_copy_to_several_servers_goes_on_past_the_ones_that_cant_take_it	pending
+ENG-450	engine-op	first_is_ready	src/engine/update.rs	ported	Lets servers waiting for the first installation of an update go on once it is ready for players.		pending
+ENG-451	engine-op	tail_log	src/supervise.rs	ported	Follows the log of a server for the status and console pages.		pending
 BOT-001	bot-command	status	src/bot.rs	ported	Keep Discord /status registration, permission and host dispatch.	every_declared_command_can_be_granted_and_has_help	pending
 BOT-002	bot-command	start	src/bot.rs	ported	Keep Discord /start registration, permission and host dispatch.	every_declared_command_can_be_granted_and_has_help	pending
 BOT-003	bot-command	stop	src/bot.rs	ported	Keep Discord /stop registration, permission and host dispatch.	every_declared_command_can_be_granted_and_has_help	pending
@@ -1190,6 +1194,7 @@ THR-225	spawn	check-folder	src/ui/wizard.rs	ported	Keep this job off the UI thre
 THR-226	spawn	web-backup-test	src/web/recovery.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
 THR-227	spawn	smart_checks::read_worlds -> send	src/engine/smart_checks.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
 THR-228	spawn	wipe	src/engine/backups.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
+THR-229	spawn	settings_copy::copy_settings_to -> catch_unwind	src/engine/settings_copy.rs	ported	Keep this job off the UI thread, host request handling and supervisor loops.		pending
 FLAG-001	flag	ark-server-hub --screenshot	src/start.rs	ported	Keep screenshot capture available in the Linux desktop.	ui135_the_command_line_is_read_as_before	pending
 FLAG-002	flag	ark-server-hub --page	src/start.rs	ported	Keep page selection for screenshots and desktop previews.	ui135_the_command_line_is_read_as_before	pending
 FLAG-003	flag	ark-server-hub --directx	src/start.rs	windows-only	Selects the Windows Direct3D renderer.	ui135_the_command_line_is_read_as_before	pending

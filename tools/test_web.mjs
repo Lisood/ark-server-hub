@@ -1242,6 +1242,68 @@ test('a card puts what went wrong first, and a cause about the update stands in 
   page.done();
 });
 
+test('a server that is down says what happened, how long ago and what to do next', async () => {
+  const text = "<b>North</b> didn't start. The game closed 40 seconds after it was started.";
+  const down = (detail, state = 'Stopped') => ({
+    ...server('north', 'North', state), attention: "Didn't start",
+    attentionDetail: { level: 'problem', text, secondsAgo: 725, next: 'start', ...detail },
+  });
+  const lines = page => {
+    const why = page.card('north').children.find(el => el.className === 'why');
+    return why.hidden ? [] : why.children.filter(el => !el.hidden).map(el => el.textContent);
+  };
+  const retry = 'Choose Start to try again. If it stops again, its log on the server PC shows why.';
+  for (const [detail, state, access, expected] of [
+    [{}, 'Stopped', 'control', [text, '12m ago', retry]],
+    [{ secondsAgo: 20 }, 'Stopped', 'control', [text, 'Just now', retry]],
+    [{}, 'Stopped', 'watch', [text, '12m ago', 'Start it again on the server PC, where its log shows why it stopped.']],
+    // It is on its way up already.
+    [{}, 'Starting', 'control', [text, '12m ago']],
+    [{ secondsAgo: null, next: 'log' }, 'Stopped', 'control', [text, 'Its log on the server PC shows why.']],
+    [{ secondsAgo: null, next: null }, 'Running', 'control', [text]],
+  ]) {
+    const page = harness();
+    page.reply(response([down(detail, state)], 200, { 'X-Hub-Access': access }));
+    await page.connect();
+    assert.deepEqual(lines(page), expected);
+    // The same words once the server is opened.
+    page.button('north', 'Open').onclick();
+    assert.deepEqual(lines(page), expected);
+    assert.equal(page.calls.length, 1, 'nothing more is asked for');
+    page.done();
+  }
+  const page = harness();
+  page.reply(response([down()]), response([{ ...down(), attentionDetail: null }]), response([server('north', 'North')]));
+  await page.connect();
+  await page.fire(5000);
+  assert.deepEqual(lines(page), []);
+  assert.match(page.card('north').textContent, /Didn't start/, 'the short words are left');
+  await page.fire(5000);
+  assert.deepEqual(lines(page), []);
+  page.done();
+});
+
+test('Needs attention is offered only while a server has a problem', async () => {
+  const page = harness();
+  const bad = { attention: 'Crashed', attentionDetail: { level: 'problem', text: 'B crashed at 02:14 and is stopped.', secondsAgo: 5, next: 'start' } };
+  const fine = [server('a'), server('c'), server('d'),
+    { ...server('e'), attention: 'Update waits for ArkAPI', attentionDetail: { level: 'advice', text: 'Later.', secondsAgo: null, next: null } }];
+  page.reply(response(fine), response([...fine, { ...server('b'), ...bad }]), response([...fine, server('b')]));
+  await page.connect();
+  const button = page.dom.views.children.find(el => el.textContent === 'Needs attention');
+  assert.equal(button.hidden, true, 'advice is not a problem');
+  await page.fire(5000);
+  assert.equal(button.hidden, false);
+  button.onclick();
+  assert.deepEqual(['a', 'b', 'e'].map(id => page.card(id).hidden), [true, false, true]);
+  await page.fire(5000);
+  assert.equal(button.hidden, false, 'it stays while it is chosen');
+  assert.match(page.dom.matches.textContent, /Select All/);
+  page.dom.views.children[0].onclick();
+  assert.equal(button.hidden, true);
+  page.done();
+});
+
 test('reg_ux11_a_card_shows_what_needs_attention_and_can_kick_a_player', async () => {
   const page = harness();
   const asked = [];

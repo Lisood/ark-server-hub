@@ -21,6 +21,8 @@ fn now() -> DateTime<Local> {
 thread_local! {
     /// Stands in for the PC's clock in a test.
     pub(super) static CLOCK: std::cell::Cell<Option<DateTime<Local>>> = const { std::cell::Cell::new(None) };
+    /// The name of a backup that another program holds just as it is read here.
+    pub(crate) static UNREAD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Backups made ahead of a game update that stay outside the limits.
@@ -107,6 +109,10 @@ pub(super) fn forget_facts(dir: &Path) {
 /// `read_facts`, but an archive whose size and time haven't changed isn't opened again. A deletion reads the archive
 /// itself. One that can't be read isn't remembered.
 fn facts(path: &Path) -> io::Result<Arc<Facts>> {
+    #[cfg(test)]
+    if UNREAD.with_borrow(|name| name.as_ref().is_some_and(|name| path.ends_with(name))) {
+        return Err(io::Error::other("in use"));
+    }
     let meta = fs::metadata(path)?;
     let (size, modified) = (meta.len(), meta.modified()?);
     let known = || crate::engine::lock(&FACTS);
@@ -121,6 +127,9 @@ fn facts(path: &Path) -> io::Result<Arc<Facts>> {
     known.insert(path.to_path_buf(), (size, modified, facts.clone()));
     Ok(facts)
 }
+
+/// A backup as the folder listing gives it: where it is, when it was made and its size.
+type Listed = (PathBuf, DateTime<Local>, u64);
 
 struct Item {
     path: PathBuf,
@@ -137,7 +146,22 @@ struct Item {
 /// than push out newer ones. `made`, the backup just made, comes first, manual or not: the clock going back an hour can
 /// make it look older.
 fn survey(dir: &Path, map: &str, owner: Option<&str>, made: Option<&Path>) -> Vec<Item> {
-    let found = list_sized(dir);
+    survey_of(list_sized(dir), dir, map, owner, made)
+}
+
+/// `survey`, or an error when part of the folder, below `base`, couldn't be listed. The backup missing from it may be the
+/// one that shows a loss, and without it those from before the loss look like any other.
+fn survey_all(dir: &Path, base: &Path, map: &str, owner: Option<&str>, made: Option<&Path>) -> io::Result<Vec<Item>> {
+    let mut failed = None;
+    let found = list_sized_reporting(dir, base, |error| failed = Some(error));
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(survey_of(found, dir, map, owner, made)),
+    }
+}
+
+/// `survey` of what a listing of `dir` found.
+fn survey_of(found: Vec<Listed>, dir: &Path, map: &str, owner: Option<&str>, made: Option<&Path>) -> Vec<Item> {
     {
         // Archives gone from this folder needn't be remembered.
         let present: HashSet<&Path> = found.iter().map(|(there, _, _)| there.as_path()).collect();
@@ -492,7 +516,8 @@ pub fn look(dir: &Path, base: &Path, map: &str, owner: &str, made: Option<&Path>
         return None;
     }
     let last = newest_whole(dir, map);
-    let items = survey(dir, map, Some(owner), made.or(last.as_deref()));
+    // Of the same listing: one that fails a moment later would look like a folder without older backups.
+    let items = survey_of(found.clone(), dir, map, Some(owner), made.or(last.as_deref()));
     let mut seen = losses(&items, known);
     // Without a backup from before it there was nothing to lose, unless there is one that can't be opened just now.
     let part = incomplete_of(map);
@@ -542,6 +567,16 @@ pub fn by_hand_before(dir: &Path, map: &str, owner: &str, shrank: &Shrank) -> Op
     (is_manual(path) && world >= shrank.was / 4 * 3).then_some(at)
 }
 
+/// The whole automatic backups of `map` that `owner` made, newest first, and all that the limits leave alone. Both come from
+/// one look at the folder, below `base`, so one that couldn't be read just then is never taken for one that may go.
+pub(crate) fn prunable(dir: &Path, base: &Path, map: &str, owner: &str, known: Known) -> io::Result<(Vec<Listed>, HashSet<PathBuf>)> {
+    let items = survey_all(dir, base, map, Some(owner), None)?;
+    let Apart { before_update, held, .. } = apart(&items, known);
+    let whole = items.into_iter().filter(|item| item.whole && !item.manual);
+    let whole = whole.map(|item| (item.path, item.at, item.size)).collect();
+    Ok((whole, before_update.into_iter().chain(held).collect()))
+}
+
 /// How many of its automatic backups a server keeps: a number, or by age, with the minutes between them.
 pub enum Limit {
     Newest(usize),
@@ -561,7 +596,7 @@ pub(crate) fn prune_complete<'a>(
     mut warn: impl FnMut(String),
 ) -> io::Result<usize> {
     crate::paths::host::within_backup_root(dir, false, || {
-        let items = survey(dir, map, owner, Some(made));
+        let items = survey_all(dir, dir, map, owner, Some(made))?;
         let apart = apart(&items, known.into());
         let all = limited(&items, &apart, false);
         let mut delete = match limit {
@@ -640,7 +675,7 @@ pub fn prune_incomplete<'a>(
             .and_then(|n| own_file(n, map))
             .filter(|(_, zip)| *zip);
         let Some((protected, _)) = whole else { return Ok(0) };
-        let items = survey(dir, map, Some(owner), Some(made));
+        let items = survey_all(dir, dir, map, Some(owner), Some(made))?;
         let all = limited(&items, &apart(&items, known.into()), true);
         let over: HashSet<PathBuf> = match limit {
             Limit::Newest(most) => all.into_iter().skip((*most).max(1)).map(|(path, _)| path).collect(),
@@ -668,7 +703,7 @@ pub fn limit_incomplete<'a>(
     known: impl Into<Known<'a>>,
 ) -> io::Result<(usize, usize, u64)> {
     crate::paths::host::within_backup_root(dir, false, || {
-        let mut items = survey(dir, map, Some(owner), Some(made));
+        let mut items = survey_all(dir, dir, map, Some(owner), Some(made))?;
         let apart = apart(&items, known.into());
         items.retain(|item| !item.whole && !item.manual);
         let most = most.map_or(usize::MAX, |most| most.max(INCOMPLETE_FEWEST));
@@ -737,7 +772,10 @@ pub struct Plan<'a> {
 pub fn make_room(plan: &Plan, may_delete: bool, free: impl Fn() -> Option<u64>) -> io::Result<usize> {
     let free = || free().filter(|free| *free > 0);
     let Some(now) = free() else { return Ok(0) };
-    let items = survey(plan.folder, &plan.what.map, Some(plan.owner), None);
+    let listed = survey_all(plan.folder, plan.folder, &plan.what.map, Some(plan.owner), None);
+    // Part of a listing still tells about how much is needed, but not what may go.
+    let may_delete = may_delete && listed.is_ok();
+    let items = listed.unwrap_or_else(|_| survey(plan.folder, &plan.what.map, Some(plan.owner), None));
     let need = room_needed(plan, &items);
     if now >= need {
         return Ok(0);

@@ -68,7 +68,11 @@ fn routes_follow_server_access_and_dispatch_reads() {
     let checks = server_request(&engine, 1, "GET", "checks", Value::Null, 200);
     assert_eq!(
         checks["checks"],
-        json!([{ "level": "problem", "text": "Visible fixture isn't installed yet" }])
+        json!([
+            { "level": "problem", "text": "Visible fixture isn't installed yet" },
+            // The hidden one isn't counted.
+            { "level": "advice", "text": "2 servers have alerts turned on without a working webhook link, so they aren't sent. Add a link or turn them off." }
+        ])
     );
     let body = server_request(&engine, 2, "POST", "wipe", Value::Null, 428);
     assert_eq!(body["error"], "confirmation_required");

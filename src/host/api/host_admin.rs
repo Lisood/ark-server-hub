@@ -207,6 +207,7 @@ fn fix_kind(fix: &Fix) -> &'static str {
         Fix::OpenRemoteCopies => "open_remote_copies",
         Fix::OpenMods(_) => "open_mods",
         Fix::OpenWaiting(_) => "open_waiting",
+        Fix::OpenAlerts(_) => "open_alerts",
     }
 }
 

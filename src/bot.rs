@@ -646,7 +646,8 @@ fn store_upload(
     text: &str,
     commit: impl Fn() -> Result<(), String>,
 ) -> Result<String, String> {
-    store_ini_if(engine, chosen, file, text, is_admin(interaction), commit)
+    // The names of settings it replaced are the file's own words.
+    store_ini_if(engine, chosen, file, text, is_admin(interaction), commit).map(|done| escape_markdown(&done))
 }
 
 fn ini_too_large(file: &str) -> String {
@@ -3407,6 +3408,160 @@ mod tests {
             13,
             "both kinds move"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn an_upload_names_the_waiting_changes_it_replaced() {
+        let file = "GameUserSettings.ini";
+        let disk = "[ServerSettings]\nXPMultiplier=1\nTamingSpeedMultiplier=1\nHarvestAmountMultiplier=1\n[Mod]\nApiKey=abc\n";
+        let (root, server, engine, path) = with_ini("waiting-named", file, disk.as_bytes());
+        let row = |section: &str, key: &str, value: &str| [file, section, key, value].map(String::from);
+        let upload = |text: &str| store_upload(&command("set_gus_ini", admin()), &engine, &server, file, text, || Ok(())).unwrap();
+        let plain = "GameUserSettings.ini replaced. Restart the server to use it.";
+        assert_eq!(upload(&disk.replace("XPMultiplier=1", "XPMultiplier=2")), plain, "nothing waited");
+
+        std::fs::write(&path, disk).unwrap();
+        engine.config().servers[0].pending_ini = vec![
+            row("ServerSettings", "XPMultiplier", "7"),
+            row("ServerSettings", "TamingSpeedMultiplier", "3"),
+            row("ServerSettings", "HarvestAmountMultiplier", "4"),
+            // The start never uses this one.
+            row("ServerSettings", "ServerPassword", "hush-join"),
+            row("Mod", "ApiKey", "hush-key"),
+            row("Mod", "Odd_*Name", "hush-odd"),
+            row("Mod", "Loot_Scale", "9"),
+        ];
+        // It keeps the waiting harvest rate, changes one and drops the others.
+        let said = upload("[ServerSettings]\nXPMultiplier=2\nTamingSpeedMultiplier=1\nHarvestAmountMultiplier=4\n[Mod]\nApiKey=other\n");
+        assert_eq!(
+            said,
+            format!(
+                "{plain} This upload also replaced 5 changes that were waiting for the next start: Loot\\_Scale, \
+                 Taming Speed Multiplier, XP Multiplier and 2 private or unknown settings. \
+                 The settings backup made just before this upload keeps what was replaced."
+            )
+        );
+        assert!(!said.contains("hush"), "{said}");
+
+        // An upload that holds what waited replaced nothing.
+        engine.config().servers[0].pending_ini = vec![row("ServerSettings", "XPMultiplier", "7")];
+        assert_eq!(upload(&disk.replace("XPMultiplier=1", "XPMultiplier=7")), plain);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn an_upload_over_a_waiting_file_says_what_it_replaced() {
+        let file = "Game.ini";
+        let (root, server, engine, path) = with_ini("waiting-file", file, b"[Mod]\nA=1\nB=1\n");
+        let upload = |text: &str| store_upload(&command("set_game_ini", admin()), &engine, &server, file, text, || Ok(())).unwrap();
+        let wait_for = |text: &str| engine.config().servers[0].pending_files = vec![[file.to_string(), text.to_string()]];
+        wait_for("[Mod]\nA=5\nB=1\n");
+        let said = upload("[Mod]\nA=2\nB=3\n");
+        assert!(
+            said.contains("replaced 1 change that was waiting for the next start: A. The settings backup"),
+            "{said}"
+        );
+
+        std::fs::write(&path, "[Mod]\nA=2\n").unwrap();
+        // Many are cut short, and the reply stays one Discord takes.
+        let long: String = (0..60).map(|n| format!("{}{n}=1\n", "Setting".repeat(6))).collect();
+        wait_for(&format!("[Mod]\n{long}"));
+        let said = upload("[Mod]\nA=2\n");
+        assert!(said.contains("replaced 61 changes"), "the 60 lines and the A it took out: {said}");
+        assert!(
+            said.contains(" and 56 more. The settings backup") && said.chars().count() < 900,
+            "{}: {said}",
+            said.chars().count()
+        );
+
+        // Written to disk as well as queued, so which lines were new can't be told.
+        std::fs::write(&path, "[Mod]\nA=8\n").unwrap();
+        wait_for("[Mod]\nA=8\n");
+        let said = upload("[Mod]\nA=9\n");
+        assert!(
+            said.contains("replaced an earlier version of the file that was waiting for the next start."),
+            "{said}"
+        );
+
+        // The game can't read what is on disk, so what waited can't be compared.
+        std::fs::write(&path, b"[Mod]\nA=\xff\xfe\xff\n").unwrap();
+        engine.config().servers[0].pending_files.clear();
+        engine.config().servers[0].pending_ini = vec![[file, "Mod", "A", "3"].map(String::from)];
+        let said = upload("[Mod]\nA=9\n");
+        assert!(said.contains("They could not be read, so they are not named."), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn an_upload_that_keeps_a_single_change_still_tells_of_the_waiting_file() {
+        let file = "Game.ini";
+        let (root, server, engine, path) = with_ini("waiting-under-single", file, b"");
+        let upload = |text: &str| store_upload(&command("set_game_ini", admin()), &engine, &server, file, text, || Ok(())).unwrap();
+        let wait_for = |text: &str| engine.config().servers[0].pending_files = vec![[file.to_string(), text.to_string()]];
+        let single = |key: &str, value: &str| [file, "Mod", key, value].map(String::from);
+        // A single change on top of a file that is on disk already is kept, and that file is still replaced.
+        std::fs::write(&path, "[Mod]\nA=1\nB=1\n").unwrap();
+        wait_for("[Mod]\nA=1\nB=1\n");
+        engine.config().servers[0].pending_ini = vec![single("B", "2")];
+        let said = upload("[Mod]\nA=3\nB=2\n");
+        assert!(
+            said.contains("replaced an earlier version of the file that was waiting for the next start."),
+            "{said}"
+        );
+        assert!(!said.contains("change that was"), "{said}");
+        std::fs::write(&path, "[Mod]\nA=1\nB=1\n").unwrap();
+        wait_for("[Mod]\nA=1\nB=1\n");
+        engine.config().servers[0].pending_ini = vec![single("B", "2")];
+        let said = upload("[Mod]\nA=3\nB=4\n");
+        assert!(
+            said.contains("replaced 1 change that was waiting for the next start: B. It also replaced an earlier version of the file"),
+            "{said}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn an_upload_the_game_reads_the_same_replaced_nothing() {
+        let file = "Game.ini";
+        let (root, server, engine, path) = with_ini("waiting-same", file, b"");
+        let upload = |text: &str| store_upload(&command("set_game_ini", admin()), &engine, &server, file, text, || Ok(())).unwrap();
+        let wait_for = |text: &str| engine.config().servers[0].pending_files = vec![[file.to_string(), text.to_string()]];
+        // What the game would use is the same: the last of two lines, a comment, a list entry with or without its mark.
+        let plain = "Game.ini replaced. Restart the server to use it.";
+        let list = "OverrideNamedEngramEntries=(EngramClassName=\"X\")";
+        for (disk, waiting, next) in [
+            ("A=1\n", "A=1\nA=2\n".to_string(), "A=2\n".to_string()),
+            (";A=1\nB=1\n", ";A=2\nB=1\n".into(), ";A=3\nB=1\n".into()),
+            (
+                "B=1\n",
+                format!("B=1\n+{list}\n"),
+                format!("B=1\n{list}\n{}\n", list.replace('X', "Y")),
+            ),
+        ] {
+            std::fs::write(&path, format!("[Mod]\n{disk}")).unwrap();
+            wait_for(&format!("[Mod]\n{waiting}"));
+            assert_eq!(upload(&format!("[Mod]\n{next}")), plain, "{waiting}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_setting_private_by_its_name_is_only_counted() {
+        let file = "Game.ini";
+        let (root, server, engine, path) = with_ini("waiting-private", file, b"");
+        let upload = |text: &str| store_upload(&command("set_game_ini", admin()), &engine, &server, file, text, || Ok(())).unwrap();
+        let single = |key: &str, value: &str| [file, "Mod", key, value].map(String::from);
+        // A name that is private by itself is only counted, also when its value is a switch.
+        std::fs::write(&path, "[Mod]\nB=1\n").unwrap();
+        engine.config().servers[0].pending_ini = vec![single("ApiKey", "True")];
+        let said = upload("[Mod]\nB=1\nApiKey=False\n");
+        assert!(said.contains("1 private or unknown setting.") && !said.contains("ApiKey"), "{said}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

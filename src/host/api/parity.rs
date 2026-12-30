@@ -42,6 +42,7 @@ pub(super) const OPERATIONS: &[super::Operation] = &[
     ("linkTest", Some(("POST", "settings/links/test"))),
     ("bulkKillAll", Some(("POST", "bulk/kill-all/execute"))),
     ("profileCreate", Some(("POST", "profiles/create"))),
+    ("profileCreatePlatforms", None),
     ("cache", Some(("GET", "cache"))),
     ("cacheValidate", Some(("POST", "cache/validate"))),
     ("cacheStop", Some(("POST", "cache/stop"))),
@@ -649,12 +650,13 @@ impl HostApi<'_> {
         })
     }
 
-    /// Contract: `POST /api/host/1/profiles/create` `{hostId, requestId, name, folder, map?}`, operation
+    /// Contract: `POST /api/host/1/profiles/create` `{hostId, requestId, name, folder, map?, platforms?}`, operation
     /// `profileCreate`, host set: a new server with that name, install folder (absolute, on the host) and map
-    /// (`TheIsland_WP` when left out), on free ports. Nothing is downloaded: its Install button does that. `202
+    /// (`TheIsland_WP` when left out), on free ports, for the players of `platforms` (PC when left out; `profileCreatePlatforms`
+    /// says the host knows the field). Nothing is downloaded: its Install button does that. `202
     /// {jobId, profileId, name, port, rconPort}`. The name must be new; `..` and NUL are refused in the folder.
     fn create_profile(&self, engine: &Arc<Engine>, path: &str, body: &str, caller: &Caller) -> Result<(u16, Value)> {
-        let input = Input::read(body, &["hostId", "requestId", "name", "folder"], &["map"])?;
+        let input = Input::read(body, &["hostId", "requestId", "name", "folder"], &["map", "platforms"])?;
         let name = input.text("name")?.trim().to_owned();
         if name.is_empty() || name.chars().count() > 100 || name.contains(char::is_control) {
             return Err(invalid_field("name", "Give the server a name of up to 100 characters"));
@@ -668,13 +670,19 @@ impl HostApi<'_> {
             .unwrap_or("TheIsland_WP")
             .trim()
             .to_owned();
-        let wanted = crate::config::Server {
+        let mut wanted = crate::config::Server {
             name: name.clone(),
             session_name: name.clone(),
             folder,
             map,
             ..crate::config::Server::default()
         };
+        if let Some(platforms) = input.0.get("platforms") {
+            wanted.platforms = serde_json::from_value(platforms.clone())
+                .ok()
+                .filter(|all: &Vec<String>| !all.is_empty() && all.iter().all(|p| crate::launch::valid_platform(p)))
+                .ok_or_else(|| invalid_field("platforms", "Platforms must be PC, PS5, XSX, WINGDK, or ALL"))?;
+        }
         if !wanted.safe_map_name() {
             return Err(invalid_field("map", "That map name can't be used"));
         }

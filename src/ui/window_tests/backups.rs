@@ -408,3 +408,24 @@ fn a_waiting_file_leaves_room_for_its_button() {
         assert!(line.right() <= button.left(), "{look}: {line:?} {button:?}");
     });
 }
+
+/// Its saves are on another drive, which is away.
+#[cfg(windows)]
+#[test]
+fn the_page_warns_when_the_link_to_the_backups_leads_nowhere() {
+    let (mut w, root) = cluster("page-broken-link");
+    let server = w.app.engine.config().servers[0].clone();
+    let saved = server.game_dir().join("Saved");
+    let other = root.join("other-drive");
+    std::fs::rename(&saved, &other).unwrap();
+    assert!(crate::paths::junction(&saved, &other));
+    assert!(server.backups_dir().is_dir());
+    std::fs::rename(&other, root.join("away")).unwrap();
+    w.app.open_page(Page::Backups);
+    w.looks_checked("backups-link-away", |w, look| {
+        until(w, "the warning", |w| {
+            says(w, "Could not read all world backups. Check the backup folder.")
+        });
+        fits(w, look);
+    });
+}

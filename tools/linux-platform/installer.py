@@ -27,6 +27,8 @@ from probe import Skip, expect
 HERE = pathlib.Path(__file__).resolve().parent
 PACKAGING = pathlib.Path("/packaging")
 ARTIFACTS = pathlib.Path("/artifacts")
+MINISIGN = pathlib.Path("/tools/minisign_lite.py")
+NATIVE = False  # native.py sets it: a real machine keeps its own apparmor_parser
 OPT = pathlib.Path("/opt/ark-server-hub")
 STATE = pathlib.Path("/var/lib/ark-server-hub")
 GAMES = pathlib.Path("/srv/ark-server-hub")
@@ -141,6 +143,8 @@ def unpack(archive):
 
 def ready_for_packages():
     """The container has no kernel AppArmor to load profiles into: the parser is a stand-in that records its call."""
+    if NATIVE:
+        return
     stand_in_parser = pathlib.Path("/usr/local/sbin/apparmor_parser")
     if not stand_in_parser.exists():
         stand_in_parser.write_text("#!/bin/sh\necho \"$@\" >>/var/tmp/apparmor_parser.log\n")
@@ -255,7 +259,7 @@ def minisign_check(archive):
     """The first-install check INSTALL.md gives, with tools/minisign_lite.py standing in for minisign."""
     folder = archive.parent
     key = unpack_key(archive)
-    said = run("python3", "-I", "/tools/minisign_lite.py", "verify", key, folder / "SHA256SUMS.txt").stdout.strip()
+    said = run("python3", "-I", MINISIGN, "verify", key, folder / "SHA256SUMS.txt").stdout.strip()
     done = subprocess.run(["sha256sum", "--check", "--ignore-missing", "SHA256SUMS.txt"], cwd=folder, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr
     return said, done.stdout.strip()

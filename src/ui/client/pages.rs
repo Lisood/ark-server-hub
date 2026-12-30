@@ -522,7 +522,7 @@ pub(in crate::ui) enum Ask {
     },
     CopySettings {
         id: String,
-        to: Option<String>,
+        to: Vec<String>,
     },
     CopyMods {
         id: String,
@@ -1406,12 +1406,15 @@ impl App {
                     .then(|| super::super::menus::NO_OTHERS.to_owned())
                     .or_else(|| self.client_why("settingsCopy"));
                 if explained(
-                    icon_button_if(ui, why.is_none(), icon::COPY, "Copy settings to...", Look::Plain),
+                    icon_button_if(ui, why.is_none(), icon::COPY, super::super::menus::COPY_GAME_SETTINGS, Look::Plain),
                     why.as_deref(),
                 )
                 .clicked()
                 {
-                    self.client_ask_open(Ask::CopySettings { id: id.clone(), to: None });
+                    self.client_ask_open(Ask::CopySettings {
+                        id: id.clone(),
+                        to: Vec::new(),
+                    });
                 }
                 let has_mods = self.engine.config().servers.get(index).is_some_and(|s| !s.mods.is_empty());
                 let why = (!others)
@@ -1582,24 +1585,72 @@ impl App {
                 pressed
             }
             Ask::CopySettings { to, .. } => {
-                let button = format!("Copy on {host}");
-                let why = to.is_none().then_some("Choose a server");
+                let kept = |other: &str| {
+                    let at = self.engine.config().servers.iter().position(|s| s.endpoint == other);
+                    let state = at.and_then(|at| self.engine.state_of(at));
+                    state.map_or(Some("Stop it first"), dialogs::cannot_take_a_copy)
+                };
+                let rows: Vec<(&(String, String), Option<&str>)> = names.iter().map(|row| (row, kept(&row.0))).collect();
+                // One that started or went meanwhile is no longer chosen.
+                to.retain(|id| rows.iter().any(|((other, _), kept)| other == id && kept.is_none()));
+                // Only by the folders this app has read from the host so far.
+                let also = {
+                    let config = self.engine.config();
+                    let chosen: Vec<_> = config.servers.iter().filter(|s| to.contains(&s.endpoint)).map(Into::into).collect();
+                    dialogs::also_changed(&config.servers, &chosen)
+                };
+                let unsent = self.client.as_ref().is_some_and(|link| {
+                    let view = lock(&link.session.view);
+                    crate::ini::LOCKED_FILES.iter().any(|file| view.ini_draft(&id, file).is_some())
+                });
+                let button = match to.len() {
+                    0 => format!("Replace settings on {host}"),
+                    count => format!("Replace settings of {} on {host}", plural(count, "server")),
+                };
+                let why = to.is_empty().then_some("Choose at least one stopped server");
                 let pressed = question(
                     ctx,
-                    &format!("Copy the settings of {server} on {host}?"),
+                    &format!("Copy the game settings of {server} to which servers on {host}?"),
                     |ui| {
-                        ui.label("To which server? Its name, folder and ports stay its own.");
-                        for (other, name) in &names {
-                            if ui.radio(to.as_deref() == Some(other.as_str()), name).clicked() {
-                                *to = Some(other.clone());
-                            }
+                        let free = rows.iter().filter(|(_, kept)| kept.is_none());
+                        let mut all = to.len() == free.clone().count();
+                        if free.clone().count() > 1 && tick(ui, &mut all, RichText::new("All servers").strong()).changed() {
+                            *to = free.filter(|_| all).map(|((other, _), _)| other.clone()).collect();
+                        }
+                        for ((other, name), kept) in &rows {
+                            let mut on = to.contains(other);
+                            ui.horizontal_wrapped(|ui| {
+                                if tick_if(ui, kept.is_none(), &mut on, name.as_str()).changed() {
+                                    to.retain(|id| id != other);
+                                    to.extend(on.then(|| other.clone()));
+                                }
+                                if let Some(why) = kept {
+                                    ui.colored_label(MUTED, *why);
+                                }
+                            });
+                        }
+                        ui.label(
+                            "This replaces every game setting on the chosen servers. Each keeps its own name, folder, ports and passwords.",
+                        );
+                        if unsent {
+                            ui.label(format!("Your edits to {server} that aren't saved on {host} yet aren't copied."));
+                        }
+                        if let Some(also) = also {
+                            ui.colored_label(WARN, also);
                         }
                     },
-                    &[(button.as_str(), Look::Primary, why)],
+                    &[(button.as_str(), Look::Danger, why)],
                 );
-                if let (Some(1), Some(target)) = (pressed, to.as_ref()) {
-                    let target_name = names.iter().find(|(o, _)| o == target).map(|(_, n)| n.clone()).unwrap_or_default();
-                    send = Some(Built::settings_copy(&id, &server, target, &target_name));
+                if pressed == Some(1) {
+                    // The host does and answers each by itself, so one it refuses leaves the rest to go on.
+                    let copies: Vec<Built> = names
+                        .iter()
+                        .filter(|(other, _)| to.contains(other))
+                        .map(|(other, name)| Built::settings_copy(&id, &server, other, name))
+                        .collect();
+                    for copy in copies {
+                        self.client_send(Some(index), copy);
+                    }
                 }
                 pressed
             }
@@ -2932,8 +2983,15 @@ impl App {
             Some(Err(why)) => drop(banner(ui, BAD, &format!("The host couldn't search its backups: {why}"), None)),
             Some(Ok(body)) => {
                 let results = body["results"].as_array().cloned().unwrap_or_default();
-                if results.is_empty() {
-                    ui.label(RichText::new("Nothing matches in the host's backups.").color(MUTED));
+                let notes = crate::host_client::SearchNotes::of(&body, "Nothing matches in the host's backups.");
+                if let Some(text) = notes.folder {
+                    banner(ui, WARN, text, None);
+                }
+                if let Some(text) = notes.nobody {
+                    ui.label(RichText::new(text).color(MUTED));
+                }
+                if let Some(text) = notes.unreadable {
+                    ui.label(RichText::new(text).color(WARN));
                 }
                 for result in results.iter().take(50) {
                     ui.horizontal_wrapped(|ui| {
@@ -3070,6 +3128,51 @@ mod tests {
         let lines = crate::ui::client::plan_lines(&json!({"utc": utc, "file": "a.zip"}));
         assert!(lines.contains(&format!("Utc: {}", here(utc))), "{lines:?}");
         assert_eq!(backup_time(&json!({"utc": "yesterday"})), "yesterday");
+    }
+
+    #[test]
+    fn a_search_of_the_hosts_backups_never_calls_a_folder_it_could_not_read_empty() {
+        use crate::ui::tests::draw_headless;
+        let (mut app, _commands) = live_host(&with(&["backupPlayerSearch"]), json!({}));
+        let ctx = egui::Context::default();
+        answer(&app, "backups:one", json!({"backups": []}));
+        app.client.as_mut().unwrap().pages.searched = Some("search:one:1".into());
+        let hit = json!([{"backupFileName": "a.zip", "file": "1.arkprofile", "who": "Rex"}]);
+        let old = "Nothing matches in the host's backups.";
+        let closed = "The backup folder on the server PC can't be opened, so no backup was searched.";
+        let partly = "Part of the backup folder on the server PC couldn't be read, so some backups weren't searched.";
+        let (nobody, unsure) = (
+            "No backup has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID.",
+            "No backup that could be read has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID.",
+        );
+        let (none, unread) = ("This server has no backups yet.", "2 backups couldn't be read.");
+        let every = [old, closed, partly, nobody, unsure, none, unread, "Rex in a.zip"];
+        for (body, said) in [
+            (json!({"results": []}), vec![old]),
+            (json!({"results": [], "folder": "said by a newer host"}), vec![old]),
+            (json!({"results": hit}), vec!["Rex in a.zip"]),
+            (json!({"results": [], "folder": "whole"}), vec![nobody]),
+            (json!({"results": [], "folder": "none"}), vec![none]),
+            (json!({"results": [], "folder": "closed"}), vec![closed]),
+            (json!({"results": [], "folder": "partly"}), vec![partly, unsure]),
+            (json!({"results": hit, "folder": "partly"}), vec![partly, "Rex in a.zip"]),
+            (json!({"results": [], "unreadableArchives": 2}), vec![old, unread]),
+            (
+                json!({"results": [], "folder": "whole", "unreadableArchives": 2}),
+                vec![unsure, unread],
+            ),
+            (
+                json!({"results": hit, "folder": "whole", "unreadableArchives": 2}),
+                vec!["Rex in a.zip", unread],
+            ),
+        ] {
+            answer(&app, "search:one:1", body.clone());
+            let drawn = draw_headless(&ctx, egui::vec2(900.0, 900.0), vec![], &mut |ui| app.client_backups(ui, 0));
+            for text in every {
+                assert_eq!(drawn.text.contains(text), said.contains(&text), "{body} {text}: {}", drawn.text);
+            }
+            assert!(!drawn.text.contains("Choose backup folder"), "it is on the server PC");
+        }
     }
 
     #[test]
@@ -3793,6 +3896,71 @@ mod tests {
             assert!(legacy.client_mods_copy_refusal(opts).is_some());
             assert!(calls(&legacy_commands).is_empty());
         }
+    }
+
+    #[test]
+    fn game_settings_go_to_each_chosen_server_of_the_host_in_a_request_of_its_own() {
+        use crate::ui::tests::{click_named, draw_headless, TALL};
+        let (mut app, commands) = live_host(&with(&["settingsCopy"]), json!({}));
+        {
+            let mut view = lock(&app.client.as_ref().unwrap().session.view);
+            for (id, name, state) in [
+                ("three", "Aberration", "stopped"),
+                ("four", "Extinction", "running"),
+                ("five", "Valguero", "working"),
+            ] {
+                view.servers.push(remote_host::RemoteServer {
+                    id: id.into(),
+                    name: name.into(),
+                    map: "Aberration_WP".into(),
+                    state: state.into(),
+                    players: 0,
+                });
+            }
+            view.generation += 1;
+        }
+        app.sync_mirror();
+        for (n, folder) in [(1, "/srv/ark/two"), (3, "/srv/ark/two/")] {
+            app.engine.config().servers[n].folder = folder.into();
+        }
+        let ctx = egui::Context::default();
+        app.client_ask_open(Ask::CopySettings {
+            id: "one".into(),
+            to: Vec::new(),
+        });
+        let view = app.client.as_ref().unwrap().session.view.clone();
+        let mut draw = |ui: &mut Ui| app.client_ask(ui.ctx());
+        for _ in 0..2 {
+            draw_headless(&ctx, TALL, Vec::new(), &mut draw);
+        }
+        let shown = draw_headless(&ctx, TALL, Vec::new(), &mut draw);
+        assert!(shown.named("Replace settings on Box").unwrap().2, "nothing chosen yet");
+        assert!(shown.named("Extinction").unwrap().2, "a running one can't be chosen");
+        assert!(shown.text.contains("Stop it first"), "{}", shown.text);
+        assert!(shown.text.contains("Busy, try again when it's done"), "{}", shown.text);
+        let also = "Extinction runs from the same install as a chosen server";
+        assert!(!shown.text.contains(also), "{}", shown.text);
+        let unsent = "Your edits to The Island that aren't saved on Box yet aren't copied.";
+        assert!(!shown.text.contains(unsent), "{}", shown.text);
+        lock(&view).drafts.push(remote_host::Draft {
+            host_id: "stub-host".into(),
+            profile_id: "one".into(),
+            group: remote_host::INI_GROUP.into(),
+            field: "Game.ini".into(),
+            base_revision: String::new(),
+            base: Value::Null,
+            value: json!("[S]\nA=1\n"),
+            conflict: None,
+        });
+        click_named(&ctx, TALL, "All servers", &mut draw);
+        let shown = draw_headless(&ctx, TALL, Vec::new(), &mut draw);
+        assert!(shown.text.contains(also) && shown.text.contains(unsent), "{}", shown.text);
+        click_named(&ctx, TALL, "Replace settings of 2 servers on Box", &mut draw);
+        let copy = |to: &str| {
+            let path = "/api/host/1/profiles/one/settings-copy".to_owned();
+            ("settingsCopy", path, json!({"targetProfileId": to}))
+        };
+        assert_eq!(calls(&commands), [copy("two"), copy("three")]);
     }
 
     #[test]

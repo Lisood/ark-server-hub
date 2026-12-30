@@ -45,6 +45,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("number Wait after a manual stop", "Restarting servers"),
     ("number Warn when a running server stops answering for", "Watching servers"),
     ("tick Warn when two servers have the same session name", "Watching servers"),
+    ("tick Warn when alerts are on but have no working link", "Watching servers"),
     ("tick Show changed settings file lines in the console", "Watching servers"),
     ("tick Warn when a settings file changes while a server runs", "Watching servers"),
     ("tick Lock setting pages while a server runs", "Watching servers"),

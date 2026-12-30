@@ -2731,6 +2731,65 @@ fn steamcmd_working_in_the_install_marks_it_first() {
 }
 
 #[test]
+fn an_update_somebody_asks_for_ends_the_wait_for_a_failed_build_once_it_is_in() {
+    let (root, _, folder, server, _) = update_fixture("held-build-update");
+    let named = |id: &str, folder: &Path| Server {
+        name: id.into(),
+        endpoint: id.into(),
+        folder: folder.to_string_lossy().into_owned(),
+        ..server.clone()
+    };
+    let held = crate::config::HeldBuild {
+        first: "first".into(),
+        build: "5".into(),
+        at: Local::now().timestamp(),
+    };
+    let ids = ["asked", "twin", "other"];
+    let config = Config {
+        servers: vec![
+            named("asked", &folder),
+            named("twin", &folder),
+            named("other", &root.join("other")),
+            named("first", &root.join("first")),
+        ],
+        held_builds: ids.map(|id| (id.to_string(), held.clone())).into(),
+        servers_folder: root.to_string_lossy().into_owned(),
+        shared_cache: true,
+        update_retries: 1,
+        steamcmd_path: root.join("missing.exe").to_string_lossy().into_owned(),
+        no_save: true,
+        ..Config::default()
+    };
+    let engine = Engine::new(config, false);
+    let waiting = || {
+        let kept: Vec<_> = engine.config().held_builds.keys().cloned().collect();
+        assert_eq!(kept.len(), engine.live().iter().filter(|entry| entry.first_wait.is_some()).count());
+        kept
+    };
+    engine.remember_download(&engine.config().update_cache());
+    *lock(&engine.steam_app_info) = Some((Instant::now(), TEST_STEAM_APP_INFO.into()));
+    let asked = engine.server(0).unwrap();
+    assert!(!engine.update_blocking(0, &asked, false), "a file is in the way");
+    assert_eq!(waiting(), ["asked", "other", "twin"], "an update that failed ends nothing");
+    fs::remove_dir_all(folder.join("Engine").join("blocked")).unwrap();
+    assert!(engine.update_blocking(0, &asked, false));
+    assert_eq!(steam::installed_build(&folder).as_deref(), Some("5"));
+    assert_eq!(waiting(), ["other"]);
+    // A run that leaves build 5 there says nothing about build 6.
+    for build in ["6", "5"] {
+        let failed = crate::config::HeldBuild {
+            build: build.into(),
+            ..held.clone()
+        };
+        engine.live()[0].first_wait = Some(FirstWait::of(&failed, Instant::now(), failed.at));
+        engine.config().held_builds.insert("asked".into(), failed);
+        assert!(engine.update_blocking(0, &asked, false));
+        assert_eq!(waiting().contains(&"asked".to_string()), build == "6", "{build} failed");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn an_update_on_a_shared_install_still_clears_the_mod_files() {
     let (root, _, folder, server, _) = update_fixture("shared-mod-reset");
     fs::remove_dir_all(folder.join("Engine").join("blocked")).unwrap();
@@ -10777,6 +10836,86 @@ fn an_answer_before_the_world_is_written_is_not_a_save() {
         "saved before the write: {:?}",
         began.elapsed()
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_save_in_two_goes_is_not_done_between_them() {
+    let root = TestDir::new("hub-two-writes");
+    let mut server = Server {
+        folder: root.to_string_lossy().into_owned(),
+        map: "TheIsland_WP".into(),
+        rcon_enabled: true,
+        rcon_password: "pw".into(),
+        ..Server::default()
+    };
+    fs::create_dir_all(server.saves_dir()).unwrap();
+    let world = server.saves_dir().join("TheIsland_WP.ark");
+    fs::write(&world, "old").unwrap();
+    // The look half a second after the command falls between the two.
+    let (addr, _heard) = fake_console(world.clone(), Duration::from_millis(350));
+    server.rcon_port = addr.port();
+    Rcon::connect(addr, "pw").unwrap().command("ListPlayers").unwrap();
+    let engine = Engine::new(
+        Config {
+            servers: vec![server.clone()],
+            ..Config::default()
+        },
+        false,
+    );
+    let run = fixture_run(&engine, &server, State::Running);
+    let game = {
+        let world = world.clone();
+        thread::spawn(move || {
+            assert!(within(Duration::from_secs(5), || fs::read(&world).is_ok_and(|text| text == b"saved")));
+            thread::sleep(Duration::from_millis(250));
+            let journal = world.with_extension("ark-journal");
+            fs::write(&journal, "").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            fs::write(&world, "whole").unwrap();
+            fs::remove_file(&journal).unwrap();
+        })
+    };
+    let saved = engine.save_confirmed(&run, Duration::from_secs(5), false, &|l| l.state == State::Running);
+    let text = fs::read(&world).unwrap();
+    game.join().unwrap();
+    assert_eq!((saved, text.as_slice()), (Ok(()), &b"whole"[..]));
+}
+
+/// A save under way may take longer than the wait, and its end is seen only after that wait is over.
+#[cfg(windows)]
+#[test]
+fn a_save_that_ends_after_the_wait_gets_its_second_look() {
+    let root = TestDir::new("hub-late-save");
+    let server = Server {
+        folder: root.to_string_lossy().into_owned(),
+        map: "TheIsland_WP".into(),
+        ..Server::default()
+    };
+    fs::create_dir_all(server.saves_dir()).unwrap();
+    let world = server.saves_dir().join("TheIsland_WP.ark");
+    let journal = world.with_extension("ark-journal");
+    fs::write(&world, "old").unwrap();
+    let before = world_stamp(&world);
+    fs::write(&journal, "").unwrap();
+    let engine = Engine::new(
+        Config {
+            servers: vec![server.clone()],
+            ..Config::default()
+        },
+        false,
+    );
+    let run = fixture_run(&engine, &server, State::Running);
+    let game = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(1200));
+        fs::write(&world, "whole").unwrap();
+        fs::remove_file(&journal).unwrap();
+    });
+    let saved = engine.wait_for_world(&run, before, Instant::now(), Duration::from_millis(300), &|l| {
+        l.state == State::Running
+    });
+    game.join().unwrap();
+    assert_eq!(saved, Ok(()));
 }
 
 #[cfg(windows)]

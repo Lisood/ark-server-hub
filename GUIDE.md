@@ -5,7 +5,7 @@
 ## Getting started
 
 1. Open the app and choose **Add server**. Pick **Create a new server**, **Use a server already on this PC** or **Import from ArkASM or ASADedicatedManager**.
-2. For a new server, choose a name, map and install folder with at least 15 GB free, then **Create and install**. The Hub downloads SteamCMD and the game files and makes an admin password. For one you already have, pick its folder and check the name, map, ports and mods the Hub found before you choose **Add server**.
+2. For a new server, choose a name, map, who can join and an install folder with at least 15 GB free, then **Create and install**. **Every platform** is chosen for you, and console players can only join if every mod on the server supports consoles. The Hub downloads SteamCMD and the game files and makes an admin password. For one you already have, pick its folder and check the name, map, ports and mods the Hub found before you choose **Add server**.
 3. Start the server and join it from this PC. For friends outside your home, forward the game UDP port shown on Overview.
 
 Open **App settings → Help** for searchable, step-by-step guides. Try **queue** to check startup limits, **ArkASM** to migrate a server or **fingerprint** to connect a browser. Settings shortcuts open the matching tab or section. On a remote connection, host-only changes are marked in the guide.
@@ -115,7 +115,7 @@ Starts resume automatically as maps finish or memory recovers. If the host canno
 
 **Update all** groups servers sharing an installation. It picks confirmed empty installations first and checks player counts again after preparing the download. A selected sibling still starting can finish loading while other installations proceed. An active sibling outside the request prevents the group from replacing its files. For public builds with a compatible shared cache, the Hub downloads and checks the build while players are still online. It retries temporary Steam checks after 2, 4, 8 and 16 seconds. A busy shared cache has a separate five-minute wait. If verification still cannot finish, that group stays online. A failed shared download cancels outstanding updates and leaves plain restarts in place. Direct downloads and private branches still use their own update path.
 
-With two or more installations to update, **Update one installation first** is ticked. The others wait until the first one is ready for players, as its log says. If it stays down, keeps crashing or takes far too long, Update all stops and the other servers keep the build they have. Automatic updates leave them on it too, until the first server comes up, Steam has a newer build or a day has passed. Untick it to update the way earlier versions did. With `ark-server-hubctl bulk update-all`, `--no-one-first` does the same.
+With two or more installations to update, **Update one installation first** is ticked. The others wait until the first one is ready for players, as its log says. If it stays down, keeps crashing or takes far too long, Update all stops and the other servers keep the build they have. Automatic updates leave them on it too, until the first server comes up on the new version, Steam has a newer build or a day has passed. Closing the Hub, or rolling the first server back and starting it on the old version, doesn't end that. To install it on one of them anyway, choose **Update** for that server. Untick it to update the way earlier versions did. With `ark-server-hubctl bulk update-all`, `--no-one-first` does the same.
 
 If the safety backup before an update fails, no game file has changed, so a server that was running starts again on the old build. With automatic updates on, the Hub tries again after three hours, and Start works meanwhile. It makes that backup while the server is still up, so nobody is warned or sent off until a backup works. Update all stops as well, since a full drive would fail the next backup too.
 
@@ -155,7 +155,7 @@ If a server stays in **Starting**, check its console and log or stop it to let t
 
 ## When a server stops or does not start
 
-The bell at the top of the window names the server, says what happened and has a button for the next step. The web page shows a short reason on the server's card.
+The bell at the top of the window names the server, says what happened and has a button for the next step. The web page shows the same words on the server's card, how long ago it went down and what to do next. With four or more servers, **Needs attention** lists only those with a problem.
 
 | The bell says | What to do |
 | --- | --- |
@@ -187,7 +187,7 @@ In a browser, open the server's **Server tools** and choose **Startup and mods**
 
 ## Find and restore a player
 
-1. Open **Players → Find a player**, or choose **Restore a player** in **Backups → World backups**. Search by name or EOS ID, match the account ID and choose **Check and restore**. Two players can share a name. If a server didn't answer, its players may still be online. A cluster filter leaves out servers whose cluster isn't known. If nobody matches, paste the 32-character ID and choose **Check and restore**, or choose **Search this server's backups**, which also finds tribes.
+1. Open **Players → Find a player**, or choose **Restore a player** in **Backups → World backups**. Search by name or EOS ID, match the account ID and choose **Check and restore**. Two players can share a name. If a server didn't answer, its players may still be online. A cluster filter leaves out servers whose cluster isn't known. If nobody matches, paste the 32-character ID and choose **Check and restore**, or choose **Search this server's backups**, which also finds tribes. If it says the backup folder can't be opened, connect its drive or network share and search again.
 2. If the player vanished while moving between maps, open **Transfer details** and fill in **Came from**, **Went to** and the transfer time. In a browser, use **Server tools → Find a player**. Choose **Check now**. A check reads saves, cluster transfers and backups, and changes no files.
 3. Read **Result**. Fix what it lists, such as missing folders, active transfers, unreadable backups or conflicting live copies. Stop every map in the check and choose **Check again**. **What was checked** shows the files, transfer clues and timeline behind the result. A possible match is a lead until its owner is confirmed.
 4. Test the world backup. On the local desktop, choose **Test this backup**. From a connected desktop or browser, use the host test described below and check again within five minutes of the pass. Keep affected maps stopped. Restoring a player on a server without a cluster can require stopping every map on the host.
@@ -222,7 +222,9 @@ Search by what you want to change, such as **wood** or **hatching**. Select the 
 
 **Game default** means the line isn’t in the file and the game decides, which can vary by server version. **Reset** removes the line. ARK can write its own value into the file when the server starts, so a line you reset may come back holding the game’s value. You can reset or change several settings while the server runs, and all of them wait for its next start. **Reset this page** needs a stopped server. Input limits describe what the editor accepts. Examples and recommended ranges are guidance. The built-in help works offline. Opening a reference uses your browser.
 
-To kick idle players, open **Launch options → Gameplay** and turn on **Kick idle players**. The time comes from **Idle time before a kick** in Game settings, which does nothing while that switch is off.
+To kick idle players, open **Launch options → Gameplay** and turn on **Kick idle players**. The time comes from **Idle time before a kick** in Game settings, which does nothing while that switch is off. **Destroy abandoned structures** is in the same place. It removes the buildings of players who stay away too long, and **Auto Destroy Old Structures Multiplier** in Game settings does nothing without it.
+
+To give other servers the same game settings, open **Game settings → Copy and import** and choose **Copy game settings to other servers...**, or use **Copy** in the server's menu. Tick the servers and confirm once. A running server can't be ticked, so stop it first. Each server keeps its own name, ports and passwords. What the source still has waiting for its next start isn't copied. A server that runs from the same install as a ticked one changes too, and the question names it. The Hub first keeps the settings files each server had in its settings backups, without passwords; if it can't, that server stays as it was. If one can't take the copy, the others still get it and the bell says why.
 
 ## Configure maps and DLCs
 
@@ -408,11 +410,11 @@ Choose **Watch only** or **Control** under **Access keys**. Check older keys bef
 
 | Access | What it allows |
 | --- | --- |
-| **Watch only** (new keys) | Read status, players and settings without passwords through `/api/v1`. Writes and `/api/host` requests return `403 watch_only`. |
+| **Watch only** (new keys) | Read status, players and settings without passwords through `/api/v1`, also with `hubctl --host` and an AI assistant over the web. Writes and `/api/host` requests return `403 watch_only`. |
 | **Control** (including legacy keys) | Start, stop, update or wipe servers. Change mods, settings and schedules, send chat and broadcasts, or connect another Hub. |
 | Web password | Full dashboard control. |
 
-**Do not share the web password or a Control key to delegate access to just one map.** These credentials give broad dashboard access even if you hide a server from tools. **Hidden** keeps a server from local CLI and MCP tools. It does not hide it from someone who signs in with the web password or a Control key. Give an AI assistant or script that connects over the web its own **Watch only** key.
+**Do not share the web password or a Control key to delegate access to just one map.** These credentials give broad dashboard access even if you hide a server from tools. **Hidden** keeps a server from local CLI and MCP tools. It does not hide it from someone who signs in with the web password or a Control key. Give an AI assistant or script that connects over the web its own **Watch only** key. `hubctl --host` and its `mcp` command then read servers, players, bans, mods, settings, schedules, checks, statistics and a backup list with fewer details, and refuse every change. Logs and the host's own details need a **Control** key. Start `mcp` again after you change its key.
 
 A connected Hub and `hubctl --host` use the host API at `/api/host/1`. The web password or a Control key can see every server there and run the everyday actions, such as start, stop, kick, console commands, mods and schedules, on a Hidden one too. These also depend on the access you give tools to that server, which you can only change on the server PC, under **App settings** > **CLI and MCP**. You can leave the local CLI disabled:
 
@@ -426,7 +428,7 @@ A server removed with its files leaves the list first, then its folder is delete
 
 The web page is off by default, needs a password and only listens on this PC unless you allow your network. On this PC alone it uses plain HTTP; once your network is allowed it only answers HTTPS, with a self-signed certificate made for this install (its SHA-256 fingerprint is shown in the web settings so you can check it the first time your browser warns). Don't expose it to the internet. Saved keys and tokens are encrypted for your Windows user. Windows DPAPI protects server passwords in the app's settings. The game reads plaintext passwords from `GameUserSettings.ini`, so protect that file and any copies of it.
 
-The Discord bot accepts commands only from the Discord server you choose. A role allowed to replace settings files can change ordinary settings. Only a Discord administrator can change passwords, private links or the admin list that way. The same goes for adding a line the game may read differently, such as one with `{` or `}`. Lines already in the file can stay. The web page requires a long password for network access and locks out an address after repeated failed attempts.
+The Discord bot accepts commands only from the Discord server you choose. A role allowed to replace settings files can change ordinary settings. Only a Discord administrator can change passwords, private links or the admin list that way. The same goes for adding a line the game may read differently, such as one with `{` or `}`. Lines already in the file can stay. An uploaded file takes the place of changes that were waiting for the next start. The reply names the ones it replaced, and the settings backup made just before the upload keeps them. The web page requires a long password for network access and locks out an address after repeated failed attempts.
 
 ### Connect another PC
 

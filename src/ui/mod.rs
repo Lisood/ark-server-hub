@@ -871,6 +871,7 @@ impl App {
                         found,
                         unreadable: 1,
                         cut_short: true,
+                        ..Default::default()
                     }),
                     problem: None,
                     pending: None,
@@ -1447,6 +1448,7 @@ impl App {
             Fix::OpenBackupOptions(_) => (Page::Backups, 3),
             Fix::OpenMods(_) => (Page::Mods, 0),
             Fix::OpenWaiting(_) => (Page::GameSettings, 0),
+            Fix::OpenAlerts(_) => (Page::Alerts, 0),
             Fix::OpenRemoteCopies => {
                 self.view = View::AppSettings;
                 self.tab = 5;

@@ -876,3 +876,115 @@ fn a_hosts_backup_list_and_dashboard_fit_every_window() {
     w.app.view = View::Home;
     w.looks("host-dashboard", |w| fits(w));
 }
+
+#[test]
+fn a_backup_folder_that_cannot_be_read_is_never_called_empty() {
+    let (mut w, _root) = cluster("find-unreadable");
+    let server = w.app.engine.config().servers[0].clone();
+    let folder = server.backups_dir();
+    let search = |w: &mut Window| {
+        w.app.dialog = Some(Dialog::find_player(0, &server.endpoint, "nobody"));
+        w.frames(3);
+        until_shown(w, "Close");
+        let end = Instant::now() + Duration::from_secs(15);
+        while matches!(&w.app.dialog, Some(Dialog::FindPlayer { found: None, .. })) {
+            assert!(Instant::now() < end, "the search never ended");
+            w.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        w.frames(3);
+    };
+    search(&mut w);
+    assert!(says(
+        &w,
+        "No backup has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID."
+    ));
+
+    let kept = folder.with_extension("kept");
+    std::fs::rename(&folder, &kept).unwrap();
+    // A file in its place can't be opened as a folder, like one on a share that is away or refuses.
+    std::fs::write(&folder, "").unwrap();
+    w.looks("find-player-closed", search);
+    assert!(!says(&w, "No backup has anyone") && !says(&w, "no backups yet"));
+    assert!(says(&w, "The backup folder can't be opened, so no backup was searched."));
+    w.press("Choose backup folder");
+    w.frames(3);
+    assert!(w.app.dialog.is_none());
+    assert!(w.app.view == View::Server(0) && w.app.page == Page::Backups && w.app.tab == 3);
+
+    std::fs::remove_file(&folder).unwrap();
+    w.looks("find-player-no-backups", search);
+    assert!(says(&w, "This server has no backups yet.") && w.find("Choose backup folder").is_none());
+}
+
+#[test]
+fn what_was_found_stays_when_part_of_the_backup_folder_cannot_be_read() {
+    let (mut w, _root) = cluster("find-partly");
+    let server = w.app.engine.config().servers[0].clone();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let show = |w: &mut Window, term: &str| {
+        let mut search = crate::backup::find_player(&server.backups_dir(), &server.backups_dir(), &[term.to_string()], &stop);
+        search.looked = crate::backup::Looked::Partly;
+        search.why = "The network path was not found. (os error 53)".into();
+        w.app.dialog = Some(Dialog::find_player(0, &server.endpoint, term));
+        if let Some(Dialog::FindPlayer { search_now, found, .. }) = &mut w.app.dialog {
+            (*search_now, *found) = (false, Some(search));
+        }
+        w.frames(3);
+    };
+    w.looks("find-player-partly", |w| show(w, ID));
+    show(&mut w, ID);
+    assert!(says(
+        &w,
+        "Part of the backup folder couldn't be read, so some backups weren't searched."
+    ));
+    assert!(
+        w.nodes.iter().any(|n| n.name.starts_with("Restore")),
+        "what was found can still be brought back"
+    );
+    show(&mut w, "nobody");
+    assert!(says(
+        &w,
+        "No backup that could be read has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID."
+    ));
+}
+
+#[test]
+fn a_host_says_when_its_backup_folder_could_not_be_searched() {
+    let (mut w, commands) = connected(&["backups", "backupPlayerSearch"]);
+    lock(&w.app.client.as_ref().unwrap().session.view).reads.insert(
+        "backups:two".into(),
+        Fetched {
+            at: Instant::now() + Duration::from_secs(600),
+            result: Ok(json!({"hostId": "stub-host", "profileId": "two", "backups": []})),
+        },
+    );
+    w.app.open_page(Page::Backups);
+    w.app.client_search_backups_for("Rex");
+    w.frames(3);
+    let hit = json!([{"backupFileName": "Ragnarok_WP_24.12.2026_04.00.00.zip", "file": format!("{ID}.arkprofile"), "who": "Rex"}]);
+    answer(&w, &commands, "backupPlayerSearch", json!({"results": [], "folder": "closed"}));
+    let checked = |w: &mut Window, look: &str| {
+        for node in w.nodes.iter().filter(|n| n.focusable && n.rect.is_positive()) {
+            assert!(node.rect.right() <= w.size.x + 0.5, "{look}: {:?} is cut off", node.name);
+        }
+        assert!(w.find("Choose backup folder").is_none(), "{look}: it is on the server PC");
+    };
+    w.looks_checked("host-search-closed", |w, look| {
+        checked(w, look);
+        assert!(says(w, "The backup folder on the server PC can't be opened"), "{look}");
+        assert!(!says(w, "Nothing matches") && !says(w, "No backup has"), "{look}");
+    });
+    w.app.client_search_backups_for("Rex");
+    w.frames(3);
+    let body = json!({"results": hit, "folder": "partly", "unreadableArchives": 2});
+    answer(&w, &commands, "backupPlayerSearch", body);
+    w.looks_checked("host-search-partly", |w, look| {
+        checked(w, look);
+        assert!(
+            says(w, "some backups weren't searched") && says(w, "2 backups couldn't be read."),
+            "{look}"
+        );
+        assert!(says(w, "Rex in Ragnarok_WP_24.12.2026"), "{look}: what was found stays");
+    });
+}

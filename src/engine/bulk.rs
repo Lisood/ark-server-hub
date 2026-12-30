@@ -968,30 +968,57 @@ impl Engine {
     /// The first installation didn't come up on the new build, so nobody else gets it.
     fn stop_after_first(&self, index: usize) {
         let off = self.end_update_line(LineEnd::First);
-        let Some(server) = self.server(index) else { return };
-        let wait = FirstWait {
-            endpoint: server.endpoint.clone(),
-            build: steam::installed_build(server.folder.as_ref()),
-            until: Instant::now() + FIRST_WAIT,
+        // By id from here on, as the list can change while the disk is read.
+        let all: Vec<_> = self
+            .config()
+            .servers
+            .iter()
+            .map(|s| (s.endpoint.clone(), s.folder.clone()))
+            .collect();
+        let Some((first, folder)) = all.get(index) else { return };
+        let on_first = steam::installed_build_and_branch(folder.as_ref());
+        let now = Local::now();
+        let held = crate::config::HeldBuild {
+            first: first.clone(),
+            build: on_first.as_ref().map(|(build, _)| build.clone()).unwrap_or_default(),
+            at: now.timestamp(),
         };
+        let wait = FirstWait::of(&held, Instant::now(), held.at);
+        // One known to be on another Steam branch never gets that build. A record that can't be read says nothing.
+        let elsewhere = |folder: &str| {
+            let branches = on_first.as_ref().zip(steam::installed_build_and_branch(folder.as_ref()));
+            branches.is_some_and(|((_, first), (_, other))| !other.eq_ignore_ascii_case(first))
+        };
+        let off_it = off.iter().filter_map(|other| all.get(*other)).map(|(_, folder)| folder);
+        let folders: Vec<_> = off_it.filter(|folder| !elsewhere(folder)).collect();
+        // Any server on their files would update them as well.
+        let shares = |own: &str| !own.trim().is_empty() && folders.iter().any(|folder| same_folder(own.as_ref(), folder.as_ref()));
+        let others: HashSet<_> = all
+            .iter()
+            .filter(|(id, own)| id != first && shares(own))
+            .map(|(id, _)| id)
+            .collect();
         {
+            let mut config = self.config();
             let mut live = self.live();
-            for other in &off {
-                if let Some(entry) = live.get_mut(*other) {
+            let config = &mut *config;
+            for (server, entry) in config.servers.iter().zip(live.iter_mut()) {
+                if others.contains(&server.endpoint) {
                     entry.first_wait = Some(wait.clone());
+                    config.held_builds.insert(server.endpoint.clone(), held.clone());
+                } else if server.endpoint == *first {
+                    entry.line_stopped = Some((now, off.len()));
                 }
             }
-            if let Some(entry) = live.get_mut(index) {
-                entry.line_stopped = Some((Local::now(), off.len()));
-            }
         }
+        self.save();
         let others = match off.len() {
             1 => "1 other server keeps".to_string(),
             n => format!("{n} other servers keep"),
         };
         let text = format!("Didn't come up after its update. Update all stopped, and {others} the old version.");
-        self.fail(Some(index), &text);
-        self.link_notice(&server.endpoint, &text, None, true);
+        self.fail(self.place_of(index, first), &text);
+        self.link_notice(first, &text, None, true);
     }
 
     /// Stage only public builds on hosts with a usable shared cache. A
@@ -2321,10 +2348,200 @@ mod tests {
             assert!(!live[3].update_waits(&config.servers[3]));
         }
         assert!(!engine.waits_for_first(2, Some("6")), "a newer build is another matter");
-        engine.live()[0].line_stopped = None;
+        engine.live()[1].state = State::Stopped;
+        come_up(&engine, 0);
         assert!(!engine.waits_for_first(1, Some("5")), "it came up after all");
         let config = engine.config();
         assert!(!engine.live()[1].update_waits(&config.servers[1]));
+    }
+
+    /// A new run of the server, whose log says it is ready for players.
+    fn come_up(engine: &Arc<Engine>, index: usize) {
+        let server = engine.server(index).unwrap();
+        fs::create_dir_all(server.logs_dir()).unwrap();
+        let mut log = fs::OpenOptions::new().create(true).append(true).open(server.log_file()).unwrap();
+        writeln!(log, "Server has completed startup and is now advertising for join.").unwrap();
+        {
+            let mut live = engine.live();
+            live[index].state = State::Starting;
+            live[index].run_generation += 1;
+            live[index].event_counts = Default::default();
+        }
+        engine.tail_log(index, &server);
+        assert_eq!(engine.state_of(index), Some(State::Running));
+    }
+
+    /// Update all stopped at "a", which didn't come up on build 5, while the running "b" had its turn to come.
+    fn failed_on_a(name: &str, ids: &[&str]) -> (crate::paths::TestDir, Arc<Engine>) {
+        let (root, engine) = one_first(name, ids);
+        engine.use_test_settings_target(&root.join("settings.json"));
+        {
+            let mut config = engine.config();
+            config.no_save = false;
+            config.servers.iter_mut().for_each(|server| server.auto_update = true);
+        }
+        engine.live()[1].state = State::Running;
+        lock(&engine.update_line).waiting.push_back(member(1, "b"));
+        installed(&root, "a", 5);
+        engine.stop_after_first(0);
+        engine.live()[1].state = State::Stopped;
+        engine.live()[1].update_available = true;
+        (root, engine)
+    }
+
+    /// What an app opened now makes of the settings on disk.
+    fn opened_again(root: &Path) -> Arc<Engine> {
+        let engine = Engine::new(Config::read_for_test(&root.join("settings.json")), false);
+        engine.use_test_settings_target(&root.join("settings.json"));
+        engine.live()[1].update_available = true;
+        engine
+    }
+
+    /// Whether every way an update nobody asked for could go in leaves "b" alone while Steam has `latest`.
+    fn stays_off(engine: &Engine, latest: &str) -> bool {
+        let server = engine.server(1).unwrap();
+        let checked = engine.waits_for_first(1, Some(latest));
+        let start = !engine.live()[1].update_due(&server);
+        let scheduled = !engine.automatic_steam_allowed_with_cache(&server);
+        assert_eq!(
+            (start, scheduled),
+            (checked, checked),
+            "a start, a scheduled restart and a check agree"
+        );
+        checked
+    }
+
+    #[test]
+    fn a_failed_build_stays_off_the_others_after_the_hub_is_opened_again() {
+        let (root, engine) = failed_on_a("first-reopened", &["a", "b"]);
+        assert!(stays_off(&engine, "5"));
+        let engine = opened_again(&root);
+        assert!(stays_off(&engine, "5"), "opened again");
+        let left = engine.live()[1].first_wait.as_ref().unwrap().until - Instant::now();
+        assert!(left <= FIRST_WAIT && left > FIRST_WAIT - Duration::from_secs(60), "{left:?}");
+        come_up(&engine, 0);
+        assert!(!stays_off(&engine, "5"), "it came up on that build after all");
+        assert!(!stays_off(&opened_again(&root), "5"), "and that is remembered too");
+    }
+
+    #[test]
+    fn a_failed_build_stays_off_the_others_while_the_first_runs_the_old_one() {
+        let (root, engine) = failed_on_a("first-rolled-back", &["a", "b"]);
+        // Steam's record goes on naming the build a rollback replaced.
+        engine.config().servers[0].rollback_manifest = "7447462376583112233".into();
+        come_up(&engine, 0);
+        assert!(stays_off(&engine, "5"), "rolled back and started");
+        engine.save();
+        let engine = opened_again(&root);
+        engine.live()[0].state = State::Running;
+        engine.live()[0].roster_at = Some(Instant::now());
+        assert!(stays_off(&engine, "5"), "and found running by the next one");
+        // The next try stops at its safety backup, or puts a build from before the failed one there.
+        engine.config().servers[0].rollback_manifest.clear();
+        installed(&root, "a", 4);
+        come_up(&engine, 0);
+        assert!(stays_off(&engine, "5"));
+        installed(&root, "a", 6);
+        come_up(&engine, 0);
+        assert!(
+            engine.live()[1].first_wait.is_none(),
+            "over as soon as its log says so, without a check"
+        );
+        assert!(!stays_off(&engine, "5"));
+    }
+
+    #[test]
+    fn staying_off_a_failed_build_always_ends() {
+        let held = |name: &str| failed_on_a(name, &["a", "b"]);
+        let (_root, engine) = held("first-ends-newer");
+        assert!(stays_off(&engine, "4"), "an answer from before the build came out");
+        assert!(!stays_off(&engine, "6"), "a newer build is out");
+
+        let (_root, engine) = held("first-ends-time");
+        engine.live()[1].first_wait.as_mut().unwrap().until = Instant::now();
+        assert!(!stays_off(&engine, "5"), "a day has passed");
+        assert!(engine.config().held_builds.is_empty());
+
+        let (_root, engine) = held("first-ends-gone");
+        engine.remove_server(0).unwrap();
+        assert!(!engine.waits_for_first(0, Some("5")), "the first one was removed");
+
+        // The Hub missed its log, but its console answers.
+        let (_root, engine) = held("first-ends-console");
+        engine.live()[0].state = State::Running;
+        assert!(stays_off(&engine, "5"), "a running game alone is no proof");
+        engine.live()[0].roster_at = Some(Instant::now());
+        assert!(!stays_off(&engine, "5"));
+
+        // Nobody knows which build failed.
+        let (root, engine) = one_first("first-ends-unknown", &["a", "b"]);
+        lock(&engine.update_line).waiting.push_back(member(1, "b"));
+        fs::remove_file(root.join("a/steamapps/appmanifest_2430930.acf")).unwrap();
+        engine.stop_after_first(0);
+        assert!(engine.waits_for_first(1, Some("9")));
+        come_up(&engine, 0);
+        assert!(!engine.waits_for_first(1, Some("9")));
+    }
+
+    #[test]
+    fn a_corrected_clock_neither_ends_nor_prolongs_staying_off_a_failed_build() {
+        let (root, engine) = failed_on_a("first-clock", &["a", "b"]);
+        let hour = Duration::from_secs(60 * 60);
+        let day = FIRST_WAIT.as_secs() as i64;
+        let opened = |ago: i64| {
+            engine.config().held_builds.get_mut("b").unwrap().at = Local::now().timestamp() - ago;
+            engine.save();
+            let again = opened_again(&root);
+            let wait = again.live()[1].first_wait.clone();
+            (again, wait.map(|wait| wait.until - Instant::now()))
+        };
+        let (_, left) = opened(23 * 60 * 60);
+        assert!(left.is_some_and(|left| left <= hour), "{left:?}");
+        assert!(opened(day).1.is_none());
+        // Moved back by a year since: a day from now at the most, and not a day from each time the app is opened.
+        let (again, left) = opened(-365 * day);
+        assert!(left.is_some_and(|left| left <= FIRST_WAIT), "{left:?}");
+        assert!(again.config().held_builds["b"].at <= Local::now().timestamp());
+        assert!(opened(i64::MAX / 2).1.is_none() && opened(-i64::MAX / 2).1.is_some());
+    }
+
+    #[test]
+    fn a_failed_build_stays_off_every_server_on_the_files_of_the_others() {
+        let (root, engine) = one_first("first-shared", &["a", "b", "beta", "elsewhere", "twin"]);
+        engine.config().servers[4].folder = root.join("b").display().to_string();
+        let beta = root.join("beta/steamapps/appmanifest_2430930.acf");
+        fs::write(
+            beta,
+            "\"AppState\"\n{\n\"buildid\"\t\"4\"\n\"UserConfig\"\n{\n\"BetaKey\"\t\"test\"\n}\n}\n",
+        )
+        .unwrap();
+        lock(&engine.update_line).waiting.extend([member(1, "b"), member(2, "beta")]);
+        installed(&root, "a", 5);
+        engine.stop_after_first(0);
+        let held: Vec<_> = engine.live().iter().map(|entry| entry.first_wait.is_some()).collect();
+        assert_eq!(
+            held,
+            [false, true, false, false, true],
+            "another Steam branch never gets that build"
+        );
+    }
+
+    #[test]
+    fn a_steam_record_that_cannot_be_read_keeps_nobody_from_being_held() {
+        for unread in ["a", "b"] {
+            let (root, engine) = one_first("first-unread", &["a", "b"]);
+            for id in ["a", "b"] {
+                let path = root.join(id).join("steamapps/appmanifest_2430930.acf");
+                fs::remove_file(&path).unwrap();
+                if id != unread {
+                    let record = "\"AppState\"\n{\n\"buildid\"\t\"5\"\n\"UserConfig\"\n{\n\"BetaKey\"\t\"test\"\n}\n}\n";
+                    fs::write(&path, record).unwrap();
+                }
+            }
+            lock(&engine.update_line).waiting.push_back(member(1, "b"));
+            engine.stop_after_first(0);
+            assert!(engine.live()[1].first_wait.is_some(), "the record of {unread} is gone");
+        }
     }
 
     #[test]

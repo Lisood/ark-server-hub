@@ -1,5 +1,52 @@
 # Release notes
 
+## v0.1.0-beta.7
+
+Windows x64 · Test release
+
+This update makes restores safer and saves you some repeated work. A restore from a damaged backup keeps your last undo, the web page tells you why a server is down, and you can copy game settings to several servers at once.
+
+### Before you update
+
+- Back up your worlds, Hub settings and plugin data.
+- If you connect to your servers from another PC, update the Hub on both PCs.
+- If you set the PvP decay options in **Game settings**, set them again. Earlier versions wrote them under names ARK doesn't read, so they did nothing.
+
+### New
+
+- **Copy game settings to other servers...** gives several servers the same game settings in one go. Each keeps its own name, ports and passwords, and the Hub keeps its old settings first.
+- When you add a server, the Hub asks who can join. **Every platform** is chosen for you.
+- The web page says why a server is down, how long ago it happened and what to do next.
+- A **Watch only** key now works with `hubctl --host` and with an AI assistant that connects over the web. It can read but never change anything.
+- **Destroy abandoned structures** is a new switch in **Launch options**. ARK ignores **Auto Destroy Old Structures Multiplier** without it.
+- The Hub tells you once when alerts are on but have no working link.
+
+### Changed
+
+- `hubctl` and other tools can no longer restore a player who is online, because that crashes the server. The Hub's own window already refused.
+- A restore checks the backup and the free space before it changes any file.
+
+### Fixed
+
+- A restore from a damaged backup no longer wipes the undo of the restore before it.
+- When **Update all** stops because the first server didn't come up, the other servers now stay on the old version after you close the Hub too. Choose **Update** on a server to install it anyway.
+- **Find a player** no longer says there is no backup when it couldn't open the backup folder.
+- Old backups are no longer deleted when only part of the backup folder could be read.
+- After you upload a settings file on Discord, the reply names the waiting changes it replaced. The settings backup made just before keeps them.
+- The Hub waits until ARK has finished both parts of a save before it says the world is saved.
+
+### Known limits
+
+- Connecting a second PC has only been tested with two Hubs on one PC.
+- Restoring a player was tested with real player files on a real server, but nobody joined to check the character in the game. Keep your own copy of any world you care about.
+- A full drive has only been tested with made-up data.
+- If the first file of a restore is locked by another program, the restore fails and the undo before it is lost.
+- Searching backups by name only finds players the Hub has seen join. Use the ID for anyone else.
+- You can't manage plugins or ArkAPI from a connected PC.
+- Online plugin downloads are still off, so you supply the ZIPs yourself.
+
+[How to update](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.7/GUIDE.md#update-the-hub) · [Every change since Beta 6](https://github.com/Lisood/ark-server-hub/compare/v0.1.0-beta.6...v0.1.0-beta.7)
+
 ## v0.1.0-beta.6
 
 Windows x64 · Test release

@@ -117,10 +117,10 @@ const GUIDES: &[Guide] = &[
             "Open Game settings and search for what you want to change, such as taming or harvest. Turn on Only what I changed to see just your own values.",
             "Game default means you haven’t set it, so the game decides. Type a value or use the switch to set your own. Choose Reset to go back to the game default.",
             "You can change or reset settings while the server runs. They wait for the next start. Choose See waiting changes to check them.",
-            "To kick idle players, open Gameplay in Launch options and turn on Kick idle players. Idle time before a kick in Game settings does nothing without it.",
+            "To kick idle players, open Gameplay in Launch options and turn on Kick idle players. Idle time before a kick in Game settings does nothing without it. Destroy abandoned structures is there too.",
         ],
         note: "ARK can write its own values into the files when it starts, so a line you reset may come back with the game’s value.",
-        keywords: "game default reset rates restart running wait undo afk idle kick",
+        keywords: "game default reset rates restart running wait undo afk idle kick destroy abandoned structures",
         targets: &[Target::Server(Page::GameSettings, 0), Target::Server(Page::Launch, 0)],
     },
     Guide {

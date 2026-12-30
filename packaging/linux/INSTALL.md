@@ -135,5 +135,6 @@ plugins you trust.
 
 Stop every game first. The uninstaller refuses while a game unit runs. It removes the programs, units, polkit rule
 and command links, and keeps `/var/lib/ark-server-hub`, `/srv/ark-server-hub`, the `arkhub` account and the
-`ark-server-hub` group. Review retained settings, keys, worlds, backups and external storage separately before
-retiring the test host.
+`ark-server-hub` group. On Ubuntu 24.04 the AppArmor profile `/etc/apparmor.d/bwrap-userns-restrict` stays too,
+because other programs that use bubblewrap may rely on it. Review retained settings, keys, worlds, backups and
+external storage separately before retiring the test host.

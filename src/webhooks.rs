@@ -775,6 +775,15 @@ pub fn destination<'a>(server: &'a Server, hooks: &'a [NamedHook], selector: &st
     hooks.iter().find(|h| same_hook_name(&h.name, selector)).map(|h| h.url.as_str())
 }
 
+/// Whether an alert this server has on goes nowhere: no link, or one that is gone or can't be used.
+pub(crate) fn has_unsent(server: &Server, hooks: &[NamedHook]) -> bool {
+    server
+        .alerts
+        .iter()
+        .take(ALERTS.len())
+        .any(|rule| rule.enabled && destination(server, hooks, &rule.hook).is_none_or(|url| validate_webhook_url(url).is_err()))
+}
+
 /// Notes once per server and name, not on every alert, that an alert names a link that doesn't exist.
 fn unresolved(server: &str, name: &str) {
     static NOTED: Mutex<Option<std::collections::HashSet<(String, String)>>> = Mutex::new(None);

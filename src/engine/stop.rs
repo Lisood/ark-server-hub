@@ -2060,13 +2060,17 @@ impl Engine {
         };
         let journal = world.with_extension("ark-journal");
         let waiting = Instant::now();
+        // ARK writes one save in two goes. For a moment between them the time has changed and no journal is there, so only
+        // a second look that finds the same counts.
+        let mut looked_done = None;
         loop {
             if !self.run_current(run, allowed) {
                 return Err(waiting.elapsed().as_secs());
             }
             let now = world_stamp(world);
             let writing = fs::metadata(&journal).map_or_else(|e| e.kind() != io::ErrorKind::NotFound, |_| true);
-            if now.is_some() && now != before && !writing {
+            let done = now.filter(|_| now != before && !writing);
+            if done.is_some() && done == looked_done {
                 if self
                     .with_session(&run.key, |entry| {
                         if !Self::current_process(run, entry, allowed) {
@@ -2081,6 +2085,7 @@ impl Engine {
                 }
                 return Err(waiting.elapsed().as_secs());
             }
+            looked_done = done;
             // A journal means the save is under way, which gets longer than `wait` to finish.
             let limit = if writing {
                 waits().save_journal_wait.max(wait)
@@ -2089,7 +2094,8 @@ impl Engine {
             } else {
                 wait
             };
-            if waiting.elapsed() >= limit {
+            // One that looks done gets its second look, however late it ended.
+            if done.is_none() && waiting.elapsed() >= limit {
                 return Err(limit.as_secs());
             }
             thread::sleep(SAVE_POLL);

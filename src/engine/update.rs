@@ -887,7 +887,6 @@ impl Engine {
                     entry.line_stopped = None;
                 }
                 entry.api_wait = None;
-                entry.first_wait = None;
             }
         }
     }
@@ -1062,19 +1061,82 @@ impl Engine {
 
     /// Whether automatic updates still stay off the build the first installation of Update all didn't come up on.
     pub(crate) fn waits_for_first(&self, index: usize, latest: Option<&str>) -> bool {
-        let config = self.config();
-        let mut live = self.live();
-        let Some(wait) = live.get(index).and_then(|entry| entry.first_wait.clone()) else {
+        let Some(wait) = self.live().get(index).and_then(|entry| entry.first_wait.clone()) else {
             return false;
         };
-        let first = config.servers.iter().position(|s| s.endpoint == wait.endpoint);
-        let down = first.and_then(|i| live.get(i)).is_some_and(|entry| entry.line_stopped.is_some());
-        let newer = latest.is_some_and(|latest| wait.build.as_deref().is_some_and(|build| build != latest));
-        let waits = down && !newer && Instant::now() < wait.until;
-        if !waits {
-            live[index].first_wait = None;
+        if Instant::now() >= wait.until || self.first_got_there(&wait) {
+            self.end_first_waits(|_, other| *other == wait);
+            return false;
         }
-        waits
+        // Steam's last answer can still be the build from before the one that failed.
+        let newer = latest
+            .and_then(|latest| latest.parse::<u64>().ok())
+            .zip(wait.build.as_deref().and_then(|build| build.parse::<u64>().ok()))
+            .is_some_and(|(latest, failed)| latest > failed);
+        if newer {
+            self.end_first_waits(|held, _| held == index);
+        }
+        !newer
+    }
+
+    /// Ends the waits for the server `endpoint`, which is ready for players, if that is on the build it failed on or a newer one.
+    pub(crate) fn first_is_ready(&self, endpoint: &str) {
+        let mut waits: Vec<_> = self.live().iter().filter_map(|entry| entry.first_wait.clone()).collect();
+        waits.retain(|wait| wait.endpoint == endpoint);
+        waits.dedup();
+        for wait in waits {
+            if self.first_got_there(&wait) {
+                self.end_first_waits(|_, other| *other == wait);
+            }
+        }
+    }
+
+    /// Whether nothing waits for the first installation any more: it is up on the build it failed on or a newer one, or
+    /// no longer in the list. Reads the disk.
+    fn first_got_there(&self, wait: &FirstWait) -> bool {
+        let first = {
+            let config = self.config();
+            let Some(place) = config.servers.iter().position(|s| s.endpoint == wait.endpoint) else {
+                return true;
+            };
+            let ready = |entry: &Live| {
+                let said = entry.event_counts[crate::logwatch::Event::Ready.slot()] > 0;
+                entry.state == State::Running && (said || entry.has_fresh_roster())
+            };
+            if !self.live().get(place).is_some_and(ready) {
+                return false;
+            }
+            config.servers[place].clone()
+        };
+        let folder = Path::new(&first.folder);
+        // A rollback leaves Steam's record of the build it replaced.
+        if !first.rollback_manifest.is_empty() || steam::needs_repair(folder) {
+            return false;
+        }
+        let Some(failed) = wait.build.as_deref().and_then(|build| build.parse::<u64>().ok()) else {
+            return true;
+        };
+        let now = steam::installed_build(folder).and_then(|build| build.parse::<u64>().ok());
+        now.is_some_and(|now| now >= failed)
+    }
+
+    /// Ends the waits `over` picks by the server's place, in the settings as well.
+    pub(super) fn end_first_waits(&self, over: impl Fn(usize, &FirstWait) -> bool) {
+        let kept = {
+            let mut config = self.config();
+            let mut live = self.live();
+            let mut ended = Vec::new();
+            for (index, (server, entry)) in config.servers.iter().zip(live.iter_mut()).enumerate() {
+                if entry.first_wait.as_ref().is_some_and(|wait| over(index, wait)) {
+                    entry.first_wait = None;
+                    ended.push(server.endpoint.clone());
+                }
+            }
+            ended.iter().filter(|id| config.held_builds.remove(*id).is_some()).count()
+        };
+        if kept > 0 {
+            self.save();
+        }
     }
 
     fn running_update_peers(&self, index: usize, server: &Server) -> Vec<(usize, Server)> {
@@ -2810,6 +2872,12 @@ impl UpdateRun<'_> {
         // Ended before the server can be started again, so nothing waits on a mark about to go.
         if finished {
             self.engine.install_whole(&self.server.folder);
+            let on_it = self.engine.on_install(&self.server.folder);
+            let number = |build: Option<String>| build.and_then(|build| build.parse::<u64>().ok());
+            let now = number(steam::installed_build(self.server.folder.as_ref()));
+            // A file check or another branch can leave a build from before the failed one there, which still has to stay off.
+            let older = |wait: &FirstWait| now.zip(number(wait.build.clone())).is_some_and(|(now, failed)| now < failed);
+            self.engine.end_first_waits(|index, wait| on_it.contains(&index) && !older(wait));
             if let Some(release) = steam::installed_release(self.install) {
                 lock(&self.engine.updated_installs).insert(folder_key(&self.server.folder), (Instant::now(), release));
             }

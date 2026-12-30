@@ -474,6 +474,11 @@ impl App {
         self.tab = 3;
     }
 
+    /// Shows the folder among the backup options of the server that is open.
+    pub(super) fn show_backup_folder(&mut self) {
+        self.open_backup_option(BackupOption::Folder);
+    }
+
     pub(super) fn open_backup_schedule(&mut self) {
         self.open_page(super::Page::Backups);
         self.open_backup_option(BackupOption::Schedule);

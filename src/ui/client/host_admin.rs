@@ -8,6 +8,7 @@ use super::*;
 use crate::host::api::app_settings::{self as host_app, mirror as app_mirror};
 use crate::remote_host::APP_SETTINGS;
 use crate::ui::title_bar::{link_button, spoken_action};
+use crate::ui::wizard;
 
 mod install;
 
@@ -69,6 +70,7 @@ fn open_page(kind: &str, id: &str) -> Option<checks::Fix> {
         "open_backup_options" => checks::Fix::OpenBackupOptions(id),
         "open_mods" => checks::Fix::OpenMods(id),
         "open_waiting" => checks::Fix::OpenWaiting(id),
+        "open_alerts" => checks::Fix::OpenAlerts(id),
         "open_remote_copies" => checks::Fix::OpenRemoteCopies,
         _ => return None,
     })
@@ -105,6 +107,9 @@ struct AdminPlan {
     asked: Instant,
 }
 
+/// Says that a host takes who can join with a new server.
+const CREATE_PLATFORMS: &str = "profileCreatePlatforms";
+
 /// The question for adding servers that are already on the host.
 struct ImportDialog {
     /// 0 an install folder, 1 ArkASM's settings file, 2 ASADedicatedManager's folder, 3 a new server.
@@ -114,6 +119,8 @@ struct ImportDialog {
     servers: bool,
     /// The map of a new server.
     map: String,
+    /// Whether players on every platform can join a new server, or on Steam only.
+    every_platform: bool,
 }
 
 /// The host's folder browser: the folder listed, or the starting points when empty, and what is typed.
@@ -529,7 +536,8 @@ impl App {
             | checks::Fix::OpenBackupOptions(_)
             | checks::Fix::OpenRemoteCopies
             | checks::Fix::OpenMods(_)
-            | checks::Fix::OpenWaiting(_) => return,
+            | checks::Fix::OpenWaiting(_)
+            | checks::Fix::OpenAlerts(_) => return,
         };
         let profile = profile.or_else(|| match self.view {
             View::Server(i) => self.engine.config().servers.get(i).map(|s| s.endpoint.clone()),
@@ -1037,6 +1045,7 @@ impl App {
                 name: String::new(),
                 servers: true,
                 map: "TheIsland_WP".into(),
+                every_platform: true,
             });
         }
     }
@@ -1047,6 +1056,8 @@ impl App {
         let why = link.refusal("profileImport");
         let create_why = link.refusal("profileCreate");
         let found = lock(&link.session.view).has_operation(install::FOUND);
+        // An older host refuses the field, and makes the new server for Steam only.
+        let asks_who = lock(&link.session.view).has_operation(CREATE_PLATFORMS);
         let Some(dialog) = link.admin.import.as_mut() else { return };
         let mut preview = false;
         let mut close = false;
@@ -1116,8 +1127,14 @@ impl App {
                     field(ui, "Map", "", |ui| {
                         drop(super::super::import_review::map_picker(ui, "host-new-map", &mut dialog.map));
                     });
+                    if asks_who {
+                        wizard::who_can_join(ui, &mut dialog.every_platform);
+                    }
                 }
             });
+            if dialog.kind == 3 && asks_who && dialog.every_platform {
+                ui.colored_label(MUTED, wizard::CONSOLE_MODS);
+            }
             if dialog.kind == 1 {
                 tick(ui, &mut dialog.servers, "Add the servers in its servers folder too");
             }
@@ -1139,7 +1156,14 @@ impl App {
         });
         if preview && link.admin.import.as_ref().is_some_and(|d| d.kind == 3) {
             let dialog = link.admin.import.take().expect("shown above");
-            let built = super::pages::Built::profile_create(dialog.name.trim(), dialog.folder.trim(), dialog.map.trim());
+            let mut built = super::pages::Built::profile_create(dialog.name.trim(), dialog.folder.trim(), dialog.map.trim());
+            if asks_who {
+                built.body["platforms"] = json!(if dialog.every_platform {
+                    wizard::every_platform()
+                } else {
+                    crate::config::Server::default().platforms
+                });
+            }
             self.client_send(None, built);
         } else if preview && found && link.admin.import.as_ref().is_some_and(|d| d.kind == 0) {
             let dialog = link.admin.import.take().expect("shown above");
@@ -2160,6 +2184,45 @@ mod tests {
             admin_plan_lines(&json!({"name": "Alpha", "state": "stopped", "playersOnline": 0})),
             ["Alpha, stopped, 0 players online"]
         );
+    }
+
+    #[test]
+    fn a_new_server_on_a_host_asks_who_can_join_only_where_the_host_knows_it() {
+        use crate::ui::tests::{click_named, draw_headless, TALL};
+        let ctx = egui::Context::default();
+        let every = json!(["PC", "PS5", "XSX", "WINGDK"]);
+        for (knows, choose, expected) in [
+            (true, None, every),
+            (true, Some("Steam only"), json!(["PC"])),
+            (false, None, Value::Null),
+        ] {
+            let operations = ["profileCreate", CREATE_PLATFORMS];
+            let (mut app, commands) = live_host(&operations[..1 + usize::from(knows)], json!({}));
+            app.client_open_import(3);
+            let dialog = app.client.as_mut().unwrap().admin.import.as_mut().unwrap();
+            (dialog.name, dialog.folder) = ("Fresh".into(), "/srv/ark/fresh".into());
+            let mut draw = |ui: &mut Ui| app.client_import_dialog(ui.ctx());
+            for _ in 0..2 {
+                draw_headless(&ctx, TALL, Vec::new(), &mut draw);
+            }
+            let shown = draw_headless(&ctx, TALL, Vec::new(), &mut draw);
+            assert_eq!(shown.named("Every platform").is_some(), knows, "{}", shown.text);
+            assert_eq!(shown.text.contains("Who can join"), knows);
+            assert_eq!(shown.text.contains(wizard::CONSOLE_MODS), knows);
+            if let Some(answer) = choose {
+                click_named(&ctx, TALL, answer, &mut draw);
+            }
+            click_named(&ctx, TALL, "Create on Box", &mut draw);
+            let bodies: Vec<Value> = commands
+                .try_iter()
+                .filter_map(|command| match command {
+                    Command::Call(call) if call.operation == "profileCreate" => Some(call.body),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0]["platforms"], expected);
+        }
     }
 
     #[test]

@@ -566,6 +566,8 @@ pub struct CommandRecord {
     pub outcome: Outcome,
     /// How an accepted removal or wipe ended on the host, once it has, or why it did not and what to do.
     pub ended: Option<Result<(), String>>,
+    /// What the host says a settings copy did.
+    pub said: Option<String>,
     pub profile: String,
     operation: &'static str,
     path: String,
@@ -608,6 +610,7 @@ impl CommandRecord {
             label: format!("{operation} {profile}"),
             outcome: Outcome::Accepted { job: Some(job.to_owned()) },
             ended: None,
+            said: None,
             profile: profile.to_owned(),
             operation,
             path: String::new(),
@@ -1759,7 +1762,7 @@ impl Worker {
                     .and_then(|client| client.with_token(&key))
                     .map(|client| client.with_pin_dir(&self.dir))
                     .map_err(fail)?;
-                let peer = client.probe(false).map_err(fail)?;
+                let peer = client.probe_host().map_err(fail)?;
                 let caps = peer.capabilities().cloned().ok_or_else(|| {
                     Failure::Final(Conn::Incompatible(
                         "this Hub predates control from another desktop. Update it, or use its web page.".into(),
@@ -2063,6 +2066,9 @@ impl Worker {
                 if operation == "wipe" && reply.body["result"] == "wiped" {
                     view.commands[at].ended = Some(Ok(()));
                 }
+                if operation == "settingsCopy" {
+                    view.commands[at].said = reply.body["summary"].as_str().map(str::to_owned);
+                }
                 Outcome::Accepted {
                     job: reply.body["jobId"].as_str().map(str::to_owned),
                 }
@@ -2126,6 +2132,7 @@ impl Worker {
             label,
             outcome: Outcome::Sending,
             ended: None,
+            said: None,
             restore_plan: restore_plan_id(operation, &body),
             profile: profile.to_owned(),
             operation,
@@ -2164,6 +2171,7 @@ impl Worker {
                     label,
                     outcome: Outcome::Failed(why),
                     ended: None,
+                    said: None,
                     restore_plan,
                     profile: profile.unwrap_or_default(),
                     operation,

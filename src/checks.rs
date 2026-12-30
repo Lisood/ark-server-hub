@@ -45,6 +45,7 @@ pub enum Fix {
     OpenMods(String),
     /// The changes that wait for a server's next start.
     OpenWaiting(String),
+    OpenAlerts(String),
 }
 
 /// Said before a server is updated ahead of its plugins.
@@ -103,6 +104,8 @@ pub(crate) enum Later {
     LeaveStopped,
     /// The smaller world is the right one, so the normal backup limits work again.
     KeepWorld,
+    /// Turns the check off in App settings, so it never comes back by itself.
+    StopShowing,
 }
 
 impl Later {
@@ -111,13 +114,14 @@ impl Later {
             Later::Dismiss => "Dismiss",
             Later::LeaveStopped => "Leave it stopped",
             Later::KeepWorld => "Keep the new world",
+            Later::StopShowing => "Don't show again",
         }
     }
 }
 
 /// Lasting causes, the most serious first, by the first part of the check's id: what the web page's card says and
 /// the check's quiet link. Their texts hold times and sizes, so other words for one that lasts are no news.
-const CAUSES: [(&str, Option<&str>, Option<Later>); 12] = [
+const CAUSES: [(&str, Option<&str>, Option<Later>); 13] = [
     ("crashed", Some("Crashed"), Some(Later::Dismiss)),
     ("crash-loop", Some("Crashed"), None),
     ("start-failed", Some("Didn't start"), Some(Later::Dismiss)),
@@ -130,6 +134,7 @@ const CAUSES: [(&str, Option<&str>, Option<Later>); 12] = [
     ("api-wait", Some("Update waits for ArkAPI"), None),
     ("backup-space", Some("Backups stopped"), None),
     ("remote-copies", None, None),
+    (ALERT_LINKS, None, Some(Later::StopShowing)),
 ];
 
 fn kind(id: &str) -> &str {
@@ -168,6 +173,7 @@ impl Fix {
             Fix::OpenRemoteCopies => "Remote copies",
             Fix::OpenMods(_) => "Open mods",
             Fix::OpenWaiting(_) => "See waiting changes",
+            Fix::OpenAlerts(_) => "Open alerts",
         }
     }
 
@@ -197,6 +203,7 @@ impl Fix {
                 | Self::OpenRemoteCopies
                 | Self::OpenMods(_)
                 | Self::OpenWaiting(_)
+                | Self::OpenAlerts(_)
         )
     }
 
@@ -215,7 +222,8 @@ impl Fix {
             | Self::OpenBackupOptions(_)
             | Self::OpenRemoteCopies
             | Self::OpenMods(_)
-            | Self::OpenWaiting(_) => None,
+            | Self::OpenWaiting(_)
+            | Self::OpenAlerts(_) => None,
         }
     }
 
@@ -230,7 +238,8 @@ impl Fix {
             | Self::OpenBackups(endpoint)
             | Self::OpenBackupOptions(endpoint)
             | Self::OpenMods(endpoint)
-            | Self::OpenWaiting(endpoint) => Some(endpoint),
+            | Self::OpenWaiting(endpoint)
+            | Self::OpenAlerts(endpoint) => Some(endpoint),
             Self::Start(endpoints) | Self::UpdateAnyway(endpoints) => match endpoints.as_slice() {
                 [endpoint] => Some(endpoint),
                 _ => None,
@@ -517,6 +526,8 @@ pub(crate) struct CheckLive {
     update_retry: Option<chrono::DateTime<chrono::Local>>,
     line_stopped: Option<(chrono::DateTime<chrono::Local>, usize)>,
     api_wait: Option<ApiWait>,
+    /// It stays off the new version, as the first installation of Update all didn't come up on it.
+    held: bool,
     observed: Instant,
     waiting_conflict: Option<&'static str>,
     shrank: Option<crate::backup::Shrank>,
@@ -566,6 +577,7 @@ impl CheckLive {
             update_retry: live.next_update_check.and_then(|at| wall_clock(at, observed)),
             line_stopped,
             api_wait: live.api_wait.clone(),
+            held: live.first_wait.as_ref().is_some_and(|wait| observed < wait.until),
             observed,
             waiting_conflict: live.waiting_conflict,
             // Down to the last from before it, there is nothing left to decide about the rest.
@@ -818,6 +830,7 @@ fn seen_by_tools(config: &Config, issue: &Issue) -> Option<Issue> {
         "interrupted" => interrupted(config, &servers, chrono::Local::now())?,
         "api-wait" => updates_waiting(config, issue, &servers)?,
         "backup-space" => backups_stopped(config, issue, &servers)?,
+        ALERT_LINKS => alert_links(config, &servers)?,
         _ => return None,
     };
     if !issue.id.starts_with(BACKUP_SPACE) {
@@ -1074,9 +1087,14 @@ fn server_findings(config: &Config, index: usize, s: &Server, all_live: &[CheckL
         update_stops(s, live, out);
     }
     if live.is_some_and(|l| l.update_available) {
+        let scheduled = || crate::supervise::restart_forecast(s, None, chrono::Local::now(), 0).is_some();
         out.push(advice(
             "update",
-            format!("An update is available for {name}"),
+            if live.is_some_and(|l| l.held) && (s.auto_update || (s.restart_update && scheduled())) {
+                format!("An update is available for {name}. It waits because another server didn't come up on the new version. Choose Update to install it anyway.")
+            } else {
+                format!("An update is available for {name}")
+            },
             Some(Fix::Update(endpoint())),
         ));
     }
@@ -1133,6 +1151,28 @@ fn duplicate_sessions(servers: &[Server], out: &mut Vec<Issue>) {
             )
         });
     }
+}
+
+pub(crate) const ALERT_LINKS: &str = "alert-links";
+
+/// One row for all of `servers` that have an alert on with nowhere to go. It leads to the first one's Alerts, from
+/// where they can be copied to the others.
+fn alert_links(config: &Config, servers: &[usize]) -> Option<Issue> {
+    let servers: Vec<usize> = servers
+        .iter()
+        .copied()
+        .filter(|&index| crate::webhooks::has_unsent(&config.servers[index], &config.hooks))
+        .collect();
+    let first = &config.servers[*servers.first()?];
+    let who = match servers.len() {
+        1 => format!("{} has", first.name),
+        count => format!("{count} servers have"),
+    };
+    let text = format!("{who} alerts turned on without a working webhook link, so they aren't sent. Add a link or turn them off.");
+    Some(Issue {
+        servers,
+        ..advice(ALERT_LINKS, text, Some(Fix::OpenAlerts(first.endpoint.clone())))
+    })
 }
 
 const BACKUP_SPACE: &str = "backup-space:";
@@ -1392,6 +1432,9 @@ pub(crate) fn issues_with_facts(config: &Config, facts: &[CheckLive]) -> Vec<Iss
     if config.check_duplicate_sessions {
         duplicate_sessions(&config.servers, &mut out);
     }
+    if config.check_alert_links {
+        out.extend(alert_links(config, &(0..config.servers.len()).collect::<Vec<_>>()));
+    }
     join_backup_space(config, facts, &mut out);
     // A drive that stops backups has its own row, which says more.
     let stopped: Vec<String> = config
@@ -1444,6 +1487,61 @@ fn drop_covered(issues: &mut Vec<Issue>) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn alerts_with_nowhere_to_go_are_one_row_for_every_server() {
+        const LINK: &str = "https://discord.example/api/webhooks/0/fixture";
+        let mut config = Config::default();
+        let rows = |config: &Config| -> Vec<Issue> {
+            let live: Vec<_> = config.servers.iter().map(|_| Live::default()).collect();
+            let all = issues_at(config, &live, Instant::now());
+            all.into_iter().filter(|issue| issue.id == ALERT_LINKS).collect()
+        };
+        assert!(rows(&config).is_empty(), "a new Hub with no server yet");
+
+        let server = |endpoint: &str, tool_access: u8| Server {
+            name: endpoint.to_uppercase(),
+            endpoint: endpoint.into(),
+            tool_access,
+            ..Server::default()
+        };
+        config.servers = vec![server("a", 2), server("b", 0), server("c", 2)];
+        let found = rows(&config);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].servers, [0, 1, 2]);
+        assert!(found[0].text.starts_with("3 servers have alerts turned on"), "{}", found[0].text);
+        assert_eq!(found[0].fix, Some(Fix::OpenAlerts("a".into())));
+        let told = seen_by_tools(&config, &found[0]).unwrap();
+        assert_eq!(told.servers, [0, 2], "the hidden one isn't counted");
+        assert!(told.text.starts_with("2 servers have"), "{}", told.text);
+
+        // A link of its own, and every alert off.
+        config.servers[0].webhook_url = LINK.into();
+        config.servers[1].alerts.iter_mut().for_each(|rule| rule.enabled = false);
+        let found = rows(&config);
+        assert_eq!(found[0].servers, [2]);
+        assert!(found[0].text.starts_with("C has alerts turned on"), "{}", found[0].text);
+        assert_eq!(found[0].fix, Some(Fix::OpenAlerts("c".into())));
+
+        // A saved link counts only while it is there and can be used.
+        for rule in &mut config.servers[2].alerts {
+            rule.hook = "Raids".into();
+        }
+        for (url, works) in [(None, false), (Some(""), false), (Some("not a link"), false), (Some(LINK), true)] {
+            config.hooks = url
+                .map(|url| crate::config::NamedHook {
+                    name: "raids".into(),
+                    url: url.into(),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(rows(&config).is_empty(), works, "{url:?}");
+        }
+        config.hooks.clear();
+        config.check_alert_links = false;
+        assert!(rows(&config).is_empty(), "put away for good");
+    }
+
+    #[test]
     fn a_server_that_is_down_says_why_until_it_runs_again() {
         use crate::config::DownMark;
         let server = |endpoint: &str| Server {
@@ -1453,6 +1551,7 @@ mod tests {
         };
         let mut config = Config {
             servers: ["a", "b", "c", "d"].map(server).to_vec(),
+            check_alert_links: false,
             ..Config::default()
         };
         let mut live: Vec<_> = (0..4).map(|_| Live::default()).collect();
@@ -1831,6 +1930,31 @@ mod tests {
         live[2].update_available = false;
         let left: Vec<_> = update_rows(&config, &live).into_iter().map(|(id, _)| id).collect();
         assert_eq!(left, ["update:alpha", "update:beta"]);
+    }
+
+    #[test]
+    fn an_update_that_waits_for_the_first_installation_says_so_beside_its_button() {
+        let root = crate::paths::own_dir("check-first-wait");
+        let (mut config, mut live) = waiting_updates(&root.0);
+        let wait = |until| crate::engine::FirstWait {
+            endpoint: "gamma".into(),
+            build: Some("7".into()),
+            until,
+        };
+        live[0].first_wait = Some(wait(Instant::now() + std::time::Duration::from_secs(60 * 60)));
+        live[1].first_wait = Some(wait(Instant::now()));
+        let text = |config: &Config, live: &[Live], at: usize| update_rows(config, live)[at].1.clone();
+        let held = "An update is available for Alpha. It waits because another server didn't come up on the new version. Choose Update to install it anyway.";
+        assert_eq!(text(&config, &live, 0), held);
+        assert_eq!(text(&config, &live, 1), "An update is available for Beta", "that wait is over");
+        let alpha = &mut config.servers[0];
+        (alpha.auto_update, alpha.restart_update, alpha.restart_enabled) = (false, true, false);
+        let plain = "An update is available for Alpha";
+        assert_eq!(text(&config, &live, 0), plain, "its restart schedule is off");
+        config.servers[0].restart_enabled = true;
+        assert_eq!(text(&config, &live, 0), held);
+        config.servers[0].restart_days = 0;
+        assert_eq!(text(&config, &live, 0), plain, "a schedule without a day");
     }
 
     #[test]

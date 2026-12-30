@@ -404,16 +404,35 @@ class Installer(unittest.TestCase):
 
     def test_on_24_04_with_apparmor_enabled_a_failed_profile_load_fails(self):
         self.state(**{"parser-fails": ""})
-        done = self.install(self.package("0.2.0"), ok=False)
+        package = self.package("0.2.0")
+        done = self.install(package, ok=False)
         self.assertNotEqual(done.returncode, 0)
         self.assertEqual(len(self.calls("apparmor_parser")), 1)
         self.assertNotIn("Ark Server Hub 0.2.0 is installed", done.stdout)
         self.assertNotIn("systemctl start ark-server-hub.service", self.calls("systemctl"))
+        self.assertFalse((self.root / OPT).exists())
+        # A second try loads the profile. One left in place would look enabled while the kernel doesn't have it.
+        (self.stub / "parser-fails").unlink()
+        self.install(package)
+        self.assertEqual(len(self.calls("apparmor_parser")), 1)
+
+    def test_a_failed_profile_load_during_an_upgrade_leaves_the_running_hub_alone(self):
+        self.install(self.package("0.2.0"))
+        self.running(4242, "/opt/ark-server-hub/0.2.0/ark-server-hubd")
+        self.state(mainpid="4242\n", **{"parser-fails": ""})
+        (self.root / "etc/apparmor.d/bwrap-userns-restrict").unlink()
+        before = self.snapshot()
+        done = self.install(self.package("0.3.0"), "--restart", ok=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(len(self.calls("apparmor_parser")), 1)
+        self.assertEqual(self.calls("systemctl"), ["systemctl show --property MainPID --value ark-server-hub.service"])
+        self.assertEqual(self.snapshot(), before)
 
     def test_uninstall_keeps_user_data_and_refuses_while_a_game_runs(self):
         self.install(self.package("0.2.0"))
         self.write(self.root / "var/lib/ark-server-hub/host.json", "{}")
         self.write(self.root / "srv/ark-server-hub/island/world.ark", "world")
+        self.write(self.root / "run/ark-server-hub/control.sock", "")
         self.state(games="ark-hub-game@island.service loaded active running ARK game island\n")
         before = self.snapshot()
         done = self.install(self.root / OPT / "0.2.0", "--uninstall", ok=False)
@@ -425,6 +444,7 @@ class Installer(unittest.TestCase):
         self.assertFalse((self.root / "usr/local/bin/ark-server-hubctl").is_symlink())
         for dest in SYSTEM_FILES.values():
             self.assertFalse((self.root / dest).exists(), dest)
+        self.assertFalse((self.root / "run/ark-server-hub").exists(), "the unit keeps its runtime folder when it stops")
         self.assertEqual((self.root / "var/lib/ark-server-hub/host.json").read_text(), "{}")
         self.assertEqual((self.root / "srv/ark-server-hub/island/world.ark").read_text(), "world")
         self.assertEqual(self.calls("systemctl")[1:], ["systemctl stop ark-server-hub.service", "systemctl disable ark-server-hub.service", "systemctl daemon-reload"])

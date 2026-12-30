@@ -606,7 +606,8 @@ impl Window {
         self.frame(vec![Event::PointerMoved(at)]);
         self.frame(vec![press(true)]);
         self.frame(vec![press(false)]);
-        self.frames(2);
+        // A pop-up that the click made taller is back in the middle a frame after it is drawn.
+        self.frames(3);
     }
 
     fn key(&mut self, key: Key, modifiers: Modifiers) {

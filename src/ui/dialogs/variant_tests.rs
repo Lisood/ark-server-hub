@@ -71,6 +71,7 @@ fn kind(dialog: &Dialog) -> &'static str {
         Dialog::Bulk { .. } => "Bulk",
         Dialog::ImportFiles { .. } => "ImportFiles",
         Dialog::CopySettings { .. } => "CopySettings",
+        Dialog::CopyGameSettings { .. } => "CopyGameSettings",
         Dialog::CopyMods { .. } => "CopyMods",
         Dialog::FindPlayer { .. } => "FindPlayer",
         Dialog::SettingsHistory { .. } => "SettingsHistory",
@@ -254,6 +255,8 @@ fn rows() -> Vec<Row> {
             &["Copy files into The Island PvE?\n", "Keep this server’s worlds, map and cluster\nCopy worlds and use the source manager’s map and cluster\nCopy\n"], "Copy", |app, _| toasted(app, "Stop the server and wait for its backup to finish first")),
         row("CopySettings", |_, _| Dialog::CopySettings { from: 0, to: 1 },
             &["Replace the settings on Ragnarok Cluster?\nGame settings from The Island PvE replace everything on Ragnarok Cluster.\n"], "Copy settings", |app, _| toasted(app, "Settings copy failed: the source has neither")),
+        row("CopyGameSettings", |_, _| Dialog::CopyGameSettings { index: 0, targets: targets() },
+            &["Copy game settings to which servers?\nRagnarok Cluster\nThis replaces every game setting on the chosen servers with those from The Island PvE."], "Copy", |app, _| toasted(app, "Game settings weren't copied to Ragnarok Cluster. Notifications say why.")),
         row("CopyMods", |app, _| {
             let mut config = app.engine.config();
             config.servers[0].mods = vec![101, 102];
@@ -325,7 +328,7 @@ fn ui246_the_table_has_every_pop_up_once() {
         .filter_map(|line| line.trim().strip_prefix("Dialog::")?.split_once("=> \"")?.1.strip_suffix("\","))
         .collect();
     let mut rows: Vec<&str> = rows().iter().map(|row| row.kind).collect();
-    assert_eq!(rows.len(), 52);
+    assert_eq!(rows.len(), 53);
     rows.sort_unstable();
     names.sort_unstable();
     assert_eq!(rows, names);

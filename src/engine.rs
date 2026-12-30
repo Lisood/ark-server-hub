@@ -64,6 +64,8 @@ mod side_backups;
 pub(crate) mod storage;
 #[cfg(all(test, feature = "desktop"))]
 pub(crate) use settings_copy::settings_copy_sources;
+#[cfg(feature = "desktop")]
+pub(crate) use settings_copy::{all_names, CopyTarget};
 #[cfg(all(test, feature = "desktop"))]
 pub(crate) use side_backups::change_backup_folder;
 pub(crate) use side_backups::plain_file_name;
@@ -747,6 +749,7 @@ pub struct Live {
     /// When the safety backup before an update failed, and why. Until an update works.
     pub(crate) update_backup_failed: Option<(DateTime<Local>, String)>,
     pub(crate) api_wait: Option<ApiWait>,
+    /// As `Config::held_builds` has it on disk.
     pub(crate) first_wait: Option<FirstWait>,
     /// The run after which its update belongs to Update all or a restart of all, so one that fails ends that.
     pub(crate) in_line: Option<u64>,
@@ -833,7 +836,20 @@ impl ApiWait {
 pub(crate) struct FirstWait {
     pub(crate) endpoint: String,
     pub(crate) build: Option<String>,
+    /// Off this app's own clock, as the PC's can be corrected meanwhile.
     pub(crate) until: Instant,
+}
+
+impl FirstWait {
+    /// What is left at `now`, in seconds since 1970, of the wait `held` in the settings.
+    fn of(held: &crate::config::HeldBuild, at: Instant, now: i64) -> Self {
+        let past = Duration::from_secs(now.saturating_sub(held.at).try_into().unwrap_or_default());
+        Self {
+            endpoint: held.first.clone(),
+            build: Some(held.build.clone()).filter(|build| !build.is_empty()),
+            until: at + FIRST_WAIT.saturating_sub(past),
+        }
+    }
 }
 
 impl Live {
@@ -1563,6 +1579,8 @@ pub struct Engine {
     folder_jobs: AtomicU32,
     /// Timed settings zips being written on workers, so closing doesn't cut one short.
     zip_jobs: AtomicU32,
+    /// Copies of game settings to several servers, so closing waits for all of one.
+    copy_jobs: AtomicU32,
     /// Why the newest folder change of a server was refused, by server id, until it is taken or a change lands.
     folder_failures: Mutex<HashMap<String, String>>,
     saver_busy: AtomicBool,
@@ -1949,11 +1967,17 @@ impl Engine {
         let countdowns_were_silent = std::mem::take(&mut config.countdowns_were_silent);
         let startup_history =
             startup_history::History::open((supervise && !config.no_save && !cfg!(test)).then(|| data_dir().join("startup-history.json")));
+        let (now, opened) = (Local::now().timestamp(), Instant::now());
+        let held_builds_changed = config.settle_held_builds(now, FIRST_WAIT.as_secs() as i64);
         let live = config
             .servers
             .iter()
             .map(|server| {
-                let mut entry = Live::default();
+                let held = config.held_builds.get(&server.endpoint);
+                let mut entry = Live {
+                    first_wait: held.map(|held| FirstWait::of(held, opened, now)),
+                    ..Live::default()
+                };
                 startup_history.restore(server, &mut entry);
                 entry
             })
@@ -2006,6 +2030,7 @@ impl Engine {
             folder_tickets: Mutex::new(HashMap::new()),
             folder_jobs: AtomicU32::new(0),
             zip_jobs: AtomicU32::new(0),
+            copy_jobs: AtomicU32::new(0),
             folder_failures: Mutex::new(HashMap::new()),
             saver_busy: AtomicBool::new(false),
             ini_turn: Mutex::new(()),
@@ -2099,6 +2124,9 @@ impl Engine {
             engine.know_down_marks();
             if adoption.cancelled() {
                 return engine;
+            }
+            if held_builds_changed {
+                engine.save_soon();
             }
             engine.check_certificates();
             let (clearing, opened) = (engine.clone(), SystemTime::now());

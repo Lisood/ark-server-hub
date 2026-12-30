@@ -1054,6 +1054,12 @@ impl App {
                 spoken: Default::default(),
             });
         }
+        // It only offers something new, so the app's own update comes before it.
+        let offer = |item: &Attention| matches!(&item.later, Some((_, Act::CheckLater(id))) if id == crate::checks::ALERT_LINKS);
+        if let Some(at) = list.iter().position(offer) {
+            let notice = list.remove(at);
+            list.push(notice);
+        }
         list
     }
 
@@ -1079,6 +1085,7 @@ impl App {
                     Later::Dismiss => format!("Dismiss {server} {}", phrase.to_lowercase()),
                     Later::LeaveStopped => format!("Leave {server} stopped"),
                     Later::KeepWorld => format!("Keep the new world for {server}"),
+                    Later::StopShowing => later.label().to_owned(),
                 });
                 let second = crate::checks::also(&config, issue).map(|fix| spoken_action(fix.label(), &server));
                 [button, link, second]
@@ -1397,8 +1404,9 @@ impl App {
                         self.hosts.show_from_mark(crate::remote_host::Target::ThisPc);
                     }
                     self.dialog = Some(super::dialogs::Dialog::KeepWorld { endpoint, check: id, lost });
-                } else {
-                    self.engine.check_later(&id);
+                } else if self.engine.check_later(&id) == Some(Later::StopShowing) {
+                    self.engine
+                        .toast_only("You won't be told about this again. Turn it back on in App settings.");
                 }
             }
             Act::ChooseFolder(id) => {

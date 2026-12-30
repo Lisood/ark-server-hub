@@ -333,6 +333,20 @@ fn each_refusal_becomes_the_state_that_says_what_to_do() {
     assert_eq!(classify_request(&error(4, "forbidden")), Failure::Answered("why".into()));
 }
 
+#[test]
+fn a_watch_only_key_is_never_taken_for_an_old_hub() {
+    let dir = Dir::new();
+    let stub = stub(|line, _| match line {
+        "GET /api/host/capabilities" => Some((403, json!({"error": "watch_only", "message": "No"}))),
+        // Nothing else it says can hide the refusal.
+        _ => Some((500, json!({"error": "internal", "message": "No"}))),
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "the refusal", |view| view.machine.conn.ended());
+    assert_eq!(lock(&session.view).machine.conn, Conn::WatchOnly);
+    session.stop(Duration::from_secs(5));
+}
+
 /// What a Windows host keeps from its web page password, as its capabilities say it.
 fn guarded() -> Value {
     json!({"operations": ["modProfiles"], "profileFields": ["extra_args", "backup_dir"]})
@@ -739,6 +753,7 @@ fn closing_names_unsaved_edits_and_unanswered_commands() {
         label: "Stop The Island".into(),
         outcome: Outcome::Unknown,
         ended: None,
+        said: None,
         profile: "one".into(),
         operation: "stop",
         restore_plan: None,
@@ -933,6 +948,42 @@ fn a_console_commands_answer_is_kept_for_that_servers_console() {
     for ((profile, _, lines), expected) in answers.iter().zip(expected) {
         assert_eq!((profile.as_str(), [lines[0].as_str(), lines[1].as_str()]), ("one", expected));
     }
+    session.stop(Duration::from_secs(5));
+}
+
+#[test]
+fn a_settings_copy_keeps_what_the_host_says_it_did() {
+    let dir = Dir::new();
+    let summary = "Game settings copied to Center. Island has no Game.ini, so that file stayed as it was.";
+    let stub = stub(move |line, _| match line {
+        "GET /api/host/capabilities" => {
+            let mut caps = caps();
+            caps["operations"]["settingsCopy"] = json!(1);
+            Some((200, caps))
+        }
+        "GET /api/host/1/profiles" => Some((200, profiles())),
+        "POST /api/host/1/profiles/one/settings-copy" => Some((202, json!({"hostId": "stub-host", "jobId": "j", "summary": summary}))),
+        _ => None,
+    });
+    let session = session(&stub, &dir);
+    wait_for(&session, "live", |view| view.machine.conn.is_live());
+    session.send(Command::Call(Call {
+        profile: Some("one".into()),
+        label: "Copy the settings".into(),
+        operation: "settingsCopy",
+        path: "/api/host/1/profiles/one/settings-copy".into(),
+        body: json!({"targetProfileId": "two"}),
+    }));
+    wait_for(&session, "the answer", |view| {
+        matches!(
+            view.commands.first(),
+            Some(CommandRecord {
+                outcome: Outcome::Accepted { .. },
+                ..
+            })
+        )
+    });
+    assert_eq!(lock(&session.view).commands[0].said.as_deref(), Some(summary));
     session.stop(Duration::from_secs(5));
 }
 

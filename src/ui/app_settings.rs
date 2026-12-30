@@ -346,6 +346,8 @@ impl App {
         let parallel_supported = self.parallel_starts_supported();
         let countdown_supported = host.is_none() || self.update_countdown_settings().is_some();
         let settings_read_only = self.client_why("appSettingsEdit");
+        // An older host doesn't have this check.
+        let alert_links_known = self.host_app_fields_available(&["check_alert_links"]);
         // Something to act on comes before anything else.
         let unreadable = self.engine.config().has_unreadable();
         if unreadable {
@@ -596,6 +598,9 @@ impl App {
                         "Warn when two servers have the same session name",
                     )
                     .changed();
+                    if alert_links_known {
+                        changed |= tick(ui, &mut c.check_alert_links, "Warn when alerts are on but have no working link").changed();
+                    }
                     changed |= tick(ui, &mut c.display_ini_changes, "Show changed settings file lines in the console")
                         .on_hover_text("Passwords are hidden")
                         .changed();
@@ -2933,7 +2938,7 @@ pub(super) const SECTIONS: [GeneralSection; 18] = [
     general_section(
         true,
         "Watching servers",
-        "not answering lock pages ini same session name warn changed file",
+        "not answering lock pages ini same session name warn changed file alerts webhook link",
     ),
     general_section(
         true,

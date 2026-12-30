@@ -1904,6 +1904,45 @@ fn server_summary(
     })
 }
 
+/// The check behind a server's short `attention`, for a caller that may read its checks: the full text, how long ago the
+/// server went down, and what helps next when the text doesn't say. None when the checks or the server have moved on.
+fn attention_detail(issues: &[crate::checks::Issue], config: &crate::config::Config, index: usize, live: &Live) -> Option<Value> {
+    use crate::checks::{Fix, Level};
+    let (id, _) = live.attention.as_ref()?;
+    let issue = issues.iter().find(|issue| issue.id == *id && issue.servers.contains(&index))?;
+    let mut parts = id.split(':');
+    let kind = parts.next().unwrap_or_default();
+    let went_down = matches!(kind, "crashed" | "start-failed" | "interrupted");
+    let at = parts.next().filter(|_| went_down).and_then(|at| at.parse::<i64>().ok());
+    let mark = config.down_marks.get(&config.servers.get(index)?.endpoint).filter(|_| went_down);
+    if went_down {
+        // The checks are read again only now and then, and the server can be up, or down for another reason, by now.
+        // Several cut short share the latest time, so only what went wrong by itself has the time of its mark.
+        let same = mark.is_some_and(|mark| {
+            if kind == "interrupted" {
+                mark.planned
+            } else {
+                at.is_none_or(|at| at == mark.at)
+            }
+        });
+        if !same || matches!(live.state, State::Starting | State::Running | State::Stopping) {
+            return None;
+        }
+    }
+    let next = match &issue.fix {
+        Some(Fix::OpenLog(..)) if kind == "crash-loop" => Some("log"),
+        // Another start won't help while ArkAPI has no files for the build.
+        Some(Fix::OpenLog(..) | Fix::Start(_)) if mark.is_some_and(|mark| !mark.no_api_build) => Some("start"),
+        _ => None,
+    };
+    Some(json!({
+        "level": if issue.level == Level::Problem { "problem" } else { "advice" },
+        "text": issue.text,
+        "secondsAgo": at.map(|at| chrono::Utc::now().timestamp_millis() - at).filter(|ago| *ago >= 0).map(|ago| ago / 1000),
+        "next": next,
+    }))
+}
+
 fn show_waiting(summary: &mut Value, waiting: &[Option<crate::engine::Waiting>], index: usize, reason: Option<&str>) {
     if let Some(Some(job)) = waiting.get(index) {
         summary["queuedAction"] = json!(job.action);
@@ -2043,6 +2082,7 @@ fn server_details(engine: &Arc<Engine>, target: Target<'_>, pipe: bool) -> Reply
         return Err(no_server(target.id));
     }
     BuildCache::refresh(engine, &config.servers);
+    let issues = engine.check_issues();
     let live = engine.live();
     let (server, entry) = (&config.servers[index], live.get(index).ok_or_else(changed)?);
     let latest = latest_known(engine);
@@ -2058,6 +2098,7 @@ fn server_details(engine: &Arc<Engine>, target: Target<'_>, pipe: bool) -> Reply
     if !pipe {
         let reason = engine.start_wait_reason_for(&config, &live);
         show_waiting(&mut details, &engine.waiting_snapshot(&live), index, reason.as_deref());
+        details["attentionDetail"] = json!(attention_detail(&issues, &config, index, entry));
     }
     let players: Vec<_> = entry
         .players
@@ -2901,6 +2942,7 @@ fn route_access(
             let latest = latest_known(engine);
             let config = engine.config();
             BuildCache::refresh(engine, &config.servers);
+            let issues = engine.check_issues();
             let live = engine.live();
             let hidden = hidden_ip(engine, &config);
             // Queue positions count all maps, including ones hidden from tools.
@@ -2928,6 +2970,9 @@ fn route_access(
                         builds.get(&config.servers[index]),
                     );
                     show_waiting(&mut summary, &waiting, index, reason.as_deref());
+                    if !pipe {
+                        summary["attentionDetail"] = json!(attention_detail(&issues, &config, index, entry));
+                    }
                     Some(summary)
                 })
                 .collect();
@@ -5323,6 +5368,190 @@ with socket.create_connection(("host.docker.internal", int(sys.argv[1])), timeou
         let mut storage = vec![0; head.len() + length - 1];
         assert!(local_reply(&mut storage.as_mut_slice(), &engine, "GET /dynamicconfig/0.ini HTTP/1.1\r\n").is_err());
         assert_eq!(engine.live()[0].dynamic_fetches, 0);
+    }
+
+    #[test]
+    fn a_watch_only_client_finds_its_reads_in_the_help() {
+        let help = route(&request("GET", "/api/v1/help", ""), &engine()).unwrap().unwrap();
+        let peer = crate::host_client::Peer::watching(&help).unwrap();
+        assert!(peer.check("GET", "/api/v1/servers").is_ok());
+        let one = "/api/v1/servers/{id}";
+        assert!(peer.check("GET", one).is_ok());
+        for read in [
+            "backups",
+            "players",
+            "bans",
+            "whitelist",
+            "mods",
+            "settings",
+            "schedule",
+            "checks",
+            "history",
+        ] {
+            assert!(peer.check("GET", &format!("{one}/{read}")).is_ok(), "{read}");
+        }
+        for change in ["start", "stop", "kill", "mods", "settings", "wipe"] {
+            let refusal = peer.check("POST", &format!("{one}/{change}")).unwrap_err();
+            assert_eq!(refusal.body["error"], "watch_only", "{change}");
+        }
+    }
+
+    #[test]
+    fn the_list_says_why_a_server_is_down_only_to_who_may_read_its_checks() {
+        use crate::checks::{Fix, Issue, Level};
+        let engine = engine();
+        let endpoint = engine.config().servers[0].endpoint.clone();
+        engine.config().servers[0].tool_access = WATCH_ONLY;
+        let ask = |path: &str, pipe: bool| {
+            let mut request = request("GET", path, "");
+            request.auth = None;
+            let reply = if pipe {
+                route_access(&request, &engine, true, false, false, None)
+            } else {
+                route(&request, &engine)
+            };
+            let reply = reply.unwrap().unwrap();
+            if reply.is_array() {
+                reply.get(0).cloned().unwrap_or_default()
+            } else {
+                reply
+            }
+        };
+        let paths = ["/api/v1/servers", "/api/v1/servers/0"];
+        for path in paths {
+            assert!(ask(path, false)["attentionDetail"].is_null());
+        }
+        let show = |id: &str, level: Level, text: &str, fix: Option<Fix>, phrase: &'static str| {
+            engine.set_check_issues_for_test(vec![Issue {
+                id: id.into(),
+                level,
+                text: text.into(),
+                fix,
+                servers: vec![0],
+                peers: vec![],
+            }]);
+            engine.live()[0].attention = Some((id.into(), phrase));
+        };
+        let mark = crate::config::DownMark {
+            at: chrono::Utc::now().timestamp_millis() - 90_000,
+            ..Default::default()
+        };
+        let at = mark.at;
+        engine.config().down_marks.insert(endpoint.clone(), mark.clone());
+        let log = Some(Fix::OpenLog(endpoint.clone(), None));
+        let text = "A didn't start. The game closed 40 seconds after it was started.";
+        show(&format!("start-failed:{at}:a"), Level::Problem, text, log.clone(), "Didn't start");
+        for path in paths {
+            let server = ask(path, false);
+            assert_eq!(server["attention"], "Didn't start");
+            let detail = &server["attentionDetail"];
+            assert_eq!(
+                (&detail["level"], &detail["text"], &detail["next"]),
+                (&json!("problem"), &json!(text), &json!("start"))
+            );
+            assert!((90..120).contains(&detail["secondsAgo"].as_i64().unwrap()), "{detail}");
+            let tool = ask(path, true);
+            assert_eq!(tool["attention"], "Didn't start");
+            assert!(
+                tool.get("attentionDetail").is_none(),
+                "a local tool gets no more than before: {tool}"
+            );
+        }
+        engine.config().servers[0].tool_access = 0;
+        assert!(ask(paths[0], true).is_null(), "a tool hears nothing of a Hidden server");
+        // Another start won't help while ArkAPI has no files for this build, or while the world is damaged.
+        engine.config().down_marks.insert(
+            endpoint.clone(),
+            crate::config::DownMark {
+                no_api_build: true,
+                ..mark.clone()
+            },
+        );
+        assert!(ask(paths[0], false)["attentionDetail"]["next"].is_null());
+        engine.config().down_marks.insert(endpoint.clone(), mark);
+        show(
+            &format!("crashed:{at}:a"),
+            Level::Problem,
+            "x",
+            Some(Fix::OpenBackups(endpoint)),
+            "Crashed",
+        );
+        assert!(ask(paths[0], false)["attentionDetail"]["next"].is_null());
+        // One that is started again by itself has no single time, and its log is what helps.
+        show("crash-loop", Level::Problem, "x", log, "Crashed");
+        let detail = ask(paths[0], false)["attentionDetail"].clone();
+        assert!(detail["secondsAgo"].is_null());
+        assert_eq!(detail["next"], "log");
+        show("api-wait:1", Level::Advice, "x", None, "Update waits for ArkAPI");
+        assert_eq!(ask(paths[0], false)["attentionDetail"]["level"], "advice");
+        // The checks moved on since the mark: the short words stand alone.
+        engine.set_check_issues_for_test(Vec::new());
+        let server = ask(paths[0], false);
+        assert_eq!(server["attention"], "Update waits for ArkAPI");
+        assert!(server["attentionDetail"].is_null());
+    }
+
+    /// The reason the list gives for the one server, whose check has the id `id`.
+    fn reason(engine: &Arc<Engine>, id: &str, servers: Vec<usize>) -> Value {
+        engine.set_check_issues_for_test(vec![crate::checks::Issue {
+            id: id.into(),
+            level: crate::checks::Level::Problem,
+            text: "x".into(),
+            fix: Some(crate::checks::Fix::Start(vec!["a".into()])),
+            servers,
+            peers: vec![],
+        }]);
+        engine.live()[0].attention = Some((id.into(), "Crashed"));
+        let list = route(&request("GET", "/api/v1/servers", ""), engine).unwrap().unwrap();
+        list[0]["attentionDetail"].clone()
+    }
+
+    fn mark(engine: &Arc<Engine>, at: i64, planned: bool) {
+        let mut config = engine.config();
+        let endpoint = config.servers[0].endpoint.clone();
+        let mark = crate::config::DownMark {
+            at,
+            planned,
+            ..Default::default()
+        };
+        config.down_marks.insert(endpoint, mark);
+    }
+
+    #[test]
+    fn a_reason_from_an_earlier_moment_is_not_shown() {
+        let engine = engine();
+        let at = chrono::Utc::now().timestamp_millis() - 90_000;
+        for (id, planned) in [(format!("crashed:{at}:a"), false), (format!("interrupted:{at}:a"), true)] {
+            mark(&engine, at, planned);
+            assert_eq!(reason(&engine, &id, vec![0])["text"], "x");
+            for state in [State::Starting, State::Running, State::Stopping] {
+                engine.live()[0].state = state;
+                assert!(reason(&engine, &id, vec![0]).is_null(), "{id} {state:?}");
+            }
+            engine.live()[0].state = State::Stopped;
+            assert!(reason(&engine, &id, vec![1, 2]).is_null(), "{id}: the check names other servers");
+            mark(&engine, at + 1000, false);
+            assert!(reason(&engine, &id, vec![0]).is_null(), "{id}: it failed again since");
+            engine.config().down_marks.clear();
+            assert!(reason(&engine, &id, vec![0]).is_null(), "{id}: it is no longer down");
+        }
+    }
+
+    #[test]
+    fn a_reason_is_as_old_as_its_check_says_or_has_no_age() {
+        let engine = engine();
+        let at = chrono::Utc::now().timestamp_millis() - 90_000;
+        // Several cut short share one sentence with the latest time. This server's own stop was earlier.
+        mark(&engine, at - 600_000, true);
+        let detail = reason(&engine, &format!("interrupted:{at}:a:b"), vec![0, 1]);
+        assert!((90..120).contains(&detail["secondsAgo"].as_i64().unwrap()), "{detail}");
+        assert_eq!(detail["next"], "start");
+        // The clock was set back since, or the check gives no time.
+        let ahead = chrono::Utc::now().timestamp_millis() + 600_000;
+        for id in [format!("interrupted:{ahead}:a"), "interrupted:a".into()] {
+            let detail = reason(&engine, &id, vec![0]);
+            assert!(detail["secondsAgo"].is_null() && detail["text"] == "x", "{id}: {detail}");
+        }
     }
 
     #[test]

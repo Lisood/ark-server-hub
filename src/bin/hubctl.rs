@@ -2824,6 +2824,7 @@ fn help(tool: Option<&Tool>, name: &str) {
         println!("  Remote host reads include version, capabilities and status.");
         println!("  Set ARK_HUB_TOKEN or ARK_HUB_TOKEN_FILE for remote authentication.");
         println!("  mcp with --host serves the paired host's tools over pinned TLS.");
+        println!("  A Watch only key can read servers over --host and mcp, but change nothing.");
     }
     println!("\n  --json  Print one JSON body per reply");
     #[cfg(not(target_os = "linux"))]
@@ -3252,12 +3253,11 @@ fn run_remote(run: Run, remote: RemoteOptions) -> u8 {
 }
 
 fn run_remote_with_peer(mut run: Run, client: host_client::Client, peer: host_client::Peer) -> u8 {
+    if let Err(error) = peer.check(run.tool.method, run.tool.path) {
+        return print_error(&error.into(), run.options.json);
+    }
     let needs_minutes = run.tool.countdown() && run.args.get("minutes").is_none();
-    let minutes = match needs_minutes
-        .then(|| peer.countdown_minutes())
-        .transpose()
-        .and_then(|minutes| peer.check(run.tool.method, run.tool.path).map(|()| minutes))
-    {
+    let minutes = match needs_minutes.then(|| peer.countdown_minutes()).transpose() {
         Ok(minutes) => minutes,
         Err(error) => return print_error(&error.into(), run.options.json),
     };
@@ -3364,6 +3364,9 @@ fn local_body(reply: PipeReply) -> Result<Value, ClientError> {
 fn remote_host_read(read: HostRead, remote: RemoteOptions) -> Result<Value, ClientError> {
     let client = host_client::Client::new(&remote.address, remote.trust.as_deref())?;
     let peer = client.probe(false)?;
+    if let Some(refusal) = peer.watch_only_refusal().filter(|_| !matches!(read, HostRead::Status)) {
+        return Err(refusal.into());
+    }
     if matches!(read, HostRead::Status | HostRead::Facts) {
         let request = mcp::get(read.path(), "cli", CLIENT);
         let reply = if matches!(read, HostRead::Facts) {
@@ -4018,13 +4021,15 @@ fn run_host_action(action: HostAction, json: bool, remote: Option<RemoteOptions>
                 if let Some(fallback) = legacy_fallback_run(&action, json, true) {
                     return run_remote_with_peer(fallback, client, peer);
                 }
-                return print_error(
-                    &ClientError::Remote {
-                        exit: 1,
-                        body: json!({"error": "unsupported", "message": format!("The remote Hub does not support host operation {op_name}")}),
-                    },
-                    json,
-                );
+                let refusal = peer.watch_only_refusal();
+                if let (Some(_), HostAction::Checks { id }) = (&refusal, &action) {
+                    return run_remote_with_peer(watch_only_read("list_checks", id, json), client, peer);
+                }
+                let unsupported = || ClientError::Remote {
+                    exit: 1,
+                    body: json!({"error": "unsupported", "message": format!("The remote Hub does not support host operation {op_name}")}),
+                };
+                return print_error(&refusal.map_or_else(unsupported, Into::into), json);
             };
             let prefetched_minutes = peer.countdown_minutes().ok();
             let action = match action {
@@ -4608,10 +4613,9 @@ fn with_host_transport<T>(
             let client = host_client::Client::new(&remote.address, remote.trust.as_deref())?;
             let peer = client.probe(false)?;
             let Some(caps) = peer.capabilities().filter(|_| peer.has_operation(operation)).cloned() else {
-                return Err(ClientError::Remote {
-                    exit: 14,
-                    body: json!({"error": "unsupported", "message": format!("This Hub does not support {operation}")}),
-                });
+                return Err(peer
+                    .watch_only_refusal()
+                    .map_or_else(|| unsupported_operation(operation), Into::into));
             };
             let mut transport = |request: mcp::PipeRequest| {
                 if request.path == CAPABILITIES {
@@ -4963,22 +4967,24 @@ fn run_host_backup(
             if cmd.json {
                 writeln!(stdout, "{reply}").map_err(output_error)?;
             } else {
-                let results = reply["results"].as_array().map(Vec::as_slice).unwrap_or_default();
-                if results.is_empty() {
-                    writeln!(stdout, "No matching players or tribes found").map_err(output_error)?;
-                } else {
-                    for item in results {
-                        writeln!(
-                            stdout,
-                            "{}  {}  {}  {}  ({} bytes)",
-                            value_text(&item["backupFileName"], ""),
-                            value_text(&item["utc"], ""),
-                            value_text(&item["who"], ""),
-                            value_text(&item["file"], ""),
-                            item["sizeBytes"].as_u64().unwrap_or(0),
-                        )
-                        .map_err(output_error)?;
-                    }
+                let notes = host_client::SearchNotes::of(&reply, "No matching players or tribes found");
+                if let Some(text) = notes.nobody {
+                    writeln!(stdout, "{text}").map_err(output_error)?;
+                }
+                for item in reply["results"].as_array().into_iter().flatten() {
+                    writeln!(
+                        stdout,
+                        "{}  {}  {}  {}  ({} bytes)",
+                        value_text(&item["backupFileName"], ""),
+                        value_text(&item["utc"], ""),
+                        value_text(&item["who"], ""),
+                        value_text(&item["file"], ""),
+                        item["sizeBytes"].as_u64().unwrap_or(0),
+                    )
+                    .map_err(output_error)?;
+                }
+                for text in notes.folder.into_iter().chain(notes.unreadable.as_deref()) {
+                    writeln!(stderr, "{text}").map_err(output_error)?;
                 }
                 if reply["truncated"] == true {
                     writeln!(stderr, "Results were truncated at the result limit.").map_err(output_error)?;
@@ -5872,7 +5878,10 @@ fn run_host_players_cli(mut cmd: HostPlayers) -> u8 {
             let Some(caps) = peer.capabilities().filter(|_| peer.has_operation(op)).cloned() else {
                 return match legacy {
                     Some(run) => run_remote_with_peer(run, client, peer),
-                    None => print_error(&unsupported_operation(op), json),
+                    None => print_error(
+                        &peer.watch_only_refusal().map_or_else(|| unsupported_operation(op), Into::into),
+                        json,
+                    ),
                 };
             };
             let mut transport = |request: mcp::PipeRequest| {
@@ -5916,6 +5925,19 @@ fn unsupported_operation(op: &str) -> ClientError {
     ClientError::Remote {
         exit: 14,
         body: json!({"error": "unsupported", "message": format!("This Hub does not support {op}")}),
+    }
+}
+
+/// A list of one server as a Watch only key can read it, over `/api/v1`.
+fn watch_only_read(tool: &str, id: &str, json: bool) -> Run {
+    Run {
+        tool: TOOLS.iter().find(|known| known.name == tool).expect("a tool of ours"),
+        args: json!({"id": id}),
+        options: Options {
+            json,
+            remote: true,
+            ..Options::default()
+        },
     }
 }
 
@@ -6168,13 +6190,13 @@ fn prune(workers: &mut Vec<Worker>) {
     workers.retain(|worker| !worker.thread.is_finished() || Arc::strong_count(&worker.cancelled) > 1);
 }
 
-fn serve<T>(input: impl BufRead, stdout: Output, transport: T, stuck: Stuck) -> io::Result<()>
+fn serve<T>(input: impl BufRead, stdout: Output, session: mcp::Session, transport: T, stuck: Stuck) -> io::Result<()>
 where
     T: Fn(mcp::PipeRequest) -> Result<PipeReply, ClientError> + Clone + Send + 'static,
 {
     let (out, ended) = writer(stdout);
     // On a failure, such as a reply stdout can't take, the writer is not waited for.
-    read_requests(input, &out, transport, stuck)?;
+    read_requests(input, &out, session, transport, stuck)?;
     // At the end of input what was queued is still written if stdout takes it in time; calls in
     // flight are not waited for. The end marker waits for room on its own thread, so a stuck
     // stdout holds up neither.
@@ -6191,12 +6213,11 @@ where
     }
 }
 
-fn read_requests<T>(mut input: impl BufRead, out: &Queue, transport: T, stuck: Stuck) -> io::Result<()>
+fn read_requests<T>(mut input: impl BufRead, out: &Queue, mut session: mcp::Session, transport: T, stuck: Stuck) -> io::Result<()>
 where
     T: Fn(mcp::PipeRequest) -> Result<PipeReply, ClientError> + Clone + Send + 'static,
 {
     const INPUT_LIMIT: u64 = 1024 * 1024;
-    let mut session = mcp::Session::default();
     let mut workers: Vec<Worker> = Vec::new();
     let mut line = Vec::new();
     loop {
@@ -6305,6 +6326,11 @@ impl mcp::RemoteHost for RemotePeer<'_> {
         Ok(mcp::HostCaps {
             capabilities: self.peer.capabilities().cloned(),
             read_only: self.peer.check("POST", "/api/v1/servers/id/start").is_err(),
+            refused: TOOLS
+                .iter()
+                .filter(|tool| self.peer.watch_only_refusal().is_some() && self.peer.check(tool.method, tool.path).is_err())
+                .map(|tool| tool.name)
+                .collect(),
         })
     }
 
@@ -6330,13 +6356,14 @@ impl mcp::RemoteHost for RemotePeer<'_> {
     }
 }
 
-fn serve_mcp<T>(transport: T) -> u8
+fn serve_mcp<T>(session: mcp::Session, transport: T) -> u8
 where
     T: Fn(mcp::PipeRequest) -> Result<PipeReply, ClientError> + Clone + Send + 'static,
 {
     match serve(
         io::stdin().lock(),
         Arc::new(Mutex::new(io::stdout())),
+        session,
         transport,
         // A call's thread can't stop the input loop, which waits on stdin, so it ends the process.
         Arc::new(|| {
@@ -6385,14 +6412,14 @@ fn main() -> ExitCode {
             },
             Err(error) => print_error(&ClientError::Internal(error.to_string()), false),
         },
-        Ok(Cli::Mcp(None)) => serve_mcp(pipe_client::exchange),
+        Ok(Cli::Mcp(None)) => serve_mcp(mcp::Session::default(), pipe_client::exchange),
         Ok(Cli::Mcp(Some(remote))) => match host_client::Client::new(&remote.address, remote.trust.as_deref()) {
             Ok(client) => {
                 let remote = Arc::new(RemoteMcp {
                     client,
                     peer: Mutex::new(None),
                 });
-                serve_mcp(move |request| remote.exchange(request))
+                serve_mcp(mcp::Session::remote(), move |request| remote.exchange(request))
             }
             Err(error) => print_error(&error.into(), false),
         },
@@ -6474,6 +6501,10 @@ fn main() -> ExitCode {
             let remote = cmd.remote.take();
             let op_name = cmd.action.operation();
             let is_tty = io::stdin().is_terminal();
+            let over_v1 = remote
+                .clone()
+                .filter(|_| matches!(cmd.action, HostBackupAction::List))
+                .map(|remote| (watch_only_read("list_backups", &cmd.profile_id, json), remote));
             match with_host_transport(remote, op_name, |transport| {
                 run_host_backup(
                     cmd,
@@ -6485,6 +6516,10 @@ fn main() -> ExitCode {
                 )
             }) {
                 Ok(()) => 0,
+                Err(ClientError::Remote { body, .. }) if over_v1.is_some() && body["error"] == "watch_only" => {
+                    let (run, remote) = over_v1.expect("checked above");
+                    run_remote(run, remote)
+                }
                 Err(error) => print_error(&error, json),
             }
         }
@@ -8049,7 +8084,13 @@ mod tests {
         let (lines, feed) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(serve(io::BufReader::new(Feed(feed, Vec::new(), 0)), out, transport, stuck));
+            let _ = done.send(serve(
+                io::BufReader::new(Feed(feed, Vec::new(), 0)),
+                out,
+                mcp::Session::default(),
+                transport,
+                stuck,
+            ));
         });
         (lines, finished)
     }
@@ -9377,6 +9418,57 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
         std::fs::remove_file(&dest).unwrap();
         assert!(!String::from_utf8(out).unwrap().contains(&ticket));
+    }
+
+    #[test]
+    fn a_backup_search_never_calls_a_folder_it_could_not_read_empty() {
+        let search = |reply: &Value, json: bool| {
+            let mut words = vec!["backup", "search", "alpha", "--query", "rex"];
+            words.extend(json.then_some("--json"));
+            let Ok(Cli::HostBackup(cmd)) = linux_cli(&words) else {
+                panic!("expected HostBackup");
+            };
+            let (mut out, mut told) = (Vec::new(), Vec::new());
+            let mut transport = |req: mcp::PipeRequest| match req.path.as_str() {
+                CAPABILITIES => answer(200, json!({"hostId": "hub", "operations": {"backupPlayerSearch": 1}})),
+                "/api/host/1/profiles/alpha/backups/player-search" => answer(200, reply.clone()),
+                path => panic!("unexpected path {path}"),
+            };
+            run_host_backup(cmd, &mut transport, &mut io::empty(), false, &mut out, &mut told).unwrap();
+            [out, told].map(|text| String::from_utf8(text).unwrap())
+        };
+        let hit = json!([{"backupFileName": "a.zip", "utc": "", "file": "1.arkprofile", "who": "Rex", "sizeBytes": 1}]);
+        let closed = "The backup folder on the server PC can't be opened, so no backup was searched. Connect its drive or network share there, then search again.\n";
+        let partly = "Part of the backup folder on the server PC couldn't be read, so some backups weren't searched. Check its drive or network share there, then search again.\n";
+        let unsure = "No backup that could be read has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID.\n";
+        let found = "a.zip    Rex  1.arkprofile  (1 bytes)\n";
+        for (reply, out, told) in [
+            (json!({"results": []}), "No matching players or tribes found\n", ""),
+            (json!({"results": hit}), found, ""),
+            (
+                json!({"results": [], "unreadableArchives": 2}),
+                "No matching players or tribes found\n",
+                "2 backups couldn't be read.\n",
+            ),
+            (
+                json!({"results": [], "folder": "whole"}),
+                "No backup has anyone by that name or ID. Names only work for players the Hub has seen join, so try the ID.\n",
+                "",
+            ),
+            (json!({"results": [], "folder": "none"}), "This server has no backups yet.\n", ""),
+            (json!({"results": [], "folder": "closed"}), "", closed),
+            (json!({"results": [], "folder": "partly"}), unsure, partly),
+            (json!({"results": hit, "folder": "partly"}), found, partly),
+            (
+                json!({"results": [], "folder": "whole", "unreadableArchives": 1}),
+                unsure,
+                "1 backup couldn't be read.\n",
+            ),
+        ] {
+            assert_eq!(search(&reply, false), [out, told], "{reply}");
+            let [printed, _] = search(&reply, true);
+            assert_eq!(serde_json::from_str::<Value>(&printed).unwrap(), reply);
+        }
     }
 
     #[test]

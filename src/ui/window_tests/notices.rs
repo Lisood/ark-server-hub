@@ -6,7 +6,7 @@ use crate::engine::{ApiWait, DownRun};
 const LONG: &str = "The Fellowship of the Extinction Survivors, 5x harvest, no wipe, all maps cluster";
 
 /// A window with one installed server for each of `names`.
-fn installed(root: &std::path::Path, names: &[&str]) -> Window {
+pub(super) fn installed(root: &std::path::Path, names: &[&str]) -> Window {
     let w = Window::new();
     let steam = root.join("steamcmd.exe");
     std::fs::write(&steam, "").unwrap();
@@ -162,6 +162,7 @@ fn every_button_in_the_bell_leads_where_it_says() {
         ("Open backups", Page::Backups, 0),
         ("Backup options", Page::Backups, 3),
         ("Open mods", Page::Mods, 0),
+        ("Open alerts", Page::Alerts, 0),
     ];
     let mut pressed = std::collections::BTreeMap::new();
     for issue in issues.iter() {
@@ -172,7 +173,9 @@ fn every_button_in_the_bell_leads_where_it_says() {
             w.frames(3);
             let (label, page, tab) = pages.into_iter().find(|(label, ..)| *label == fix.label()).expect("a known button");
             let at = issue.servers[0];
-            w.press(&format!("{label} for {}", NAMES[at]));
+            // One row for many servers names none of them.
+            let button = format!("{label} for {}", NAMES[at]);
+            w.press(if label == "Open alerts" { label } else { &button });
             assert!(
                 w.app.view == View::Server(at) && w.app.page == page && w.app.tab == tab,
                 "{label}: {}",
@@ -183,7 +186,13 @@ fn every_button_in_the_bell_leads_where_it_says() {
     }
     assert_eq!(
         pressed.into_iter().collect::<Vec<_>>(),
-        [("Backup options", 2), ("Open backups", 3), ("Open log", 5), ("Open mods", 1)]
+        [
+            ("Backup options", 2),
+            ("Open alerts", 1),
+            ("Open backups", 3),
+            ("Open log", 5),
+            ("Open mods", 1)
+        ]
     );
 
     for link in [
@@ -206,4 +215,36 @@ fn every_button_in_the_bell_leads_where_it_says() {
             "{link} keeps it away"
         );
     }
+}
+
+#[test]
+fn a_server_that_stays_off_a_failed_build_says_so_in_the_bell() {
+    let root = own_dir("bell-held");
+    let mut w = installed(&root, &NAMES[..3]);
+    w.app
+        .engine
+        .config()
+        .servers
+        .iter_mut()
+        .for_each(|server| server.auto_update = true);
+    let first = w.app.engine.config().servers[0].endpoint.clone();
+    for entry in w.app.engine.live().iter_mut().skip(1) {
+        entry.update_available = true;
+        entry.first_wait = Some(crate::engine::FirstWait {
+            endpoint: first.clone(),
+            build: Some("23456789".into()),
+            until: Instant::now() + Duration::from_secs(3600),
+        });
+    }
+    w.app.engine.refresh_check_issues();
+    w.looks("bell-held", |w| {
+        w.app.notices_open = true;
+        w.frames(3);
+    });
+    w.app.notices_open = true;
+    w.frames(3);
+    assert!(w
+        .nodes
+        .iter()
+        .any(|n| n.name.contains("It waits because another server didn't come up on the new version")));
 }

@@ -7665,7 +7665,6 @@ fn a_server_without_auto_update_stops_waiting_once_the_first_installation_is_up(
         assert!(within(Duration::from_secs(5), || engine.live()[1].last_update_check.is_some()
             && !engine.update_checking.load(Ordering::Relaxed)));
     };
-    engine.live()[0].line_stopped = Some((chrono::Local::now(), 1));
     engine.live()[1].first_wait = Some(crate::engine::FirstWait {
         endpoint: "first".into(),
         build: Some("5".into()),
@@ -7673,7 +7672,10 @@ fn a_server_without_auto_update_stops_waiting_once_the_first_installation_is_up(
     });
     check();
     assert!(engine.live()[1].first_wait.is_some(), "the first one is still down");
-    engine.live()[0].line_stopped = None;
+    std::fs::create_dir_all(root.join("first/steamapps")).unwrap();
+    std::fs::write(root.join("first/steamapps/appmanifest_2430930.acf"), "\"buildid\"\t\t\"5\"\n").unwrap();
+    engine.live()[0].state = State::Running;
+    engine.live()[0].event_counts[Event::Ready.slot()] = 1;
     check();
     assert!(within(Duration::from_secs(5), || engine.live()[1].first_wait.is_none()));
 }

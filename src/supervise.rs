@@ -3560,7 +3560,7 @@ impl Engine {
         }
     }
 
-    fn tail_log(self: &Arc<Self>, index: usize, server: &Server) {
+    pub(crate) fn tail_log(self: &Arc<Self>, index: usize, server: &Server) {
         let mut news = LogNews::default();
         // What the read needs, copied under a short lock: the disk can be slow (a backup or update
         // copy on the same drive), and the window waits on `live` to draw.
@@ -3680,6 +3680,7 @@ impl Engine {
         if fresh_ready {
             self.history
                 .mark_launch(&server.endpoint, crate::history::Kind::Ready, review_attempt);
+            self.first_is_ready(&server.endpoint);
         }
         if let Some(elapsed) = startup_elapsed {
             let seconds = elapsed.as_secs();

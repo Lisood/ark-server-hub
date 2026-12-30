@@ -1750,7 +1750,7 @@ fn outcome_words(command: &remote_host::CommandRecord) -> (String, crate::notice
     match &command.outcome {
         Outcome::Sending => ("Sending".into(), Tone::Info),
         Outcome::Accepted { .. } if command.followed_job().is_some() => ("Working on it. How it ended will show here.".into(), Tone::Good),
-        Outcome::Accepted { .. } => ("Accepted by the host.".into(), Tone::Good),
+        Outcome::Accepted { .. } => (command.said.clone().unwrap_or_else(|| "Accepted by the host.".into()), Tone::Good),
         Outcome::Failed(why) => (format!("Not done: {why}"), Tone::Bad),
         // An older host answers only when the wipe is over, which can be long after this PC stopped waiting.
         Outcome::Unknown if command.operation() == "wipe" => (

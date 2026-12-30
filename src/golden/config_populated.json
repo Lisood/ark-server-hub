@@ -704,6 +704,7 @@
   "lock_while_running": true,
   "server_timeout_minutes": 0,
   "check_duplicate_sessions": true,
+  "check_alert_links": true,
   "hide_public_ip": false,
   "display_ini_changes": false,
   "ini_change_warning": false,

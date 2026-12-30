@@ -16,7 +16,7 @@ Ark Server Hub is a **free, open-source ARK: Survival Ascended server manager fo
 
 | Feature | What you can do |
 | --- | --- |
-| **Dedicated server setup** | Choose a map and install folder. The wizard downloads SteamCMD and the ASA server files, generates an admin password and shows the game ports players need. |
+| **Dedicated server setup** | Choose a map and install folder. The wizard downloads SteamCMD and the ASA server files, asks who can join, generates an admin password and shows the game ports players need. |
 | **Import and migration** | Add an installed server from its folder and review its name, map, ports and mods first, copy one into another server folder or [import supported settings, launch options and mods](GUIDE.md#choosing-an-import-source) from ArkASM or ASADedicatedManager. |
 | **Home dashboard** | See every server, reorder and lock the sidebar, or press **Ctrl+K** to find a map or setting. Right-click a server for actions. |
 | **Server controls** | Start, save, stop, restart or force stop a map. Set a player countdown, update on shutdown or reconnect to running servers when the Hub reopens. |
@@ -28,7 +28,7 @@ Ark Server Hub is a **free, open-source ARK: Survival Ascended server manager fo
 
 | Feature | What you can do |
 | --- | --- |
-| **Game settings** | Search for taming, breeding and harvesting rates. Filter by PvE or PvP, show only changed values, see the game’s own defaults, apply presets, reset settings or lock a page against edits. |
+| **Game settings** | Search for taming, breeding and harvesting rates. Filter by PvE or PvP, show only changed values, see the game’s own defaults, apply presets, reset settings or lock a page against edits. Copy them to several servers in one go. |
 | **INI editor** | [Edit and inspect INI files](GUIDE.md#edit-an-ini-file), resolve outside changes against your draft, search large files and review earlier revisions. On the host, preview Windows-1252 conversion or check the next start. |
 | **Maps and DLCs** | [Configure expansion rules](GUIDE.md#configure-maps-and-dlcs), including Dragontopia shutdowns and limits. Disable the Hexagon Store from Launch options. |
 | **Breeding calculator** | Compare hatching, gestation, growth and imprint estimates for eight creatures before changing rates. |
@@ -69,8 +69,8 @@ Ark Server Hub is a **free, open-source ARK: Survival Ascended server manager fo
 | **Bans and permissions** | Kick, ban or unban players, look up names for banned IDs, and manage each server’s whitelist and in-game administrators. |
 | **Discord bot** | Pick servers by name in slash commands, set permissions and keep a live status board in a channel. Run console presets and read replies in Discord. |
 | **Alerts** | Send crash notifications and reports of failed starts, updates or backups to Discord, Slack or Microsoft Teams. |
-| **Web dashboard** | Check maps, players and queued jobs from a phone or browser on your network. [Connect another PC](GUIDE.md#connect-another-pc) that runs the Hub to manage your servers from there. |
-| **REST API, CLI and MCP** | Give monitoring tools read-only API keys. Choose which servers local scripts and assistants can watch or control through `arkhub.exe` and MCP. [Review access and permissions](GUIDE.md#security). |
+| **Web dashboard** | Check maps, players and queued jobs from a phone or browser on your network, and see why a server is down. [Connect another PC](GUIDE.md#connect-another-pc) that runs the Hub to manage your servers from there. |
+| **REST API, CLI and MCP** | Give monitoring tools and assistants read-only API keys. Choose which servers local scripts and assistants can watch or control through `arkhub.exe` and MCP. [Review access and permissions](GUIDE.md#security). |
 
 In **App settings → Help**, search for **queue**, **import** or **fingerprint** to find the steps in the app.
 
@@ -94,68 +94,52 @@ The Hub saves the files it replaces. If you picked the wrong survivor, stop the 
 <!-- /desktop-gallery -->
 
 <!-- release -->
-## Changes in v0.1.0-beta.6
+## Changes in v0.1.0-beta.7
 
 Windows x64 · Test release
 
-This update is mostly about not losing a world. The Hub now notices when a save suddenly shrinks and keeps your older backups. Crash messages are more useful, game settings are clearer, and a second PC is easier to connect.
+This update makes restores safer and saves you some repeated work. A restore from a damaged backup keeps your last undo, the web page tells you why a server is down, and you can copy game settings to several servers at once.
 
 ### Before you update
 
 - Back up your worlds, Hub settings and plugin data.
 - If you connect to your servers from another PC, update the Hub on both PCs.
-- Backups may use more disk space. The Hub now keeps the last three made before an update on top of your normal limit.
-- **Update all** now does one installation first and waits for it to be ready before the rest. If servers are running it asks first. Untick **Update one installation first** there to update the old way.
-- If you go back to Beta 5, its next backup can delete the extra backups Beta 6 kept, so copy them somewhere else first. Settings that are new in Beta 6 are lost, and you may have to pair your other PCs again.
+- If you set the PvP decay options in **Game settings**, set them again. Earlier versions wrote them under names ARK doesn't read, so they did nothing.
 
 ### New
 
-- If a world's save drops below half its size, the Hub warns you and stops deleting that map's older backups. Restore the newest backup from before that, or choose **Keep the new world** if you meant to start over. Your normal backup limit then applies again.
-- The Hub checks for free space before each backup. If it has to make room, it deletes the oldest automatic backups but never the newest three.
-- Only two backups run at once, and you can cancel one that is waiting.
-- **Players → Find a player** searches your backups for a lost player and lets you restore them from the same place.
-- The Hub tells you when copies to your remote storage keep failing.
-- On servers that load plugins, automatic updates wait until ArkAPI supports the new game version. **Update anyway** skips the wait. This needs ArkAPI 2.11 or later and **Download updates to a cache, then copy them to each server**, which is on by default.
-- Crash messages say how long the server ran and let you open the log or start the server again. If the log says the save is damaged, you can go straight to your backups.
-- The Hub warns you when a server loads the wrong map, or stays stopped because the Hub closed during a restart.
-- **Kick idle players** is a new switch in **Launch options**. ARK ignores the idle time without it.
-- There are new game settings for third-person view, offline raid protection, generator limits, wireless crafting, transfer storage and recall beacons.
-- Server consoles and the Hub's log show who made a change from the web page, another PC or Discord.
+- **Copy game settings to other servers...** gives several servers the same game settings in one go. Each keeps its own name, ports and passwords, and the Hub keeps its old settings first.
+- When you add a server, the Hub asks who can join. **Every platform** is chosen for you.
+- The web page says why a server is down, how long ago it happened and what to do next.
+- A **Watch only** key now works with `hubctl --host` and with an AI assistant that connects over the web. It can read but never change anything.
+- **Destroy abandoned structures** is a new switch in **Launch options**. ARK ignores **Auto Destroy Old Structures Multiplier** without it.
+- The Hub tells you once when alerts are on but have no working link.
 
 ### Changed
 
-- **Hosts** shows how to connect a second PC, step by step. The address and fingerprint you need are on the PC that runs the servers, under **App settings → Web page → Connect another Hub**.
-- From a connected PC you can now change game settings and mods while a server runs, after you choose **Unlock**. They apply at the next start.
-- A connected PC also shows the answers to console commands, and can remove a server together with its files.
-- Game settings show ARK's own default where it is known, and **Reset** goes back to it.
-- **Automation** has four pages instead of six. Less used options in **App settings → General** are now at the bottom, under **Advanced**.
-- To add a server that is already on this PC, pick its folder and check what the Hub found.
-- Yearly event dates you never changed now match the ones ARK used in 2026. Winter Wonderland runs until 11 January.
-- On Discord, only an administrator can change passwords, private links or the admin list by uploading a file.
+- `hubctl` and other tools can no longer restore a player who is online, because that crashes the server. The Hub's own window already refused.
+- A restore checks the backup and the free space before it changes any file.
 
 ### Fixed
 
-- A failed safety backup before an update no longer leaves a running server down. It starts again on its old version. With automatic updates on, the Hub tries again about three hours later.
-- Several game defaults were shown wrongly, such as cave building in PvP, structure pickup, the tame limit per tribe and the Cryopod penalty.
-- Timed restarts and messages work again after the PC's clock was wrong.
-- Rolling back a game version also removes files that only the newer version had.
-- Saving **Raw files** on a stopped server no longer drops changes that were waiting for the next start.
-- A wipe started from a connected PC no longer reports a failure while it is still running.
-- Changes you typed on a connected PC are no longer lost if the Hub closes while saving them.
-- A connected PC lists backups in its own local time.
-- A long player name no longer pushes the list of online players partly off the window.
-- Starting several servers that share one installation no longer fails now and then with "The Hub cannot reserve this installation".
+- A restore from a damaged backup no longer wipes the undo of the restore before it.
+- When **Update all** stops because the first server didn't come up, the other servers now stay on the old version after you close the Hub too. Choose **Update** on a server to install it anyway.
+- **Find a player** no longer says there is no backup when it couldn't open the backup folder.
+- Old backups are no longer deleted when only part of the backup folder could be read.
+- After you upload a settings file on Discord, the reply names the waiting changes it replaced. The settings backup made just before keeps them.
+- The Hub waits until ARK has finished both parts of a save before it says the world is saved.
 
 ### Known limits
 
 - Connecting a second PC has only been tested with two Hubs on one PC.
-- Restoring a player, a full drive and an ArkAPI outage have only been tested with made-up data. Keep your own copy of any world you care about.
+- Restoring a player was tested with real player files on a real server, but nobody joined to check the character in the game. Keep your own copy of any world you care about.
+- A full drive has only been tested with made-up data.
+- If the first file of a restore is locked by another program, the restore fails and the undo before it is lost.
+- Searching backups by name only finds players the Hub has seen join. Use the ID for anyone else.
 - You can't manage plugins or ArkAPI from a connected PC.
 - Online plugin downloads are still off, so you supply the ZIPs yourself.
-- When you add a server, the Hub doesn't find worlds that are one folder deeper than usual.
-- A daily wild dino wipe that halves the save can keep up to about 60 extra backups.
 
-[How to update](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.6/GUIDE.md#update-the-hub) · [Connect another PC](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.6/GUIDE.md#connect-another-pc) · [When a server stops or does not start](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.6/GUIDE.md#when-a-server-stops-or-does-not-start) · [Every change since Beta 5](https://github.com/Lisood/ark-server-hub/compare/v0.1.0-beta.5...v0.1.0-beta.6)
+[How to update](https://github.com/Lisood/ark-server-hub/blob/v0.1.0-beta.7/GUIDE.md#update-the-hub) · [Every change since Beta 6](https://github.com/Lisood/ark-server-hub/compare/v0.1.0-beta.6...v0.1.0-beta.7)
 <!-- /release -->
 
 [Release history](CHANGELOG.md)

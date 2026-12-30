@@ -518,6 +518,7 @@ impl HostApi<'_> {
                 "utcOffsetSeconds": offset,
                 "hostTimeUtc": host_time_utc,
                 "results": results,
+                "folder": looked_at(found.looked),
                 "unreadableArchives": found.unreadable,
                 "truncated": truncated,
             }),
@@ -979,6 +980,9 @@ impl HostApi<'_> {
         if state != State::Stopped && !allow_running {
             return Err(error(ErrorCode::OperationRefused, "Stop the server before restoring"));
         }
+        if state != State::Stopped && matches!(&pick, Pick::One(target) if engine.player_online(index, target)) {
+            return Err(error(ErrorCode::OperationRefused, crate::engine::restore::PLAYER_ONLINE));
+        }
         if backing_up || engine.restore_running(Some(id)) {
             return Err(error(
                 ErrorCode::OperationRefused,
@@ -1272,28 +1276,24 @@ impl HostApi<'_> {
                 "This backup folder is shared with {sibling}, so nothing is deleted from it."
             ));
         } else {
-            let latest = Local::now() + chrono::Duration::minutes(1);
-            let candidates: Vec<(PathBuf, DateTime<Local>, u64)> = backup::list_sized(&folder)
-                .into_iter()
-                .filter(|(path, at, _)| {
-                    !backup::is_manual(path)
-                        && *at <= latest
-                        && path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .and_then(|n| backup::own_file(n, &active_profile.map))
-                            .is_some_and(|(_, zip)| zip)
-                        && backup::archive_owner(path).ok().flatten().as_deref() == Some(active_profile.endpoint.as_str())
-                })
-                .collect();
-            newest_whole = candidates.first().map(|(path, _, _)| path.clone());
             // As after a backup: what is kept from before an update or a world that shrank takes no place in the limits.
             let seen = engine.seen_worlds(&active_profile);
             let known = backup::Known {
                 mark: engine.world_mark(&active_profile),
                 seen: &seen,
             };
-            let apart = backup::counts(&folder, &active_profile.map, &active_profile.endpoint, known).apart;
+            let base = backup::listing_base(&active_profile);
+            let (mut candidates, apart) =
+                backup::prunable(&folder, base, &active_profile.map, &active_profile.endpoint, known).map_err(|why| {
+                    log::warn!("Couldn't read the backup folder of {id} to delete old backups: {why}");
+                    error(
+                        ErrorCode::OperationRefused,
+                        "The backup folder couldn't be read, so nothing was deleted. Check that its drive or share is there, then try again.",
+                    )
+                })?;
+            // As the deletion asks it. One that doesn't open now, or names its server only in its settings, takes no place.
+            candidates.retain(|(path, ..)| backup::archive_owner(path).ok().flatten().as_deref() == Some(active_profile.endpoint.as_str()));
+            newest_whole = candidates.first().map(|(path, _, _)| path.clone());
             let (apart, candidates): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|(path, ..)| apart.contains(path));
             if !apart.is_empty() {
                 warnings.push(format!(
@@ -1532,6 +1532,16 @@ fn parse_restore_pick(scope: &str, file: Option<&str>) -> Result<Pick> {
             "scope",
             "Scope must be one of everything, world, players, profiles, tribes, tributes, one, settings, cluster, mod_data, or server_setup",
         )),
+    }
+}
+
+/// How much of the backup folder a search looked at, as clients are told it.
+fn looked_at(looked: backup::Looked) -> &'static str {
+    match looked {
+        backup::Looked::Whole => "whole",
+        backup::Looked::Partly => "partly",
+        backup::Looked::Closed => "closed",
+        backup::Looked::NoFolder => "none",
     }
 }
 
@@ -2406,6 +2416,34 @@ mod tests {
     }
 
     #[test]
+    fn a_player_search_says_how_much_of_the_folder_it_looked_at() {
+        with_fixture("player-search-folder", |api, engine, _, root| {
+            let dir = engine.config().servers[0].backups_dir();
+            make_zip(
+                &dir,
+                "TheIsland_WP_01.01.2026_12.00.00.zip",
+                Some("alpha"),
+                &[("0002abc.arkprofile", b"profile")],
+            );
+            let search = || {
+                let body = json!({"hostId": HOST_ID, "query": "0002abc"});
+                let found = expect(call(api, engine, "/profiles/alpha/backups/player-search", body), "200 OK");
+                let place = root.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(!found.to_string().contains(&place), "no path: {found}");
+                (found["folder"].clone(), found["results"].as_array().unwrap().len())
+            };
+            assert_eq!(search(), (json!("whole"), 1));
+            fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(search(), (json!("none"), 0));
+            // A file in its place can't be opened as a folder, like one on a share that is away or refuses.
+            fs::write(&dir, "").unwrap();
+            assert_eq!(search(), (json!("closed"), 0));
+        });
+        // A listing that fails halfway can't be made here.
+        assert_eq!(super::looked_at(backup::Looked::Partly), "partly");
+    }
+
+    #[test]
     fn restore_refuses_traversal_backslash_and_nul_at_entry() {
         with_fixture("restore-traversal", |api, engine, _, _| {
             let path = "/profiles/alpha/backups/restore/preview";
@@ -3033,6 +3071,111 @@ mod tests {
             engine.accept_world(&server);
             assert_eq!(preview()["plan"]["targets"]["deleteFiles"].as_array().unwrap().len(), 3);
         });
+    }
+
+    /// Automatic backups of alpha, one for each world size, a day apart with the last made a day ago.
+    fn daily(engine: &Engine, sizes: &[usize]) -> Vec<PathBuf> {
+        let dir = engine.config().servers[0].backups_dir();
+        let made = |(back, size): (usize, &usize)| {
+            let at = chrono::Local::now() - chrono::TimeDelta::days((sizes.len() - back) as i64);
+            let name = format!("TheIsland_WP_{}.zip", at.format("%d.%m.%Y_%H.%M.%S"));
+            make_zip(&dir, &name, Some("alpha"), &[("TheIsland_WP.ark", &vec![0; *size])])
+        };
+        sizes.iter().enumerate().map(made).collect()
+    }
+
+    fn name_of(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    const NOT_READ: &str =
+        "The backup folder couldn't be read, so nothing was deleted. Check that its drive or share is there, then try again.";
+
+    #[test]
+    fn a_prune_is_refused_when_the_folder_cannot_be_listed() {
+        with_fixture("prune-unlisted", |api, engine, _, _| {
+            let host = json!({"hostId": HOST_ID});
+            let preview = || call(api, engine, "/profiles/alpha/backups/prune/preview", host.clone());
+            expect(preview(), "200 OK");
+            let all = daily(engine, &[4 << 20, 4 << 20, 4 << 20, 4 << 20, 1 << 20]);
+            // The small world is all that shows the loss, so without it those from before it look like any other.
+            let plan = expect(preview(), "200 OK");
+            assert_eq!(plan["plan"]["targets"]["deleteFiles"], json!([]), "{plan}");
+            backup::UNLISTED.set(Some(name_of(&all[4])));
+            let partly = preview();
+            let run = json!({"hostId": HOST_ID, "requestId": "prune-partly", "planId": plan["plan"]["id"]});
+            let ran = call(api, engine, "/profiles/alpha/backups/prune/execute", run);
+            backup::UNLISTED.take();
+            assert_eq!(expect_error(ran, "409 Conflict", "plan_stale")["message"], NOT_READ);
+            assert_eq!(expect_error(partly, "409 Conflict", "operation_refused")["message"], NOT_READ);
+            assert!(all.iter().all(|path| path.exists()));
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_prune_is_refused_when_the_folder_is_a_link_that_leads_nowhere() {
+        with_fixture("prune-link-away", |api, engine, _, root| {
+            let (dir, gone) = (engine.config().servers[0].backups_dir(), root.join("gone"));
+            fs::remove_dir_all(&dir).unwrap();
+            fs::create_dir(&gone).unwrap();
+            assert!(crate::paths::junction(&dir, &gone));
+            fs::remove_dir(&gone).unwrap();
+            let host = json!({"hostId": HOST_ID});
+            let reply = call(api, engine, "/profiles/alpha/backups/prune/preview", host);
+            assert_eq!(expect_error(reply, "409 Conflict", "operation_refused")["message"], NOT_READ);
+        });
+    }
+
+    #[test]
+    fn a_prune_leaves_a_backup_alone_that_the_limits_cannot_read() {
+        with_fixture("prune-unread", |api, engine, _, _| {
+            let all = daily(engine, &[1 << 20; 4]);
+            let dir = engine.config().servers[0].backups_dir();
+            // It opens when asked whose it is, but not when asked what it holds.
+            backup::UNREAD.set(Some(name_of(&all[0])));
+            assert_eq!(backup::archive_owner(&all[0]).unwrap().as_deref(), Some("alpha"));
+            assert_eq!(backup::counts(&dir, "TheIsland_WP", "alpha", None).unmanaged, 1);
+
+            let host = json!({"hostId": HOST_ID});
+            let plan = expect(call(api, engine, "/profiles/alpha/backups/prune/preview", host), "200 OK");
+            let files = plan["plan"]["targets"]["deleteFiles"].as_array().unwrap();
+            let files: Vec<&str> = files.iter().map(|file| file["fileName"].as_str().unwrap()).collect();
+            assert_eq!(files, [name_of(&all[1])]);
+            let run = json!({"hostId": HOST_ID, "requestId": "prune-unread", "planId": plan["plan"]["id"]});
+            expect(call(api, engine, "/profiles/alpha/backups/prune/execute", run), "202 Accepted");
+            backup::UNREAD.take();
+            assert_eq!(all.iter().map(|path| path.exists()).collect::<Vec<_>>(), [true, false, true, true]);
+        });
+    }
+
+    #[test]
+    fn a_backup_that_names_its_server_only_in_its_settings_is_neither_pruned_nor_counted() {
+        // The limit is two. First the oldest one is unmarked, then the newest.
+        for unmarked in [0, 2] {
+            with_fixture("prune-unmarked", |api, engine, _, _| {
+                let all = daily(engine, &[1 << 20; 3]);
+                let settings = json!({"endpoint": "alpha"}).to_string();
+                let entries = [
+                    ("TheIsland_WP.ark", vec![0; 1 << 20]),
+                    (backup::SETTINGS_FILE, settings.into_bytes()),
+                ];
+                let entries = entries.each_ref().map(|(name, bytes)| (*name, bytes.as_slice()));
+                let dir = all[unmarked].parent().unwrap();
+                fs::remove_file(&all[unmarked]).unwrap();
+                make_zip(dir, &name_of(&all[unmarked]), None, &entries);
+                assert_eq!(
+                    backup::counts(dir, "TheIsland_WP", "alpha", None).unmanaged,
+                    0,
+                    "it is known as alpha's"
+                );
+                let plan = expect(
+                    call(api, engine, "/profiles/alpha/backups/prune/preview", json!({"hostId": HOST_ID})),
+                    "200 OK",
+                );
+                assert_eq!(plan["plan"]["targets"]["deleteFiles"], json!([]), "{unmarked}: {plan}");
+            });
+        }
     }
 
     /// A world of 4 MB that came back at 1 MB, as the server's checks know it.
