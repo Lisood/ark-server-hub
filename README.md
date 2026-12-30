@@ -133,6 +133,7 @@ This update makes restores safer and saves you some repeated work. A restore fro
 
 - Connecting a second PC has only been tested with two Hubs on one PC.
 - Restoring a player was tested with real player files on a real server, but nobody joined to check the character in the game. Keep your own copy of any world you care about.
+- With the launch option `-usestore`, ARK keeps characters inside the world file, so restoring one player may change nothing in the game. Restoring the world does bring them back, along with everything else as it was then.
 - A full drive has only been tested with made-up data.
 - If the first file of a restore is locked by another program, the restore fails and the undo before it is lost.
 - Searching backups by name only finds players the Hub has seen join. Use the ID for anyone else.

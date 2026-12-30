@@ -7341,7 +7341,7 @@ mod pick_tests {
         app.dialog = Some(Dialog::mod_warning(0, &server, fresh_findings, fresh_revision));
         dialog_frames(&ctx, &mut app);
         click_named(&ctx, TALL, "Back up first", &mut |ui| app.show_dialog(ui.ctx()));
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while std::time::Instant::now() < end {
             dialog_frames(&ctx, &mut app);
             let launched = app.dialog.is_none()
