@@ -48,7 +48,7 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = { version = "0.17", optional = true, default-features = false }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-quick-xml = { version = "0.41", optional = true }
+quick-xml = { version = "0.43", optional = true }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"], optional = true }
 zeroize = { version = "1.9", optional = true }
 # Already pulled in by egui; a direct dependency only so its warnings can be sent to hub.log.
